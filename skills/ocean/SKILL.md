@@ -1186,8 +1186,8 @@ another reader can consume data before a subsequent scan.
 | --- | --- |
 | `Read()` | `Result<int>`: unsigned byte 0–255, or -1 at EOF |
 | `Readn(n)` | `Result<os.ReadResult>`: `Bytes array<i8>` of length n, `End bool` for early EOF; unused bytes are zero-filled |
-| `Readend()` | `Result<array<i8>>`: current position through EOF, advances cursor |
-| `Readall()` | `Result<array<i8>>`: entire file, preserves cursor and previous EOF state |
+| `Readend()` | `Result<[]i8>`: current position through EOF, advances cursor |
+| `Readall()` | `Result<[]i8>`: entire file, preserves cursor and previous EOF state |
 | `Readchunk(n)` | `Result<[]i8>`: up to n bytes; successful empty buffer at EOF |
 | `Size()` | `Result<int>`: size in bytes, requires a seekable file |
 | `PollRead()` | `Result<int>`: OS readiness information without blocking |
