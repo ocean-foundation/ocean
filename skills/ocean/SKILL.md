@@ -831,6 +831,8 @@ size := len(counts);                  // 2
 for (key, value := range counts) {
     // key is string, value is int; iteration order is unspecified
 }
+names := counts.keys();               // []string, unspecified order
+totals := counts.values();            // []int, same order as keys()
 delete(counts, "compiler");           // missing keys are harmless
 ```
 
@@ -839,7 +841,9 @@ Use `value, present := counts[key]` for a checked read: it returns the value
 type's zero value and `false` when absent, or the stored value and `true` when
 present. The boolean reports success. Neither form inserts an entry.
 Indexed assignment inserts or replaces an entry. `len` counts entries. Range
-loops bind keys, or keys and values, from a snapshot of the map. Map entries
+loops bind keys, or keys and values, from a snapshot of the map. `keys()` and
+`values()` return independent dynamic-array copies (`[]K`, `[]V`) whose orders
+match for an unmodified map. Map entries
 cannot have their addresses taken, since insertion may move buckets.
 
 Interfaces, including `any`, can be keys, values, or both. Maps always permit
