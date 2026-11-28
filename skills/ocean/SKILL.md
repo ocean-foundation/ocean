@@ -670,6 +670,7 @@ items.add(1, 8, 9);
 removed := items.remove(1);
 last := items.pop();
 snapshot := items.array();       // independent array<int>
+found := items.contains(8);      // true; compares with ==
 value, ok := fixed[3];           // zero and false, rather than a trap
 ```
 
@@ -686,7 +687,9 @@ or the required length. Repeated single-element appends take amortized constant
 time for scalar elements with side-effect-free arguments; arguments that can
 mutate the receiver require a snapshot. `pop` and `remove` retain capacity and
 reuse the payload, clearing the vacated slot; `remove`, `prepend`, and `add` shift
-only the affected suffix. Removed values remain independent copies. Value copies
+only the affected suffix. `contains(v)` reports whether any element `== v`
+using Ocean equality (strings and aggregates by content, NaN never matches);
+it does not mutate, and is available on dynamic arrays only. Removed values remain independent copies. Value copies
 remain independent. Dynamic-array `+=` accepts a single element or concatenates
 compatible arrays, including self-concatenation; strings and fixed-array `+=`
 retain their existing copy behavior. Strings expose byte counts and `.array()`,
@@ -831,6 +834,8 @@ size := len(counts);                  // 2
 for (key, value := range counts) {
     // key is string, value is int; iteration order is unspecified
 }
+names := counts.keys();               // []string, unspecified order
+totals := counts.values();            // []int, same order as keys()
 delete(counts, "compiler");           // missing keys are harmless
 ```
 
@@ -839,7 +844,9 @@ Use `value, present := counts[key]` for a checked read: it returns the value
 type's zero value and `false` when absent, or the stored value and `true` when
 present. The boolean reports success. Neither form inserts an entry.
 Indexed assignment inserts or replaces an entry. `len` counts entries. Range
-loops bind keys, or keys and values, from a snapshot of the map. Map entries
+loops bind keys, or keys and values, from a snapshot of the map. `keys()` and
+`values()` return independent dynamic-array copies (`[]K`, `[]V`; `mixed` when
+that side is an interface) whose orders match for an unmodified map. Map entries
 cannot have their addresses taken, since insertion may move buckets.
 
 Interfaces, including `any`, can be keys, values, or both. Maps always permit
@@ -1179,8 +1186,8 @@ another reader can consume data before a subsequent scan.
 | --- | --- |
 | `Read()` | `Result<int>`: unsigned byte 0–255, or -1 at EOF |
 | `Readn(n)` | `Result<os.ReadResult>`: `Bytes array<i8>` of length n, `End bool` for early EOF; unused bytes are zero-filled |
-| `Readend()` | `Result<array<i8>>`: current position through EOF, advances cursor |
-| `Readall()` | `Result<array<i8>>`: entire file, preserves cursor and previous EOF state |
+| `Readend()` | `Result<[]i8>`: current position through EOF, advances cursor |
+| `Readall()` | `Result<[]i8>`: entire file, preserves cursor and previous EOF state |
 | `Readchunk(n)` | `Result<[]i8>`: up to n bytes; successful empty buffer at EOF |
 | `Size()` | `Result<int>`: size in bytes, requires a seekable file |
 | `PollRead()` | `Result<int>`: OS readiness information without blocking |

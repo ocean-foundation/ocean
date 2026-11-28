@@ -34,7 +34,7 @@ enum { F_SIGNED = 1, F_OWNED = 2, F_VARW = 4, F_MIXED = 8, F_NAMED = 16 };
 
 typedef struct OcArr { int64_t len, cap; char *data; } OcArr;
 typedef struct { const OcType *t; void *data; } OcAny;
-typedef struct { const char *file; int64_t line, col; const char *text; } OcSite;
+typedef struct { const char *file; int64_t line, col, caret; const char *text; } OcSite;
 typedef struct OcDefer {
     struct OcDefer *next;
     void (*thunk)(struct OcDefer *, int32_t invoke);
@@ -52,7 +52,7 @@ __thread int64_t oc_in_defer;
 
 #define FORWARD_BIT ((int64_t)1 << 40)
 
-static void oc_trace(const char *header, size_t length, int64_t site, OcFrame *from);
+static void oc_trace(const char *header, size_t length, int64_t site, OcFrame *from, int64_t traceSite);
 void oc_panic(OcArr *msg, int64_t site);
 
 /* ---------------- memory ---------------- */
@@ -230,19 +230,17 @@ static void put_snippet(int64_t id) {
     char prefix[48]; snprintf(prefix, sizeof prefix, " %lld | ", (long long)s->line);
     put(prefix); put(s->text); put("\n");
     for (char *p = prefix; *p; p++) put(*p == '|' ? "|" : " ");
-    int64_t caret = s->col - 1; int64_t len = (int64_t)strlen(s->text);
-    if (caret > len) caret = len;
-    for (int64_t i = 0; i < caret; i++) put(s->text[i] == '\t' ? "\t" : " ");
+    for (int64_t i = 0; i < s->caret && s->text[i]; i++) put(s->text[i] == '\t' ? "\t" : " ");
     put("^\n");
 }
-/* Print a diagnostic whose innermost location is 'site', then the call trace
- * from frame 'from' outward. The innermost frame reports 'site'. */
-static void oc_trace(const char *header, size_t length, int64_t site, OcFrame *from) {
+/* Print the diagnostic at 'site', then the call trace from frame 'from'
+ * outward. The innermost frame reports 'traceSite'. */
+static void oc_trace(const char *header, size_t length, int64_t site, OcFrame *from, int64_t traceSite) {
     if (length != SIZE_MAX) put_bytes(header, length); else put(header);
     put("\n  --> "); put_site(site); put("\n");
     put_snippet(site);
     put("Call trace (most recent call first):\n");
-    int64_t loc = site;
+    int64_t loc = traceSite;
     for (OcFrame *f = from; f; f = f->prev) {
         if (!f->name) continue;
         put("  at "); put(f->name); put(" ("); put_site(loc); put(")\n");
@@ -250,7 +248,7 @@ static void oc_trace(const char *header, size_t length, int64_t site, OcFrame *f
     }
 }
 static void fatal(const char *header, int64_t site) {
-    oc_trace(header, SIZE_MAX, site, oc_top);
+    oc_trace(header, SIZE_MAX, site, oc_top, site);
     die();
 }
 void oc_bounds(int64_t index, int64_t length, int64_t site) {
@@ -1018,9 +1016,13 @@ struct OcMap {
     uint64_t *hashes;   /* 0 empty, 1 tombstone, else hash|2 */
     char *keys, *vals;
 };
+/* Home bucket for a stored hash. Bit 1 is always set (key_hash), so the
+ * index comes from the bits above it; otherwise only half the buckets
+ * could ever be a key's starting point. */
+static int64_t map_home(uint64_t h, int64_t cap) { return (int64_t)((h >> 2) & (uint64_t)(cap - 1)); }
 static int64_t map_find(const OcMap *m, const void *key, uint64_t h) {
     if (!m || !m->cap) return -1;
-    int64_t mask = m->cap - 1, i = (int64_t)(h & (uint64_t)mask);
+    int64_t mask = m->cap - 1, i = map_home(h, m->cap);
     for (;;) {
         uint64_t s = m->hashes[i];
         if (s == 0) return -1;
@@ -1041,7 +1043,7 @@ static void map_grow(OcMap *m) {
     m->vals = oc_alloc(checked_i64_mul(cap, vs));
     for (int64_t i = 0; i < old; i++) {
         if (oh[i] < 2) continue;
-        int64_t j = (int64_t)(oh[i] & (uint64_t)(cap - 1));
+        int64_t j = map_home(oh[i], cap);
         while (m->hashes[j]) j = (j + 1) & (cap - 1);
         m->hashes[j] = oh[i];
         if (m->kt->size) memcpy(m->keys + j * m->kt->size, ok + i * m->kt->size, (size_t)m->kt->size);
@@ -1076,7 +1078,7 @@ void oc_map_set(OcMap **slot, const void *key, const void *val, const OcType *kt
         return;
     }
     if ((m->count + m->tombs) * 2 >= m->cap) map_grow(m); /* at most half full */
-    int64_t j = (int64_t)(h & (uint64_t)(m->cap - 1));
+    int64_t j = map_home(h, m->cap);
     while (m->hashes[j] >= 2) j = (j + 1) & (m->cap - 1);
     if (m->hashes[j] == 1) m->tombs--;
     m->hashes[j] = h;
@@ -1139,6 +1141,28 @@ void oc_map_snapshot(OcMap *m, const OcType *kt, const OcType *vt, OcArr **keys,
         n++;
     }
 }
+/* contains(): whether any element is == to *val (Ocean equality). */
+int64_t oc_arr_contains(OcArr *a, const void *val, const OcType *elem) {
+    if (!a) return 0;
+    for (int64_t i = 0; i < a->len; i++) if (oc_equal(a->data + i * elem->size, val, elem)) return 1;
+    return 0;
+}
+
+/* keys()/values(): a dynamic array of deep copies of one side of the map. */
+static OcArr *map_side(OcMap *m, const OcType *t, int64_t keys) {
+    if (!m || !m->count) return NULL;
+    int64_t sz = t->size ? t->size : 1;
+    OcArr *a = arr_make(m->count, m->count, sz);
+    int64_t n = 0;
+    for (int64_t i = 0; i < m->cap; i++) {
+        if (m->hashes[i] < 2) continue;
+        oc_copy(a->data + n * sz, (keys ? m->keys : m->vals) + i * t->size, t);
+        n++;
+    }
+    return a;
+}
+OcArr *oc_map_keys(OcMap *m, const OcType *kt) { return map_side(m, kt, 1); }
+OcArr *oc_map_values(OcMap *m, const OcType *vt) { return map_side(m, vt, 0); }
 
 /* ---------------- reflection ---------------- */
 typedef struct { OcArr *name; OcAny value; } OcReflectField;
@@ -1374,7 +1398,7 @@ static int recovery_possible(OcFrame *f) {
     for (; f; f = f->prev) if (f->jb) return 1;
     return 0;
 }
-static void unwind(OcArr *msg, int64_t site, OcFrame *start, OcFrame *traceFrom) {
+static void unwind(OcArr *msg, int64_t site, OcFrame *start, OcFrame *traceFrom, int64_t traceSite) {
     OcPanic p = {0};
     p.header = msg_text(msg, &p.header_length);
     p.outer = panicking; p.msg = msg; p.deferFrame = start; p.active = 1;
@@ -1404,12 +1428,12 @@ static void unwind(OcArr *msg, int64_t site, OcFrame *start, OcFrame *traceFrom)
         /* the panic continues past this frame: release what it owns */
         if (f->locals && (p.recovered || recovery_possible(f->prev))) drop_locals(f);
     }
-    oc_trace(p.header, p.header_length, site, traceFrom);
+    oc_trace(p.header, p.header_length, site, traceFrom, traceSite);
     die();
 }
 void oc_panic(OcArr *msg, int64_t site) {
     OcFrame *f = oc_top;
-    unwind(msg, site, f, f);
+    unwind(msg, site, f, f, site);
 }
 _Noreturn void oc_panic_sync_closed(void) {
     oc_panic(oc_str_c("synchronization object is closed"), oc_top ? oc_top->site : 0);
@@ -1422,7 +1446,7 @@ void oc_panic_neg_shift(int64_t site) { oc_panic(oc_str_c("negative shift count"
 void oc_return_panic(OcArr *msg, int64_t site) {
     OcFrame *f = oc_top;
     OcFrame *target = f && f->prev ? f->prev : f;
-    if (!f || !f->prev || !f->prev->name) { unwind(msg, site, f, f); return; }
+    if (!f || !f->prev || !f->prev->name) { unwind(msg, site, f, f, site); return; }
     while (target->prev && target->prev->name && (target->site & FORWARD_BIT)) target = target->prev;
     int can_rec = recovery_possible(target);
     for (OcFrame *s = f; s && s != target; s = s->prev) {
@@ -1430,7 +1454,7 @@ void oc_return_panic(OcArr *msg, int64_t site) {
         discard_defers(s);
         if (can_rec) drop_locals(s);
     }
-    unwind(msg, target->site & ~FORWARD_BIT, target, f);
+    unwind(msg, target->site & ~FORWARD_BIT, target, f, site);
 }
 void oc_recover(OcAny *out) {
     out->t = NULL; out->data = NULL;
