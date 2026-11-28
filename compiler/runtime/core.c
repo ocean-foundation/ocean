@@ -52,7 +52,7 @@ __thread int64_t oc_in_defer;
 
 #define FORWARD_BIT ((int64_t)1 << 40)
 
-static void oc_trace(const char *header, size_t length, int64_t site, OcFrame *from);
+static void oc_trace(const char *header, size_t length, int64_t site, OcFrame *from, int64_t traceSite);
 void oc_panic(OcArr *msg, int64_t site);
 
 /* ---------------- memory ---------------- */
@@ -233,14 +233,14 @@ static void put_snippet(int64_t id) {
     for (int64_t i = 0; i < s->caret && s->text[i]; i++) put(s->text[i] == '\t' ? "\t" : " ");
     put("^\n");
 }
-/* Print a diagnostic whose innermost location is 'site', then the call trace
- * from frame 'from' outward. The innermost frame reports 'site'. */
-static void oc_trace(const char *header, size_t length, int64_t site, OcFrame *from) {
+/* Print the diagnostic at 'site', then the call trace from frame 'from'
+ * outward. The innermost frame reports 'traceSite'. */
+static void oc_trace(const char *header, size_t length, int64_t site, OcFrame *from, int64_t traceSite) {
     if (length != SIZE_MAX) put_bytes(header, length); else put(header);
     put("\n  --> "); put_site(site); put("\n");
     put_snippet(site);
     put("Call trace (most recent call first):\n");
-    int64_t loc = site;
+    int64_t loc = traceSite;
     for (OcFrame *f = from; f; f = f->prev) {
         if (!f->name) continue;
         put("  at "); put(f->name); put(" ("); put_site(loc); put(")\n");
@@ -248,7 +248,7 @@ static void oc_trace(const char *header, size_t length, int64_t site, OcFrame *f
     }
 }
 static void fatal(const char *header, int64_t site) {
-    oc_trace(header, SIZE_MAX, site, oc_top);
+    oc_trace(header, SIZE_MAX, site, oc_top, site);
     die();
 }
 void oc_bounds(int64_t index, int64_t length, int64_t site) {
@@ -1372,7 +1372,7 @@ static int recovery_possible(OcFrame *f) {
     for (; f; f = f->prev) if (f->jb) return 1;
     return 0;
 }
-static void unwind(OcArr *msg, int64_t site, OcFrame *start, OcFrame *traceFrom) {
+static void unwind(OcArr *msg, int64_t site, OcFrame *start, OcFrame *traceFrom, int64_t traceSite) {
     OcPanic p = {0};
     p.header = msg_text(msg, &p.header_length);
     p.outer = panicking; p.msg = msg; p.deferFrame = start; p.active = 1;
@@ -1402,12 +1402,12 @@ static void unwind(OcArr *msg, int64_t site, OcFrame *start, OcFrame *traceFrom)
         /* the panic continues past this frame: release what it owns */
         if (f->locals && (p.recovered || recovery_possible(f->prev))) drop_locals(f);
     }
-    oc_trace(p.header, p.header_length, site, traceFrom);
+    oc_trace(p.header, p.header_length, site, traceFrom, traceSite);
     die();
 }
 void oc_panic(OcArr *msg, int64_t site) {
     OcFrame *f = oc_top;
-    unwind(msg, site, f, f);
+    unwind(msg, site, f, f, site);
 }
 _Noreturn void oc_panic_sync_closed(void) {
     oc_panic(oc_str_c("synchronization object is closed"), oc_top ? oc_top->site : 0);
@@ -1420,7 +1420,7 @@ void oc_panic_neg_shift(int64_t site) { oc_panic(oc_str_c("negative shift count"
 void oc_return_panic(OcArr *msg, int64_t site) {
     OcFrame *f = oc_top;
     OcFrame *target = f && f->prev ? f->prev : f;
-    if (!f || !f->prev || !f->prev->name) { unwind(msg, site, f, f); return; }
+    if (!f || !f->prev || !f->prev->name) { unwind(msg, site, f, f, site); return; }
     while (target->prev && target->prev->name && (target->site & FORWARD_BIT)) target = target->prev;
     int can_rec = recovery_possible(target);
     for (OcFrame *s = f; s && s != target; s = s->prev) {
@@ -1428,7 +1428,7 @@ void oc_return_panic(OcArr *msg, int64_t site) {
         discard_defers(s);
         if (can_rec) drop_locals(s);
     }
-    unwind(msg, target->site & ~FORWARD_BIT, target, f);
+    unwind(msg, target->site & ~FORWARD_BIT, target, f, site);
 }
 void oc_recover(OcAny *out) {
     out->t = NULL; out->data = NULL;
