@@ -741,6 +741,7 @@ elements. It can grow.
   | `remove(i) T` | remove and return element `i`; later elements shift left |
   | `pop() T` | remove and return the last element |
   | `array() array<T>` | independent fixed-array copy of current elements |
+  | `contains(v) bool` | whether any element `== v` (Ocean equality, §9.3) |
 
   The last argument of `append`/`prepend`/`add` may be spread with `...` (an
   array or dynamic array). Invalid `remove` indices and `pop` on an empty array
@@ -873,6 +874,12 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   (absent keys are ignored); `m` must be writable.
 - `for (k, v := range m)` iterates a snapshot in unspecified order; a single
   binding receives keys.
+- `m.keys() []K` and `m.values() []V` return new dynamic arrays holding deep
+  copies of every key or value, in unspecified order. Called on the same
+  unmodified map, both use the same order, so `keys()[i]` maps to `values()[i]`.
+  An empty map yields empty arrays. When `K` (or `V`) is an interface type the
+  result is `mixed []K` (or `mixed []V`), since map interface sides always permit
+  mixed concrete types. They take no arguments and also work through `*map[K]V`.
 - `&m[k]` is an error.
 - Keys use Ocean equality (§9.3): strings and aggregates by content, pointers by
   address, boxed numbers numerically (so `1` and `1.0` are the same key in a

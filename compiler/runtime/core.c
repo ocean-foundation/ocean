@@ -1141,6 +1141,28 @@ void oc_map_snapshot(OcMap *m, const OcType *kt, const OcType *vt, OcArr **keys,
         n++;
     }
 }
+/* contains(): whether any element is == to *val (Ocean equality). */
+int64_t oc_arr_contains(OcArr *a, const void *val, const OcType *elem) {
+    if (!a) return 0;
+    for (int64_t i = 0; i < a->len; i++) if (oc_equal(a->data + i * elem->size, val, elem)) return 1;
+    return 0;
+}
+
+/* keys()/values(): a dynamic array of deep copies of one side of the map. */
+static OcArr *map_side(OcMap *m, const OcType *t, int64_t keys) {
+    if (!m || !m->count) return NULL;
+    int64_t sz = t->size ? t->size : 1;
+    OcArr *a = arr_make(m->count, m->count, sz);
+    int64_t n = 0;
+    for (int64_t i = 0; i < m->cap; i++) {
+        if (m->hashes[i] < 2) continue;
+        oc_copy(a->data + n * sz, (keys ? m->keys : m->vals) + i * t->size, t);
+        n++;
+    }
+    return a;
+}
+OcArr *oc_map_keys(OcMap *m, const OcType *kt) { return map_side(m, kt, 1); }
+OcArr *oc_map_values(OcMap *m, const OcType *vt) { return map_side(m, vt, 0); }
 
 /* ---------------- reflection ---------------- */
 typedef struct { OcArr *name; OcAny value; } OcReflectField;
