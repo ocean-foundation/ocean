@@ -34,7 +34,7 @@ enum { F_SIGNED = 1, F_OWNED = 2, F_VARW = 4, F_MIXED = 8, F_NAMED = 16 };
 
 typedef struct OcArr { int64_t len, cap; char *data; } OcArr;
 typedef struct { const OcType *t; void *data; } OcAny;
-typedef struct { const char *file; int64_t line, col; const char *text; } OcSite;
+typedef struct { const char *file; int64_t line, col, caret; const char *text; } OcSite;
 typedef struct OcDefer {
     struct OcDefer *next;
     void (*thunk)(struct OcDefer *, int32_t invoke);
@@ -230,9 +230,7 @@ static void put_snippet(int64_t id) {
     char prefix[48]; snprintf(prefix, sizeof prefix, " %lld | ", (long long)s->line);
     put(prefix); put(s->text); put("\n");
     for (char *p = prefix; *p; p++) put(*p == '|' ? "|" : " ");
-    int64_t caret = s->col - 1; int64_t len = (int64_t)strlen(s->text);
-    if (caret > len) caret = len;
-    for (int64_t i = 0; i < caret; i++) put(s->text[i] == '\t' ? "\t" : " ");
+    for (int64_t i = 0; i < s->caret && s->text[i]; i++) put(s->text[i] == '\t' ? "\t" : " ");
     put("^\n");
 }
 /* Print a diagnostic whose innermost location is 'site', then the call trace
