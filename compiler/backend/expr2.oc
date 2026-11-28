@@ -292,7 +292,9 @@ func genAssign(g *Gen, n *ast.Node) V {
             bu := under(typeOf(g, target.a));
             if (bu.kind == ast.TK.Array || bu.kind == ast.TK.Dyn) return genIndexStore(g, target, n.b, tt);
         }
-        v := genAs(g, n.b, tt);
+        v: V;
+        if (target.kind == ast.NK.Ident && target.sem == ast.Sem.LocalVar && ownLocalSym(g, target.sym)) v = genLocalValue(g, n.b, tt);
+        else v = genAs(g, n.b, tt);
         return assignTo(g, target, v);
     }
     op := check.CompoundBase(n.op);
@@ -410,7 +412,10 @@ func genMultiAssign(g *Gen, n *ast.Node) {
     } else {
         for (i, v := range values) {
             tt := targets[i].kind == ast.NK.Blank ? typeOf(g, v) : typeOf(g, targets[i]);
-            x := genAs(g, v, tt);
+            tg := targets[i];
+            x: V;
+            if (tg.kind == ast.NK.Ident && tg.sem == ast.Sem.LocalVar && ownLocalSym(g, tg.sym)) x = genLocalValue(g, v, tt);
+            else x = genAs(g, v, tt);
             if (isAgg(x.t)) x = copyIntoTemp(g, x);
             vals.append(x);
         }
@@ -839,17 +844,56 @@ func genExtract(g *Gen, n *ast.Node, ev V, t *ast.Type) V {
 
 // ---- closures ----
 
-func genFuncLit(g *Gen, n *ast.Node, t *ast.Type) V {
+// genFuncLit evaluates a closure literal in an escaping context: its
+// environment owns copies of the captured variables (§11.8).
+func genFuncLit(g *Gen, n *ast.Node, t *ast.Type) V { return genClosure(g, n, t, false); }
+
+// genClosure evaluates a closure literal. A local closure borrows the captured
+// variables' storage; an escaping one snapshots their current values.
+func genClosure(g *Gen, n *ast.Node, t *ast.Type, local bool) V {
     name := literalRef(g, n);
     k := len(n.syms);
     if (k == 0) return pair(g, name, "null", t); // nothing captured: no environment
-    env := tmp(g);
-    emit(g, env + " = call ptr @oc_alloc(i64 " + itoa(k * g.c.PtrSize()) + ")");
+    cells := allocaBytes(g, k * g.c.PtrSize(), 8);
+    capTypes := make([]*ast.Type);
     for (i, s := range n.syms) {
         p := storageOf(g, s, n);
-        emit(g, "store ptr " + p + ", ptr " + gep(g, env, i * g.c.PtrSize()));
+        emit(g, "store ptr " + p + ", ptr " + gep(g, cells, i * g.c.PtrSize()));
+        capTypes.append(sub(g, s.ty));
     }
+    env := tmp(g);
+    emit(g, env + " = call ptr @oc_env_new(ptr " + desc(g, tupleType(capTypes)) + ", ptr " + cells + ", i64 " + (local ? "0" : "1") + ")");
     return pair(g, name, env, t);
+}
+
+// ownLocalSym reports a local variable declared by the current function
+// (not one captured from an enclosing function).
+func ownLocalSym(g *Gen, s *ast.Symbol) bool {
+    if (nilS(s) || s.global || s.kind != ast.SK.Var) return false;
+    if (g.fn.inst.kind == 1) { for (_, x := range g.fn.inst.node.syms) { if (x == s) return false; } }
+    return true;
+}
+
+// genLocalValue evaluates e for storing into a local variable of the current
+// function. A function value from a literal or another local variable stays
+// local and keeps sharing the captured variables (§11.8); everything else is
+// an ordinary copy.
+func genLocalValue(g *Gen, e *ast.Node, dest *ast.Type) V {
+    if (under(sub(g, dest)).kind != ast.TK.Func) return genAs(g, e, dest);
+    if (e.kind == ast.NK.FuncLit) return conv(g, genClosure(g, e, typeOf(g, e), true), dest);
+    if (e.kind == ast.NK.Ident && e.sem == ast.Sem.LocalVar) return conv(g, shareV(g, genExpr(g, e)), dest);
+    return genAs(g, e, dest);
+}
+
+// genLocalCallee evaluates the function value of a call or defer that does not
+// escape: literals borrow, other values are shared rather than snapshotted.
+// A pointer to a function value is dereferenced (§9.7).
+func genLocalCallee(g *Gen, e *ast.Node, share bool) V {
+    if (e.kind == ast.NK.FuncLit) return genClosure(g, e, typeOf(g, e), true);
+    v := genExpr(g, e);
+    if (under(v.t).kind == ast.TK.Ptr) v = load(g, under(v.t).elem, v.r);
+    if (share) v = shareV(g, v);
+    return v;
 }
 
 // sizedFields allocates struct fields whose dimensions use value parameters.

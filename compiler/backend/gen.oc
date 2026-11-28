@@ -11,7 +11,7 @@ struct V { r string; t *ast.Type; fresh bool; tmp int; }
 
 // Temp is an owned temporary awaiting a move; Local an owned variable slot.
 struct Temp { slot string; t *ast.Type; unwindSlot string; dead bool; }
-struct Local { slot string; t *ast.Type; isBufList bool; }
+struct Local { slot string; t *ast.Type; isBufList bool; isCellList bool; }
 
 struct Inst {
     sym *ast.Symbol;       // function or method (nil for literals)
@@ -58,6 +58,9 @@ struct Fn {
     scopes [][]*Local;
     scopeBufs []string;
     fnBufList string;
+    fnCellList string;     // heap cells of captured locals, released at exit
+    fnCells bool;          // keep every captured local until the function returns
+    scopeCells []string;   // per-scope cell lists (parallel to scopes)
     allLocals []*Local;
     lastLoop *Loop;
 }
@@ -210,7 +213,7 @@ func zeroLit(t *ast.Type) string {
 func owned(g *Gen, t *ast.Type) bool {
     u := under(t);
     k := u.kind;
-    if (k != ast.TK.Struct && k != ast.TK.Enum && k != ast.TK.Array && k != ast.TK.Tuple && k != ast.TK.Buffer) return k == ast.TK.Dyn || k == ast.TK.Map || k == ast.TK.String || k == ast.TK.Interface || k == ast.TK.Union;
+    if (k != ast.TK.Struct && k != ast.TK.Enum && k != ast.TK.Array && k != ast.TK.Tuple && k != ast.TK.Buffer) return k == ast.TK.Dyn || k == ast.TK.Map || k == ast.TK.String || k == ast.TK.Interface || k == ast.TK.Union || k == ast.TK.Func;
     key := check.TypeKey(u);
     v, ok := g.ownedMemo[key];
     if (ok) return v;
@@ -221,7 +224,7 @@ func owned(g *Gen, t *ast.Type) bool {
 }
 func owned1(g *Gen, u *ast.Type) bool {
     switch (u.kind) {
-    case ast.TK.Dyn, ast.TK.Map, ast.TK.String, ast.TK.Interface, ast.TK.Union: return true;
+    case ast.TK.Dyn, ast.TK.Map, ast.TK.String, ast.TK.Interface, ast.TK.Union, ast.TK.Func: return true;
     case ast.TK.Array: return u.len < 0 || owned(g, u.elem);
     case ast.TK.Buffer: return u.len > 0 && owned(g, u.elem);
     case ast.TK.Struct:
@@ -433,11 +436,13 @@ func dropTemps(g *Gen, mark int, forget bool) {
 func pushScope(g *Gen) {
     g.fn.scopes.append(make([]*Local));
     g.fn.scopeBufs.append("");
+    g.fn.scopeCells.append("");
 }
 func dropScope(g *Gen, i int) {
     sc := g.fn.scopes[i];
     for (k := len(sc) - 1; k >= 0; k--) {
         if (sc[k].isBufList) emit(g, "call void @oc_buf_drop(ptr " + sc[k].slot + ")");
+        else if (sc[k].isCellList) emit(g, "call void @oc_cell_drop(ptr " + sc[k].slot + ")");
         else emit(g, "call void @oc_drop(ptr " + sc[k].slot + ", ptr " + desc(g, sc[k].t) + ")");
     }
 }
@@ -447,6 +452,7 @@ func popScope(g *Gen) {
     if (!g.fn.terminated && !g.fn.hasDefer) dropScope(g, len(g.fn.scopes) - 1);
     g.fn.scopes.pop();
     if (len(g.fn.scopeBufs) > 0) g.fn.scopeBufs.pop();
+    if (len(g.fn.scopeCells) > 0) g.fn.scopeCells.pop();
 }
 // dropScopesTo releases scopes at depth or deeper (for jumps out of them).
 func dropScopesTo(g *Gen, depth int) {
@@ -460,6 +466,7 @@ func dropAllLocals(g *Gen) {
         l := g.fn.allLocals[k];
         if (l.slot == "null") continue; // temporaries are dropped at statement boundaries
         if (l.isBufList) emit(g, "call void @oc_buf_drop(ptr " + l.slot + ")");
+        else if (l.isCellList) emit(g, "call void @oc_cell_drop(ptr " + l.slot + ")");
         else emit(g, "call void @oc_drop(ptr " + l.slot + ", ptr " + desc(g, l.t) + ")");
     }
 }
@@ -485,6 +492,43 @@ func scopeBufList(g *Gen) string {
     }
     return g.fn.scopeBufs[idx];
 }
+// cellList is the list holding heap cells of captured locals declared now:
+// the innermost scope's, or the function's when fnOnly or outside any scope.
+func cellList(g *Gen, fnOnly bool) string {
+    idx := len(g.fn.scopeCells) - 1;
+    if (!fnOnly && idx >= 0) {
+        if (g.fn.scopeCells[idx] == "") {
+            slot := allocaBytes(g, g.c.PtrSize(), 8);
+            g.fn.allocas.Add("  store ptr null, ptr ").Add(slot).Add("\n");
+            g.fn.scopeCells[idx] = slot;
+            l := new(Local); l.slot = slot; l.isCellList = true;
+            g.fn.allLocals.append(l);
+            g.fn.scopes[idx].append(l);
+        }
+        return g.fn.scopeCells[idx];
+    }
+    if (g.fn.fnCellList == "") {
+        slot := allocaBytes(g, g.c.PtrSize(), 8);
+        g.fn.allocas.Add("  store ptr null, ptr ").Add(slot).Add("\n");
+        g.fn.fnCellList = slot;
+        l := new(Local); l.slot = slot; l.isCellList = true;
+        g.fn.allLocals.append(l);
+    }
+    return g.fn.fnCellList;
+}
+
+// shareV copies a function value that stays local to the current function:
+// a borrowed environment keeps sharing the captured variables (§11.8).
+func shareV(g *Gen, v V) V {
+    if (v.fresh) return v;
+    p := spill(g, v);
+    q := alloca(g, v.t);
+    emit(g, "call void @oc_func_share(ptr " + q + ", ptr " + p + ")");
+    r := tmp(g);
+    emit(g, r + " = load {ptr, ptr}, ptr " + q);
+    return freshV(g, r, v.t);
+}
+
 func ownLocal(g *Gen, slot string, t *ast.Type) {
     if (!g.trackTemps || !owned(g, t)) return;
     l := new(Local); l.slot = slot; l.t = t;
@@ -549,7 +593,8 @@ func copyV(g *Gen, v V) V {
         emit(g, r + " = call ptr @oc_str_copy(ptr " + v.r + ")");
         return freshV(g, r, t);
     }
-    if (u.kind == ast.TK.Interface || u.kind == ast.TK.Union) {
+    if (u.kind == ast.TK.Interface || u.kind == ast.TK.Union || u.kind == ast.TK.Func) {
+        // a function value's copy owns a snapshot of its environment (§11.8)
         p := spill(g, v);
         q := tmpSlotCopy(g, t, p);
         return freshV(g, q, t);

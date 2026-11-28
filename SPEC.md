@@ -1003,11 +1003,15 @@ and ignored for identity. A final `...T` marks a variadic parameter.
 - Two function types are identical when they have the same number of
   parameters and results, the same variadic flag, and identical parameter and
   result types.
-- Function values are closures (§11.8). An uninitialized function variable
-  panics if called. Function values cannot be passed to C as function pointers.
+- Function values are closures (§11.8) and owned values (§12). An
+  uninitialized function variable panics if called. Function values cannot be
+  passed to C as function pointers.
+- A pointer to a function type, such as `new(func(int) string)`, is callable
+  without an explicit dereference (§9.7, §11.8).
 - Generic functions must be specialized (`f<int>`) before use as values.
-- Equality compares identity: copies of a closure are equal; separately created
-  closures are not.
+- Equality compares identity: a closure equals its copies (escaping copies
+  included); separately created closures are not equal, and a named function
+  equals itself.
 
 ### 6.14 Type declarations
 
@@ -1444,8 +1448,10 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 
 ### 9.7 Calls
 
-- `f(args)` where `f` has a function type. Argument count must equal the number
-  of parameters (for variadic functions: at least the fixed count).
+- `f(args)` where `f` has a function type, or is a pointer `*F` to a function
+  type `F` (which calls `*f`; only one level of pointer is followed). Argument
+  count must equal the number of parameters (for variadic functions: at least
+  the fixed count). Function-valued arguments are copied as escapes (§11.8).
 - A single multi-result call may supply all arguments: `g(f())`.
 - **Variadic** `...T` parameter: extra arguments are collected into a new array
   of `T` (empty if none). The final argument may be spread with `xs...` (an array
@@ -1492,7 +1498,7 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 | `zero(T)` | zero value (§7.6) |
 | `new(T)` | allocate zeroed heap storage, initialize to `zero(T)`, return `*T`; each call returns a distinct allocation; `void`, `array<T>`, unsized/runtime-sized/bare buffers, `[...]T`, and bare generic families rejected; allocation failure traps |
 | `make([]T)`, `make(map[K]V)` | empty dynamic array / map; other types rejected |
-| `free(x)` | release a dynamic array/string's storage, or a pointer's allocation (after releasing the pointee's owned contents, without following nested pointers); rejects `free(&local)` and `free(&global)`; exactly one argument |
+| `free(x)` | release a dynamic array/string's storage, or a pointer's allocation (after releasing the pointee's owned contents, including a heap closure's environment, without following nested pointers); rejects `free(&local)` and `free(&global)`; exactly one argument |
 | `delete(m, k)` | remove map entry |
 | `recover()` | §11.4; returns `any`; no arguments |
 | `[n]T` (expression) | new dynamic array of `n` zero elements (`n ≥ 0`, evaluated once) |
@@ -1527,8 +1533,8 @@ discard the results.
   destination's type: with `x: varint(16)` and `y: varint(8)`, `z := (x = y)`
   makes `z` a `varint(16)`. A bitfield destination yields its truncated value
   (§6.7.1).
-- Replacing an owned value (array, dynamic array, string, map, struct with
-  owned fields) copies the new value before releasing the old (self-assignment
+- Replacing an owned value (array, dynamic array, string, map, function value,
+  struct with owned fields) copies the new value before releasing the old (self-assignment
   is safe).
 
 ### 10.3 `.data` copy assignment
@@ -1742,7 +1748,9 @@ ResultGroup = identifier { ',' identifier } Constraint             (* named *)
 ### 11.3 `defer`
 
 `defer f(args);` — the operand must be a call expression. The callee and
-arguments are evaluated immediately (with ordinary copy semantics); the call
+arguments are evaluated immediately (with ordinary copy semantics, except that
+a closure callee stays local and keeps sharing the function's variables,
+§11.8); the call
 runs when the enclosing **function** returns (not at block end), in reverse
 registration order (including defers registered in loops). Deferred calls run
 after return values are evaluated and can modify named results (directly via a
@@ -1833,11 +1841,74 @@ library (`os`).
 
 - `func(params) results { body }` — cannot declare type parameters but may use
   enclosing type parameters.
-- Closures capture enclosing local variables **by reference**: the enclosing
-  function and all closures share each captured variable. Copies of a function
-  value share the environment; each evaluation of a literal in a new scope
-  instance creates a new environment.
-- Captured variables live until process exit.
+- A function value is a code pointer plus an **environment** that holds the
+  enclosing local variables (including parameters and named results) its body
+  refers to. A literal that captures nothing has no environment. Function
+  values are owned values (§12): like dynamic arrays and strings, each one owns
+  its environment's heap storage, and that storage is released with it.
+- **Local closures share the enclosing function's variables.** While a closure
+  stays inside the function that created it, it uses that function's variables
+  directly: the function and the closure see each other's writes. A closure
+  stays local when it is
+  - stored by `:=`, a declaration, or `=` into a local variable of the
+    creating function, directly from a literal or from another such variable
+    (`f := func() { … };`, `g := f;`);
+  - called immediately (`func() { … }()`); or
+  - the callee of `defer` (`defer func() { … }();`, `defer f();`, §11.3).
+
+  Calling a function value never copies it.
+- **Escaping closures own copies.** Every other transfer of a function value
+  copies it: passing it as an argument, returning it, storing it in a struct
+  field, array, dynamic-array or map element, enum payload, global, or through
+  a pointer (`*p = f`), boxing it in an interface, producing it from a
+  ternary, capturing it in an escaping closure, and assigning it from a nested
+  closure to a variable of an enclosing function. The copy owns a new
+  environment holding **deep copies** (§12) of the captured variables' current
+  values. Its writes affect only its own environment and persist across its
+  calls; the enclosing function does not see them, and the copy does not see
+  the enclosing function's later writes. Copying an escaped closure copies its
+  environment again.
+
+  ```
+  func counter() func() int {
+      n := 0;
+      return func() int { n++; return n; };   // escapes: owns a copy of n
+  }
+
+  func main() {
+      x := 0;
+      inc := func() { x++; };                  // local: shares x
+      inc(); inc();                            // x == 2
+      apply(inc);                              // apply's copy increments its own x
+      // x is still 2
+      c := counter();
+      c(); c();                                // 1, 2: state persists in c's environment
+      d := c;                                  // d copies c's environment (n == 2)
+  }
+  ```
+
+  To share state with an escaping closure, capture a pointer
+  (`p := &x; spawn(func() { *p = 1; });`). The pointee must outlive the
+  closure's use of it.
+- A variable captured by any closure is released when its function returns,
+  not when its block ends, so a local closure stays valid for the rest of the
+  function even if it is stored in a variable of an outer block. Each execution
+  of a declaration (for example, in each loop iteration) creates a new variable.
+- When an escaping copy is made of a closure that captures itself (directly or
+  through other captured closures), such as a recursive local closure
+  `fib = func(n int) int { … fib(n - 1) … };`, the copy's self-references
+  refer to the copy. A closure that escapes before a variable it captures is
+  assigned copies the variable's value at that moment: a recursive closure
+  passed directly as an argument sees an uninitialized `fib`.
+- **Heap closures.** `new(F)` for a function type `F` returns a `*F` to a
+  heap slot holding an uninitialized function value. Storing into it
+  (`*p = func() { … };`) copies the closure as an escape. A `*F` is callable
+  without dereferencing: `p(args)` calls `*p`. Like any `new` allocation, the
+  slot and the closure it holds are not released automatically: `free(p)`
+  releases the closure's environment and then the slot, and a heap closure
+  that is never freed leaks. Copying `p` copies only the address.
+- A thread started with a closure (`threads.Spawn`) receives an escaping copy
+  that is released when the thread finishes.
 
 ---
 
@@ -1845,10 +1916,12 @@ library (`os`).
 
 Ocean has no garbage collector and no reference counting; ownership is static.
 
-- **Owned values**: arrays, dynamic arrays, strings, maps, and any struct, enum
-  payload, or collection containing them. Assignment, initialization, argument
-  passing, return, collection insertion, and boxing copy owned values
-  **deeply**; the copy is independent of the source.
+- **Owned values**: arrays, dynamic arrays, strings, maps, function values
+  (their environments, §11.8), and any struct, enum payload, or collection
+  containing them. Assignment, initialization, argument passing, return,
+  collection insertion, and boxing copy owned values **deeply**; the copy is
+  independent of the source. The one exception is a function value kept local
+  to its creating function, which shares that function's variables (§11.8).
 - **Scope exit** (including early `return`, `break`, `continue`, and panic)
   releases owned values held by locals, parameters, named results, and
   temporaries. Returned values are copied before the callee's cleanup. (Locals
@@ -1867,7 +1940,11 @@ Ocean has no garbage collector and no reference counting; ownership is static.
   stack buffer (`buffer<T, N>`, `buffer<T, n>`, or `buffer<T>{…}`) or assigning
   its view to an outer-scope local warns; returning a heap buffer, casting to
   `*T`, or returning `&buf` (`*buffer<T>`) does not warn.
-- Captured closure variables persist until process exit.
+- Variables captured by closures are released when their function returns
+  (§11.8). An escaping closure's environment is released with the value that
+  holds it: at scope exit, on reassignment, with its containing struct,
+  collection or box, when its thread finishes, or by `free(p)` for a heap
+  closure from `new(F)`.
 - Global owned values live for the whole process.
 - `free(x)` on an owned dynamic array/string releases it early; later scope
   cleanup will not double-free it.

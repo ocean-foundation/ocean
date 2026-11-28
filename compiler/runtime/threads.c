@@ -96,6 +96,7 @@ static void join(Handle h) { checked(pthread_join(h, NULL)); }
 #endif
 
 extern void ocean_runtime_thread_invoke(void *code, void *environment);
+extern void oc_env_release(void *env);
 extern void ocean_runtime_thread_return(void);
 extern int ocean_runtime_can_cancel(void);
 extern void ocean_runtime_closure_init(void);
@@ -222,6 +223,9 @@ static void *start(void *argument) {
         ocean_threads_checkpoint();
         ocean_runtime_thread_invoke(t->code, t->environment);
     }
+    // The thread owns its closure copy (Spawn transferred it).
+    oc_env_release(t->environment);
+    t->environment = NULL;
     self = NULL;
     complete(t);
 #if defined(_WIN32)
@@ -230,13 +234,14 @@ static void *start(void *argument) {
     return NULL;
 #endif
 }
+// Spawn takes ownership of environment, releasing it if no thread starts.
 int64_t ocean_threads_spawn(void *code, void *environment) {
-    if (!code) return -1;
+    if (!code) { oc_env_release(environment); return -1; }
     ensure();
     Thread *t = calloc(1, sizeof(*t));
-    if (!t) return -1;
+    if (!t) { oc_env_release(environment); return -1; }
     lock(&registry);
-    if (shutting_down || next_id == INT64_MAX) { unlock(&registry); free(t); return -1; }
+    if (shutting_down || next_id == INT64_MAX) { unlock(&registry); free(t); oc_env_release(environment); return -1; }
     t->code = code;
     t->environment = environment;
     t->id = next_id;
@@ -259,7 +264,7 @@ int64_t ocean_threads_spawn(void *code, void *environment) {
         pthread_attr_destroy(&attributes);
     }
 #endif
-    if (failed) { unlock(&registry); free(t); return -1; }
+    if (failed) { unlock(&registry); free(t); oc_env_release(environment); return -1; }
     next_id++;
     table_insert(t);
     int64_t id = t->id;
