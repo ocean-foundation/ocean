@@ -845,8 +845,8 @@ type's zero value and `false` when absent, or the stored value and `true` when
 present. The boolean reports success. Neither form inserts an entry.
 Indexed assignment inserts or replaces an entry. `len` counts entries. Range
 loops bind keys, or keys and values, from a snapshot of the map. `keys()` and
-`values()` return independent dynamic-array copies (`[]K`, `[]V`) whose orders
-match for an unmodified map. Map entries
+`values()` return independent dynamic-array copies (`[]K`, `[]V`; `mixed` when
+that side is an interface) whose orders match for an unmodified map. Map entries
 cannot have their addresses taken, since insertion may move buckets.
 
 Interfaces, including `any`, can be keys, values, or both. Maps always permit
