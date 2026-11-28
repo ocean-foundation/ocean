@@ -1137,6 +1137,13 @@ void oc_map_snapshot(OcMap *m, const OcType *kt, const OcType *vt, OcArr **keys,
         n++;
     }
 }
+/* contains(): whether any element is == to *val (Ocean equality). */
+int64_t oc_arr_contains(OcArr *a, const void *val, const OcType *elem) {
+    if (!a) return 0;
+    for (int64_t i = 0; i < a->len; i++) if (oc_equal(a->data + i * elem->size, val, elem)) return 1;
+    return 0;
+}
+
 /* keys()/values(): a dynamic array of deep copies of one side of the map. */
 static OcArr *map_side(OcMap *m, const OcType *t, int64_t keys) {
     if (!m || !m->count) return NULL;

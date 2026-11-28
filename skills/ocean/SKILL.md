@@ -670,6 +670,7 @@ items.add(1, 8, 9);
 removed := items.remove(1);
 last := items.pop();
 snapshot := items.array();       // independent array<int>
+found := items.contains(8);      // true; compares with ==
 value, ok := fixed[3];           // zero and false, rather than a trap
 ```
 
@@ -686,7 +687,9 @@ or the required length. Repeated single-element appends take amortized constant
 time for scalar elements with side-effect-free arguments; arguments that can
 mutate the receiver require a snapshot. `pop` and `remove` retain capacity and
 reuse the payload, clearing the vacated slot; `remove`, `prepend`, and `add` shift
-only the affected suffix. Removed values remain independent copies. Value copies
+only the affected suffix. `contains(v)` reports whether any element `== v`
+using Ocean equality (strings and aggregates by content, NaN never matches);
+it does not mutate, and is available on dynamic arrays only. Removed values remain independent copies. Value copies
 remain independent. Dynamic-array `+=` accepts a single element or concatenates
 compatible arrays, including self-concatenation; strings and fixed-array `+=`
 retain their existing copy behavior. Strings expose byte counts and `.array()`,

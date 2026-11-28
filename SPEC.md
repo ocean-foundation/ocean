@@ -741,6 +741,7 @@ elements. It can grow.
   | `remove(i) T` | remove and return element `i`; later elements shift left |
   | `pop() T` | remove and return the last element |
   | `array() array<T>` | independent fixed-array copy of current elements |
+  | `contains(v) bool` | whether any element `== v` (Ocean equality, §9.3) |
 
   The last argument of `append`/`prepend`/`add` may be spread with `...` (an
   array or dynamic array). Invalid `remove` indices and `pop` on an empty array
