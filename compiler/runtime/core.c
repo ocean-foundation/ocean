@@ -1016,9 +1016,13 @@ struct OcMap {
     uint64_t *hashes;   /* 0 empty, 1 tombstone, else hash|2 */
     char *keys, *vals;
 };
+/* Home bucket for a stored hash. Bit 1 is always set (key_hash), so the
+ * index comes from the bits above it; otherwise only half the buckets
+ * could ever be a key's starting point. */
+static int64_t map_home(uint64_t h, int64_t cap) { return (int64_t)((h >> 2) & (uint64_t)(cap - 1)); }
 static int64_t map_find(const OcMap *m, const void *key, uint64_t h) {
     if (!m || !m->cap) return -1;
-    int64_t mask = m->cap - 1, i = (int64_t)(h & (uint64_t)mask);
+    int64_t mask = m->cap - 1, i = map_home(h, m->cap);
     for (;;) {
         uint64_t s = m->hashes[i];
         if (s == 0) return -1;
@@ -1039,7 +1043,7 @@ static void map_grow(OcMap *m) {
     m->vals = oc_alloc(checked_i64_mul(cap, vs));
     for (int64_t i = 0; i < old; i++) {
         if (oh[i] < 2) continue;
-        int64_t j = (int64_t)(oh[i] & (uint64_t)(cap - 1));
+        int64_t j = map_home(oh[i], cap);
         while (m->hashes[j]) j = (j + 1) & (cap - 1);
         m->hashes[j] = oh[i];
         if (m->kt->size) memcpy(m->keys + j * m->kt->size, ok + i * m->kt->size, (size_t)m->kt->size);
@@ -1074,7 +1078,7 @@ void oc_map_set(OcMap **slot, const void *key, const void *val, const OcType *kt
         return;
     }
     if ((m->count + m->tombs) * 2 >= m->cap) map_grow(m); /* at most half full */
-    int64_t j = (int64_t)(h & (uint64_t)(m->cap - 1));
+    int64_t j = map_home(h, m->cap);
     while (m->hashes[j] >= 2) j = (j + 1) & (m->cap - 1);
     if (m->hashes[j] == 1) m->tombs--;
     m->hashes[j] = h;
