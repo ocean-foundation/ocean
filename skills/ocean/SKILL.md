@@ -647,8 +647,9 @@ Return expressions are evaluated before deferred calls. A closure deferred
 while still local (`defer func() { ... }();`, or `defer f();` with `f` a local
 closure variable) shares the function's variables, so it can assign named
 results directly. A closure that already escaped, such as one stored in a
-struct field (`defer h.cb();`), changes only its own copies. Ocean's usual value-copy rules apply to
-captured arguments; pointers retain their aliasing behavior.
+struct field (`defer h.cb();`), changes only its own copies unless it has a 
+pointer, in which case it can still modify values through the pointer. Ocean's 
+usual value-copy rules apply to captured arguments; pointers retain their aliasing behavior.
 
 `recover()` returns `any`. Called directly in a deferred Ocean function during
 panic unwinding, it returns the panic message as a boxed `string` and stops the
