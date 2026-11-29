@@ -2005,10 +2005,16 @@ through the C ABI.
   (§11.6), so every C-convention call is explicit. In its own package
   `extern.name` resolves to it without an `extern` declaration. A bare
   `name(...)` call or using `name` as a function value is an error; wrap it
-  in a function literal if an Ocean function value is needed. Ocean code cannot
-  take its address (`&extern.name` is an error), so it cannot pass one to C as
-  a callback (for example to `qsort` or `pthread_create`); only C code that
-  names the symbol can call it.
+  in a function literal if an Ocean function value is needed.
+- **C function pointers.** `&extern.name` is the address of the C symbol, of
+  type `*void`, for passing to C as a callback (for example a `qsort`
+  comparator or a `pthread_create` start routine). It names the same symbol
+  `extern.name(...)` calls: an extern func of this package, or the file's
+  `extern` declaration (§11.6), so it also gives the address of a C function.
+  Ocean cannot call through the pointer; only C can. C may call it from any
+  thread, including threads C created: such a call runs ordinary Ocean code
+  (allocation, `defer`, `recover`), but that thread is not an Ocean thread, so
+  the `threads` APIs that need the calling thread's ID panic there.
 - It is a package-level declaration (§4.1) and shares the package namespace.
   It is **never exported to other packages** (§4.5), even when capitalized.
 - At most one result. Each parameter and the result must be a C ABI scalar:

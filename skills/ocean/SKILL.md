@@ -1100,9 +1100,20 @@ extern func exported(arg i32) float {
 
 - Use it to give a library (non-`main` root package) its C entry points, or to
   export symbols from an executable that C code linked into it calls by name. A
-  C caller just declares `double exported(int);` and links the object. Ocean
-  code cannot take an extern func's address, so it cannot hand one to C as a
-  callback (no `&extern.f` for `qsort`/`pthread_create`).
+  C caller just declares `double exported(int);` and links the object.
+- `&extern.f` is its C function pointer, typed `*void`, for C callbacks such as
+  a `qsort` comparator or `pthread_create` start routine (it also works on a
+  file's `extern` declaration). Ocean cannot call through it. Callbacks may run
+  on threads C created; `threads` APIs needing the current thread ID panic there.
+
+```ocean
+extern void qsort(*void base, u64 count, u64 size, *void compare);
+extern func byValue(a *void, b *void) i32 {
+    x := *(a -> (*i32)); y := *(b -> (*i32));
+    return x < y ? -1 : (x > y ? 1 : 0);
+}
+// extern.qsort(xs -> (*void), 5, 4, &extern.byValue);
+```
 - Call an `extern func` only as `extern.name(...)`, even in its own package
   (no `extern` declaration needed there): `extern.exported(4)`. A bare
   `exported(4)` or `f := exported` is an error, so every C-convention call is
