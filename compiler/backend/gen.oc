@@ -11,7 +11,10 @@ struct V { r string; t *ast.Type; fresh bool; tmp int; }
 
 // Temp is an owned temporary awaiting a move; Local an owned variable slot.
 struct Temp { slot string; t *ast.Type; unwindSlot string; dead bool; }
-struct Local { slot string; t *ast.Type; isBufList bool; isCellList bool; isEnvPin bool; isResultEsc bool; }
+// keep: in a function with defer, a local that deferred calls may still reach
+// (through its address, or as the operand of a deferred builtin), so it is
+// released in the epilogue instead of at the end of its block.
+struct Local { slot string; t *ast.Type; isBufList bool; isCellList bool; isEnvPin bool; isResultEsc bool; keep bool; }
 
 struct Inst {
     sym *ast.Symbol;       // function or method (nil for literals)
@@ -62,6 +65,7 @@ struct Fn {
     scopeCells []string;   // per-scope cell lists (parallel to scopes)
     declDepth map[int]int; // symbol id -> scope depth at declaration (§11.8)
     addressed map[int]bool; // symbol ids whose address the body takes
+    deferRoots map[int]bool; // symbol ids rooting a defer statement's receiver or arguments
     escapeResults []string; // slots of function-typed named results (copied on exit, §11.8)
     allLocals []*Local;
     lastLoop *Loop;
@@ -443,22 +447,26 @@ func pushScope(g *Gen) {
 func dropScope(g *Gen, i int) {
     sc := g.fn.scopes[i];
     for (k := len(sc) - 1; k >= 0; k--) {
+        // In a function with defer, deferred calls run at exit and may still
+        // reach captured variables (cells), runtime-sized buffers, and kept
+        // locals: those are released in the epilogue (§11.8).
+        if (g.fn.hasDefer && (sc[k].isCellList || sc[k].isBufList || sc[k].keep)) continue;
         if (sc[k].isBufList) emit(g, "call void @oc_buf_drop(ptr " + sc[k].slot + ")");
         else if (sc[k].isCellList) emit(g, "call void @oc_cell_drop(ptr " + sc[k].slot + ")");
         else emit(g, "call void @oc_drop(ptr " + sc[k].slot + ", ptr " + desc(g, sc[k].t) + ")");
     }
 }
-// popScope releases a block's locals on normal exit. Functions with defers keep
-// them until the epilogue (deferred calls may still refer to them).
+// popScope releases a block's locals on normal exit (in a function with defer,
+// only those deferred calls cannot reach; see dropScope).
 func popScope(g *Gen) {
-    if (!g.fn.terminated && !g.fn.hasDefer) dropScope(g, len(g.fn.scopes) - 1);
+    if (!g.fn.terminated) dropScope(g, len(g.fn.scopes) - 1);
     g.fn.scopes.pop();
     if (len(g.fn.scopeBufs) > 0) g.fn.scopeBufs.pop();
     if (len(g.fn.scopeCells) > 0) g.fn.scopeCells.pop();
 }
 // dropScopesTo releases scopes at depth or deeper (for jumps out of them).
 func dropScopesTo(g *Gen, depth int) {
-    if (g.fn.terminated || g.fn.hasDefer) return;
+    if (g.fn.terminated) return;
     for (i := len(g.fn.scopes) - 1; i >= depth; i--) dropScope(g, i);
 }
 // dropAllLocals releases every owned local of the function (epilogue). Slots
@@ -533,16 +541,22 @@ func shareV(g *Gen, v V) V {
     return freshV(g, r, v.t);
 }
 
-func ownLocal(g *Gen, slot string, t *ast.Type) {
-    if (!g.trackTemps || !owned(g, t)) return;
+func ownLocal(g *Gen, slot string, t *ast.Type) *Local {
+    if (!g.trackTemps || !owned(g, t)) return zero(*Local);
     l := new(Local); l.slot = slot; l.t = t;
     g.fn.allLocals.append(l);
     if (len(g.fn.scopes) > 0) g.fn.scopes[len(g.fn.scopes) - 1].append(l);
+    return l;
 }
 // ownedLocal allocates storage for a local that owns its value.
 func ownedLocal(g *Gen, s *ast.Symbol, t *ast.Type) string {
     p := localStorage(g, s, t);
-    if (!s.captured) ownLocal(g, p, t);
+    if (!s.captured) {
+        l := ownLocal(g, p, t);
+        _, addr := g.fn.addressed[s.id];
+        _, root := g.fn.deferRoots[s.id];
+        if ((l -> int) != 0 && g.fn.hasDefer && (addr || root)) l.keep = true;
+    }
     return p;
 }
 

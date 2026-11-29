@@ -1918,10 +1918,16 @@ library (`os`).
   f();                                         // 3: f kept its own x
   ```
 
-  In a function that contains `defer`, every block's variables are kept until
-  the function returns, since deferred closures share them and run at exit.
-  Each execution of a declaration (for example, in each loop iteration)
-  creates a new variable.
+  In a function that contains `defer`, deferred calls run at exit and may
+  still reach a block's variables, so these are kept until the function
+  returns instead of being released at the end of their block: captured
+  variables (deferred closures share them), variables whose address is taken
+  (`&x`, or a pointer-receiver method called on `x`), variables that root the
+  receiver or an argument of a `defer` statement (such as `defer free(s);` or
+  `defer xs.append(v);`), and runtime-sized buffers. Every other variable is
+  released at the end of its block, as in a function without `defer`. Each
+  execution of a declaration of a kept variable (for example, in each loop
+  iteration) creates a new variable.
 - A call through a function value keeps its environment alive until the call
   returns, even if the call overwrites the value it was called through
   (`h.cb = func() { h.cb = other; use(captured); };`): the old environment is
@@ -1957,8 +1963,9 @@ Ocean has no garbage collector and no reference counting; ownership is static.
 - **Scope exit** (including early `return`, `break`, `continue`, and panic)
   releases owned values held by locals, parameters, named results, and
   temporaries. Returned values are copied before the callee's cleanup. (Locals
-  in blocks exited via `goto`, or in functions containing `defer`, are released
-  at function exit or when overwritten.)
+  in blocks exited via `goto` are released at function exit or when
+  overwritten. In a function containing `defer`, the locals deferred calls may
+  still reach are released at function exit, §11.8.)
 - **Pointers and unsized buffers are non-owning**: copying copies the address;
   scope exit never frees a pointee. Memory from `new` must be released with
   `free(p)` or it leaks. Calling `free(&local)` or `free(&global)` is a compile
@@ -1967,13 +1974,14 @@ Ocean has no garbage collector and no reference counting; ownership is static.
 - Accessing a released allocation or releasing the same allocation twice is
   undefined behavior. The programmer is responsible for avoiding both.
 - Runtime `buffer<T, n>` allocations and `buffer<T>{…}` literals are
-  **block-scoped** stack views (released on block exit; repeated evaluations in
+  **block-scoped** stack views (released on block exit, or at function exit in
+  a function containing `defer`; repeated evaluations in
   a loop do not invalidate earlier live views in the same block). Returning a
   stack buffer (`buffer<T, N>`, `buffer<T, n>`, or `buffer<T>{…}`) or assigning
   its view to an outer-scope local warns; returning a heap buffer, casting to
   `*T`, or returning `&buf` (`*buffer<T>`) does not warn.
-- Variables captured by closures are released when their function returns
-  (§11.8). An escaping closure's environment is released with the value that
+- Variables captured by closures are released at the end of their block, or
+  when their function returns if it contains `defer` (§11.8). An escaping closure's environment is released with the value that
   holds it: at scope exit, on reassignment, with its containing struct,
   collection or box, when its thread finishes, or by `free(p)` for a heap
   closure from `new(F)`.
