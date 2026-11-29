@@ -1084,9 +1084,13 @@ extern func exported(arg i32) float {
 - Use it to give a library (non-`main` root package) its C entry points, or to
   export callbacks/symbols from an executable. A C caller just declares
   `double exported(int);` and links the object.
+- Call an `extern func` only as `extern.name(...)`, even in its own package
+  (no `extern` declaration needed there): `extern.exported(4)`. A bare
+  `exported(4)` or `f := exported` is an error, so every C-convention call is
+  explicit. `defer extern.exported(4);` works.
 - `extern func`s are **never visible to other packages**, even when
-  capitalized. Within their own package they are called normally:
-  `exported(4)`.
+  capitalized; another package can only reach one through a matching
+  `extern float exported(i32 arg);` declaration (the C symbol).
 - Only C ABI scalars cross the boundary: `bool`, floats, 8/16/32/64-bit
   integers, pointers (`*void`, `*T`), and unsized `buffer<T>` (a C pointer).
   At most one result; no methods, generics, or variadics. Strings, arrays,

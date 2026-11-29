@@ -492,8 +492,8 @@ Otherwise resolution fails. **Import cycles are errors.**
   another package. **Enum variants** likewise: an unexported variant name cannot
   be used from another package.
 - An **`extern func`** (§11.9) is never accessible from another package,
-  whatever its capitalization; it is callable only within its own package and,
-  through its C symbol, from C or from `extern` declarations.
+  whatever its capitalization; it is called as `extern.name(...)` within its
+  own package and, through its C symbol, from C or from `extern` declarations.
 - **Struct fields are not access-controlled**: any field of an accessible struct
   value may be read and written from any package.
 - The built-in `Result` and `Optional` types and all their variants and methods
@@ -1812,6 +1812,7 @@ ExternParam = Type [ identifier | '_' ] .
   must be redeclared in every file that uses them, and are never exported.
   Identical redeclarations in one file are merged; conflicting ones are errors.
 - They must be called as `extern.name(args)`; a bare `name(...)` is an error.
+  The same applies to `extern func` definitions (§11.9).
 - Types must match the C ABI by hand (C `int` is `i32`; Ocean `int` is 64-bit).
   Use `buffer<i8>` for `char *`, `*void` for `void *`.
 - An extern parameter or result may be `varint(n)` or `varuint(n)` (directly or
@@ -1975,14 +1976,17 @@ with the C calling convention, instead of Ocean's mangled
 `ocean.__pkg<N>_<name>` form: the function itself is compiled under that name,
 with no separate wrapper and no hidden environment parameter. It is how a
 library (§4.6) or executable provides functions to C and other languages
-through the C ABI. Ocean calls in its package call that symbol directly; using
-it as a function value or in `defer` goes through an internal adapter.
+through the C ABI.
 
 - Only at file scope. It cannot be a method, generic, or variadic.
-- It is a package-level declaration (§4.1): it shares the package namespace,
-  and code in the same package calls it like any other function, by its bare
-  name. It is **never exported to other packages** (§4.5), even when
-  capitalized.
+- Because it uses the C calling convention, it is **called only as
+  `extern.name(args)`** (including in `defer`), like a declared extern
+  (§11.6), so every C-convention call is explicit. In its own package
+  `extern.name` resolves to it without an `extern` declaration. A bare
+  `name(...)` call or using `name` as a function value is an error; wrap it
+  in a function literal if a function value is needed.
+- It is a package-level declaration (§4.1) and shares the package namespace.
+  It is **never exported to other packages** (§4.5), even when capitalized.
 - At most one result. Each parameter and the result must be a C ABI scalar:
   `bool`, a float, an integer of 8, 16, 32, or 64 bits (including `varint(n)`
   and `varuint(n)` of those widths), a pointer (including `*void`), or an
@@ -1995,8 +1999,8 @@ it as a function value or in `defer` goes through an internal adapter.
   the runtime). Linking against another object that defines the same symbol is
   a link-time error.
 - An `extern` declaration (§11.6) of the same name, in any package, refers to
-  the definition and must have an identical, non-variadic signature;
-  `extern.name(args)` then calls it through the C symbol.
+  the definition and must have an identical, non-variadic signature; this is
+  how another package can call it through the C symbol.
 - In a library, the first `extern func` triggers a load-time constructor that
   runs package initialization (§13.1 steps 1–3) before any C caller can enter
   Ocean code. A panic that reaches the outermost Ocean frame of a C call
@@ -2012,6 +2016,8 @@ func Behavior(x, y i32) i32 { return x + y; }        // other packages use this
 
 extern func wrapBehavior(x, y i32) i32 { return Behavior(x, y); }
 extern func double(x i32) i32 { return Behavior(x, x); }
+
+func quadruple(x i32) i32 { return extern.double(extern.double(x)); }
 ```
 
 ## 12. Memory and ownership
