@@ -1085,8 +1085,10 @@ extern func exported(arg i32) float {
 ```
 
 - Use it to give a library (non-`main` root package) its C entry points, or to
-  export callbacks/symbols from an executable. A C caller just declares
-  `double exported(int);` and links the object.
+  export symbols from an executable that C code linked into it calls by name. A
+  C caller just declares `double exported(int);` and links the object. Ocean
+  code cannot take an extern func's address, so it cannot hand one to C as a
+  callback (no `&extern.f` for `qsort`/`pthread_create`).
 - Call an `extern func` only as `extern.name(...)`, even in its own package
   (no `extern` declaration needed there): `extern.exported(4)`. A bare
   `exported(4)` or `f := exported` is an error, so every C-convention call is
@@ -1098,10 +1100,22 @@ extern func exported(arg i32) float {
   integers, pointers (`*void`, `*T`), and unsized `buffer<T>` (a C pointer).
   At most one result; no methods, generics, or variadics. Strings, arrays,
   maps, structs, and interfaces are rejected; pass `.data` or pointers.
-- Names are program-wide C symbols: they must be unique and must not be
-  `main`, `init`, or start with `oc_`/`ocean_`.
+- Names are program-wide C symbols. The checker rejects duplicates, `main`,
+  `init`, `oc_*`/`ocean_*`, C-reserved `__x`/`_X` names, and any C function the
+  compiler, LLVM, or runtime use (`exit`, `memcpy`, `malloc`, `free`, `getenv`,
+  `write`, `pthread_*`, ...) or that a used standard package declares. Clashes
+  with other linked C code are not detected: a duplicate in another object is a
+  link error, and a same-named shared-library function (libc) is silently
+  replaced for the whole program, so pick distinctive, prefixed names.
+- Allowed in `*_test.oc` files, but never as a test: an
+  `extern func TestX(t *testing.T)` is an error (tests are ordinary `func`s).
 - A library with `extern func`s initializes its globals from a load-time
   constructor. On WebAssembly they are also module exports.
+- Library limits when called from C: `os.Args()` is empty; `threads.Return()`
+  on the C main thread exits the process; the constructor's thread is the
+  threads runtime's main thread; only one Ocean library per C program (each
+  embeds the runtime, whose symbols clash); ELF executables need `-rdynamic`
+  for `dlsym` to see extern funcs.
 
 Idiomatic style: keep the behavior in a normal Ocean function (usable from
 other packages and tests) and make the `extern func` a thin wrapper that only

@@ -1978,13 +1978,18 @@ with no separate wrapper and no hidden environment parameter. It is how a
 library (§4.6) or executable provides functions to C and other languages
 through the C ABI.
 
-- Only at file scope. It cannot be a method, generic, or variadic.
+- Only at file scope. It cannot be a method, generic, or variadic. Test files
+  (§14) may define extern funcs, but not one shaped like a test
+  (`Test*(t *testing.T)`): extern funcs are never run as tests.
 - Because it uses the C calling convention, it is **called only as
   `extern.name(args)`** (including in `defer`), like a declared extern
   (§11.6), so every C-convention call is explicit. In its own package
   `extern.name` resolves to it without an `extern` declaration. A bare
   `name(...)` call or using `name` as a function value is an error; wrap it
-  in a function literal if a function value is needed.
+  in a function literal if an Ocean function value is needed. Ocean code cannot
+  take its address (`&extern.name` is an error), so it cannot pass one to C as
+  a callback (for example to `qsort` or `pthread_create`); only C code that
+  names the symbol can call it.
 - It is a package-level declaration (§4.1) and shares the package namespace.
   It is **never exported to other packages** (§4.5), even when capitalized.
 - At most one result. Each parameter and the result must be a C ABI scalar:
@@ -1994,11 +1999,23 @@ through the C ABI.
   maps, structs, enums, interfaces, and function values are rejected; pass
   `.data` buffers or pointers instead. `bool` and integers narrower than 32 bits
   are extended as C requires.
-- The name must be unique among the `extern func`s of the whole program, and
-  must not be `main`, `init`, `_`, or begin with `oc_` or `ocean_` (reserved for
-  the runtime). Linking against another object that defines the same symbol is
-  a link-time error.
-- An `extern` declaration (§11.6) of the same name, in any package, refers to
+- The name is a global C symbol, so the checker rejects names that clash:
+  - another `extern func` of the program;
+  - `main` and `init`, and names beginning with `oc_` or `ocean_` (the Ocean
+    runtime's namespace);
+  - names C reserves: those beginning with `__`, or with `_` and an uppercase
+    letter;
+  - C functions the compiler, LLVM, or the Ocean runtime use on any target
+    (such as `exit`, `_setjmp`, `memcpy`, `malloc`, `free`, `getenv`, `write`,
+    and the `pthread_*` functions); and
+  - C functions declared with `extern` by a standard-library package in the
+    program (for example `timespec_get` when `testing` is used).
+
+  Clashes with other C code linked into the final program are not detected by
+  the compiler. Defining a symbol that another object file also defines fails
+  at link time, but a function of the same name in a shared library (such as
+  the C library) is silently replaced for the whole program.
+- An `extern` declaration (§11.6) of the same name in a user package refers to
   the definition and must have an identical, non-variadic signature; this is
   how another package can call it through the C symbol.
 - In a library, the first `extern func` triggers a load-time constructor that
@@ -2007,6 +2024,20 @@ through the C ABI.
   terminates the process as in `main`.
 - On WebAssembly each `extern func` is also exported from the module under its
   name.
+
+**Libraries called from C.** When C calls into an Ocean library, there is no
+Ocean `main`:
+
+- `os.Args()` is empty, since no command line is passed to the library.
+- `threads.Return()` called from an `extern func` running on the C program's
+  main thread ends the whole process (status 0); the C caller does not resume.
+- The threads runtime treats the thread that runs the load-time constructor
+  (normally the C program's main thread) as the main thread.
+- Only one Ocean library can be linked into a C program: each library contains
+  its own copy of the Ocean runtime, whose symbols clash at link time.
+- On ELF platforms, an `extern func` in an *executable* is not in the dynamic
+  symbol table by default; link with `-rdynamic` if shared objects loaded at
+  run time must find it (for example with `dlsym`).
 
 Idiomatically, keep behavior in ordinary Ocean functions, usable from other
 packages, and make `extern func`s thin wrappers around them:
