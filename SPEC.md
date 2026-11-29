@@ -787,7 +787,8 @@ FieldDecl   = identifier { ',' identifier } Type [ ':' int_lit ] ';' .
   limit. Pointer fields defer validation of the pointee layout until code uses it.
 - Runtime-sized buffers cannot be fields.
 - Struct values are copied by value (deeply for owned contents, §12).
-- Structs and enums cannot be passed or returned by value through `extern` functions.
+- A **C-compatible** struct can be passed and returned by value through `extern`
+  functions (§11.6, §11.9). Enums cannot.
 
 #### 6.7.1 Bitfields
 
@@ -1826,7 +1827,25 @@ ExternParam = Type [ identifier | '_' ] .
   argument, is an error ("integers wider than 64 bits require an explicit
   narrowing cast for C interoperability"). Narrow it with `->`, or pass a pointer
   to its storage.
-- Structs and enums cannot be passed or returned by value.
+- **Structs by value.** A parameter or the result may be a C-compatible struct,
+  passed exactly as C passes the struct with the same fields in the same order
+  on the build target (in registers, in stack memory, or through a pointer to a
+  copy, as that target's C ABI requires). A struct is C-compatible when it has
+  at least one field and every field is
+  - `bool`, a float, an 8, 16, 32 or 64-bit integer (including `varint(n)` and
+    `varuint(n)` of those widths), a pointer, or an unsized `buffer<T>`;
+  - a sized buffer `buffer<T, N>` of such elements (a C array `T[N]`); or
+  - a C-compatible struct.
+
+  Its Ocean layout is then exactly C's natural layout. Bitfields, fixed arrays
+  `[N]T` (which are not laid out like C arrays; use `buffer<T, N>`), strings,
+  dynamic arrays, maps, interfaces, function values, enums, and empty structs
+  are rejected, naming the offending field. A struct owns nothing, so it is
+  copied bytewise into and out of the call. Generic struct instances qualify
+  when their fields do.
+- Enums cannot be passed or returned by value; pass a pointer.
+- A variadic extern (`, ...`) cannot have struct parameters or a struct result,
+  and a struct cannot be a C variadic argument.
 - `string.data` / `array.data` may be passed as a buffer argument. For strings,
   the callee receives an isolated temporary copy, valid only during the call.
 - **C variadics** (`, ...`): require at least one fixed parameter. Extra
@@ -1995,8 +2014,9 @@ through the C ABI.
 - At most one result. Each parameter and the result must be a C ABI scalar:
   `bool`, a float, an integer of 8, 16, 32, or 64 bits (including `varint(n)`
   and `varuint(n)` of those widths), a pointer (including `*void`), or an
-  unsized buffer (`buffer<T>`, received as a C pointer). Strings, arrays,
-  maps, structs, enums, interfaces, and function values are rejected; pass
+  unsized buffer (`buffer<T>`, received as a C pointer); or a C-compatible
+  struct (§11.6), received and returned as C passes it. Strings, arrays,
+  maps, other structs, enums, interfaces, and function values are rejected; pass
   `.data` buffers or pointers instead. `bool` and integers narrower than 32 bits
   are extended as C requires.
 - The name is a global C symbol, so the checker rejects names that clash:

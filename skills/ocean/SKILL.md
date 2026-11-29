@@ -1066,9 +1066,23 @@ end with `;`, and are called as `extern.name(...)`. Redeclare in each calling
 file. Match the host C ABI: use `i32` for typical C `int`, raw buffers for C
 strings, and explicit NUL terminators when required. Ocean collection headers
 are not C pointers; pass `.data`. Use `*void` for C void pointers; conversion
-back to a typed pointer requires a cast. Struct-by-value extern calls are
-unsupported; use pointers. C variadic forwarding uses libffi; manually linking
-saved IR/objects using it requires `-lffi`.
+back to a typed pointer requires a cast. C variadic forwarding uses libffi;
+manually linking saved IR/objects using it requires `-lffi`.
+
+C-compatible structs pass and return by value, lowered exactly as the target's
+C compiler passes the same struct (registers, stack, or pointer to a copy).
+Every field must be `bool`, a float, an 8/16/32/64-bit integer, a pointer, an
+unsized `buffer<T>`, a `buffer<T, N>` of those (C's `T[N]`; Ocean `[N]T` has a
+header and is rejected), or another such struct. Bitfields, empty structs,
+strings, dynamic arrays, maps, interfaces, functions and enums are rejected
+with the offending field named; pass a pointer instead. Variadic externs
+cannot take or return structs.
+
+```ocean
+struct DivT { quot, rem i32; }
+extern DivT div(i32 numerator, i32 denominator);
+func split() int { d := extern.div(17, 5); return d.quot->int; } // 3
+```
 
 ### Exporting functions to C: `extern func`
 
@@ -1096,10 +1110,11 @@ extern func exported(arg i32) float {
 - `extern func`s are **never visible to other packages**, even when
   capitalized; another package can only reach one through a matching
   `extern float exported(i32 arg);` declaration (the C symbol).
-- Only C ABI scalars cross the boundary: `bool`, floats, 8/16/32/64-bit
-  integers, pointers (`*void`, `*T`), and unsized `buffer<T>` (a C pointer).
-  At most one result; no methods, generics, or variadics. Strings, arrays,
-  maps, structs, and interfaces are rejected; pass `.data` or pointers.
+- Only C ABI scalars and C-compatible structs (above) cross the boundary:
+  `bool`, floats, 8/16/32/64-bit integers, pointers (`*void`, `*T`), unsized
+  `buffer<T>` (a C pointer), and structs of those. At most one result; no
+  methods, generics, or variadics. Strings, arrays, maps, other structs, enums
+  and interfaces are rejected; pass `.data` or pointers.
 - Names are program-wide C symbols. The checker rejects duplicates, `main`,
   `init`, `oc_*`/`ocean_*`, C-reserved `__x`/`_X` names, and any C function the
   compiler, LLVM, or runtime use (`exit`, `memcpy`, `malloc`, `free`, `getenv`,
