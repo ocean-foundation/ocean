@@ -35,17 +35,30 @@ func leaveTo(g *Gen, lp *Loop) {
     dropScopesTo(g, lp.scopeDepth);
 }
 
+// genWithInit generates an if, for, or switch statement. A statement with an
+// initializer gets its own scope, as in the checker, so the initializer's
+// variables are deeper than the enclosing block's (§11.8) and are released
+// when the statement ends.
+func genWithInit(g *Gen, n *ast.Node) {
+    scoped := !nilN(n.a);
+    if (scoped) pushScope(g);
+    switch (n.kind) {
+    case ast.NK.If: genIf(g, n);
+    case ast.NK.For: genFor(g, n);
+    case ast.NK.Switch: genSwitch(g, n);
+    case ast.NK.TypeSwitch: genTypeSwitch(g, n);
+    }
+    if (scoped) popScope(g);
+}
+
 func genStmt1(g *Gen, n *ast.Node) {
     switch (n.kind) {
     case ast.NK.Block: genBlock(g, n);
     case ast.NK.Empty, ast.NK.Struct, ast.NK.Enum, ast.NK.Interface, ast.NK.TypeDecl:
     case ast.NK.VarDecl: genVarDecl(g, n);
     case ast.NK.ExprStmt: genExpr(g, n.a);
-    case ast.NK.If: genIf(g, n);
-    case ast.NK.For: genFor(g, n);
+    case ast.NK.If, ast.NK.For, ast.NK.Switch, ast.NK.TypeSwitch: genWithInit(g, n);
     case ast.NK.ForRange: genRange(g, n);
-    case ast.NK.Switch: genSwitch(g, n);
-    case ast.NK.TypeSwitch: genTypeSwitch(g, n);
     case ast.NK.Match: genMatch(g, n);
     case ast.NK.Return: genReturn(g, n);
     case ast.NK.ReturnPanic:
@@ -80,7 +93,8 @@ func genStmt1(g *Gen, n *ast.Node) {
         if (g.usesThreads) emit(g, "call void @ocean_threads_checkpoint()");
         br(g, labelFor(g, n.name));
     case ast.NK.Fallthrough:
-        if (len(g.fn.fallLabels) > 0) br(g, g.fn.fallLabels[len(g.fn.fallLabels) - 1]);
+        // leaves the clause's scope (the clause's last statement)
+        if (len(g.fn.fallLabels) > 0) { dropScopesTo(g, len(g.fn.scopes) - 1); br(g, g.fn.fallLabels[len(g.fn.fallLabels) - 1]); }
     case ast.NK.Asm: genAsm(g, n);
     case ast.NK.Func: fail(g, n, "nested named functions are not supported");
     default: fail(g, n, "unsupported statement");
@@ -154,7 +168,8 @@ func genVarDecl(g *Gen, n *ast.Node) {
     for (i, v := range values) {
         id := names[i];
         vt := nilS(id.sym) ? typeOf(g, v) : sub(g, id.sym.ty);
-        x := genAs(g, v, vt);
+        // the declared variable is at the current depth: a local closure shares
+        x := genLocalValue(g, v, vt, len(g.fn.scopes));
         if (isAgg(x.t) && len(values) > 1) x = copyIntoTemp(g, x);
         vals.append(x);
     }
@@ -237,6 +252,8 @@ func genRange(g *Gen, n *ast.Node) {
     condBr(g, c, body, done);
     label(g, body);
     if (g.usesThreads) emit(g, "call void @ocean_threads_checkpoint()");
+    pushLoop(g, n, done, post);
+    pushScope(g);
     b0 := n.list[0];
     if (!nilS(b0.sym)) {
         p := ownedLocal(g, b0.sym, kt);
@@ -252,11 +269,8 @@ func genRange(g *Gen, n *ast.Node) {
         else src = gepDyn(g, data, i, sizeOf(g, vt));
         storeReplace(g, vt, p, copyV(g, load(g, vt, src)));
     }
-    pushLoop(g, n, done, post);
-    scoped := n.d.kind != ast.NK.Block;
-    if (scoped) pushScope(g);
     genStmt(g, n.d);
-    if (scoped) popScope(g);
+    popScope(g);
     popLoop(g);
     br(g, post);
     label(g, post);
@@ -296,7 +310,10 @@ func genSwitch(g *Gen, n *ast.Node) {
         label(g, bodies[i]);
         fall := i + 1 < len(bodies) ? bodies[i + 1] : done;
         g.fn.fallLabels.append(fall);
+        // each clause has its own scope, as in the checker (§11.8)
+        pushScope(g);
         for (_, s := range cl.list2) genStmt(g, s);
+        popScope(g);
         g.fn.fallLabels.pop();
         br(g, done);
     }
@@ -331,6 +348,8 @@ func genTypeSwitch(g *Gen, n *ast.Node) {
     pushLoop(g, n, done, "");
     for (i, cl := range n.list) {
         label(g, bodies[i]);
+        // each clause, with its binding, has its own scope, as in the checker (§11.8)
+        pushScope(g);
         if (!nilS(cl.sym)) {
             bt := sub(g, cl.sym.ty);
             p := ownedLocal(g, cl.sym, bt);
@@ -338,6 +357,7 @@ func genTypeSwitch(g *Gen, n *ast.Node) {
             else storeReplace(g, bt, p, unboxAs(g, d, data, iv, bt));
         }
         for (_, s := range cl.list2) genStmt(g, s);
+        popScope(g);
         br(g, done);
     }
     popLoop(g);
@@ -364,6 +384,8 @@ func genMatch(g *Gen, n *ast.Node) {
         fs := g.c.VariantFields(v);
         l := g.c.VariantLayout(under(et), p.labelId);
         base := gep(g, sv.r, g.c.EnumPayloadOffset(under(et)));
+        // each arm, with its bindings, has its own scope, as in the checker (§11.8)
+        pushScope(g);
         if (p.ival == 1) {
             for (i, b := range p.list) {
                 if (nilS(b.sym)) continue;
@@ -380,6 +402,7 @@ func genMatch(g *Gen, n *ast.Node) {
             }
         }
         genStmt(g, arm.b);
+        popScope(g);
         br(g, done);
         label(g, next);
     }
@@ -405,9 +428,14 @@ func genReturn(g *Gen, n *ast.Node) {
             vals.append(x);
         }
     }
+    // Every value is an owned copy evaluated before any slot is written, so a
+    // result slot's previous value (a named result assigned earlier) can be
+    // released first, even for `return r`.
     for (i, v := range vals) {
-        if (f.hasDefer) storeVolatile(g, rts[i], f.resultSlots[i], conv(g, v, rts[i]));
-        else store(g, rts[i], f.resultSlots[i], conv(g, v, rts[i]));
+        if (f.hasDefer) {
+            if (g.trackTemps && owned(g, rts[i])) emit(g, "call void @oc_drop(ptr " + f.resultSlots[i] + ", ptr " + desc(g, rts[i]) + ")");
+            storeVolatile(g, rts[i], f.resultSlots[i], conv(g, v, rts[i]));
+        } else storeReplace(g, rts[i], f.resultSlots[i], conv(g, v, rts[i]));
     }
     dropTemps(g, 0, false);
     br(g, "exit");
@@ -453,7 +481,8 @@ func genDefer(g *Gen, n *ast.Node) {
         callee = funcRef(g, c.sym, c.targs);
     case ast.Sem.CallValue:
         kind = 1;
-        fv := genExpr(g, c.a);
+        // the deferred closure stays local: it shares the function's variables
+        fv := genLocalCallee(g, c.a, true);
         items.append(fv);
         ft = under(fv.t);
     case ast.Sem.CallMethod, ast.Sem.CallParamMethod:
