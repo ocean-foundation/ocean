@@ -1067,6 +1067,51 @@ back to a typed pointer requires a cast. Struct-by-value extern calls are
 unsupported; use pointers. C variadic forwarding uses libffi; manually linking
 saved IR/objects using it requires `-lffi`.
 
+### Exporting functions to C: `extern func`
+
+Ocean function symbols are mangled (`ocean.__pkg0_funcName`). To define a
+function C can call, write `extern func`: an ordinary Ocean body whose LLVM and
+object-file symbol is exactly its name, using the C calling convention.
+
+```ocean
+extern func exported(arg i32) float {
+    return arg->float / 2;
+}
+```
+
+- Use it to give a library (non-`main` root package) its C entry points, or to
+  export callbacks/symbols from an executable. A C caller just declares
+  `double exported(int);` and links the object.
+- `extern func`s are **never visible to other packages**, even when
+  capitalized. Within their own package they are called normally:
+  `exported(4)`.
+- Only C ABI scalars cross the boundary: `bool`, floats, 8/16/32/64-bit
+  integers, pointers (`*void`, `*T`), and unsized `buffer<T>` (a C pointer).
+  At most one result; no methods, generics, or variadics. Strings, arrays,
+  maps, structs, and interfaces are rejected; pass `.data` or pointers.
+- Names are program-wide C symbols: they must be unique and must not be
+  `main`, `init`, or start with `oc_`/`ocean_`.
+- A library with `extern func`s initializes its globals from a load-time
+  constructor. On WebAssembly they are also module exports.
+
+Idiomatic style: keep the behavior in a normal Ocean function (usable from
+other packages and tests) and make the `extern func` a thin wrapper that only
+adapts it to C:
+
+```ocean
+func Behavior(x, y i32) i32 { // can be used by other packages and such
+    return x + y;
+}
+
+extern func wrapBehavior(x, y i32) i32 {
+    return Behavior(x, y);
+}
+
+extern func double(x i32) i32 {
+    return Behavior(x, x);
+}
+```
+
 Do not assume Go or C features exist merely because syntax looks familiar.
 Current unsupported backend features include bound method values. Generic function values require explicit type arguments.
 Parameterized array-field layout and dynamic array ABI are compiler-specific;
@@ -1407,8 +1452,8 @@ The same target selection applies to `ocean check`, `--emit-llvm`, library
 objects, and cached package builds. Clang with WebAssembly support and
 `wasm-ld` must be installed (or installed via `ocean target wasm-js`). LLVM output includes the Wasm target triple.
 
-The module exports `main` and imports unresolved runtime/extern functions
-from `env`. The JavaScript host must supply those imports, including any
+The module exports `main` (and every `extern func` under its name) and imports
+unresolved runtime/extern functions from `env`. The JavaScript host must supply those imports, including any
 required allocation, C runtime, or libffi functions; no JavaScript runtime
 adapter is bundled. Ocean integers remain 64-bit while Wasm pointers are
 32-bit. Native standard-library assembly blocks are skipped on this target;
