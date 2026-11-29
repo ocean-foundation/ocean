@@ -8,7 +8,7 @@ Because of this, Ocean gives you the control and speed of C with the syntax, too
 
 Learn more at [ocean-lang.dev](https://ocean-lang.dev) and learn about how to contribute at [ocean-lang.dev/docs/contribute/compiler/](https://ocean-lang.dev/docs/contribute/compiler/).
 
-Download and install Ocean by visiting the [downloads page](https://ocean-lang.dev/download/), downloading directly at `https://ocean-lang.dev/download/&lt;cpu_arch>-&lt;os>` (like x86_64-linux),
+Download and install Ocean by visiting the [downloads page](https://ocean-lang.dev/download/), downloading directly at `https://ocean-lang.dev/download/<cpu_arch>-<os>` (like x86_64-linux),
 or downloading and installing the Ocean compiler and stdlib yourself by following the instructions at [ocean-lang.dev/docs/getting-started](https://ocean-lang.dev/docs/getting-started/).
 
 ## Examples
