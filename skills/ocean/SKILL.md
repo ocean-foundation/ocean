@@ -228,7 +228,10 @@ validation. Use standalone `ocean check` to verify backend support and linking.
 Protocol positions use UTF-16. Completion includes visible locals, parameters,
 package functions/types, import qualifiers, struct fields, interface/receiver
 methods, enum variants (including specialized generic enums), and collection
-operations. Names are filtered by the typed prefix and lexical scope.
+operations. After `extern.` it offers the file's `extern` declarations and the
+package's `extern func` definitions; bare-name completion omits `extern func`s,
+since they can only be called as `extern.name(...)`. Names are filtered by the
+typed prefix and lexical scope.
 Completing an unimported package name supplies `additionalTextEdits` to insert
 its import after the package declaration. Candidates come from installed standard
 packages, the current module, local replacements, and cached declared dependencies;
