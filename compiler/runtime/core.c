@@ -859,10 +859,13 @@ const OcType oc_type_buflist = { K_BUFLIST, (int64_t)sizeof(void *), (int64_t)si
  * owned env (an escaping copy) stores deep copies of the captured values
  * after the cell array, laid out as the capture tuple caps. id is the
  * identity shared by a closure and all of its copies (function equality). */
-/* pin_state tracks active pinned calls and deferred release atomically so
- * environments shared across threads (e.g. globals or *F heap closures) and
- * recursive calls are both race-free: bit 0 is ENV_DOOMED and bits 1..63 hold
- * the active pin count stepped by ENV_PIN_STEP. */
+/* pin_state tracks active pinned calls and deferred release atomically, so
+ * concurrent calls through one shared value (a global or *F heap closure) and
+ * recursive calls may pin, unpin, and release it in any order: bit 0 is
+ * ENV_DOOMED and bits 1..63 hold the active pin count stepped by ENV_PIN_STEP.
+ * Pinning is not atomic with loading the value, so a store to a function
+ * value must not race with a call through it: as for any shared variable,
+ * such a store and call must be synchronized (threads README, sync). */
 #define ENV_DOOMED   ((uint64_t)1)
 #define ENV_PIN_STEP ((uint64_t)2)
 typedef struct OcEnvHdr { const OcType *caps; uint64_t id; int64_t owned; _Atomic uint64_t pin_state; } OcEnvHdr;
@@ -1494,14 +1497,20 @@ void oc_run_defers(OcFrame *f) {
 
 void oc_func_escape(void *slot);
 /* returning: the frame will still return its named results (a recovered
- * panic), so function-typed ones are copied first; otherwise they are left. */
+ * panic), so function-typed ones are copied first; otherwise the frame is
+ * abandoned and their environments are released. */
 static void drop_locals(OcFrame *f, int returning) {
     if (!f->locals) return;
     const OcLocal *l = f->locals;
     while (l->t) l++;
     while (l != f->locals) {
         l--;
-        if (l->t->kind == K_RESULTESC) { if (returning && l->slot) oc_func_escape(l->slot); continue; }
+        if (l->t->kind == K_RESULTESC) {
+            if (!l->slot) continue;
+            if (returning) oc_func_escape(l->slot);
+            else { void **pair = l->slot; void *env = pair[1]; pair[1] = NULL; oc_env_release(env); }
+            continue;
+        }
         if (l->slot) oc_drop(l->slot, l->t);
     }
 }
