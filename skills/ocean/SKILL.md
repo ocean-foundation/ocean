@@ -571,8 +571,10 @@ and backing storage.
 
 Block rule: captured variables are released at the end of their block. Storing
 a local closure into a local variable shares only when the target is declared
-in the same block as, or a block nested inside, every variable it would share;
-otherwise the store is an escaping copy. Parameters, named results, and variables
+in the same block as, or a block nested inside, each variable the store would
+share: for a literal, every variable it captures; for another local function
+variable (`f = g`), the source variable `g` itself. Otherwise the store is an
+escaping copy. Parameters, named results, and variables
 captured from an enclosing function belong to the function's outermost block.
 `if`/`for`/`switch` initializers and each `switch`/type switch/`match` clause
 have their own scope. In a function containing `defer`, captured variables,
@@ -641,8 +643,11 @@ panics or allow execution to continue.
 `defer cleanup(arg);` evaluates the receiver and arguments immediately and
 runs the call when the enclosing function exits. Deferred calls run in reverse
 registration order, including calls scheduled in loops and nested blocks.
-Return expressions are evaluated before deferred calls; a deferred closure
-shares the function's variables, so it can assign named results directly. Ocean's usual value-copy rules apply to
+Return expressions are evaluated before deferred calls. A closure deferred
+while still local (`defer func() { ... }();`, or `defer f();` with `f` a local
+closure variable) shares the function's variables, so it can assign named
+results directly. A closure that already escaped, such as one stored in a
+struct field (`defer h.cb();`), changes only its own copies. Ocean's usual value-copy rules apply to
 captured arguments; pointers retain their aliasing behavior.
 
 `recover()` returns `any`. Called directly in a deferred Ocean function during
