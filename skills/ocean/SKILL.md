@@ -228,7 +228,10 @@ validation. Use standalone `ocean check` to verify backend support and linking.
 Protocol positions use UTF-16. Completion includes visible locals, parameters,
 package functions/types, import qualifiers, struct fields, interface/receiver
 methods, enum variants (including specialized generic enums), and collection
-operations. Names are filtered by the typed prefix and lexical scope.
+operations. After `extern.` it offers the file's `extern` declarations and the
+package's `extern func` definitions; bare-name completion omits `extern func`s,
+since they can only be called as `extern.name(...)`. Names are filtered by the
+typed prefix and lexical scope.
 Completing an unimported package name supplies `additionalTextEdits` to insert
 its import after the package declaration. Candidates come from installed standard
 packages, the current module, local replacements, and cached declared dependencies;
@@ -550,14 +553,47 @@ Named functions are values too; specialize generic functions explicitly, such
 as `identity<int>`, before passing them as values. Function literals can use
 outer generic type parameters but cannot declare their own type parameters.
 
-Closures capture variables by reference. The surrounding function and sibling
-closures share updates to a captured variable. Returning a closure preserves its
-captures; copying a function value shares the same environment. Separate calls
-to a factory create independent environments. Range bindings and locals declared
-in a loop body have separate storage per iteration; a variable declared in a
-loop initializer retains its ordinary loop scope. Captured storage currently
-lives until process exit, when the runtime releases its owned values. Raw pointer
-and buffer captures still borrow their pointees and backing storage.
+Function values are owned values (SPEC 11.8, 12). A closure kept local to its
+creating function shares that function's variables: the function and the
+closure see each other's writes. It stays local when stored by `:=`, a
+declaration, or `=` into a local variable (from a literal or another such
+variable), called immediately (`func() { ... }()`), or used as a `defer`
+callee. Calling a function value never copies it.
+
+Every other transfer escapes and copies: passing as an argument, returning,
+storing in a struct field, array/dynamic-array/map element, enum payload,
+global, or through a pointer (`*p = f`), boxing in `any`/an interface, a
+ternary result, capture by an escaping closure, and `threads.Spawn`. The copy
+owns deep copies of the captured variables' current values; its writes persist
+across its calls but are invisible to the creator, and it does not see the
+creator's later writes. Copying an escaped closure copies its environment again.
+Separate calls to a factory create independent environments. To share state
+with an escaping closure, capture a pointer (`p := &x;`) whose pointee outlives
+the closure's use. Raw pointer and buffer captures still borrow their pointees
+and backing storage.
+
+Block rule: captured variables are released at the end of their block. Storing
+a local closure into a local variable shares only when the target is declared
+in the same block as, or a block nested inside, each variable the store would
+share: for a literal, every variable it captures; for another local function
+variable (`f = g`), the source variable `g` itself. Otherwise the store is an
+escaping copy. Parameters, named results, and variables
+captured from an enclosing function belong to the function's outermost block.
+`if`/`for`/`switch` initializers and each `switch`/type switch/`match` clause
+have their own scope. In a function containing `defer`, captured variables,
+address-taken variables, and variables rooting a defer's receiver or arguments
+are kept until the function returns. Range bindings and locals declared in a
+loop body have separate storage per iteration; a variable declared in a loop
+initializer is one variable for the whole loop.
+
+An escaped closure's environment is released with the value holding it (scope
+exit, reassignment, its containing struct/collection/box, or thread finish). A
+closure that captures itself (recursive `fib = func(n int) int { ... }`) keeps
+self-references pointing to the copy when copied. `new(F)` for a function type
+returns a `*F` heap slot; `p(args)` calls `*p` without dereferencing, storing
+into it escapes, and `free(p)` releases the closure and slot (never freed
+leaks). A call through a function value keeps its environment alive until the
+call returns, even if the call overwrites the value it was called through.
 
 Type modifiers are prefixes, so arrays of functions need no alias:
 `callbacks: [3]func() int;` holds three functions, while `func() [3]int` is a
@@ -610,9 +646,13 @@ panics or allow execution to continue.
 `defer cleanup(arg);` evaluates the receiver and arguments immediately and
 runs the call when the enclosing function exits. Deferred calls run in reverse
 registration order, including calls scheduled in loops and nested blocks.
-Return expressions are evaluated before deferred calls; deferred calls can
-change named results through pointers. Ocean's usual value-copy rules apply to
-captured arguments; pointers retain their aliasing behavior.
+Return expressions are evaluated before deferred calls. A closure deferred
+while still local (`defer func() { ... }();`, or `defer f();` with `f` a local
+closure variable) shares the function's variables, so it can assign named
+results directly. A closure that already escaped, such as one stored in a
+struct field (`defer h.cb();`), changes only its own copies unless it has a 
+pointer, in which case it can still modify values through the pointer. Ocean's 
+usual value-copy rules apply to captured arguments; pointers retain their aliasing behavior.
 
 `recover()` returns `any`. Called directly in a deferred Ocean function during
 panic unwinding, it returns the panic message as a boxed `string` and stops the
@@ -721,7 +761,9 @@ end bound and the caller must ensure that the selected memory is valid.
 
 Value assignments, arguments, and returns copy owned data recursively. Mutating
 a copy does not mutate the original. Scope exit and reassignment clean up owned
-strings/dynamic arrays, including nested values, without garbage collection.
+strings/dynamic arrays/function values, including nested values, without
+garbage collection. The one sharing exception is a closure kept local to its
+creating function (see Functions).
 Dynamic-array elements recursively own boxed `any` fields inside structs, tuples,
 and fixed arrays. Removal, explicit `free`, and scope exit release those boxes;
 returned or copied aggregates remain independently owned. Replacing a runtime-sized
@@ -779,8 +821,9 @@ different lengths compare unequal. Fixed raw buffers compare their elements;
 raw buffer pointer views and typed pointers compare addresses, without following
 pointees. Enum value equality compares both the tag and the active payload;
 comparison with a variant selector, such as `event == Event.Key`, tests only
-the tag. Function values compare code/environment identity; copies of a closure
-share identity, while separately created captured environments do not.
+the tag. Function values compare identity: a closure equals its copies
+(escaping copies included); separately created closures never compare equal,
+even after one is released, and a named function equals itself.
 
 Boxed `any` and interface values dispatch equality using their concrete types.
 Matching concrete types compare by the rules above; different types compare
@@ -1026,6 +1069,74 @@ are not C pointers; pass `.data`. Use `*void` for C void pointers; conversion
 back to a typed pointer requires a cast. Struct-by-value extern calls are
 unsupported; use pointers. C variadic forwarding uses libffi; manually linking
 saved IR/objects using it requires `-lffi`.
+
+### Exporting functions to C: `extern func`
+
+Ocean function symbols are mangled (`ocean.__pkg0_funcName`). To define a
+function C can call, write `extern func`: an ordinary Ocean body whose LLVM and
+object-file symbol is exactly its name, using the C calling convention. The
+`extern func` itself is the C entry point (no extra wrapper is generated), so
+write it as the thin C-facing layer.
+
+```ocean
+extern func exported(arg i32) float {
+    return arg->float / 2;
+}
+```
+
+- Use it to give a library (non-`main` root package) its C entry points, or to
+  export symbols from an executable that C code linked into it calls by name. A
+  C caller just declares `double exported(int);` and links the object. Ocean
+  code cannot take an extern func's address, so it cannot hand one to C as a
+  callback (no `&extern.f` for `qsort`/`pthread_create`).
+- Call an `extern func` only as `extern.name(...)`, even in its own package
+  (no `extern` declaration needed there): `extern.exported(4)`. A bare
+  `exported(4)` or `f := exported` is an error, so every C-convention call is
+  explicit. `defer extern.exported(4);` works.
+- `extern func`s are **never visible to other packages**, even when
+  capitalized; another package can only reach one through a matching
+  `extern float exported(i32 arg);` declaration (the C symbol).
+- Only C ABI scalars cross the boundary: `bool`, floats, 8/16/32/64-bit
+  integers, pointers (`*void`, `*T`), and unsized `buffer<T>` (a C pointer).
+  At most one result; no methods, generics, or variadics. Strings, arrays,
+  maps, structs, and interfaces are rejected; pass `.data` or pointers.
+- Names are program-wide C symbols. The checker rejects duplicates, `main`,
+  `init`, `oc_*`/`ocean_*`, C-reserved `__x`/`_X` names, and any C function the
+  compiler, LLVM, or runtime use (`exit`, `memcpy`, `malloc`, `free`, `getenv`,
+  `write`, `pthread_*`, ...) or that a used standard package declares. Clashes
+  with other linked C code are not detected: a duplicate in another object is a
+  link error, and a same-named shared-library function (libc) is silently
+  replaced for the whole program, so pick distinctive, prefixed names.
+- Allowed in `*_test.oc` files, but never as a test: an
+  `extern func TestX(t *testing.T)` is an error (tests are ordinary `func`s).
+- A library with `extern func`s initializes its globals from a load-time
+  constructor, so they are ready by the time the host's `main` runs. There is
+  no per-call initialization check: C code calling an extern func from its own
+  constructors may see zero-valued globals, so call into Ocean from `main` or
+  later. On WebAssembly they are also module exports.
+- Library limits when called from C: `os.Args()` is empty; `threads.Return()`
+  on the C main thread exits the process; the constructor's thread is the
+  threads runtime's main thread; only one Ocean library per C program (each
+  embeds the runtime, whose symbols clash); ELF executables need `-rdynamic`
+  for `dlsym` to see extern funcs.
+
+Idiomatic style: keep the behavior in a normal Ocean function (usable from
+other packages and tests) and make the `extern func` a thin wrapper that only
+adapts it to C:
+
+```ocean
+func Behavior(x, y i32) i32 { // can be used by other packages and such
+    return x + y;
+}
+
+extern func wrapBehavior(x, y i32) i32 {
+    return Behavior(x, y);
+}
+
+extern func double(x i32) i32 {
+    return Behavior(x, x);
+}
+```
 
 Do not assume Go or C features exist merely because syntax looks familiar.
 Current unsupported backend features include bound method values. Generic function values require explicit type arguments.
@@ -1367,8 +1478,8 @@ The same target selection applies to `ocean check`, `--emit-llvm`, library
 objects, and cached package builds. Clang with WebAssembly support and
 `wasm-ld` must be installed (or installed via `ocean target wasm-js`). LLVM output includes the Wasm target triple.
 
-The module exports `main` and imports unresolved runtime/extern functions
-from `env`. The JavaScript host must supply those imports, including any
+The module exports `main` (and every `extern func` under its name) and imports
+unresolved runtime/extern functions from `env`. The JavaScript host must supply those imports, including any
 required allocation, C runtime, or libffi functions; no JavaScript runtime
 adapter is bundled. Ocean integers remain 64-bit while Wasm pointers are
 32-bit. Native standard-library assembly blocks are skipped on this target;
@@ -1381,6 +1492,10 @@ supported. Module/package resolution and build inputs otherwise stay the same.
 ## Native threads and synchronization
 
 `threads.Spawn(job func()) int` starts an OS thread from a function or closure.
+The worker receives an escaping copy of the closure (with deep copies of its
+captures), released when the thread finishes; share state through pointers
+(`countp := &count;`, `lockp := &lock;`) and Await before those pointees leave
+scope.
 `CurrentID() int` returns 0 for main; worker IDs are positive and never reused.
 `Await(id int)` waits for completion; the native thread is joined once, and
 repeated or concurrent awaits on the same worker succeed. `IsDone(id int) bool`
@@ -1404,8 +1519,9 @@ recover does not stop them. An unrecovered worker panic exits the process.
 values work. These types use pointer receivers; never copy
 them after first use. Add work before spawning it and reuse a WaitGroup only
 after preceding Wait calls return. Shared mutable data and existing library
-registries require caller synchronization. Closure capture does not make shared
-access safe. Register deferred Unlock/Done cleanup immediately after acquiring
+registries require caller synchronization. Spawned closures copy their
+captures, so capture pointers to mutexes, wait groups, and shared data; pointer
+sharing does not make access safe without synchronization. Register deferred Unlock/Done cleanup immediately after acquiring
 ownership so Return and Kill cannot strand locks or unfinished work.
 
 `os.Exit(code int)` immediately terminates the entire process and all threads;

@@ -1,0 +1,554 @@
+package runtime;
+import "testing";
+import "threads";
+
+// Closure ownership (SPEC §11.8): closures kept local to their function share
+// its variables; closures that escape own deep copies of what they capture.
+
+struct ClosureHolder { cb func() int; }
+
+func applyTwice(f func()) { f(); f(); }
+func callInt(f func() int) int { return f(); }
+func makeCounter() func() int { n := 0; return func() int { n++; return n; }; }
+
+func TestLocalClosuresShareVariables(t *testing.T) {
+    x := 0;
+    inc := func() { x++; };
+    inc(); inc();
+    if (x != 2) t.Error("local closure did not update the enclosing variable");
+    again := inc;
+    again();
+    if (x != 3) t.Error("copy into a local variable stopped sharing");
+    y := 1;
+    func() { y = 5; }();
+    if (y != 5) t.Error("immediately invoked closure did not share");
+    a, b := inc, inc;
+    a(); b();
+    if (x != 5) t.Error("multi-assigned local closures did not share");
+}
+
+func TestEscapingClosuresOwnCopies(t *testing.T) {
+    x := 0;
+    inc := func() { x++; };
+    applyTwice(inc);
+    if (x != 0) t.Error("an argument copy wrote to the enclosing variable");
+    s := "ab";
+    grow := func() int { s += "c"; return len(s); };
+    if (callInt(grow) != 3 || s != "ab") t.Error("escaping copy shared a captured string");
+    if (grow() != 3 || s != "abc") t.Error("local closure lost the captured string");
+    later := func() int { return len(s); };
+    s = "abcdef";
+    if (callInt(later) != 6) t.Error("escaping copy missed the value at the time of the copy");
+}
+
+func TestEscapingClosureState(t *testing.T) {
+    c := makeCounter();
+    if (c() != 1 || c() != 2) t.Error("returned closure lost its state");
+    d := c;
+    if (d() != 3 || c() != 3) t.Error("copying an escaped closure did not copy its environment");
+    if (c != d) t.Error("copies of a closure are not equal");
+    if (c == makeCounter()) t.Error("separately created closures are equal");
+    h := ClosureHolder{c};
+    h.cb();
+    m := map[string]func() int{};
+    m["k"] = c;
+    m["k"]();
+    boxed: any = c;
+    unboxed := boxed.(func() int);
+    unboxed();
+    if (c() != 4) t.Error("struct, map, or interface copy shared the environment");
+}
+
+func namedResultClosure(caught *bool) (r int) {
+    defer func() { r = 42; }();
+    defer func() { *caught = recover() != null; }();
+    local := func() { r = 7; };
+    defer local();
+    r = 1;
+    panic "deferred closures recover";
+}
+
+func TestDeferredClosuresStayLocal(t *testing.T) {
+    caught := false;
+    if (namedResultClosure(&caught) != 42 || !caught) t.Error("deferred closures did not share the function's variables");
+    message := "";
+    func() {
+        defer func() { message = recover().(string); }();
+        panic "boom";
+    }();
+    if (message != "boom") t.Error("deferred recover closure did not write the enclosing variable");
+}
+
+func TestRecursiveClosures(t *testing.T) {
+    fib: func(int) int;
+    fib = func(n int) int { if (n < 2) return n; return fib(n - 1) + fib(n - 2); };
+    if (fib(10) != 55) t.Error("recursive local closure");
+    viaCopy := func() int { return fib(12); };
+    if (callInt(viaCopy) != 144) t.Error("escaping copy of a self-referencing closure");
+    escaped := fib;
+    holder := ClosureHolder{func() int { return escaped(9); }};
+    if (holder.cb() != 34) t.Error("self-referencing closure copied into a struct");
+}
+
+func TestClosuresFromLoopsAndBlocks(t *testing.T) {
+    last: func() int;
+    for (i := 0; i < 3; i++) { v := i * 10; last = func() int { return v; }; }
+    if (last() != 20) t.Error("local closure stored in an outer block lost its variable");
+    total := 0;
+    for (i := 0; i < 1000; i++) {
+        text := "x";
+        f := func() int { return len(text) + i; };
+        total += f() + callInt(f);
+    }
+    if (total != 1001000) t.Error("closures in a loop computed ", total);
+}
+
+func TestHeapClosures(t *testing.T) {
+    suffix := "!";
+    p := new(func(string) string);
+    *p = func(s string) string { return s + suffix; };
+    suffix = "?";
+    if (p("hi") != "hi!") t.Error("heap closure is not callable or shared its capture");
+    q := p;
+    if (q("a") != "a!") t.Error("copied heap closure pointer");
+    free(p);
+}
+
+func TestThreadClosuresOwnCopies(t *testing.T) {
+    done := 0;
+    shared := &done;
+    local := 0;
+    id := threads.Spawn(func() { *shared = 9; local = 3; });
+    threads.Await(id);
+    if (done != 9) t.Error("thread closure could not write through a captured pointer");
+    if (local != 0) t.Error("thread closure wrote to the enclosing variable");
+}
+
+// ---- identity: every closure gets an identity that is never reused ----
+
+func TestClosureIdentitiesAreUnique(t *testing.T) {
+    fs := make([]func() int);
+    for (i := 0; i < 4; i++) {
+        x := i;
+        f := func() int { return x; }; // freed at the end of each iteration
+        fs.append(f);
+    }
+    for (i := 0; i < 4; i++) {
+        if (fs[i]() != i) t.Error("closure ", i, " lost its captured value");
+        for (j := i + 1; j < 4; j++) { if (fs[i] == fs[j]) t.Error("closures ", i, " and ", j, " compare equal"); }
+    }
+    m := map[func() int]int{};
+    for (i, f := range fs) m[f] = i;
+    if (len(m) != 4) t.Error("closures collided as map keys: ", len(m));
+    for (i, f := range fs) { if (m[f] != i) t.Error("map key ", i, " found the wrong entry"); }
+}
+
+func makeEmptyClosure() func() int { return func() int { return 1; }; }
+func namedForIdentity() int { return 2; }
+
+func TestCapturelessClosureIdentity(t *testing.T) {
+    a := makeEmptyClosure();
+    b := makeEmptyClosure();
+    if (a == b) t.Error("separately created capture-less closures are equal");
+    c := a;
+    if (a != c) t.Error("a capture-less closure does not equal its copy");
+    m := map[func() int]int{};
+    m[a] = 1; m[b] = 2;
+    if (len(m) != 2 || m[c] != 1) t.Error("capture-less closures collided as map keys");
+    l1 := func() int { return 3; };
+    l2 := l1;
+    if (l1 != l2 || l1() != 3) t.Error("local copy of a capture-less closure lost its identity");
+    n1 := namedForIdentity;
+    n2 := namedForIdentity;
+    if (n1 != n2) t.Error("a named function does not equal itself");
+    z: func() int;
+    if (a == z) t.Error("a capture-less closure equals the zero function value");
+}
+
+// A function-typed named result abandoned by a panic is released (SPEC §11.8).
+func namedResultAbandoned(s string) (r func() int) {
+    r = func() int { s += "!"; return len(s); };
+    r();
+    panic "abandoned";
+}
+func namedResultAbandonedOwned() (r func() int) { r = makeCounter(); r(); panic "abandoned"; }
+func callAbandoned(s string) (ok bool) {
+    defer func() { if (recover() != null) ok = true; }();
+    if (len(s) > 1) namedResultAbandonedOwned();
+    namedResultAbandoned(s);
+    return false;
+}
+
+func TestPanicReleasesNamedResultClosures(t *testing.T) {
+    for (i := 0; i < 50; i++) { if (!callAbandoned(i % 2 == 0 ? "x" : "xy")) t.Error("panic through a named closure result was not recovered"); }
+}
+
+// ---- pinning: a closure may overwrite the value it was called through ----
+
+struct SelfHolder { cb func() int; rec func(int) int; }
+
+func TestClosureReassignsItsField(t *testing.T) {
+    h := new(SelfHolder);
+    msg := "captured";
+    h.cb = func() int { h.cb = func() int { return 1; }; return len(msg + "!"); };
+    if (h.cb() != 9) t.Error("closure lost its environment after reassigning its field");
+    if (h.cb() != 1) t.Error("the replacement closure was not stored");
+    free(h);
+}
+
+// makeReassigner returns an owned closure that overwrites *p, its own holder.
+func makeReassigner(p *func() int, msg string) func() int {
+    return func() int { *p = func() int { return 1; }; return len(msg + "!"); };
+}
+
+func TestClosureReassignsItsVariable(t *testing.T) {
+    msg := "local";
+    f: func() int;
+    f = func() int { f = func() int { return 1; }; return len(msg + "!"); };
+    if (f() != 6) t.Error("closure lost its environment after reassigning its variable");
+    if (f() != 1) t.Error("the replacement closure was not stored");
+    g: func() int;
+    g = makeReassigner(&g, "owned");
+    if (g() != 6) t.Error("owned closure lost its environment after reassigning its variable");
+    if (g() != 1) t.Error("the replacement closure was not stored through the pointer");
+}
+
+func TestPinnedRecursion(t *testing.T) {
+    h := new(SelfHolder);
+    msg := "deep";
+    h.rec = func(n int) int {
+        if (n == 0) { h.rec = func(k int) int { return -1; }; return len(msg); }
+        return 1 + h.rec(n - 1) + len(msg) - 4;
+    };
+    if (h.rec(5) != 9) t.Error("recursion through a pinned field");
+    if (h.rec(3) != -1) t.Error("the replacement closure was not stored");
+    free(h);
+}
+
+func callThrough(h *SelfHolder) int { return h.cb(); }
+func callRecovering(h *SelfHolder, nested bool) (caught bool) {
+    defer func() { caught = recover() != null; }();
+    if (nested) callThrough(h); else h.cb();
+    return false;
+}
+
+func TestPinnedPanicRecovers(t *testing.T) {
+    for (_, nested := range []bool{false, true}) {
+        h := new(SelfHolder);
+        msg := "boom";
+        h.cb = func() int { h.cb = func() int { return 7; }; if (len(msg) > 0) panic msg; return 0; };
+        if (!callRecovering(h, nested)) t.Error("panic was not recovered");
+        if (h.cb() != 7) t.Error("field is not callable after a recovered panic");
+        h.cb = func() int { return 8; };
+        if (callThrough(h) != 8) t.Error("field is not reassignable after a recovered panic");
+        free(h);
+    }
+}
+
+// ---- block rule: a closure stored outward copies what would die first ----
+
+func TestOutwardStoresCopyInnerVariables(t *testing.T) {
+    f: func() int;
+    {
+        x := 0;
+        f = func() int { x++; return x; };
+        f(); f();
+        if (x != 0) t.Error("closure stored outward shared an inner variable");
+    }
+    if (f() != 3) t.Error("closure stored outward lost its copy");
+
+    y := 0;
+    g: func();
+    { g = func() { y++; }; g(); }
+    g();
+    if (y != 2) t.Error("closure capturing only outer variables stopped sharing");
+
+    z := 0;
+    h: func() int;
+    {
+        w := 10;
+        h = func() int { z++; w++; return z * 100 + w; };
+        if (h() != 111 || z != 0 || w != 10) t.Error("mixed captures were not copied as a whole");
+    }
+    if (h() != 212 || z != 0) t.Error("copied mixed closure lost its state");
+
+    k: func() int;
+    {
+        n := 5;
+        inner := func() int { n++; return n; };
+        k = inner; // the source variable is inner: copy
+        inner();
+        if (n != 6) t.Error("local closure in its own block stopped sharing");
+    }
+    if (k() != 6) t.Error("closure copied from an inner variable");
+}
+
+func TestOutwardStoresInLoops(t *testing.T) {
+    last: func() int;
+    for (i := 0; i < 100000; i++) {
+        text := "abc";
+        last = func() int { return len(text) + i; };
+    }
+    if (last() != 100002) t.Error("loop reassigning an outer closure: ", last());
+}
+
+// ---- defers keep inner-block variables until the function returns ----
+
+func deferredBlockRead(out *int) {
+    {
+        v := 5;
+        defer func() { *out = v; }();
+        v = 6;
+    }
+}
+func doubledResult() (n int) {
+    { defer func() { n *= 2; }(); }
+    return 4;
+}
+
+func TestDefersSeeBlockVariables(t *testing.T) {
+    got := 0;
+    deferredBlockRead(&got);
+    if (got != 6) t.Error("deferred closure read ", got, " from its block's variable");
+    if (doubledResult() != 8) t.Error("deferred closure did not update the named result");
+}
+
+// ---- safety audit regressions ----
+
+func namedResultParam(p int) (r func() int) {
+    r = func() int { p++; return p; };
+    return;
+}
+func namedResultOwnedParam(s string) (r func() string) {
+    r = func() string { s += "!"; return s; };
+    return;
+}
+func namedResultSibling() (a int, r func() int) {
+    a = 10;
+    r = func() int { a++; return a; };
+    return;
+}
+func stackClobber(n int) int {
+    buf := [8]int{n, n + 1, n + 2, n + 3, n + 4, n + 5, n + 6, n + 7};
+    return buf[0] + buf[7];
+}
+
+func TestNamedResultClosuresSnapshot(t *testing.T) {
+    f := namedResultParam(41);
+    stackClobber(999);
+    if (f() != 42 || f() != 43) t.Error("named result closure borrowing parameter lost state");
+
+    g := namedResultOwnedParam("hi");
+    stackClobber(777);
+    if (g() != "hi!" || g() != "hi!!") t.Error("named result closure borrowing owned parameter failed");
+
+    a, h := namedResultSibling();
+    stackClobber(555);
+    if (a != 10 || h() != 11 || h() != 12) t.Error("named result closure borrowing sibling result failed");
+}
+
+func makeSelfArg(msg string) func(any) int {
+    return func(other any) int { return len(msg + "!"); };
+}
+func getHolderCbPtr(h *SelfHolder) *func() int { return &h.cb; }
+
+func TestPinningPointerCallAndArgMutation(t *testing.T) {
+    h := new(SelfHolder);
+    msg := "via-ptr-call";
+    h.cb = func() int { h.cb = func() int { return 1; }; return len(msg + "!"); };
+    if (getHolderCbPtr(h)() != 13) t.Error("call through returned *func() was not pinned");
+    if (h.cb() != 1) t.Error("replacement closure was not stored");
+    free(h);
+
+    // Plain local overwritten in its own call's argument expression.
+    f := makeSelfArg("arg-mutated");
+    got := f(f = func(x any) int { return 99; });
+    if (got != 12) t.Error("plain local overwritten in call argument was not pinned: ", got);
+    if (f(null) != 99) t.Error("replacement closure was not stored by argument assignment");
+}
+
+func TestConcurrentHeapClosureCalls(t *testing.T) {
+    msg := "concurrent";
+    p := new(func() int);
+    *p = func() int { return len(msg); };
+    ids := make([]int);
+    for (i := 0; i < 4; i++) {
+        ids.append(threads.Spawn(func() {
+            sum := 0;
+            for (j := 0; j < 2000; j++) sum += p();
+            if (sum != 20000) panic "concurrent heap closure returned wrong value";
+        }));
+    }
+    for (_, id := range ids) threads.Await(id);
+    free(p);
+}
+
+func TestForRangeCapturedVariables(t *testing.T) {
+    last: func() int;
+    xs := []string{"a", "bb", "ccc"};
+    for (i, s := range xs) {
+        last = func() int { s += "!"; return len(s) + i; };
+        if (i == 0) {
+            if (last() != 2 || len(s) != 1) t.Error("for-range outward store shared iteration variable");
+            continue;
+        }
+        if (i == 2) break;
+    }
+    if (last() != 6) t.Error("for-range outward closure lost its copy: ", last());
+}
+
+func copyGetter(f func() func(int) int) func() func(int) int { return f; }
+
+func TestDistinctClosuresWithSameCapturesKeepIdentity(t *testing.T) {
+    g: func(int) int;
+    getG := func() func(int) int { return g; };
+    g = func(n int) int { if (n <= 0) return 0; return 1 + g(n - 1); };
+    escapedGetG := copyGetter(getG);
+    gotG := escapedGetG();
+    if (gotG != g) t.Error("distinct closure with identical capture list lost its identity on snapshot");
+    if (gotG(4) != 4) t.Error("copied recursive closure failed: ", gotG(4));
+}
+
+// A named result is a local variable (§11.8): a closure stored there shares
+// the function's variables until the function returns, and only the return
+// copies it.
+func namedResultShares(p int) (seen int, r func() int) {
+    r = func() int { p++; return p; };
+    r(); r();
+    seen = p;
+    return;
+}
+func namedResultRecursiveBare() (r func(int) int) {
+    r = func(n int) int { if (n <= 0) return 0; return 1 + r(n - 1); };
+    return;
+}
+func namedResultRecursiveExplicit() (r func(int) int) {
+    r = func(n int) int { if (n <= 0) return 0; return 1 + r(n - 1); };
+    return r;
+}
+func namedResultDeferUpdate(s string) (r func() string) {
+    defer func() { s += "?"; }();
+    r = func() string { s += "!"; return s; };
+    return;
+}
+func namedResultRecovered(s string) (r func() string) {
+    defer func() { recover(); }();
+    r = func() string { s += "!"; return s; };
+    panic "boom";
+}
+
+func TestNamedResultClosuresShareUntilReturn(t *testing.T) {
+    seen, f := namedResultShares(0);
+    stackClobber(333);
+    if (seen != 2) t.Error("closure in named result did not share the parameter: ", seen);
+    if (f() != 3 || f() != 4) t.Error("returned named result closure lost its copy");
+
+    rb := namedResultRecursiveBare();
+    stackClobber(444);
+    if (rb(5) != 5) t.Error("recursive closure returned by bare return failed");
+    re := namedResultRecursiveExplicit();
+    if (re(5) != 5) t.Error("recursive closure returned explicitly failed");
+
+    d := namedResultDeferUpdate("x");
+    stackClobber(666);
+    if (d() != "x?!") t.Error("named result closure did not see the deferred write");
+
+    rc := namedResultRecovered("y");
+    stackClobber(888);
+    if (rc() != "y!" || rc() != "y!!") t.Error("named result closure returned after recover failed");
+}
+
+// Initializer variables of if, for, and switch are scoped to the statement, so
+// storing a closure over them into an outer variable copies the capture.
+func TestStatementInitializerScopes(t *testing.T) {
+    f: func() int;
+    if (x := 0; true) {
+        f = func() int { x++; return x; };
+        f();
+        if (x != 0) t.Error("if initializer variable was shared with an outer closure");
+    }
+    g: func() int;
+    for (y := 0; y < 1; y++) {
+        g = func() int { y += 10; return y; };
+        g();
+        if (y != 0) t.Error("for initializer variable was shared with an outer closure");
+    }
+    h: func() int;
+    switch (z := 0; z) {
+    case 0:
+        h = func() int { z++; return z; };
+        h();
+        if (z != 0) t.Error("switch initializer variable was shared with an outer closure");
+    }
+    if (f() != 2 || g() != 20 || h() != 2) t.Error("outer closures lost their copied captures");
+}
+
+func namedResultReplaced() (r func() int) {
+    r = makeCounter();
+    r();
+    return makeCounter();
+}
+func namedResultReplacedDefer() (r func() int) {
+    defer func() {}();
+    r = makeCounter();
+    r();
+    return makeCounter();
+}
+func namedResultSelf() (r func() int) {
+    r = makeCounter();
+    r();
+    return r;
+}
+
+func TestNamedResultReplacedByReturn(t *testing.T) {
+    a := namedResultReplaced();
+    b := namedResultReplacedDefer();
+    c := namedResultSelf();
+    stackClobber(777);
+    if (a() != 1 || b() != 1) t.Error("return did not replace the named result");
+    if (c() != 2) t.Error("returning the named result itself lost its state");
+}
+
+enum ClauseScopeE { A(int), B }
+
+// Each switch, type switch, and match clause has its own scope (§10.7-10.9),
+// so a closure over a clause's variables stored outside the clause copies them.
+func TestClauseScopes(t *testing.T) {
+    x: any = 0;
+    f: func() int;
+    switch (v := x.(type)) {
+    case int:
+        f = func() int { v++; return v; };
+        f();
+        if (v != 0) t.Error("type switch binding was shared with an outer closure");
+    }
+    switch (g := zero(func() int); v := x.(type)) {
+    case int:
+        g = func() int { v++; return v; };
+        g();
+        if (v != 0) t.Error("type switch binding was shared with an initializer closure");
+    }
+    k: func() int;
+    switch (0) {
+    case 0:
+        z := 0;
+        k = func() int { z++; return z; };
+        k();
+        if (z != 0) t.Error("switch clause local was shared with an outer closure");
+        fallthrough;
+    case 1:
+        w := 5;
+        if (w != 5 || k() != 2) t.Error("fallthrough lost the next clause's local or the closure");
+    }
+    m: func() int;
+    e := ClauseScopeE.A(0);
+    match (e) {
+        ClauseScopeE.A(n) => {
+            m = func() int { n++; return n; };
+            m();
+            if (n != 0) t.Error("match binding was shared with an outer closure");
+        }
+        ClauseScopeE => {}
+    }
+    if (f() != 2 || m() != 2) t.Error("outer closures lost their copied captures");
+}

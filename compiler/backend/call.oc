@@ -149,7 +149,7 @@ func genCall(g *Gen, n *ast.Node, t *ast.Type) V {
     case ast.Sem.CallIface: return genIfaceCall(g, n, t);
     case ast.Sem.CallParamMethod: return genParamMethodCall(g, n, t);
     case ast.Sem.CallValue:
-        fv := genExpr(g, n.a);
+        fv := genLocalCallee(g, n.a, false);
         ft := under(fv.t);
         fn := extract(g, fv.r, 0);
         env := extract(g, fv.r, 1);
@@ -161,14 +161,55 @@ func genCall(g *Gen, n *ast.Node, t *ast.Type) V {
         emit(g, "call void @oc_uninit_func(i64 " + itoa(site(g, n)) + ")");
         term(g, "unreachable");
         label(g, ok);
+        pin := "";
+        if (calleeWritable(g, n.a, n.list)) pin = pinEnv(g, env);
         args := argValues(g, n, ft);
-        return emitCall(g, n, fn, ft, env, "", args, t);
+        r := emitCall(g, n, fn, ft, env, "", args, t);
+        if (pin != "") emit(g, "call void @oc_drop(ptr " + pin + ", ptr @oc_type_envpin)");
+        return r;
     case ast.Sem.CallExtern: return genExternCall(g, n, t);
     case ast.Sem.CallBuiltin: return genBuiltin(g, n, t);
     case ast.Sem.CallEnum: return genEnumCall(g, n, t);
     }
     fail(g, n, "unsupported call");
     return mkV("undef", t);
+}
+
+// calleeWritable reports whether the function value being called lives where
+// the call itself (or its argument expressions) could overwrite it (a field,
+// an element, a pointee, a global, or a captured, address-taken, or
+// argument-mutated local), releasing its environment mid-call. Literals,
+// non-pointer call results, and unmutated plain locals cannot be.
+func calleeWritable(g *Gen, e *ast.Node, args []*ast.Node) bool {
+    if (under(typeOf(g, e)).kind == ast.TK.Ptr) return true; // calls through the pointee
+    switch (e.kind) {
+    case ast.NK.FuncLit, ast.NK.Call, ast.NK.Inst: return false;
+    case ast.NK.Ident:
+        if (e.sem == ast.Sem.GlobalVar) return true;
+        if (e.sem != ast.Sem.LocalVar || nilS(e.sym)) return false;
+        if (!ownLocalSym(g, e.sym) || e.sym.captured) return true;
+        _, addressed := g.fn.addressed[e.sym.id];
+        if (addressed) return true;
+        for (_, a := range args) { if (mayMutate(a, e.sym)) return true; }
+        return false;
+    }
+    return true;
+}
+
+// pinEnv holds env for the duration of a call (§11.8): if this call took the
+// pin, env goes in an unwind slot, so the call (or a panic unwinding through
+// it) unpins it and frees it if it was released meanwhile. Returns the slot.
+func pinEnv(g *Gen, env string) string {
+    slot := allocaBytes(g, g.c.PtrSize(), 8);
+    g.fn.allocas.Add("  store ptr null, ptr ").Add(slot).Add("\n");
+    l := new(Local); l.slot = slot; l.isEnvPin = true;
+    g.fn.allLocals.append(l);
+    mine := tmp(g); held := tmp(g); r := tmp(g);
+    emit(g, mine + " = call i64 @oc_env_pin(ptr " + env + ")");
+    emit(g, held + " = icmp ne i64 " + mine + ", 0");
+    emit(g, r + " = select i1 " + held + ", ptr " + env + ", ptr null");
+    emit(g, "store ptr " + r + ", ptr " + slot);
+    return slot;
 }
 
 func memberOf(n *ast.Node) *ast.Node { if (n.a.kind == ast.NK.Inst) return n.a.a; return n.a; }
@@ -259,16 +300,18 @@ func cParam(t *ast.Type) string {
     if (u.kind == ast.TK.Int && u.bits < 32) return ll(u) + (u.signed ? " signext" : " zeroext");
     return ll(u);
 }
+// cRet is the C result with its extension attribute first, as call sites and
+// declarations require (e.g. "zeroext i1").
 func cRet(results []*ast.Type) string {
     if (len(results) == 0) return "void";
-    return cParam(results[0]);
+    return cExt(results[0]) + ll(under(results[0]));
 }
 
 func genExternCall(g *Gen, n *ast.Node, t *ast.Type) V {
     s := n.sym;
     ft := s.ty;
     sig := cRet(ft.results) + " (";
-    for (i, p := range ft.params) { if (i > 0) sig += ", "; sig += cParam(p); }
+    for (i, p := range ft.params) { if (i > 0) sig += ", "; sig += ll(under(p)); } // no attributes in a function type
     if (ft.variadic) sig += len(ft.params) > 0 ? ", ..." : "...";
     sig += ")";
     declareExtern(g, s);
@@ -434,6 +477,8 @@ func genFFICall(g *Gen, n *ast.Node, t *ast.Type) V {
 }
 
 func declareExtern(g *Gen, s *ast.Symbol) {
+    _, defined := g.cexports[s.name];
+    if (defined) return; // defined in this module by an extern func
     if (len(s.name) >= 5 && s.name[0:5] == "curl_") g.usesCurl = true;
     ft := s.ty;
     dsig := cRet(ft.results) + " @\"" + s.name + "\"(";
@@ -629,7 +674,9 @@ func genEnumCall(g *Gen, n *ast.Node, t *ast.Type) V {
 func genIntrinsic(g *Gen, n *ast.Node, t *ast.Type) V {
     name := n.text;
     if (name == "compilerThreadSpawn") {
-        f := genExpr(g, n.list[0]);
+        // the new thread owns an escaping copy and releases it when done
+        f := copyV(g, genExpr(g, n.list[0]));
+        consume(g, f);
         fn := extract(g, f.r, 0); env := extract(g, f.r, 1);
         r := tmp(g);
         emit(g, r + " = call i64 @ocean_threads_spawn(ptr " + fn + ", ptr " + env + ")");
