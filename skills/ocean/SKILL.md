@@ -228,7 +228,10 @@ validation. Use standalone `ocean check` to verify backend support and linking.
 Protocol positions use UTF-16. Completion includes visible locals, parameters,
 package functions/types, import qualifiers, struct fields, interface/receiver
 methods, enum variants (including specialized generic enums), and collection
-operations. Names are filtered by the typed prefix and lexical scope.
+operations. After `extern.` it offers the file's `extern` declarations and the
+package's `extern func` definitions; bare-name completion omits `extern func`s,
+since they can only be called as `extern.name(...)`. Names are filtered by the
+typed prefix and lexical scope.
 Completing an unimported package name supplies `additionalTextEdits` to insert
 its import after the package declaration. Candidates come from installed standard
 packages, the current module, local replacements, and cached declared dependencies;
@@ -1067,6 +1070,74 @@ back to a typed pointer requires a cast. Struct-by-value extern calls are
 unsupported; use pointers. C variadic forwarding uses libffi; manually linking
 saved IR/objects using it requires `-lffi`.
 
+### Exporting functions to C: `extern func`
+
+Ocean function symbols are mangled (`ocean.__pkg0_funcName`). To define a
+function C can call, write `extern func`: an ordinary Ocean body whose LLVM and
+object-file symbol is exactly its name, using the C calling convention. The
+`extern func` itself is the C entry point (no extra wrapper is generated), so
+write it as the thin C-facing layer.
+
+```ocean
+extern func exported(arg i32) float {
+    return arg->float / 2;
+}
+```
+
+- Use it to give a library (non-`main` root package) its C entry points, or to
+  export symbols from an executable that C code linked into it calls by name. A
+  C caller just declares `double exported(int);` and links the object. Ocean
+  code cannot take an extern func's address, so it cannot hand one to C as a
+  callback (no `&extern.f` for `qsort`/`pthread_create`).
+- Call an `extern func` only as `extern.name(...)`, even in its own package
+  (no `extern` declaration needed there): `extern.exported(4)`. A bare
+  `exported(4)` or `f := exported` is an error, so every C-convention call is
+  explicit. `defer extern.exported(4);` works.
+- `extern func`s are **never visible to other packages**, even when
+  capitalized; another package can only reach one through a matching
+  `extern float exported(i32 arg);` declaration (the C symbol).
+- Only C ABI scalars cross the boundary: `bool`, floats, 8/16/32/64-bit
+  integers, pointers (`*void`, `*T`), and unsized `buffer<T>` (a C pointer).
+  At most one result; no methods, generics, or variadics. Strings, arrays,
+  maps, structs, and interfaces are rejected; pass `.data` or pointers.
+- Names are program-wide C symbols. The checker rejects duplicates, `main`,
+  `init`, `oc_*`/`ocean_*`, C-reserved `__x`/`_X` names, and any C function the
+  compiler, LLVM, or runtime use (`exit`, `memcpy`, `malloc`, `free`, `getenv`,
+  `write`, `pthread_*`, ...) or that a used standard package declares. Clashes
+  with other linked C code are not detected: a duplicate in another object is a
+  link error, and a same-named shared-library function (libc) is silently
+  replaced for the whole program, so pick distinctive, prefixed names.
+- Allowed in `*_test.oc` files, but never as a test: an
+  `extern func TestX(t *testing.T)` is an error (tests are ordinary `func`s).
+- A library with `extern func`s initializes its globals from a load-time
+  constructor, so they are ready by the time the host's `main` runs. There is
+  no per-call initialization check: C code calling an extern func from its own
+  constructors may see zero-valued globals, so call into Ocean from `main` or
+  later. On WebAssembly they are also module exports.
+- Library limits when called from C: `os.Args()` is empty; `threads.Return()`
+  on the C main thread exits the process; the constructor's thread is the
+  threads runtime's main thread; only one Ocean library per C program (each
+  embeds the runtime, whose symbols clash); ELF executables need `-rdynamic`
+  for `dlsym` to see extern funcs.
+
+Idiomatic style: keep the behavior in a normal Ocean function (usable from
+other packages and tests) and make the `extern func` a thin wrapper that only
+adapts it to C:
+
+```ocean
+func Behavior(x, y i32) i32 { // can be used by other packages and such
+    return x + y;
+}
+
+extern func wrapBehavior(x, y i32) i32 {
+    return Behavior(x, y);
+}
+
+extern func double(x i32) i32 {
+    return Behavior(x, x);
+}
+```
+
 Do not assume Go or C features exist merely because syntax looks familiar.
 Current unsupported backend features include bound method values. Generic function values require explicit type arguments.
 Parameterized array-field layout and dynamic array ABI are compiler-specific;
@@ -1407,8 +1478,8 @@ The same target selection applies to `ocean check`, `--emit-llvm`, library
 objects, and cached package builds. Clang with WebAssembly support and
 `wasm-ld` must be installed (or installed via `ocean target wasm-js`). LLVM output includes the Wasm target triple.
 
-The module exports `main` and imports unresolved runtime/extern functions
-from `env`. The JavaScript host must supply those imports, including any
+The module exports `main` (and every `extern func` under its name) and imports
+unresolved runtime/extern functions from `env`. The JavaScript host must supply those imports, including any
 required allocation, C runtime, or libffi functions; no JavaScript runtime
 adapter is bundled. Ocean integers remain 64-bit while Wasm pointers are
 32-bit. Native standard-library assembly blocks are skipped on this target;

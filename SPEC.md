@@ -491,6 +491,9 @@ Otherwise resolution fails. **Import cycles are errors.**
 - **Methods** follow the same rule: an unexported method cannot be called from
   another package. **Enum variants** likewise: an unexported variant name cannot
   be used from another package.
+- An **`extern func`** (§11.9) is never accessible from another package,
+  whatever its capitalization; it is called as `extern.name(...)` within its
+  own package and, through its C symbol, from C or from `extern` declarations.
 - **Struct fields are not access-controlled**: any field of an accessible struct
   value may be read and written from any package.
 - The built-in `Result` and `Optional` types and all their variants and methods
@@ -502,6 +505,7 @@ Otherwise resolution fails. **Import cycles are errors.**
   package must declare `func main()` or `func main() int` (any other result type
   is rejected). A `main` function in an imported package is an ordinary function.
 - Any other root package builds a **library** object; it cannot be `run`.
+  A library's C entry points are its `extern func` definitions (§11.9).
 
 ### 4.7 Built-in names and shadowing
 
@@ -1734,6 +1738,8 @@ ResultGroup = identifier { ',' identifier } Constraint             (* named *)
   Results cannot be variadic.
 - Parameter, result, and receiver names must be distinct.
 - Functions with results must return on every path (else warning + zero values).
+- `extern func` declares a function exported under its exact name for C
+  callers (§11.9); it cannot have type parameters.
 
 ### 11.2 Methods
 
@@ -1806,6 +1812,7 @@ ExternParam = Type [ identifier | '_' ] .
   must be redeclared in every file that uses them, and are never exported.
   Identical redeclarations in one file are merged; conflicting ones are errors.
 - They must be called as `extern.name(args)`; a bare `name(...)` is an error.
+  The same applies to `extern func` definitions (§11.9).
 - Types must match the C ABI by hand (C `int` is `i32`; Ocean `int` is 64-bit).
   Use `buffer<i8>` for `char *`, `*void` for `void *`.
 - An extern parameter or result may be `varint(n)` or `varuint(n)` (directly or
@@ -1950,6 +1957,104 @@ library (`os`).
   that is released when the thread finishes.
 
 ---
+
+### 11.9 `extern func` definitions
+
+```
+ExternFuncDecl = 'extern' 'func' identifier Params [ Results | Type ] Block .
+```
+
+```ocean
+extern func exported(arg i32) float {
+    return arg->float / 2;
+}
+```
+
+An `extern func` is an ordinary Ocean function body whose symbol in the
+generated LLVM module and object file is exactly its name (`exported` above),
+with the C calling convention, instead of Ocean's mangled
+`ocean.__pkg<N>_<name>` form: the function itself is compiled under that name,
+with no separate wrapper and no hidden environment parameter. It is how a
+library (§4.6) or executable provides functions to C and other languages
+through the C ABI.
+
+- Only at file scope. It cannot be a method, generic, or variadic. Test files
+  (§14) may define extern funcs, but not one shaped like a test
+  (`Test*(t *testing.T)`): extern funcs are never run as tests.
+- Because it uses the C calling convention, it is **called only as
+  `extern.name(args)`** (including in `defer`), like a declared extern
+  (§11.6), so every C-convention call is explicit. In its own package
+  `extern.name` resolves to it without an `extern` declaration. A bare
+  `name(...)` call or using `name` as a function value is an error; wrap it
+  in a function literal if an Ocean function value is needed. Ocean code cannot
+  take its address (`&extern.name` is an error), so it cannot pass one to C as
+  a callback (for example to `qsort` or `pthread_create`); only C code that
+  names the symbol can call it.
+- It is a package-level declaration (§4.1) and shares the package namespace.
+  It is **never exported to other packages** (§4.5), even when capitalized.
+- At most one result. Each parameter and the result must be a C ABI scalar:
+  `bool`, a float, an integer of 8, 16, 32, or 64 bits (including `varint(n)`
+  and `varuint(n)` of those widths), a pointer (including `*void`), or an
+  unsized buffer (`buffer<T>`, received as a C pointer). Strings, arrays,
+  maps, structs, enums, interfaces, and function values are rejected; pass
+  `.data` buffers or pointers instead. `bool` and integers narrower than 32 bits
+  are extended as C requires.
+- The name is a global C symbol, so the checker rejects names that clash:
+  - another `extern func` of the program;
+  - `main` and `init`, and names beginning with `oc_` or `ocean_` (the Ocean
+    runtime's namespace);
+  - names C reserves: those beginning with `__`, or with `_` and an uppercase
+    letter;
+  - C functions the compiler, LLVM, or the Ocean runtime use on any target
+    (such as `exit`, `_setjmp`, `memcpy`, `malloc`, `free`, `getenv`, `write`,
+    and the `pthread_*` functions); and
+  - C functions declared with `extern` by a standard-library package in the
+    program (for example `timespec_get` when `testing` is used).
+
+  Clashes with other C code linked into the final program are not detected by
+  the compiler. Defining a symbol that another object file also defines fails
+  at link time, but a function of the same name in a shared library (such as
+  the C library) is silently replaced for the whole program.
+- An `extern` declaration (§11.6) of the same name in a user package refers to
+  the definition and must have an identical, non-variadic signature; this is
+  how another package can call it through the C symbol.
+- A library that defines any `extern func` runs package initialization
+  (§13.1 steps 1–3) from a load-time constructor (default priority), so it has
+  completed before the host program's `main` starts, or before `dlopen`
+  returns for a shared object. The only guarantee is that ordering: an
+  `extern func` has no initialization check of its own, and C code that calls
+  one from its own load-time constructors may run first and observe package
+  globals that still hold their zero values. Call into an Ocean library from
+  `main` or later. A panic that reaches the outermost Ocean frame of a C call
+  terminates the process as in `main`.
+- On WebAssembly each `extern func` is also exported from the module under its
+  name.
+
+**Libraries called from C.** When C calls into an Ocean library, there is no
+Ocean `main`:
+
+- `os.Args()` is empty, since no command line is passed to the library.
+- `threads.Return()` called from an `extern func` running on the C program's
+  main thread ends the whole process (status 0); the C caller does not resume.
+- The threads runtime treats the thread that runs the load-time constructor
+  (normally the C program's main thread) as the main thread.
+- Only one Ocean library can be linked into a C program: each library contains
+  its own copy of the Ocean runtime, whose symbols clash at link time.
+- On ELF platforms, an `extern func` in an *executable* is not in the dynamic
+  symbol table by default; link with `-rdynamic` if shared objects loaded at
+  run time must find it (for example with `dlsym`).
+
+Idiomatically, keep behavior in ordinary Ocean functions, usable from other
+packages, and make `extern func`s thin wrappers around them:
+
+```ocean
+func Behavior(x, y i32) i32 { return x + y; }        // other packages use this
+
+extern func wrapBehavior(x, y i32) i32 { return Behavior(x, y); }
+extern func double(x i32) i32 { return Behavior(x, x); }
+
+func quadruple(x i32) i32 { return extern.double(extern.double(x)); }
+```
 
 ## 12. Memory and ownership
 
