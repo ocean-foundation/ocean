@@ -1922,7 +1922,8 @@ library (`os`).
   still reach a block's variables, so these are kept until the function
   returns instead of being released at the end of their block: captured
   variables (deferred closures share them), variables whose address is taken
-  (`&x`, or a pointer-receiver method called on `x`), variables that root the
+  (`&x`, a pointer-receiver method called on `x`, or an `x.data` view of its
+  storage), variables that root the
   receiver or an argument of a `defer` statement (such as `defer free(s);` or
   `defer xs.append(v);`), and runtime-sized buffers. Every other variable is
   released at the end of its block, as in a function without `defer`. Each
