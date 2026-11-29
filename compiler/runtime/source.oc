@@ -35,7 +35,7 @@ struct OcType {
     int64_t nmethods; const OcMethod *methods;
     const OcType *under;
 };
-enum { K_INT = 1, K_FLOAT, K_BOOL, K_STRING, K_PTR, K_DYN, K_ARRAY, K_BUFFER, K_MAP, K_STRUCT, K_ENUM, K_IFACE, K_FUNC, K_BUFLIST, K_CELLLIST, K_ENVPIN };
+enum { K_INT = 1, K_FLOAT, K_BOOL, K_STRING, K_PTR, K_DYN, K_ARRAY, K_BUFFER, K_MAP, K_STRUCT, K_ENUM, K_IFACE, K_FUNC, K_BUFLIST, K_CELLLIST, K_ENVPIN, K_RESULTESC };
 enum { F_SIGNED = 1, F_OWNED = 2, F_VARW = 4, F_MIXED = 8, F_NAMED = 16 };
 
 typedef struct OcArr { int64_t len, cap; char *data; } OcArr;
@@ -864,11 +864,13 @@ const OcType oc_type_buflist = { K_BUFLIST, (int64_t)sizeof(void *), (int64_t)si
  * owned env (an escaping copy) stores deep copies of the captured values
  * after the cell array, laid out as the capture tuple caps. id is the
  * identity shared by a closure and all of its copies (function equality). */
-/* pinned marks an environment held by a call in progress (the outermost one
- * only, so recursion needs no count); releasing it then only sets doomed, and
- * the unpin at the end of that call frees it. Environments never cross
- * threads, so none of this needs atomics. */
-typedef struct OcEnvHdr { const OcType *caps; uint64_t id; int64_t owned; uint8_t pinned, doomed; } OcEnvHdr;
+/* pin_state tracks active pinned calls and deferred release atomically so
+ * environments shared across threads (e.g. globals or *F heap closures) and
+ * recursive calls are both race-free: bit 0 is ENV_DOOMED and bits 1..63 hold
+ * the active pin count stepped by ENV_PIN_STEP. */
+#define ENV_DOOMED   ((uint64_t)1)
+#define ENV_PIN_STEP ((uint64_t)2)
+typedef struct OcEnvHdr { const OcType *caps; uint64_t id; int64_t owned; _Atomic uint64_t pin_state; } OcEnvHdr;
 /* Identities are never reused, unlike header addresses. */
 static _Atomic uint64_t next_env_id = 1;
 #define ENV_HDR(env) ((OcEnvHdr *)(env) - 1)
@@ -880,7 +882,8 @@ static size_t env_storage_offset(const OcType *caps) {
 static void **env_alloc(const OcType *caps, int owned_env, uint64_t id) {
     size_t bytes = owned_env ? checked_add(env_storage_offset(caps), checked_i64_size(caps->size)) : sizeof(OcEnvHdr) + (size_t)caps->nfields * sizeof(void *);
     OcEnvHdr *h = oc_alloc_size(bytes);
-    h->caps = caps; h->owned = owned_env; h->pinned = h->doomed = 0;
+    h->caps = caps; h->owned = owned_env;
+    atomic_init(&h->pin_state, 0);
     h->id = id ? id : atomic_fetch_add_explicit(&next_env_id, 1, memory_order_relaxed);
     return (void **)(h + 1);
 }
@@ -896,7 +899,7 @@ static __thread OcEnvCopy *env_copying;
 static void *env_snapshot_cells(const OcType *caps, void *const *cells, uint64_t id) {
     size_t n = (size_t)caps->nfields;
     for (OcEnvCopy *e = env_copying; e; e = e->prev)
-        if (e->caps == caps && !memcmp(e->src, cells, n * sizeof(void *))) return env_borrow(caps, e->dst, e->id);
+        if (id && e->id == id && e->caps == caps && !memcmp(e->src, cells, n * sizeof(void *))) return env_borrow(caps, e->dst, e->id);
     void **env = env_alloc(caps, 1, id);
     OcEnvHdr *h = ENV_HDR(env);
     char *storage = (char *)h + env_storage_offset(caps);
@@ -918,25 +921,30 @@ void *oc_env_snapshot(void *env) {
     OcEnvHdr *h = ENV_HDR(env);
     return env_snapshot_cells(h->caps, env, h->id);
 }
-void oc_env_release(void *env) {
-    if (!env) return;
-    OcEnvHdr *h = ENV_HDR(env);
-    if (h->pinned) { h->doomed = 1; return; }
+static void env_free(OcEnvHdr *h) {
     if (h->owned) oc_destroy((char *)h + env_storage_offset(h->caps), h->caps);
     free(h);
 }
+void oc_env_release(void *env) {
+    if (!env) return;
+    OcEnvHdr *h = ENV_HDR(env);
+    uint64_t prev = atomic_fetch_or_explicit(&h->pin_state, ENV_DOOMED, memory_order_acq_rel);
+    if (prev != 0) return;
+    env_free(h);
+}
 uint64_t oc_env_id(void *env) { return env ? ENV_HDR(env)->id : 0; }
 /* oc_env_pin holds env for a call that may overwrite the value it came from;
- * it reports whether this call took the pin (the outermost one does). */
+ * each call pairs its own pin increment with an oc_env_unpin decrement. */
 int64_t oc_env_pin(void *env) {
-    if (!env || ENV_HDR(env)->pinned) return 0;
-    ENV_HDR(env)->pinned = 1;
+    if (!env) return 0;
+    atomic_fetch_add_explicit(&ENV_HDR(env)->pin_state, ENV_PIN_STEP, memory_order_relaxed);
     return 1;
 }
 void oc_env_unpin(void *env) {
+    if (!env) return;
     OcEnvHdr *h = ENV_HDR(env);
-    h->pinned = 0;
-    if (h->doomed) { h->doomed = 0; oc_env_release(env); }
+    uint64_t prev = atomic_fetch_sub_explicit(&h->pin_state, ENV_PIN_STEP, memory_order_acq_rel);
+    if (prev == (ENV_PIN_STEP | ENV_DOOMED)) env_free(h);
 }
 /* oc_func_share copies a function value that stays local to its function: a
  * borrowed environment keeps sharing the variables; an owned one is copied. */
@@ -947,6 +955,15 @@ void oc_func_share(void *dst, const void *src) {
     if (!env) { d[1] = NULL; return; }
     OcEnvHdr *h = ENV_HDR(env);
     d[1] = h->owned ? oc_env_snapshot(env) : (void *)env_borrow(h->caps, env, h->id);
+}
+/* oc_func_escape copies, in place, a function value about to be returned
+ * from a named result if it still borrows the function's variables. */
+void oc_func_escape(void *slot) {
+    void **pair = slot;
+    void *env = pair[1];
+    if (!env || ENV_HDR(env)->owned) return;
+    pair[1] = oc_env_snapshot(env);
+    oc_env_release(env);
 }
 /* Captured locals live in heap cells released when their function returns. */
 void oc_cell_push(void **head, void *cell, const OcType *t) {
@@ -970,6 +987,9 @@ const OcType oc_type_celllist = { K_CELLLIST, (int64_t)sizeof(void *), (int64_t)
 /* An unwind slot holding an environment pinned by a call in progress: a panic
  * that unwinds through the call unpins it. */
 const OcType oc_type_envpin = { K_ENVPIN, (int64_t)sizeof(void *), (int64_t)sizeof(void *), 0, F_OWNED, NULL, NULL, "<envpin>", 0, NULL, 0, NULL, 0, 0, NULL, NULL };
+/* A function-typed named result to copy (oc_func_escape) before the frame's
+ * locals are released, when the frame recovers a panic and returns it. */
+const OcType oc_type_resultesc = { K_RESULTESC, (int64_t)(2 * sizeof(void *)), (int64_t)sizeof(void *), 0, 0, NULL, NULL, "<resultesc>", 0, NULL, 0, NULL, 0, 0, NULL, NULL };
 
 void oc_data_destroy_elems(void *dst, int64_t count, const OcType *elem) {
     if (!dst || count <= 0 || !elem || !owned(elem)) return;
@@ -1477,12 +1497,16 @@ void oc_run_defers(OcFrame *f) {
     }
 }
 
-static void drop_locals(OcFrame *f) {
+void oc_func_escape(void *slot);
+/* returning: the frame will still return its named results (a recovered
+ * panic), so function-typed ones are copied first; otherwise they are left. */
+static void drop_locals(OcFrame *f, int returning) {
     if (!f->locals) return;
     const OcLocal *l = f->locals;
     while (l->t) l++;
     while (l != f->locals) {
         l--;
+        if (l->t->kind == K_RESULTESC) { if (returning && l->slot) oc_func_escape(l->slot); continue; }
         if (l->slot) oc_drop(l->slot, l->t);
     }
 }
@@ -1549,14 +1573,14 @@ static void unwind(OcArr *msg, int64_t site, OcFrame *start, OcFrame *traceFrom,
                     old->header = NULL;
                 }
                 discard_defers(f);
-                drop_locals(f);
+                drop_locals(f, 1);
                 oc_in_defer = f->in_defer;
                 oc_top = f;
                 _longjmp(*(jmp_buf *)f->jb, 1);
             }
         }
         /* the panic continues past this frame: release what it owns */
-        if (f->locals && (p.recovered || recovery_possible(f->prev))) drop_locals(f);
+        if (f->locals && (p.recovered || recovery_possible(f->prev))) drop_locals(f, 0);
     }
     oc_trace(p.header, p.header_length, site, traceFrom, traceSite);
     die();
@@ -1582,7 +1606,7 @@ void oc_return_panic(OcArr *msg, int64_t site) {
     for (OcFrame *s = f; s && s != target; s = s->prev) {
         abandon_active_defers(s);
         discard_defers(s);
-        if (can_rec) drop_locals(s);
+        if (can_rec) drop_locals(s, 0);
     }
     unwind(msg, target->site & ~FORWARD_BIT, target, f, site);
 }
@@ -1611,7 +1635,7 @@ void ocean_runtime_thread_return(void) {
         oc_top = f;
         abandon_active_defers(f);
         oc_run_defers(f);
-        drop_locals(f);
+        drop_locals(f, 0);
     }
     oc_top = NULL;
     if (ocean_threads_exit) ocean_threads_exit();

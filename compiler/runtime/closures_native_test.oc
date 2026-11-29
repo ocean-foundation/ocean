@@ -272,3 +272,148 @@ func TestDefersSeeBlockVariables(t *testing.T) {
     if (got != 6) t.Error("deferred closure read ", got, " from its block's variable");
     if (doubledResult() != 8) t.Error("deferred closure did not update the named result");
 }
+
+// ---- safety audit regressions ----
+
+func namedResultParam(p int) (r func() int) {
+    r = func() int { p++; return p; };
+    return;
+}
+func namedResultOwnedParam(s string) (r func() string) {
+    r = func() string { s += "!"; return s; };
+    return;
+}
+func namedResultSibling() (a int, r func() int) {
+    a = 10;
+    r = func() int { a++; return a; };
+    return;
+}
+func stackClobber(n int) int {
+    buf := [8]int{n, n + 1, n + 2, n + 3, n + 4, n + 5, n + 6, n + 7};
+    return buf[0] + buf[7];
+}
+
+func TestNamedResultClosuresSnapshot(t *testing.T) {
+    f := namedResultParam(41);
+    stackClobber(999);
+    if (f() != 42 || f() != 43) t.Error("named result closure borrowing parameter lost state");
+
+    g := namedResultOwnedParam("hi");
+    stackClobber(777);
+    if (g() != "hi!" || g() != "hi!!") t.Error("named result closure borrowing owned parameter failed");
+
+    a, h := namedResultSibling();
+    stackClobber(555);
+    if (a != 10 || h() != 11 || h() != 12) t.Error("named result closure borrowing sibling result failed");
+}
+
+func makeSelfArg(msg string) func(any) int {
+    return func(other any) int { return len(msg + "!"); };
+}
+func getHolderCbPtr(h *SelfHolder) *func() int { return &h.cb; }
+
+func TestPinningPointerCallAndArgMutation(t *testing.T) {
+    h := new(SelfHolder);
+    msg := "via-ptr-call";
+    h.cb = func() int { h.cb = func() int { return 1; }; return len(msg + "!"); };
+    if (getHolderCbPtr(h)() != 13) t.Error("call through returned *func() was not pinned");
+    if (h.cb() != 1) t.Error("replacement closure was not stored");
+    free(h);
+
+    // Plain local overwritten in its own call's argument expression.
+    f := makeSelfArg("arg-mutated");
+    got := f(f = func(x any) int { return 99; });
+    if (got != 12) t.Error("plain local overwritten in call argument was not pinned: ", got);
+    if (f(null) != 99) t.Error("replacement closure was not stored by argument assignment");
+}
+
+func TestConcurrentHeapClosureCalls(t *testing.T) {
+    msg := "concurrent";
+    p := new(func() int);
+    *p = func() int { return len(msg); };
+    ids := make([]int);
+    for (i := 0; i < 4; i++) {
+        ids.append(threads.Spawn(func() {
+            sum := 0;
+            for (j := 0; j < 2000; j++) sum += p();
+            if (sum != 20000) panic "concurrent heap closure returned wrong value";
+        }));
+    }
+    for (_, id := range ids) threads.Await(id);
+    free(p);
+}
+
+func TestForRangeCapturedVariables(t *testing.T) {
+    last: func() int;
+    xs := []string{"a", "bb", "ccc"};
+    for (i, s := range xs) {
+        last = func() int { s += "!"; return len(s) + i; };
+        if (i == 0) {
+            if (last() != 2 || len(s) != 1) t.Error("for-range outward store shared iteration variable");
+            continue;
+        }
+        if (i == 2) break;
+    }
+    if (last() != 6) t.Error("for-range outward closure lost its copy: ", last());
+}
+
+func copyGetter(f func() func(int) int) func() func(int) int { return f; }
+
+func TestDistinctClosuresWithSameCapturesKeepIdentity(t *testing.T) {
+    g: func(int) int;
+    getG := func() func(int) int { return g; };
+    g = func(n int) int { if (n <= 0) return 0; return 1 + g(n - 1); };
+    escapedGetG := copyGetter(getG);
+    gotG := escapedGetG();
+    if (gotG != g) t.Error("distinct closure with identical capture list lost its identity on snapshot");
+    if (gotG(4) != 4) t.Error("copied recursive closure failed: ", gotG(4));
+}
+
+// A named result is a local variable (§11.8): a closure stored there shares
+// the function's variables until the function returns, and only the return
+// copies it.
+func namedResultShares(p int) (seen int, r func() int) {
+    r = func() int { p++; return p; };
+    r(); r();
+    seen = p;
+    return;
+}
+func namedResultRecursiveBare() (r func(int) int) {
+    r = func(n int) int { if (n <= 0) return 0; return 1 + r(n - 1); };
+    return;
+}
+func namedResultRecursiveExplicit() (r func(int) int) {
+    r = func(n int) int { if (n <= 0) return 0; return 1 + r(n - 1); };
+    return r;
+}
+func namedResultDeferUpdate(s string) (r func() string) {
+    defer func() { s += "?"; }();
+    r = func() string { s += "!"; return s; };
+    return;
+}
+func namedResultRecovered(s string) (r func() string) {
+    defer func() { recover(); }();
+    r = func() string { s += "!"; return s; };
+    panic "boom";
+}
+
+func TestNamedResultClosuresShareUntilReturn(t *testing.T) {
+    seen, f := namedResultShares(0);
+    stackClobber(333);
+    if (seen != 2) t.Error("closure in named result did not share the parameter: ", seen);
+    if (f() != 3 || f() != 4) t.Error("returned named result closure lost its copy");
+
+    rb := namedResultRecursiveBare();
+    stackClobber(444);
+    if (rb(5) != 5) t.Error("recursive closure returned by bare return failed");
+    re := namedResultRecursiveExplicit();
+    if (re(5) != 5) t.Error("recursive closure returned explicitly failed");
+
+    d := namedResultDeferUpdate("x");
+    stackClobber(666);
+    if (d() != "x?!") t.Error("named result closure did not see the deferred write");
+
+    rc := namedResultRecovered("y");
+    stackClobber(888);
+    if (rc() != "y!" || rc() != "y!!") t.Error("named result closure returned after recover failed");
+}
