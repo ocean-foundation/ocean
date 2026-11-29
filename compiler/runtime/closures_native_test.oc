@@ -123,3 +123,152 @@ func TestThreadClosuresOwnCopies(t *testing.T) {
     if (done != 9) t.Error("thread closure could not write through a captured pointer");
     if (local != 0) t.Error("thread closure wrote to the enclosing variable");
 }
+
+// ---- identity: every closure gets an identity that is never reused ----
+
+func TestClosureIdentitiesAreUnique(t *testing.T) {
+    fs := make([]func() int);
+    for (i := 0; i < 4; i++) {
+        x := i;
+        f := func() int { return x; }; // freed at the end of each iteration
+        fs.append(f);
+    }
+    for (i := 0; i < 4; i++) {
+        if (fs[i]() != i) t.Error("closure ", i, " lost its captured value");
+        for (j := i + 1; j < 4; j++) { if (fs[i] == fs[j]) t.Error("closures ", i, " and ", j, " compare equal"); }
+    }
+    m := map[func() int]int{};
+    for (i, f := range fs) m[f] = i;
+    if (len(m) != 4) t.Error("closures collided as map keys: ", len(m));
+    for (i, f := range fs) { if (m[f] != i) t.Error("map key ", i, " found the wrong entry"); }
+}
+
+// ---- pinning: a closure may overwrite the value it was called through ----
+
+struct SelfHolder { cb func() int; rec func(int) int; }
+
+func TestClosureReassignsItsField(t *testing.T) {
+    h := new(SelfHolder);
+    msg := "captured";
+    h.cb = func() int { h.cb = func() int { return 1; }; return len(msg + "!"); };
+    if (h.cb() != 9) t.Error("closure lost its environment after reassigning its field");
+    if (h.cb() != 1) t.Error("the replacement closure was not stored");
+    free(h);
+}
+
+// makeReassigner returns an owned closure that overwrites *p, its own holder.
+func makeReassigner(p *func() int, msg string) func() int {
+    return func() int { *p = func() int { return 1; }; return len(msg + "!"); };
+}
+
+func TestClosureReassignsItsVariable(t *testing.T) {
+    msg := "local";
+    f: func() int;
+    f = func() int { f = func() int { return 1; }; return len(msg + "!"); };
+    if (f() != 6) t.Error("closure lost its environment after reassigning its variable");
+    if (f() != 1) t.Error("the replacement closure was not stored");
+    g: func() int;
+    g = makeReassigner(&g, "owned");
+    if (g() != 6) t.Error("owned closure lost its environment after reassigning its variable");
+    if (g() != 1) t.Error("the replacement closure was not stored through the pointer");
+}
+
+func TestPinnedRecursion(t *testing.T) {
+    h := new(SelfHolder);
+    msg := "deep";
+    h.rec = func(n int) int {
+        if (n == 0) { h.rec = func(k int) int { return -1; }; return len(msg); }
+        return 1 + h.rec(n - 1) + len(msg) - 4;
+    };
+    if (h.rec(5) != 9) t.Error("recursion through a pinned field");
+    if (h.rec(3) != -1) t.Error("the replacement closure was not stored");
+    free(h);
+}
+
+func callThrough(h *SelfHolder) int { return h.cb(); }
+func callRecovering(h *SelfHolder, nested bool) (caught bool) {
+    defer func() { caught = recover() != null; }();
+    if (nested) callThrough(h); else h.cb();
+    return false;
+}
+
+func TestPinnedPanicRecovers(t *testing.T) {
+    for (_, nested := range []bool{false, true}) {
+        h := new(SelfHolder);
+        msg := "boom";
+        h.cb = func() int { h.cb = func() int { return 7; }; if (len(msg) > 0) panic msg; return 0; };
+        if (!callRecovering(h, nested)) t.Error("panic was not recovered");
+        if (h.cb() != 7) t.Error("field is not callable after a recovered panic");
+        h.cb = func() int { return 8; };
+        if (callThrough(h) != 8) t.Error("field is not reassignable after a recovered panic");
+        free(h);
+    }
+}
+
+// ---- block rule: a closure stored outward copies what would die first ----
+
+func TestOutwardStoresCopyInnerVariables(t *testing.T) {
+    f: func() int;
+    {
+        x := 0;
+        f = func() int { x++; return x; };
+        f(); f();
+        if (x != 0) t.Error("closure stored outward shared an inner variable");
+    }
+    if (f() != 3) t.Error("closure stored outward lost its copy");
+
+    y := 0;
+    g: func();
+    { g = func() { y++; }; g(); }
+    g();
+    if (y != 2) t.Error("closure capturing only outer variables stopped sharing");
+
+    z := 0;
+    h: func() int;
+    {
+        w := 10;
+        h = func() int { z++; w++; return z * 100 + w; };
+        if (h() != 111 || z != 0 || w != 10) t.Error("mixed captures were not copied as a whole");
+    }
+    if (h() != 212 || z != 0) t.Error("copied mixed closure lost its state");
+
+    k: func() int;
+    {
+        n := 5;
+        inner := func() int { n++; return n; };
+        k = inner; // the source variable is inner: copy
+        inner();
+        if (n != 6) t.Error("local closure in its own block stopped sharing");
+    }
+    if (k() != 6) t.Error("closure copied from an inner variable");
+}
+
+func TestOutwardStoresInLoops(t *testing.T) {
+    last: func() int;
+    for (i := 0; i < 100000; i++) {
+        text := "abc";
+        last = func() int { return len(text) + i; };
+    }
+    if (last() != 100002) t.Error("loop reassigning an outer closure: ", last());
+}
+
+// ---- defers keep inner-block variables until the function returns ----
+
+func deferredBlockRead(out *int) {
+    {
+        v := 5;
+        defer func() { *out = v; }();
+        v = 6;
+    }
+}
+func doubledResult() (n int) {
+    { defer func() { n *= 2; }(); }
+    return 4;
+}
+
+func TestDefersSeeBlockVariables(t *testing.T) {
+    got := 0;
+    deferredBlockRead(&got);
+    if (got != 6) t.Error("deferred closure read ", got, " from its block's variable");
+    if (doubledResult() != 8) t.Error("deferred closure did not update the named result");
+}

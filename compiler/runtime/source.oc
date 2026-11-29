@@ -12,6 +12,7 @@ func Core() string {
 #include <stdio.h>
 #include <string.h>
 #include <setjmp.h>
+#include <stdatomic.h>
 #include <unistd.h>
 
 /* libm-free helpers: emitted modules link without -lm. */
@@ -34,7 +35,7 @@ struct OcType {
     int64_t nmethods; const OcMethod *methods;
     const OcType *under;
 };
-enum { K_INT = 1, K_FLOAT, K_BOOL, K_STRING, K_PTR, K_DYN, K_ARRAY, K_BUFFER, K_MAP, K_STRUCT, K_ENUM, K_IFACE, K_FUNC, K_BUFLIST, K_CELLLIST };
+enum { K_INT = 1, K_FLOAT, K_BOOL, K_STRING, K_PTR, K_DYN, K_ARRAY, K_BUFFER, K_MAP, K_STRUCT, K_ENUM, K_IFACE, K_FUNC, K_BUFLIST, K_CELLLIST, K_ENVPIN };
 enum { F_SIGNED = 1, F_OWNED = 2, F_VARW = 4, F_MIXED = 8, F_NAMED = 16 };
 
 typedef struct OcArr { int64_t len, cap; char *data; } OcArr;
@@ -288,7 +289,8 @@ void oc_buf_drop(void **head);
 void oc_cell_drop(void **head);
 void *oc_env_snapshot(void *env);
 void oc_env_release(void *env);
-void *oc_env_id(void *env);
+uint64_t oc_env_id(void *env);
+void oc_env_unpin(void *env);
 
 static int owned(const OcType *t) { return t && (t->flags & F_OWNED); }
 
@@ -620,7 +622,7 @@ uint64_t oc_hash(const void *p, const OcType *t) {
         return h;
     }
     case K_PTR: return mix(load_u(p, t->size));
-    case K_FUNC: { void *const *pair = p; uintptr_t k[2] = { (uintptr_t)pair[0], (uintptr_t)oc_env_id(pair[1]) }; return hash_bytes(k, sizeof k); }
+    case K_FUNC: { void *const *pair = p; uint64_t k[2] = { (uint64_t)(uintptr_t)pair[0], oc_env_id(pair[1]) }; return hash_bytes(k, sizeof k); }
     case K_ARRAY: {
         if (t->bits < 0) { p = *(void *const *)p; if (!p) return 11; }
         int64_t off = array_elems_offset(t->elem), n = block_count(p, t->elem); uint64_t h = 11;
@@ -804,6 +806,7 @@ void oc_destroy(void *slot, const OcType *t) {
     case K_IFACE: { OcAny *x = slot; if (x->t) destroy_boxed(x->t, x->data); break; }
     case K_BUFLIST: oc_buf_drop((void **)slot); break;
     case K_CELLLIST: oc_cell_drop((void **)slot); break;
+    case K_ENVPIN: { void *env = *(void **)slot; if (env) { *(void **)slot = NULL; oc_env_unpin(env); } break; }
     case K_FUNC: oc_env_release(((void **)slot)[1]); break;
     }
 }
@@ -861,29 +864,36 @@ const OcType oc_type_buflist = { K_BUFLIST, (int64_t)sizeof(void *), (int64_t)si
  * owned env (an escaping copy) stores deep copies of the captured values
  * after the cell array, laid out as the capture tuple caps. id is the
  * identity shared by a closure and all of its copies (function equality). */
-typedef struct OcEnvHdr { const OcType *caps; void *id; int64_t owned; } OcEnvHdr;
+/* pinned marks an environment held by a call in progress (the outermost one
+ * only, so recursion needs no count); releasing it then only sets doomed, and
+ * the unpin at the end of that call frees it. Environments never cross
+ * threads, so none of this needs atomics. */
+typedef struct OcEnvHdr { const OcType *caps; uint64_t id; int64_t owned; uint8_t pinned, doomed; } OcEnvHdr;
+/* Identities are never reused, unlike header addresses. */
+static _Atomic uint64_t next_env_id = 1;
 #define ENV_HDR(env) ((OcEnvHdr *)(env) - 1)
 static size_t env_storage_offset(const OcType *caps) {
     size_t at = sizeof(OcEnvHdr) + (size_t)caps->nfields * sizeof(void *);
     size_t al = caps->align > 8 ? (size_t)caps->align : 8;
     return (at + al - 1) / al * al;
 }
-static void **env_alloc(const OcType *caps, int owned_env, void *id) {
+static void **env_alloc(const OcType *caps, int owned_env, uint64_t id) {
     size_t bytes = owned_env ? checked_add(env_storage_offset(caps), checked_i64_size(caps->size)) : sizeof(OcEnvHdr) + (size_t)caps->nfields * sizeof(void *);
     OcEnvHdr *h = oc_alloc_size(bytes);
-    h->caps = caps; h->owned = owned_env; h->id = id ? id : (void *)h;
+    h->caps = caps; h->owned = owned_env; h->pinned = h->doomed = 0;
+    h->id = id ? id : atomic_fetch_add_explicit(&next_env_id, 1, memory_order_relaxed);
     return (void **)(h + 1);
 }
-static void **env_borrow(const OcType *caps, void *const *cells, void *id) {
+static void **env_borrow(const OcType *caps, void *const *cells, uint64_t id) {
     void **env = env_alloc(caps, 0, id);
     if (caps->nfields) memcpy(env, cells, (size_t)caps->nfields * sizeof(void *));
     return env;
 }
 /* Snapshots in progress on this thread: a closure that (transitively) captures
  * the closure being copied refers back to the new copy instead of recursing. */
-typedef struct OcEnvCopy { struct OcEnvCopy *prev; const OcType *caps; void *const *src; void **dst; void *id; } OcEnvCopy;
+typedef struct OcEnvCopy { struct OcEnvCopy *prev; const OcType *caps; void *const *src; void **dst; uint64_t id; } OcEnvCopy;
 static __thread OcEnvCopy *env_copying;
-static void *env_snapshot_cells(const OcType *caps, void *const *cells, void *id) {
+static void *env_snapshot_cells(const OcType *caps, void *const *cells, uint64_t id) {
     size_t n = (size_t)caps->nfields;
     for (OcEnvCopy *e = env_copying; e; e = e->prev)
         if (e->caps == caps && !memcmp(e->src, cells, n * sizeof(void *))) return env_borrow(caps, e->dst, e->id);
@@ -900,7 +910,7 @@ static void *env_snapshot_cells(const OcType *caps, void *const *cells, void *id
 /* oc_env_new creates the environment of an evaluated closure literal: cells
  * point at the captured variables; an escaping literal copies their values. */
 void *oc_env_new(const OcType *caps, void *const *cells, int64_t owned_env) {
-    return owned_env ? env_snapshot_cells(caps, cells, NULL) : (void *)env_borrow(caps, cells, NULL);
+    return owned_env ? env_snapshot_cells(caps, cells, 0) : (void *)env_borrow(caps, cells, 0);
 }
 /* oc_env_snapshot is the escaping copy of a function value's environment. */
 void *oc_env_snapshot(void *env) {
@@ -911,10 +921,23 @@ void *oc_env_snapshot(void *env) {
 void oc_env_release(void *env) {
     if (!env) return;
     OcEnvHdr *h = ENV_HDR(env);
+    if (h->pinned) { h->doomed = 1; return; }
     if (h->owned) oc_destroy((char *)h + env_storage_offset(h->caps), h->caps);
     free(h);
 }
-void *oc_env_id(void *env) { return env ? ENV_HDR(env)->id : NULL; }
+uint64_t oc_env_id(void *env) { return env ? ENV_HDR(env)->id : 0; }
+/* oc_env_pin holds env for a call that may overwrite the value it came from;
+ * it reports whether this call took the pin (the outermost one does). */
+int64_t oc_env_pin(void *env) {
+    if (!env || ENV_HDR(env)->pinned) return 0;
+    ENV_HDR(env)->pinned = 1;
+    return 1;
+}
+void oc_env_unpin(void *env) {
+    OcEnvHdr *h = ENV_HDR(env);
+    h->pinned = 0;
+    if (h->doomed) { h->doomed = 0; oc_env_release(env); }
+}
 /* oc_func_share copies a function value that stays local to its function: a
  * borrowed environment keeps sharing the variables; an owned one is copied. */
 void oc_func_share(void *dst, const void *src) {
@@ -944,6 +967,9 @@ void oc_cell_drop(void **head) {
     }
 }
 const OcType oc_type_celllist = { K_CELLLIST, (int64_t)sizeof(void *), (int64_t)sizeof(void *), 0, F_OWNED, NULL, NULL, "<celllist>", 0, NULL, 0, NULL, 0, 0, NULL, NULL };
+/* An unwind slot holding an environment pinned by a call in progress: a panic
+ * that unwinds through the call unpins it. */
+const OcType oc_type_envpin = { K_ENVPIN, (int64_t)sizeof(void *), (int64_t)sizeof(void *), 0, F_OWNED, NULL, NULL, "<envpin>", 0, NULL, 0, NULL, 0, 0, NULL, NULL };
 
 void oc_data_destroy_elems(void *dst, int64_t count, const OcType *elem) {
     if (!dst || count <= 0 || !elem || !owned(elem)) return;

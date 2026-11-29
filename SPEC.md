@@ -1010,8 +1010,8 @@ and ignored for identity. A final `...T` marks a variadic parameter.
   without an explicit dereference (§9.7, §11.8).
 - Generic functions must be specialized (`f<int>`) before use as values.
 - Equality compares identity: a closure equals its copies (escaping copies
-  included); separately created closures are not equal, and a named function
-  equals itself.
+  included); separately created closures are not equal, even when one was
+  released before the other was created, and a named function equals itself.
 
 ### 6.14 Type declarations
 
@@ -1852,7 +1852,8 @@ library (`os`).
   stays local when it is
   - stored by `:=`, a declaration, or `=` into a local variable of the
     creating function, directly from a literal or from another such variable
-    (`f := func() { … };`, `g := f;`);
+    (`f := func() { … };`, `g := f;`), when that variable cannot outlive what
+    the closure shares (the block rule, below);
   - called immediately (`func() { … }()`); or
   - the callee of `defer` (`defer func() { … }();`, `defer f();`, §11.3).
 
@@ -1890,10 +1891,41 @@ library (`os`).
   To share state with an escaping closure, capture a pointer
   (`p := &x; spawn(func() { *p = 1; });`). The pointee must outlive the
   closure's use of it.
-- A variable captured by any closure is released when its function returns,
-  not when its block ends, so a local closure stays valid for the rest of the
-  function even if it is stored in a variable of an outer block. Each execution
-  of a declaration (for example, in each loop iteration) creates a new variable.
+- **The block rule.** A captured variable is released at the end of its block,
+  like any other local. Storing a local closure into a variable declared in an
+  outer block would outlive it, so such a store is an escaping copy instead.
+  The store shares only when the target variable is declared in the same
+  block as, or a block nested inside, every variable it would share: for a
+  literal, each variable the literal captures; for another local function
+  variable, that source variable. Parameters, named results, and variables
+  captured from an enclosing function count as belonging to the function's
+  outermost block. Inside the block, the closure stored outward works on its
+  own copy: it no longer sees or changes the block's variables, and it keeps
+  that copy (and its state) after the block ends. A closure that captures
+  both inner and outer variables is copied as a whole, outer variables
+  included.
+
+  ```
+  total := 0;
+  f: func() int;
+  {
+      x := 0;
+      f = func() int { x++; return x; };      // f is outside x's block: copies x
+      f(); f();                                // x is still 0
+      g := func() { total++; };                // g is inside total's block: shares
+      g();                                     // total == 1
+  }
+  f();                                         // 3: f kept its own x
+  ```
+
+  In a function that contains `defer`, every block's variables are kept until
+  the function returns, since deferred closures share them and run at exit.
+  Each execution of a declaration (for example, in each loop iteration)
+  creates a new variable.
+- A call through a function value keeps its environment alive until the call
+  returns, even if the call overwrites the value it was called through
+  (`h.cb = func() { h.cb = other; use(captured); };`): the old environment is
+  released when that call finishes, or when a panic unwinds through it.
 - When an escaping copy is made of a closure that captures itself (directly or
   through other captured closures), such as a recursive local closure
   `fib = func(n int) int { … fib(n - 1) … };`, the copy's self-references

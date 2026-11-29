@@ -234,54 +234,18 @@ func hasDefer(n *ast.Node) bool {
     return false;
 }
 
-// outerClosureStores reports whether the body stores a local closure (a
-// literal or another local function variable) into a variable declared in an
-// enclosing block. Such a closure can outlive variables of the inner block, so
-// the function keeps captured variables until it returns (§11.8); otherwise
-// they are released at the end of their block like other locals.
-func outerClosureStores(body *ast.Node) bool {
-    depths := map[int]int{};
-    return outerStores(body, 0, depths);
-}
-func localClosureSource(e *ast.Node) bool {
-    if (nilN(e)) return false;
-    if (e.kind == ast.NK.FuncLit) return true;
-    return e.kind == ast.NK.Ident && e.sem == ast.Sem.LocalVar && !nilS(e.sym) && !nilT(e.sym.ty) && check.Underlying(e.sym.ty).kind == ast.TK.Func;
-}
-func outerTarget(t *ast.Node, depth int, depths map[int]int) bool {
-    if (t.kind != ast.NK.Ident || t.sem != ast.Sem.LocalVar || nilS(t.sym)) return false;
-    d, ok := depths[t.sym.id];
-    if (!ok) d = 0; // parameters, results, and captured variables
-    return d < depth;
-}
-func outerStores(n *ast.Node, depth int, depths map[int]int) bool {
-    if (nilN(n) || n.kind == ast.NK.FuncLit) return false;
-    switch (n.kind) {
-    case ast.NK.Block:
-        for (_, x := range n.list) { if (outerStores(x, depth + 1, depths)) return true; }
-        return false;
-    case ast.NK.VarDecl:
-        for (_, id := range n.list) { if (!nilS(id.sym)) depths[id.sym.id] = depth; }
-    case ast.NK.ForRange:
-        for (_, id := range n.list) { if (!nilS(id.sym)) depths[id.sym.id] = depth; }
-    case ast.NK.Assign:
-        if (n.op == scanner.Kind.Assign && localClosureSource(n.b) && outerTarget(n.a, depth, depths)) return true;
-    case ast.NK.MultiAssign:
-        for (i, t := range n.list) {
-            if (i < len(n.list2) && localClosureSource(n.list2[i]) && outerTarget(t, depth, depths)) return true;
-        }
-    }
-    if (n.kind == ast.NK.For || n.kind == ast.NK.ForRange) {
-        if (outerStores(n.a, depth, depths) || outerStores(n.b, depth, depths) || outerStores(n.c, depth, depths)) return true;
-        for (_, x := range n.list) { if (outerStores(x, depth, depths)) return true; }
-        bodyDepth := depth;
-        if (!nilN(n.d) && n.d.kind != ast.NK.Block) bodyDepth = depth + 1;
-        return outerStores(n.d, bodyDepth, depths);
-    }
-    if (outerStores(n.a, depth, depths) || outerStores(n.b, depth, depths) || outerStores(n.c, depth, depths) || outerStores(n.d, depth, depths)) return true;
-    for (_, x := range n.list) { if (outerStores(x, depth, depths)) return true; }
-    for (_, x := range n.list2) { if (outerStores(x, depth, depths)) return true; }
-    return false;
+// collectAddressed records in f.addressed the variables whose address the body
+// takes (&x, or a pointer-receiver method called on x), including in nested
+// literals.
+func collectAddressed(f *Fn, n *ast.Node) {
+    if (nilN(n)) return;
+    s := zero(*ast.Symbol);
+    if (n.kind == ast.NK.Unary && n.op == scanner.Kind.Amp) s = rootSym(n.a);
+    if (n.kind == ast.NK.Call && n.sem == ast.Sem.CallMethod && !nilS(n.sym) && n.sym.recvPtr && !nilN(n.a)) s = rootSym(memberOf(n).a);
+    if (!nilS(s)) f.addressed[s.id] = true;
+    collectAddressed(f, n.a); collectAddressed(f, n.b); collectAddressed(f, n.c); collectAddressed(f, n.d);
+    for (_, x := range n.list) collectAddressed(f, x);
+    for (_, x := range n.list2) collectAddressed(f, x);
 }
 
 func hasAsm(n *ast.Node) bool {
@@ -296,15 +260,15 @@ func hasAsm(n *ast.Node) bool {
 
 // localStorage allocates storage for a declared local. A captured local gets a
 // fresh heap cell per execution of its declaration, released (with its value)
-// at the end of its block, or when the function returns if a local closure may
-// outlive the block (§11.8).
+// at the end of its block (§11.8).
 func localStorage(g *Gen, s *ast.Symbol, t *ast.Type) string {
+    g.fn.declDepth[s.id] = len(g.fn.scopes);
     p := "";
     if (s.captured) {
         p = tmp(g);
         emit(g, p + " = call ptr @oc_alloc(i64 " + itoa(sizeOf(g, t)) + ")");
         d := owned(g, t) ? desc(g, t) : "null";
-        emit(g, "call void @oc_cell_push(ptr " + cellList(g, g.fn.fnCells) + ", ptr " + p + ", ptr " + d + ")");
+        emit(g, "call void @oc_cell_push(ptr " + cellList(g) + ", ptr " + p + ", ptr " + d + ")");
     } else p = alloca(g, t);
     g.fn.locals[s.id] = p;
     return p;
@@ -333,7 +297,7 @@ func emitInst(g *Gen, inst *Inst) {
     g.fn = f;
     f.resultTypes = resultTypes;
     f.hasDefer = hasDefer(body);
-    f.fnCells = outerClosureStores(body);
+    collectAddressed(f, body);
     hdr: util.Buf;
     hdr.Add("define ").Add(inst.sym_linkage(g)).Add(retLL(g, resultTypes)).Add(" ").Add(inst.name).Add("(ptr %env");
     if (resultAgg(g, resultTypes)) { hdr.Add(", ptr %sret"); f.sret = "%sret"; }
@@ -411,7 +375,7 @@ func emitLocalTable(g *Gen) {
         f.allocas.Add("  ").Add(e).Add(" = getelementptr inbounds {ptr, ptr}, ptr %loctab, i64 ").AddInt(i).Add("\n");
         f.allocas.Add("  store ptr ").Add(l.slot).Add(", ptr ").Add(e).Add("\n");
         f.allocas.Add("  ").Add(e).Add(".t = getelementptr inbounds i8, ptr ").Add(e).Add(", i64 ").AddInt(g.c.PtrSize()).Add("\n");
-        tyDesc := l.isBufList ? "@oc_type_buflist" : (l.isCellList ? "@oc_type_celllist" : desc(g, l.t));
+        tyDesc := l.isBufList ? "@oc_type_buflist" : (l.isCellList ? "@oc_type_celllist" : (l.isEnvPin ? "@oc_type_envpin" : desc(g, l.t)));
         f.allocas.Add("  store ptr ").Add(tyDesc).Add(", ptr ").Add(e).Add(".t\n");
     }
     f.allocas.Add("  %loctab.end = getelementptr inbounds {ptr, ptr}, ptr %loctab, i64 ").AddInt(n).Add("\n");
