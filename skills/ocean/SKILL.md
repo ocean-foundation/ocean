@@ -1110,7 +1110,10 @@ extern func exported(arg i32) float {
 - Allowed in `*_test.oc` files, but never as a test: an
   `extern func TestX(t *testing.T)` is an error (tests are ordinary `func`s).
 - A library with `extern func`s initializes its globals from a load-time
-  constructor. On WebAssembly they are also module exports.
+  constructor, so they are ready by the time the host's `main` runs. There is
+  no per-call initialization check: C code calling an extern func from its own
+  constructors may see zero-valued globals, so call into Ocean from `main` or
+  later. On WebAssembly they are also module exports.
 - Library limits when called from C: `os.Args()` is empty; `threads.Return()`
   on the C main thread exits the process; the constructor's thread is the
   threads runtime's main thread; only one Ocean library per C program (each

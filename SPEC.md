@@ -2018,9 +2018,14 @@ through the C ABI.
 - An `extern` declaration (§11.6) of the same name in a user package refers to
   the definition and must have an identical, non-variadic signature; this is
   how another package can call it through the C symbol.
-- In a library, the first `extern func` triggers a load-time constructor that
-  runs package initialization (§13.1 steps 1–3) before any C caller can enter
-  Ocean code. A panic that reaches the outermost Ocean frame of a C call
+- A library that defines any `extern func` runs package initialization
+  (§13.1 steps 1–3) from a load-time constructor (default priority), so it has
+  completed before the host program's `main` starts, or before `dlopen`
+  returns for a shared object. The only guarantee is that ordering: an
+  `extern func` has no initialization check of its own, and C code that calls
+  one from its own load-time constructors may run first and observe package
+  globals that still hold their zero values. Call into an Ocean library from
+  `main` or later. A panic that reaches the outermost Ocean frame of a C call
   terminates the process as in `main`.
 - On WebAssembly each `extern func` is also exported from the module under its
   name.
