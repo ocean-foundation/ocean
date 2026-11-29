@@ -550,14 +550,45 @@ Named functions are values too; specialize generic functions explicitly, such
 as `identity<int>`, before passing them as values. Function literals can use
 outer generic type parameters but cannot declare their own type parameters.
 
-Closures capture variables by reference. The surrounding function and sibling
-closures share updates to a captured variable. Returning a closure preserves its
-captures; copying a function value shares the same environment. Separate calls
-to a factory create independent environments. Range bindings and locals declared
-in a loop body have separate storage per iteration; a variable declared in a
-loop initializer retains its ordinary loop scope. Captured storage currently
-lives until process exit, when the runtime releases its owned values. Raw pointer
-and buffer captures still borrow their pointees and backing storage.
+Function values are owned values (SPEC 11.8, 12). A closure kept local to its
+creating function shares that function's variables: the function and the
+closure see each other's writes. It stays local when stored by `:=`, a
+declaration, or `=` into a local variable (from a literal or another such
+variable), called immediately (`func() { ... }()`), or used as a `defer`
+callee. Calling a function value never copies it.
+
+Every other transfer escapes and copies: passing as an argument, returning,
+storing in a struct field, array/dynamic-array/map element, enum payload,
+global, or through a pointer (`*p = f`), boxing in `any`/an interface, a
+ternary result, capture by an escaping closure, and `threads.Spawn`. The copy
+owns deep copies of the captured variables' current values; its writes persist
+across its calls but are invisible to the creator, and it does not see the
+creator's later writes. Copying an escaped closure copies its environment again.
+Separate calls to a factory create independent environments. To share state
+with an escaping closure, capture a pointer (`p := &x;`) whose pointee outlives
+the closure's use. Raw pointer and buffer captures still borrow their pointees
+and backing storage.
+
+Block rule: captured variables are released at the end of their block. Storing
+a local closure into a local variable shares only when the target is declared
+in the same block as, or a block nested inside, every variable it would share;
+otherwise the store is an escaping copy. Parameters, named results, and variables
+captured from an enclosing function belong to the function's outermost block.
+`if`/`for`/`switch` initializers and each `switch`/type switch/`match` clause
+have their own scope. In a function containing `defer`, captured variables,
+address-taken variables, and variables rooting a defer's receiver or arguments
+are kept until the function returns. Range bindings and locals declared in a
+loop body have separate storage per iteration; a variable declared in a loop
+initializer is one variable for the whole loop.
+
+An escaped closure's environment is released with the value holding it (scope
+exit, reassignment, its containing struct/collection/box, or thread finish). A
+closure that captures itself (recursive `fib = func(n int) int { ... }`) keeps
+self-references pointing to the copy when copied. `new(F)` for a function type
+returns a `*F` heap slot; `p(args)` calls `*p` without dereferencing, storing
+into it escapes, and `free(p)` releases the closure and slot (never freed
+leaks). A call through a function value keeps its environment alive until the
+call returns, even if the call overwrites the value it was called through.
 
 Type modifiers are prefixes, so arrays of functions need no alias:
 `callbacks: [3]func() int;` holds three functions, while `func() [3]int` is a
@@ -610,8 +641,8 @@ panics or allow execution to continue.
 `defer cleanup(arg);` evaluates the receiver and arguments immediately and
 runs the call when the enclosing function exits. Deferred calls run in reverse
 registration order, including calls scheduled in loops and nested blocks.
-Return expressions are evaluated before deferred calls; deferred calls can
-change named results through pointers. Ocean's usual value-copy rules apply to
+Return expressions are evaluated before deferred calls; a deferred closure
+shares the function's variables, so it can assign named results directly. Ocean's usual value-copy rules apply to
 captured arguments; pointers retain their aliasing behavior.
 
 `recover()` returns `any`. Called directly in a deferred Ocean function during
@@ -721,7 +752,9 @@ end bound and the caller must ensure that the selected memory is valid.
 
 Value assignments, arguments, and returns copy owned data recursively. Mutating
 a copy does not mutate the original. Scope exit and reassignment clean up owned
-strings/dynamic arrays, including nested values, without garbage collection.
+strings/dynamic arrays/function values, including nested values, without
+garbage collection. The one sharing exception is a closure kept local to its
+creating function (see Functions).
 Dynamic-array elements recursively own boxed `any` fields inside structs, tuples,
 and fixed arrays. Removal, explicit `free`, and scope exit release those boxes;
 returned or copied aggregates remain independently owned. Replacing a runtime-sized
@@ -779,8 +812,9 @@ different lengths compare unequal. Fixed raw buffers compare their elements;
 raw buffer pointer views and typed pointers compare addresses, without following
 pointees. Enum value equality compares both the tag and the active payload;
 comparison with a variant selector, such as `event == Event.Key`, tests only
-the tag. Function values compare code/environment identity; copies of a closure
-share identity, while separately created captured environments do not.
+the tag. Function values compare identity: a closure equals its copies
+(escaping copies included); separately created closures never compare equal,
+even after one is released, and a named function equals itself.
 
 Boxed `any` and interface values dispatch equality using their concrete types.
 Matching concrete types compare by the rules above; different types compare
@@ -1381,6 +1415,10 @@ supported. Module/package resolution and build inputs otherwise stay the same.
 ## Native threads and synchronization
 
 `threads.Spawn(job func()) int` starts an OS thread from a function or closure.
+The worker receives an escaping copy of the closure (with deep copies of its
+captures), released when the thread finishes; share state through pointers
+(`countp := &count;`, `lockp := &lock;`) and Await before those pointees leave
+scope.
 `CurrentID() int` returns 0 for main; worker IDs are positive and never reused.
 `Await(id int)` waits for completion; the native thread is joined once, and
 repeated or concurrent awaits on the same worker succeed. `IsDone(id int) bool`
@@ -1404,8 +1442,9 @@ recover does not stop them. An unrecovered worker panic exits the process.
 values work. These types use pointer receivers; never copy
 them after first use. Add work before spawning it and reuse a WaitGroup only
 after preceding Wait calls return. Shared mutable data and existing library
-registries require caller synchronization. Closure capture does not make shared
-access safe. Register deferred Unlock/Done cleanup immediately after acquiring
+registries require caller synchronization. Spawned closures copy their
+captures, so capture pointers to mutexes, wait groups, and shared data; pointer
+sharing does not make access safe without synchronization. Register deferred Unlock/Done cleanup immediately after acquiring
 ownership so Return and Kill cannot strand locks or unfinished work.
 
 `os.Exit(code int)` immediately terminates the entire process and all threads;
