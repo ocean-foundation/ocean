@@ -1071,7 +1071,9 @@ saved IR/objects using it requires `-lffi`.
 
 Ocean function symbols are mangled (`ocean.__pkg0_funcName`). To define a
 function C can call, write `extern func`: an ordinary Ocean body whose LLVM and
-object-file symbol is exactly its name, using the C calling convention.
+object-file symbol is exactly its name, using the C calling convention. The
+`extern func` itself is the C entry point (no extra wrapper is generated), so
+write it as the thin C-facing layer.
 
 ```ocean
 extern func exported(arg i32) float {

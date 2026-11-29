@@ -1972,8 +1972,11 @@ extern func exported(arg i32) float {
 An `extern func` is an ordinary Ocean function body whose symbol in the
 generated LLVM module and object file is exactly its name (`exported` above),
 with the C calling convention, instead of Ocean's mangled
-`ocean.__pkg<N>_<name>` form. It is how a library (§4.6) or executable
-provides functions to C and other languages through the C ABI.
+`ocean.__pkg<N>_<name>` form: the function itself is compiled under that name,
+with no separate wrapper and no hidden environment parameter. It is how a
+library (§4.6) or executable provides functions to C and other languages
+through the C ABI. Ocean calls in its package call that symbol directly; using
+it as a function value or in `defer` goes through an internal adapter.
 
 - Only at file scope. It cannot be a method, generic, or variadic.
 - It is a package-level declaration (§4.1): it shares the package namespace,
