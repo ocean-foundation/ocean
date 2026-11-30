@@ -615,7 +615,8 @@ call returns, even if the call overwrites the value it was called through.
 Type modifiers are prefixes, so arrays of functions need no alias:
 `callbacks: [3]func() int;` holds three functions, while `func() [3]int` is a
 function returning an array. An uninitialized function value panics if called. Function values use an
-Ocean closure ABI and cannot be passed directly as native C function pointers.
+Ocean closure ABI and cannot be passed directly as native C function pointers;
+use an `extern func(P) R` type (below) for those.
 Calls through interface methods dispatch to the boxed concrete receiver. Bound method values remain unsupported.
 
 ```ocean
@@ -1095,6 +1096,18 @@ strings, dynamic arrays, maps, interfaces, functions and enums are rejected
 with the offending field named; pass a pointer instead. Variadic externs
 cannot take or return structs.
 
+C global variables are declared `extern T name;` and used as `extern.name`
+(read, assign, `&extern.name`):
+
+```ocean
+extern i32 opterr;
+extern *void stdout;          // glibc; macOS names it __stdoutp
+extern extern func(i32) i32 hook;
+func quiet() { extern.opterr = 0; }
+```
+
+`errno` is a macro, not a variable; thread-local C globals are not supported.
+
 ```ocean
 struct DivT { quot, rem i32; }
 extern DivT div(i32 numerator, i32 denominator);
@@ -1122,7 +1135,9 @@ skips wrappers). Options: `-p package`, `-I dir`, `-D name=value`, and
 shared declarations once and target blocks for the differences. Declarations
 come from the named headers, plus their directory for header paths and for
 names like `SDL2/SDL.h`. Unions, bitfield and packed structs become opaque
-storage of the right size; function pointers are `*void`; function-like macros,
+storage of the right size; function pointers become `extern func` types (or
+`*void` if variadic); globals become `extern T name;` plus an accessor
+returning their address (`*cstdio.Stdout()`); function-like macros,
 static inline functions, and `va_list` functions are listed as not translated.
 
 ### Exporting functions to C: `extern func`
@@ -1142,13 +1157,20 @@ extern func exported(arg i32) float {
 - Use it to give a library (non-`main` root package) its C entry points, or to
   export symbols from an executable that C code linked into it calls by name. A
   C caller just declares `double exported(int);` and links the object.
-- `&extern.f` is its C function pointer, typed `*void`, for C callbacks such as
-  a `qsort` comparator or `pthread_create` start routine (it also works on a
-  file's `extern` declaration). Ocean cannot call through it. Callbacks may run
-  on threads C created; `threads` APIs needing the current thread ID panic there.
+- `&extern.f` is its C function pointer, typed `extern func(...)` with its
+  signature (assignable to `*void`), for C callbacks such as a `qsort`
+  comparator or `pthread_create` start routine (it also works on a file's
+  `extern` declaration). Callbacks may run on threads C created; `threads` APIs
+  needing the current thread ID panic there.
+- `extern func(P) R` is a C function pointer type: no environment, C calling
+  convention, null by default. Call it like a function (`f(x)`; null panics),
+  store it in C structs and globals, receive it from C, and convert from
+  `*void` with `->`. Write a void result as `void` (or omit it):
+  `extern void atexit(extern func() void fn);`. Not variadic, not deferrable
+  directly, distinct from closure `func` types.
 
 ```ocean
-extern void qsort(*void base, u64 count, u64 size, *void compare);
+extern void qsort(*void base, u64 count, u64 size, extern func(*void, *void) i32 compare);
 extern func byValue(a *void, b *void) i32 {
     x := *(a -> (*i32)); y := *(b -> (*i32));
     return x < y ? -1 : (x > y ? 1 : 0);

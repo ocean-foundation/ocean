@@ -235,6 +235,7 @@ Type        = '*' Type                          (* pointer *)
             | 'buffer' [ '<' Type [ ',' BufferSize ] '>' ]
             | 'map' '[' Type ']' Type
             | 'func' Params [ Results | Type ]
+            | 'extern' 'func' Params [ Type | 'void' ]   (* C function pointer, §6.13 *)
             | 'interface' '{' InterfaceBody '}'
             | 'struct' '{' Fields '}' .         (* parses; unsupported as a type *)
 NamedType   = ( identifier | 'any' ) { '.' identifier } [ TypeArgs ] { '.' identifier } .
@@ -1073,7 +1074,21 @@ and ignored for identity. A final `...T` marks a variadic parameter.
   result types.
 - Function values are closures (§11.8) and owned values (§12). An
   uninitialized function variable panics if called. Function values cannot be
-  passed to C as function pointers.
+  passed to C as function pointers; extern func types are.
+- **`extern func(P) R`** is a C function pointer: a plain code address (pointer
+  sized, no environment, not owned) called with the C calling convention. Its
+  parameters and result follow the `extern func` rules (§11.9): C ABI scalars,
+  pointers, unsized buffers, extern func types, or C-compatible structs; at most
+  one result, written `void` or omitted for none (`extern func(*void) void`,
+  which keeps a following C-style parameter name unambiguous); not variadic.
+  - Values come from `&extern.name` (§11.9), from C (results, struct fields,
+    globals), and from `->` conversion of a `*void`.
+  - Calling one, `f(args)`, passes the arguments exactly as for an extern call
+    (§11.6). Calling a null value panics like an uninitialized function value.
+    It cannot be dereferenced, and cannot be called directly in `defer`.
+  - Identity: the same parameter and result types (and both extern). It is
+    assignable to `*void`, compares with `==` and `!=`, and its zero value is
+    null. It is distinct from the closure type `func(P) R`.
 - A pointer to a function type, such as `new(func(int) string)`, is callable
   without an explicit dereference (§9.7, §11.8).
 - Generic functions must be specialized (`f<int>`) before use as values.
@@ -1866,9 +1881,19 @@ dispatches dynamically.
 
 ```
 ExternDecl = 'extern' ( Type | 'void' ) identifier
-             '(' [ 'void' | ExternParam { ',' ExternParam } [ ',' '...' ] ] ')' ';' .
+             '(' [ 'void' | ExternParam { ',' ExternParam } [ ',' '...' ] ] ')' ';'
+           | 'extern' Type identifier ';' .              (* a C global variable *)
 ExternParam = Type [ identifier | '_' ] .
 ```
+
+- **Extern variables.** `extern T name;` declares a C global variable, used
+  as `extern.name`: read, assigned, and addressed (`&extern.name` is `*T`)
+  like an Ocean variable, with no ownership. `T` must be a C type: a C ABI
+  scalar, pointer (including an unsized `buffer<T>`, C's `T *`), extern func
+  type, sized `buffer<T, N>` (C's `T name[N]`), or C-compatible struct.
+  `extern.name(args)` calls through a variable of extern func type. Variables
+  that C defines as macros (`errno`, and `stdin` on macOS) or as thread-local
+  are not reachable this way; Wasm modules cannot import them.
 
 - C-style order: result type, name, then `type [name]` parameters.
   `()` and `(void)` mean no parameters. Only at file scope.
@@ -2070,12 +2095,12 @@ through the C ABI.
   `name(...)` call or using `name` as a function value is an error; wrap it
   in a function literal if an Ocean function value is needed.
 - **C function pointers.** `&extern.name` is the address of the C symbol, of
-  type `*void`, for passing to C as a callback (for example a `qsort`
-  comparator or a `pthread_create` start routine). It names the same symbol
-  `extern.name(...)` calls: an extern func of this package, or the file's
-  `extern` declaration (§11.6), so it also gives the address of a C function.
-  Ocean cannot call through the pointer; only C can. C may call it from any
-  thread, including threads C created: such a call runs ordinary Ocean code
+  the extern func type with its signature (§6.13), for passing to C as a
+  callback (for example a `qsort` comparator or a `pthread_create` start
+  routine); it converts implicitly to `*void`. For a C variadic extern it has
+  type `*void`. It names the same symbol `extern.name(...)` calls: an extern
+  func of this package, or the file's `extern` declaration (§11.6), so it also
+  gives the address of a C function. C may call it from any thread, including threads C created: such a call runs ordinary Ocean code
   (allocation, `defer`, `recover`), but that thread is not an Ocean thread, so
   the `threads` APIs that need the calling thread's ID panic there.
 - It is a package-level declaration (§4.1) and shares the package namespace.
@@ -2161,7 +2186,7 @@ files Clang evaluates, so no C is parsed by hand.
   handles, and other typedefs resolve to their underlying types.
 - **Types.** C integer and float types map by size on each target (`long` is
   `i32` on Windows and Wasm); `char *` becomes `buffer<i8>`; `void *` and
-  function pointers `*void`; arrays `buffer<T, N>`; typedefs become aliases
+  function pointers extern func types; arrays `buffer<T, N>`; typedefs become aliases
   (`type T = U;`). Structs with natural layout get their fields. Bitfield,
   packed, or over-aligned structs, and unions, become structs with the C size
   and alignment and an `_opaque` storage field; functions passing those by
@@ -2170,6 +2195,11 @@ files Clang evaluates, so no C is parsed by hand.
   integer, float, or string constant become package variables of the C type
   (`Z_OK: i32 = 0;`); an enum type becomes `type E = i32;`. Function-like
   macros are not translated.
+- **Function pointers and globals.** A function pointer becomes an extern func
+  type (§6.13), or `*void` when variadic or not expressible. A global variable
+  becomes an extern variable (§11.6) plus, unless `--raw`, an exported
+  accessor returning its address (`stdout` becomes `func Stdout() **FILE`);
+  thread-local globals are not translated.
 - **Functions.** Each linkable function becomes an `extern` declaration plus,
   because externs are file-scoped (§11.6), an exported wrapper whose name
   capitalizes the C name (`deflate` becomes `Deflate`). Types and constants are
