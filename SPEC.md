@@ -210,8 +210,11 @@ ImportSpec   = [ identifier | '_' | '.' ] string_lit [ 'as' ( identifier | '_' |
 
 ```
 TopLevelDecl = FuncDecl | MethodDecl | ExternDecl | VarDecl ';'
-             | TypeDecl | StructDecl | EnumDecl | InterfaceDecl .
+             | TypeDecl | StructDecl | EnumDecl | InterfaceDecl
+             | 'target' TargetSelectors '{' { TopLevelDecl | ImportDecl } '}' .
 ```
+
+Target blocks (§4.8) select declarations and imports for the build target.
 
 Any other statement at file scope is a syntax error.
 
@@ -363,6 +366,7 @@ Statement  = Block | VarDecl ';' | SimpleStmt ';' | IfStmt | ForStmt | SwitchStm
            | 'forward' 'panic' Statement | DeferStmt | LabeledStmt
            | 'break' [ identifier ] ';' | 'continue' [ identifier ] ';'
            | 'goto' identifier ';' | 'fallthrough' ';' | AsmStmt
+           | 'target' TargetSelectors '{' { Statement } '}'
            | TypeDecl | StructDecl | EnumDecl | InterfaceDecl | ';' .
 Block      = '{' { Statement } '}' .
 SimpleStmt = Expr .
@@ -405,7 +409,7 @@ Remaining statement grammars are given in §10.
   - Files whose base name (before `.oc` or `_test.oc`) ends in `_native` are
     compiled only for native targets, while `_wasm` files are compiled only
     when targeting `OCOS=js OCARCH=wasm`. All other files are included on every
-    target.
+    target. Within a file, target blocks (§4.8) select code per target.
   - Only regular files are read.
 - Files are processed in byte-wise lexicographic order of path.
 - Package-level declarations (functions, types, structs, enums, interfaces,
@@ -432,10 +436,31 @@ replace <module-path> [<version>] => <directory-or-module> [<version>]
 replace (
     ...
 )
+link <library-or-file>...
+link (
+    <library-or-file>...
+)
 ```
 
 A module path consists of `/`-separated non-empty segments of
 `[A-Za-z0-9._~-]`, excluding `.` and `..` segments.
+
+`link` adds inputs to the final link of every executable that uses a package
+of the module (directly or through dependencies). Each word is either:
+
+- a **file in the module**: a word containing `/` or ending in `.o`, `.obj`,
+  `.a`, `.lib`, `.so` (or `.so.N`), `.dylib`, `.bc`, or `.ll`, relative to the
+  module root (`link libs/ray.o`). It must exist and stay inside the module
+  (no absolute paths, `..` segments, or symlinks leading out); or
+- a **library name** of letters, digits, `_`, `-`, `+`, and `.`, linked as
+  `-l<name>` (`link raylib`).
+
+Linker options (anything beginning with `-`) are rejected, so a dependency can
+add libraries and its own files but cannot otherwise change how the program is
+linked; options for one build go on the command line (`-ldflags`, §15).
+Inputs are passed after the program's object, dependents before their
+dependencies, each once. Library builds (§4.6) ignore `link`: the program that
+links the library links them.
 
 ### 4.3 Import resolution
 
@@ -512,6 +537,43 @@ Otherwise resolution fails. **Import cycles are errors.**
 The universe scope contains `Result` and `Optional` (§6.12). A package that
 declares its own top-level `Result` or `Optional` (type, struct, enum,
 interface, or function) shadows the built-in for that package only.
+
+### 4.8 Target blocks
+
+```
+TargetSelectors = TargetSelector { ',' TargetSelector } .
+TargetSelector  = [ '!' ] ( Arch [ '/' Platform ] | Platform | 'native' ) .
+Arch            = 'x86_64' | 'aarch64' | 'riscv64' | 'wasm' .
+Platform        = 'linux' | 'macos' | 'windows' | 'js' .
+```
+
+```ocean
+target linux { extern *i32 __errno_location(); }
+target macos { extern *i32 __error(); }
+target aarch64/linux, riscv64 { pageSize := 65536; }
+target !windows { sep := '/'; }
+```
+
+A target block holds code for some build targets only. At file scope it holds
+declarations and imports; in a function body, statements. It applies when some
+positive selector matches the build target (or it has none) and no negated
+selector does: `target linux, macos, !aarch64` is (Linux or macOS) and not
+AArch64. `Arch/Platform` matches that exact target (as in `asm`, §10.13) and
+must be a supported one; `native` matches every non-Wasm target. Unknown
+selectors are errors.
+
+- A block that does not apply is parsed (it must be syntactically valid) and
+  then dropped before name resolution, so it may use names that exist only on
+  its targets.
+- Target blocks open **no scope**: the contents of an applying block belong to
+  the enclosing file or statement list, as if written there. Two blocks that
+  never both apply may declare the same name. A target block used as the
+  single body of `if`, `for`, and similar statements is an ordinary block.
+- Blocks nest. `target` is contextual: it begins a target block only when
+  followed by a selector (an identifier or `!`), and is otherwise an ordinary
+  identifier.
+- `ocean check --all-targets` checks the package once per supported target
+  (§15), so code in every block is checked on some target.
 
 ---
 
@@ -2193,13 +2255,17 @@ executable. File paths are relative to the compiler's working directory.
 
 - `ocean build [--check|--emit-llvm|--static|-s] [-ldflags flags] [-o out] [location]`,
   `ocean run [--static|-s] [-ldflags flags] [location] [args…] [-- literal args]`,
-  `ocean check [location]`, `ocean check --lsp`,
+  `ocean check [--all-targets] [location]`, `ocean check --lsp`,
   `ocean test [locations…] [--json] [--outfile|-o path] [--jsonfile path] [--include-passed|-v] [--timeout dur] [-t n] [--single-threaded] [--notty]`,
   `ocean mod init [name]`, `ocean fetch [<url>[@version]]`,
   `ocean clean --cache`, `ocean fix [locations…]`, `ocean -v|--version`,
   `ocean target --list`, `ocean target --sets`,
   `ocean target [--force | --remove] [--<set>...] [<target>...]`.
   `-ldflags "-X importpath.name=value"` sets a package-level string variable.
+- `ocean check --all-targets` runs the checker and IR generation (but not
+  Clang, so no target toolchains are needed) for the package and its tests once
+  per supported target, selecting each target's target blocks (§4.8), and
+  prints `ok` or `FAIL` with diagnostics per target.
 - `ocean fetch` downloads declared external dependencies into the module cache
   and updates `ocean.mod` and `ocean.sum` (§4.3).
 - `ocean fix` rewrites removed postfix type syntax to prefix syntax in place

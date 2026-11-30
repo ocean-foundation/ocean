@@ -299,6 +299,22 @@ branches. `replace` accepts a local module directory with its own `ocean.mod`, o
 another module and version. Single-line and parenthesized directives, quoted
 paths, and `//` comments work. A `go <version>` directive is an error.
 
+`link` adds C libraries and prebuilt files to the final link of any executable
+using the module's packages (including as a dependency):
+
+```text
+link raylib m            // -lraylib -lm
+link libs/ray.o shim.bc  // files inside the module (.o .obj .a .lib .so .dylib .bc .ll)
+link (
+    curl
+)
+```
+
+Words containing `/` or with those extensions are module-relative files that
+must exist inside the module; other words are library names. Linker options
+(`-Wl,...`, `-L...`) are rejected; pass per-build flags on the command line.
+Library builds ignore `link`.
+
 ```ocean
 package main;
 import "codeberg.org/example/application/helper";
@@ -1514,6 +1530,30 @@ the existing system-call based I/O has no JavaScript implementation.
 WebAssembly host instead. `asm wasm { nop }` selects a Wasm assembly block;
 `asm wasm/js` is an error. Wasm `${variable}` assembly operands are not yet
 supported. Module/package resolution and build inputs otherwise stay the same.
+
+### Target blocks
+
+`target` blocks keep per-platform code in one file. At file scope they hold
+declarations and imports; inside functions, statements. They open no scope,
+so blocks for different targets may declare the same name:
+
+```ocean
+target linux { extern *i32 __errno_location(); O_CREAT := 64; }
+target macos { extern *i32 __error(); O_CREAT := 512; }
+func f() {
+    target windows { sep := '\\'; }
+    target !windows { sep := '/'; }
+    use(sep);
+}
+```
+
+Selectors: `x86_64`, `aarch64`, `riscv64`, `wasm`, `linux`, `macos`,
+`windows`, `js`, `native` (every non-Wasm target), or `arch/platform` such as
+`aarch64/linux`. A comma list matches any positive selector and no `!`
+selector (`target linux, macos, !aarch64`). Non-matching blocks must parse but
+are not checked, so run `ocean check --all-targets` (checker and IR generation
+for every supported target, no toolchains needed) to check them all.
+`target` is an ordinary identifier unless followed by a selector.
 
 ## Native threads and synchronization
 
