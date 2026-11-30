@@ -43,7 +43,7 @@ struct CArg {
 struct CSig { params []*CArg; ret *CArg; sret bool; variadic bool; }
 
 // CLeaf is a scalar inside a struct, flattened through nested structs and buffers.
-struct CLeaf { off int; size int; float bool; ty string; }
+struct CLeaf { off int; size int; float bool; boolean bool; ty string; }
 
 func cABI() string {
     tg := util.BuildTarget();
@@ -77,7 +77,7 @@ func cLeaves(g *Gen, t *ast.Type, base int, out *[]CLeaf) {
     l.size = sizeOf(g, u);
     if (u.kind == ast.TK.Float) { l.float = true; l.ty = u.bits == 32 ? "float" : "double"; }
     else if (u.kind == ast.TK.Int) l.ty = "i" + itoa(u.bits);
-    else if (u.kind == ast.TK.Bool) l.ty = "i8";
+    else if (u.kind == ast.TK.Bool) { l.ty = "i8"; l.boolean = true; }
     else l.ty = "ptr";
     out.append(l);
 }
@@ -120,7 +120,8 @@ func cSigOf(g *Gen, ft *ast.Type) *CSig {
             a := cScalar(p);
             u := under(p);
             if (abi == "sysv" || abi == "riscv") {
-                if (u.kind == ast.TK.Float && fpr > 0) fpr--;
+                // a float without an FPR goes on the stack on x86-64, but in a GPR on RISC-V
+                if (u.kind == ast.TK.Float) { if (fpr > 0) fpr--; else if (abi == "riscv" && gpr > 0) gpr--; }
                 else if (gpr > 0) gpr--;
             }
             sig.params.append(a);
@@ -169,7 +170,7 @@ func cStructParam(g *Gen, abi string, t *ast.Type, gpr *int, fpr *int) *CArg {
             *gpr = *gpr >= n ? *gpr - n : 0;
         } else if (*gpr > 0) *gpr = *gpr - 1;
     case "wasm":
-        if (len(leaves) == 1 && leaves[0].size == a.size) cWhole(a, leaves[0].ty);
+        if (len(leaves) == 1 && leaves[0].size == a.size) cWhole(a, cLeafTy(leaves[0]));
         else a.byval = true;
     }
     return a;
@@ -190,7 +191,7 @@ func cStructResult(g *Gen, abi string, t *ast.Type) *CArg {
         if (riscvFP(a, leaves)) { a.kind = 1; cJoin(a); }
         else if (a.size <= 16) cWhole(a, a.size <= 8 ? "i" + itoa(a.size * 8) : "[2 x i64]");
     case "wasm":
-        if (len(leaves) == 1 && leaves[0].size == a.size) cWhole(a, leaves[0].ty);
+        if (len(leaves) == 1 && leaves[0].size == a.size) cWhole(a, cLeafTy(leaves[0]));
     }
     return a;
 }
@@ -271,14 +272,36 @@ func aapcsHFA(a *CArg, leaves []CLeaf) bool {
 }
 
 // riscvFP applies the hardware floating-point convention: one float, or two
-// scalars of which at least one is a float.
+// scalars of which at least one is a float and the other a float or an
+// integer (a pointer makes the struct ineligible, as in Clang).
 func riscvFP(a *CArg, leaves []CLeaf) bool {
     if (a.size > 16 || len(leaves) == 0 || len(leaves) > 2) return false;
     if (len(leaves) == 1 && !leaves[0].float) return false;
     if (len(leaves) == 2 && !leaves[0].float && !leaves[1].float) return false;
+    for (_, l := range leaves) { if (l.ty == "ptr") return false; }
     a.pieces = make([]string); a.offs = make([]int);
-    for (_, l := range leaves) cPiece(a, l.ty, l.off);
+    for (_, l := range leaves) cPiece(a, cLeafTy(l), l.off);
     return true;
+}
+
+// cLeafTy is the IR type Clang gives a scalar that is passed as its own piece:
+// a bool is i1 there (held as a byte in memory, see cLoadPiece).
+func cLeafTy(l CLeaf) string { return l.boolean ? "i1" : l.ty; }
+
+// cLoadPiece loads a piece of type ty from p; an i1 piece is a bool byte.
+func cLoadPiece(g *Gen, ty string, p string) string {
+    r := tmp(g);
+    if (ty != "i1") { emit(g, r + " = load " + ty + ", ptr " + p); return r; }
+    emit(g, r + " = load i8, ptr " + p);
+    b := tmp(g); emit(g, b + " = trunc i8 " + r + " to i1");
+    return b;
+}
+
+// cStorePiece stores piece value v of type ty at p.
+func cStorePiece(g *Gen, ty string, v string, p string) {
+    if (ty != "i1") { emit(g, "store " + ty + " " + v + ", ptr " + p); return; }
+    b := tmp(g); emit(g, b + " = zext i1 " + v + " to i8");
+    emit(g, "store i8 " + b + ", ptr " + p);
 }
 
 // ---- IR text ----
@@ -343,20 +366,25 @@ func cBuf(g *Gen, a *CArg) string {
 func cArgText(g *Gen, a *CArg, v V) string {
     if (a.kind == 0) return cParam(a.t) + " " + v.r;
     if (a.kind == 2) {
-        if (a.byval) return "ptr byval(" + cMemTy(a) + ") align " + itoa(cByvalAlign(a)) + " " + v.r;
+        if (a.byval) {
+            // byval copies at the call, after later arguments run, so snapshot
+            // the value now (as for every other argument) into storage with
+            // the alignment the attribute promises, as Clang does
+            al := cByvalAlign(a);
+            cp := allocaBytes(g, a.size, al);
+            memcpy(g, cp, v.r, a.size);
+            return "ptr byval(" + cMemTy(a) + ") align " + itoa(al) + " " + cp;
+        }
         cp := allocaBytes(g, a.size, a.align);
         memcpy(g, cp, v.r, a.size);
         return "ptr align " + itoa(a.align) + " " + cp;
     }
     buf := cBuf(g, a);
     memcpy(g, buf, v.r, a.size);
-    if (!a.flat) {
-        r := tmp(g); emit(g, r + " = load " + a.ty + ", ptr " + buf);
-        return a.ty + a.attr + " " + r;
-    }
+    if (!a.flat) return a.ty + a.attr + " " + cLoadPiece(g, a.ty, buf);
     s := "";
     for (i, p := range a.pieces) {
-        r := tmp(g); emit(g, r + " = load " + p + ", ptr " + gep(g, buf, a.offs[i]));
+        r := cLoadPiece(g, p, gep(g, buf, a.offs[i]));
         if (s != "") s += ", ";
         s += p + " " + r;
     }
@@ -365,19 +393,19 @@ func cArgText(g *Gen, a *CArg, v V) string {
 
 // cStoreValue stores a direct value r of a into struct storage at buf.
 func cStoreValue(g *Gen, a *CArg, r string, buf string) {
-    if (len(a.pieces) == 1 || a.ty[0] == '[') { emit(g, "store " + a.ty + " " + r + ", ptr " + buf); return; }
+    if (len(a.pieces) == 1 || a.ty[0] == '[') { cStorePiece(g, a.ty, r, buf); return; }
     for (i, p := range a.pieces) {
         x := tmp(g); emit(g, x + " = extractvalue " + a.ty + " " + r + ", " + itoa(i));
-        emit(g, "store " + p + " " + x + ", ptr " + gep(g, buf, a.offs[i]));
+        cStorePiece(g, p, x, gep(g, buf, a.offs[i]));
     }
 }
 
 // cLoadValue loads the direct value of a from struct storage at buf.
 func cLoadValue(g *Gen, a *CArg, buf string) string {
-    if (len(a.pieces) == 1 || a.ty[0] == '[') { r := tmp(g); emit(g, r + " = load " + a.ty + ", ptr " + buf); return r; }
+    if (len(a.pieces) == 1 || a.ty[0] == '[') return cLoadPiece(g, a.ty, buf);
     cur := "undef";
     for (i, p := range a.pieces) {
-        x := tmp(g); emit(g, x + " = load " + p + ", ptr " + gep(g, buf, a.offs[i]));
+        x := cLoadPiece(g, p, gep(g, buf, a.offs[i]));
         n := tmp(g); emit(g, n + " = insertvalue " + a.ty + " " + cur + ", " + p + " " + x + ", " + itoa(i));
         cur = n;
     }
@@ -433,11 +461,11 @@ func cParamArg(g *Gen, sig *CSig, i int) string {
     name := "%p" + itoa(i);
     if (a.kind != 1) return name;
     buf := cBuf(g, a);
-    if (!a.flat) emit(g, "store " + a.ty + " " + name + ", ptr " + buf);
+    if (!a.flat) cStorePiece(g, a.ty, name, buf);
     else {
         for (k, p := range a.pieces) {
             arg := len(a.pieces) > 1 ? name + "." + itoa(k) : name;
-            emit(g, "store " + p + " " + arg + ", ptr " + gep(g, buf, a.offs[k]));
+            cStorePiece(g, p, arg, gep(g, buf, a.offs[k]));
         }
     }
     return buf;
@@ -453,3 +481,11 @@ func nilCS(s *CSig) bool { return (s -> int) == 0; }
 
 // cByvalAlign: x86-64 stack arguments occupy 8-byte aligned slots, as Clang states.
 func cByvalAlign(a *CArg) int { return cABI() == "sysv" && a.align < 8 ? 8 : a.align; }
+
+// cVarArg passes a promoted C variadic argument; RV64 sign-extends every
+// 32-bit int, as Clang marks it.
+func cVarArg(v V) string {
+    u := under(v.t);
+    if (u.kind == ast.TK.Int && u.bits == 32 && cABI() == "riscv") return ll(u) + " signext " + v.r;
+    return ll(v.t) + " " + v.r;
+}

@@ -1,0 +1,95 @@
+package backend;
+import "github.com/ocean-foundation/ocean/compiler/check";
+import "github.com/ocean-foundation/ocean/compiler/diag";
+import "github.com/ocean-foundation/ocean/compiler/loader";
+import "github.com/ocean-foundation/ocean/compiler/util";
+import "strings";
+import "testing";
+
+// targetIR checks source as a library package and returns its LLVM IR for
+// the target system/arch, as `OCOS=system OCARCH=arch ocean build --emit-llvm`.
+func targetIR(t *testing.T, system string, arch string, source string) string {
+    oldOS, _ := util.Getenv("OCOS");
+    oldArch, _ := util.Getenv("OCARCH");
+    util.Setenv("OCOS", system);
+    util.Setenv("OCARCH", arch);
+    defer util.Setenv("OCOS", oldOS);
+    defer util.Setenv("OCARCH", oldArch);
+    dir, ok := util.MakeTempDir("ocean-backend-fixture-");
+    if (!ok) t.Fatal("create fixture directory");
+    defer util.RemoveAll(dir);
+    d := diag.NewList(); d.live = false;
+    b := loader.NewBuild(d);
+    if (!util.WriteFile(dir + "/lib.oc", source) || !b.LoadPackage(dir)) t.Fatal("load backend fixture");
+    c := check.NewChecker(d);
+    wasm := system == "js" && arch == "wasm";
+    if (wasm) c.SetPtrSize(4);
+    c.Check(b.Order(), b.StandardSource());
+    if (d.errors != 0) { t.Error("fixture has errors: " + d.items[0].message); return ""; }
+    opts: Options;
+    opts.library = true;
+    opts.wasm = wasm;
+    ir, gok := Generate(c, c.Packages(), b.Root(), opts);
+    if (!gok) t.Error("generate failed");
+    return ir;
+}
+
+// declLine returns the declaration of C function name in ir.
+func declLine(ir string, name string) string {
+    i := strings.Index(ir, "declare ");
+    for (i >= 0) {
+        end := strings.IndexByte(ir[i:], '\n');
+        line := end < 0 ? ir[i:] : ir[i:i + end];
+        if (strings.Contains(line, "@\"" + name + "\"(")) return line;
+        if (end < 0) break;
+        next := strings.Index(ir[i + end:], "declare ");
+        i = next < 0 ? -1 : i + end + next;
+    }
+    return "";
+}
+
+func expectDecl(t *testing.T, ir string, name string, want string) {
+    got := declLine(ir, name);
+    if (got != want) t.Error(name + ":\n  want " + want + "\n  got  " + got);
+}
+
+func TestSysVFloatsOnTheStackKeepIntegerRegisters(t *testing.T) {
+    // the ninth double goes on the stack, not in a GPR, so one GPR remains for
+    // the struct after five ints (as in Clang)
+    src := "package p; struct W { x i64; } " +
+        "extern i64 k(f64 a, f64 b, f64 c, f64 d, f64 e, f64 f, f64 g, f64 h, f64 i, i32 j, i32 k, i32 l, i32 m, i32 n, W s); " +
+        "func F() i64 { w: W; return extern.k(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, w); }";
+    ir := targetIR(t, "linux", "x86_64", src);
+    expectDecl(t, ir, "k", "declare i64 @\"k\"(double, double, double, double, double, double, double, double, double, i32, i32, i32, i32, i32, i64)");
+}
+
+func TestRISCVStructsWithPointersUseIntegerRegisters(t *testing.T) {
+    // a pointer is not an integer for the floating-point calling convention
+    src := "package p; struct DP { d f64; p *void; } struct PF { p buffer<i8>; f f32; } " +
+        "extern DP rdp(DP a); extern PF rpf(PF a); " +
+        "func F() { a: DP; b: PF; extern.rdp(a); extern.rpf(b); }";
+    ir := targetIR(t, "linux", "riscv64", src);
+    expectDecl(t, ir, "rdp", "declare [2 x i64] @\"rdp\"([2 x i64])");
+    expectDecl(t, ir, "rpf", "declare [2 x i64] @\"rpf\"([2 x i64])");
+}
+
+func TestBoolPiecesAreI1(t *testing.T) {
+    // Clang passes a bool that is its own piece as i1
+    src := "package p; struct DB { d f64; b bool; } struct B { b bool; } " +
+        "extern DB rdb(DB a); extern B bo(B a); " +
+        "func F() bool { a: DB; b: B; return extern.rdb(a).b && extern.bo(b).b; }";
+    expectDecl(t, targetIR(t, "linux", "riscv64", src), "rdb", "declare { double, i1 } @\"rdb\"(double, i1)");
+    expectDecl(t, targetIR(t, "js", "wasm", src), "bo", "declare i1 @\"bo\"(i1)");
+    // x86-64 keeps the byte
+    expectDecl(t, targetIR(t, "linux", "x86_64", src), "bo", "declare i8 @\"bo\"(i8)");
+}
+
+func TestRISCVVariadicI32IsSignExtended(t *testing.T) {
+    // RV64 sign-extends every 32-bit int, including C variadic arguments
+    src := "package p; extern i32 printf(buffer<i8> format, ...); " +
+        "func F(a i32, b u32) { extern.printf(\"%d %u\\0\".data, a, b); }";
+    ir := targetIR(t, "linux", "riscv64", src);
+    if (!strings.Contains(ir, "i32 signext %") || strings.Contains(ir, "(ptr %t1, i32 %")) t.Error("variadic i32 arguments are not sign-extended:\n" + ir);
+    x := targetIR(t, "linux", "x86_64", src);
+    if (strings.Contains(x, "signext")) t.Error("x86-64 variadic i32 arguments gained signext");
+}
