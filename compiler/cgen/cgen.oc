@@ -1,0 +1,636 @@
+package cgen;
+import "github.com/ocean-foundation/ocean/compiler/util";
+import "path" as filepath;
+import "strconv";
+import "strings";
+
+// ocean cgen translates C headers into Ocean declarations (SPEC §11.10).
+// Clang is the source of truth: declarations come from its JSON AST, macros
+// from its preprocessor, and constant values and record layouts from probe
+// translation units that Clang evaluates. Nothing is parsed from C by hand
+// except Clang's own type spellings and simple literal macro bodies.
+
+struct Options {
+    headers []string;
+    out string;
+    pkg string;
+    raw bool;
+    cflags []string;
+    targets []util.Target;
+}
+
+func usage() string {
+    return "Usage: ocean cgen [-o file.oc] [-p package] [--raw] [--targets list] [-I dir] [-D name[=value]] [-U name] header...\n" +
+        "Translates C headers into Ocean: structs, typedefs, enums, constant macros,\n" +
+        "extern declarations, and (unless --raw) exported Ocean wrappers.\n" +
+        "A header is a file path or a system header name such as zlib.h.\n" +
+        "--targets x86_64-linux,aarch64-macos (or all, native) generates for each target\n" +
+        "and puts declarations that differ in target blocks. The default is the build target.\n";
+}
+
+// Main runs the command. clang returns the Clang command (with target and
+// sysroot flags) for a target.
+func Main(args []string, clang func(util.Target) []string) int {
+    o := new(Options);
+    for (i := 0; i < len(args); i++) {
+        a := args[i];
+        if (a == "--help" || a == "-h") { util.Stdout(usage()); return 0; }
+        if (a == "-o" || a == "-p" || a == "--targets" || a == "-I" || a == "-D" || a == "-U" || a == "-isystem") {
+            i++;
+            if (i >= len(args)) { util.Stderr("ocean cgen: " + a + " requires a value\n"); return 1; }
+            v := args[i];
+            if (a == "-o") o.out = v;
+            else if (a == "-p") o.pkg = v;
+            else if (a == "--targets") { if (!parseTargets(o, v)) return 1; }
+            else { o.cflags.append(a); o.cflags.append(a == "-I" || a == "-isystem" ? absPath(v) : v); }
+            continue;
+        }
+        if (strings.HasPrefix(a, "-I")) { o.cflags.append("-I" + absPath(a[2:])); continue; }
+        if (strings.HasPrefix(a, "-D") || strings.HasPrefix(a, "-U")) { o.cflags.append(a); continue; }
+        if (strings.HasPrefix(a, "--targets=")) { if (!parseTargets(o, a[10:])) return 1; continue; }
+        if (a == "--raw") { o.raw = true; continue; }
+        if (len(a) > 0 && a[0] == '-') { util.Stderr("ocean cgen: unknown option: " + a + "\n"); return 1; }
+        o.headers.append(a);
+    }
+    if (len(o.headers) == 0) { util.Stderr(usage()); return 1; }
+    if (len(o.targets) == 0) {
+        t := util.BuildTarget();
+        if (!t.Supported()) { util.Stderr("ocean cgen: unsupported target\n"); return 1; }
+        o.targets.append(t);
+    }
+    if (o.pkg == "") o.pkg = packageName(o.headers[0]);
+    gens := make([]*Gen);
+    for (_, t := range o.targets) {
+        g, why := runTarget(o, t, clang(t));
+        if (why != "") { util.Stderr("ocean cgen: " + targetName(t) + ": " + why + "\n"); return 1; }
+        gens.append(g);
+    }
+    text := render(o, gens, args);
+    if (o.out == "") { util.Stdout(text); return 0; }
+    if (!util.WriteFile(o.out, text)) { util.Stderr("ocean cgen: cannot write " + o.out + "\n"); return 1; }
+    return 0;
+}
+
+func absPath(p string) string { r, ok := util.Realpath(p); return ok ? r : p; }
+
+func targetName(t util.Target) string {
+    if (!t.explicit) { h := util.HostTarget(); return h.arch + "-" + h.system; }
+    return t.Name();
+}
+
+func parseTargets(o *Options, list string) bool {
+    for (_, w := range strings.Split(list, ",")) {
+        w = strings.TrimSpace(w);
+        if (w == "") continue;
+        if (w == "all" || w == "native") {
+            for (_, k := range util.KnownTargets()) { if (w == "all" || !k.Wasm()) o.targets.append(k); }
+            continue;
+        }
+        found := false;
+        for (_, k := range util.KnownTargets()) { if (k.Name() == w) { o.targets.append(k); found = true; } }
+        if (!found) { util.Stderr("ocean cgen: unknown target " + w + " (see ocean target --list)\n"); return false; }
+    }
+    return true;
+}
+
+func packageName(header string) string {
+    b := filepath.Base(header);
+    dot := strings.IndexByte(b, '.');
+    if (dot > 0) b = b[0:dot];
+    out: util.Buf;
+    for (i := 0; i < len(b); i++) {
+        c := b[i];
+        if (isIdentByte(c)) out.Addc(c >= 'A' && c <= 'Z' ? c + 32 : c); else out.Addc('_');
+    }
+    s := out.String();
+    if (s == "" || (s[0] >= '0' && s[0] <= '9')) s = "c" + s;
+    return s;
+}
+
+// ---- running Clang ----
+
+// runTo runs argv with stdout and stderr written to files.
+func runTo(argv []string, outPath string, errPath string) bool {
+    fo := util.OpenTrunc(outPath);
+    fe := util.OpenTrunc(errPath);
+    if (fo < 0 || fe < 0) { if (fo >= 0) util.CloseFd(fo); if (fe >= 0) util.CloseFd(fe); return false; }
+    r := util.NewRedirect();
+    r.stdoutFd = fo; r.stderrFd = fe;
+    pid := util.SpawnWith(argv.array(), &r);
+    util.CloseFd(fo); util.CloseFd(fe);
+    if (pid < 0) return false;
+    st := util.Wait(pid);
+    return !st.Failed && st.Code == 0 && st.Signal == 0;
+}
+
+func readText(path string) string { t, _ := util.ReadFile(path); return t; }
+
+func includes(o *Options) string {
+    b: util.Buf;
+    for (_, h := range o.headers) {
+        if (util.IsRegular(h)) b.Add("#include \"").Add(absPath(h)).Add("\"\n");
+        else b.Add("#include <").Add(h).Add(">\n");
+    }
+    return b.String();
+}
+
+func runTarget(o *Options, t util.Target, clang []string) (*Gen, string) {
+    dir, ok := util.MakeTempDir("ocean-cgen-");
+    if (!ok) return zero(*Gen), "cannot create a temporary directory";
+    g, why := runIn(o, t, clang, dir);
+    _, keep := util.Getenv("OCEAN_CGEN_KEEP");
+    if (keep) util.Stderr("ocean cgen: kept " + dir + "\n"); else util.RemoveAll(dir);
+    return g, why;
+}
+
+func runIn(o *Options, t util.Target, clang []string, dir string) (*Gen, string) {
+    g := newGen(t, o.raw);
+    main := dir + "/main.c";
+    util.WriteFile(main, includes(o));
+    base := make([]string);
+    base.append(clang...);
+    base.append("-x", "c", "-std=gnu17", "-fno-color-diagnostics", "-fno-caret-diagnostics");
+    base.append(o.cflags...);
+
+    // 1. Preprocess: which files are "own", and their object-like macros.
+    pre := make([]string);
+    pre.append(base...);
+    pre.append("-E", "-dD", main);
+    if (!runTo(pre, dir + "/pre.i", dir + "/pre.err")) return g, "preprocessing failed:\n" + readText(dir + "/pre.err");
+    scanPreprocessed(g, o, main, readText(dir + "/pre.i"));
+
+    // 2. The AST.
+    ast := make([]string);
+    ast.append(base...);
+    ast.append("-w", "-fsyntax-only", "-Xclang", "-ast-dump=json", main);
+    if (!runTo(ast, dir + "/ast.json", dir + "/ast.err")) return g, "Clang rejected the headers:\n" + readText(dir + "/ast.err");
+    docs, jok := parseJSONSeq(readText(dir + "/ast.json"));
+    if (!jok || len(docs) != 1) return g, "cannot read Clang's AST dump";
+    g.collect(docs[0]);
+
+    // 3. Discover the records in use, evaluate constants and layouts, regenerate.
+    g.generate();
+    why := probe(g, o, dir, base);
+    if (why != "") return g, why;
+    g.generate();
+    return g, "";
+}
+
+// ---- preprocessor output ----
+
+func scanPreprocessed(g *Gen, o *Options, main string, text string) {
+    stack := make([]string);
+    direct := make(map[string]bool);
+    seenFiles := make([]string);
+    macros := make(map[string]*Macro);
+    order := make([]string);
+    cur := "";
+    g.ownFiles = make(map[string]bool);
+    localDirs := make([]string);
+    for (_, h := range o.headers) { if (util.IsRegular(h)) localDirs.append(filepath.Dir(absPath(h))); }
+    for (_, line := range strings.Split(text, "\n")) {
+        if (strings.HasPrefix(line, "# ") && len(line) > 2 && line[2] >= '0' && line[2] <= '9') {
+            q := strings.IndexByte(line, '"');
+            e := strings.LastIndexByte(line, '"');
+            if (q < 0 || e <= q) continue;
+            file := line[q + 1:e];
+            flags := " " + line[e + 1:] + " ";
+            if (strings.Contains(flags, " 1 ")) {
+                if (len(stack) > 0 && stack[len(stack) - 1] == main && !strings.HasPrefix(file, "<")) {
+                    direct[file] = true;
+                    // a library header named with a directory (SDL2/SDL.h) owns that directory
+                    for (_, h := range o.headers) {
+                        if (!util.IsRegular(h) && strings.IndexByte(h, '/') > 0 && strings.HasSuffix(file, "/" + h)) localDirs.append(filepath.Dir(file));
+                    }
+                }
+                stack.append(file);
+                seenFiles.append(file);
+            } else if (strings.Contains(flags, " 2 ")) {
+                if (len(stack) > 0) stack.pop();
+                if (len(stack) > 0) stack[len(stack) - 1] = file; else stack.append(file);
+            } else if (len(stack) == 0) stack.append(file);
+            else stack[len(stack) - 1] = file;
+            cur = file;
+            continue;
+        }
+        if (!isSet(direct, cur) && !underAny(cur, localDirs)) continue;
+        if (strings.HasPrefix(line, "#define ")) {
+            rest := line[8:];
+            k := 0;
+            for (k < len(rest) && isIdentByte(rest[k])) k++;
+            if (k == 0 || (k < len(rest) && rest[k] == '(')) continue;
+            m := new(Macro);
+            m.name = rest[0:k];
+            m.body = strings.TrimSpace(rest[k:]);
+            _, had := macros[m.name];
+            if (!had) order.append(m.name);
+            macros[m.name] = m;
+        } else if (strings.HasPrefix(line, "#undef ")) {
+            name := strings.TrimSpace(line[7:]);
+            _, had := macros[name];
+            if (had) macros[name] = zero(*Macro);
+        }
+    }
+    for (f, _ := range direct) g.ownFiles[f] = true;
+    for (_, f := range seenFiles) { if (underAny(f, localDirs)) g.ownFiles[f] = true; }
+    for (_, n := range order) {
+        m := macros[n];
+        if ((m -> int) == 0 || m.body == "" || strings.HasPrefix(n, "__")) continue;
+        if (!balanced(m.body)) continue;
+        g.macros.append(m);
+    }
+}
+
+func underAny(path string, dirs []string) bool {
+    for (_, d := range dirs) { if (strings.HasPrefix(path, d + "/")) return true; }
+    return false;
+}
+
+// balanced keeps macro bodies that can be probed without derailing the
+// probe file's parse: balanced brackets and no statements or directives.
+func balanced(body string) bool {
+    depth := 0;
+    inStr: i8 = 0;
+    for (i := 0; i < len(body); i++) {
+        c := body[i];
+        if (inStr != 0) {
+            if (c == '\\') { i++; continue; }
+            if (c == inStr) inStr = 0;
+            continue;
+        }
+        if (c == '"' || c == '\'') { inStr = c; continue; }
+        if (c == '(' || c == '[') depth++;
+        else if (c == ')' || c == ']') { depth--; if (depth < 0) return false; }
+        else if (c == '{' || c == '}' || c == ';' || c == '#') return false;
+    }
+    return depth == 0 && inStr == 0;
+}
+
+// ---- probes ----
+
+struct Probe { line string; owner int; kind i8; }   // kind: 't' macro type, 'v' macro value, 'e' enum constant, 's' size
+
+// probe evaluates macro types and values, enum constants, and record layouts.
+func probe(g *Gen, o *Options, dir string, base []string) string {
+    gen := "_Generic((X), _Bool: 1, char: 2, signed char: 2, unsigned char: 3, short: 4, unsigned short: 5, int: 6, unsigned int: 7, long: 8, unsigned long: 9, long long: 10, unsigned long long: 11, float: 12, double: 13, char *: 14, const char *: 14, default: 0)";
+    types := make([]*Probe);
+    for (i, m := range g.macros) {
+        p := new(Probe);
+        p.owner = i; p.kind = 't';
+        p.line = "enum { __oct_" + strconv.Itoa(i) + " = " + strings.ReplaceAll(gen, "(X)", "(" + m.name + ")") + " };";
+        types.append(p);
+    }
+    tv, why := runProbes(o, dir, base, types);
+    if (why != "") return why;
+    for (i, m := range g.macros) {
+        v, ok := tv["__oct_" + strconv.Itoa(i)];
+        if (ok) { r := strconv.Atoi(v); if (!r.hasError()) m.kind = r.unwrap(); }
+    }
+    vals := make([]*Probe);
+    for (i, m := range g.macros) {
+        if (m.kind >= 1 && m.kind <= 11) {
+            p := new(Probe);
+            p.owner = i; p.kind = 'v';
+            p.line = "enum { __ocv_" + strconv.Itoa(i) + " = (long long)(" + m.name + ") };";
+            vals.append(p);
+        } else if (m.kind == 12 || m.kind == 13) { m.value = floatLiteral(m.body); m.ok = m.value != ""; }
+        else if (m.kind == 14) { m.value = stringLiteral(m.body); m.ok = m.value != ""; }
+    }
+    for (i, c := range g.consts) {
+        p := new(Probe);
+        p.owner = i; p.kind = 'e';
+        p.line = "enum { __oce_" + strconv.Itoa(i) + " = (long long)(" + c.name + ") };";
+        vals.append(p);
+    }
+    recs := make([]*Rec);
+    for (_, r := range g.allRecs()) {
+        if (!r.needed || none(r.node)) continue;
+        name := r.tag != "" ? (r.union ? "union " : "struct ") + r.tag : r.alias;
+        if (name == "") continue;
+        r.probe = len(recs);
+        recs.append(r);
+        p := new(Probe);
+        p.owner = r.probe; p.kind = 's';
+        p.line = "enum { __ocs_" + strconv.Itoa(r.probe) + " = sizeof(" + name + "), __oca_" + strconv.Itoa(r.probe) + " = _Alignof(" + name + ") };";
+        vals.append(p);
+    }
+    vv, vwhy := runProbes(o, dir, base, vals);
+    if (vwhy != "") return vwhy;
+    for (i, m := range g.macros) {
+        if (m.kind < 1 || m.kind > 11) continue;
+        v, ok := vv["__ocv_" + strconv.Itoa(i)];
+        if (!ok) continue;
+        m.value = intValue(g, v, m.kind);
+        m.ok = true;
+    }
+    for (i, c := range g.consts) {
+        v, ok := vv["__oce_" + strconv.Itoa(i)];
+        if (!ok) continue;
+        c.value = intValue(g, v, 6);
+        c.ok = true;
+    }
+    for (_, r := range recs) {
+        s, sok := vv["__ocs_" + strconv.Itoa(r.probe)];
+        a, aok := vv["__oca_" + strconv.Itoa(r.probe)];
+        if (!sok || !aok) continue;
+        sr := strconv.Atoi(s); ar := strconv.Atoi(a);
+        if (sr.hasError() || ar.hasError()) continue;
+        r.size = sr.unwrap(); r.align = ar.unwrap(); r.probed = true;
+    }
+    return "";
+}
+
+// runProbes compiles the probe lines, dropping any line Clang rejects, and
+// returns the value of every __oc* enumerator.
+func runProbes(o *Options, dir string, base []string, probes []*Probe) (map[string]string, string) {
+    values := make(map[string]string);
+    if (len(probes) == 0) return values, "";
+    live := make([]bool);
+    for (i := 0; i < len(probes); i++) live.append(true);
+    head := includes(o);
+    headLines := strings.Count(head, "\n");
+    path := dir + "/probe.c";
+    for (round := 0; round < 12; round++) {
+        b: util.Buf;
+        b.Add(head);
+        lineOf := make([]int);   // probe-file line -> probe index
+        for (i, p := range probes) {
+            if (!live[i]) continue;
+            b.Add(p.line).Add("\n");
+            lineOf.append(i);
+        }
+        if (len(lineOf) == 0) return values, "";
+        util.WriteFile(path, b.String());
+        args := make([]string);
+        args.append(base...);
+        args.append("-w", "-ferror-limit=0", "-fsyntax-only", "-Xclang", "-ast-dump=json", "-Xclang", "-ast-dump-filter=__oc", path);
+        ok := runTo(args, dir + "/probe.json", dir + "/probe.err");
+        if (ok) {
+            docs, jok := parseJSONSeq(readText(dir + "/probe.json"));
+            if (!jok) return values, "cannot read Clang's probe output";
+            for (_, d := range docs) collectValues(d, &values);
+            return values, "";
+        }
+        errs := readText(dir + "/probe.err");
+        bad := 0;
+        for (_, line := range strings.Split(errs, "\n")) {
+            if (!strings.HasPrefix(line, path + ":")) continue;
+            rest := line[len(path) + 1:];
+            colon := strings.IndexByte(rest, ':');
+            if (colon <= 0) continue;
+            n := strconv.Atoi(rest[0:colon]);
+            if (n.hasError()) continue;
+            k := n.unwrap() - headLines - 1;
+            if (k >= 0 && k < len(lineOf) && live[lineOf[k]]) { live[lineOf[k]] = false; bad++; }
+        }
+        if (bad == 0) return values, "Clang rejected a probe file:\n" + errs;
+    }
+    return values, "constant probes did not converge";
+}
+
+func collectValues(d *J, values *map[string]string) {
+    if (none(d) || d.kind != 'o') return;
+    if (d.str("kind") == "EnumConstantDecl" && strings.HasPrefix(d.str("name"), "__oc")) {
+        v := firstValue(d);
+        if (v != "") (*values)[d.str("name")] = v;
+        return;
+    }
+    for (_, c := range d.inner()) collectValues(c, values);
+}
+
+func firstValue(j *J) string {
+    for (_, c := range j.inner()) {
+        if (c.str("kind") == "ConstantExpr" && c.str("value") != "") return c.str("value");
+        v := firstValue(c);
+        if (v != "") return v;
+    }
+    return "";
+}
+
+func intValue(g *Gen, v string, kind int) string {
+    if (kind == 1) return v == "0" ? "false" : "true";
+    unsigned := kind == 3 || kind == 5 || kind == 7 || kind == 11 || (kind == 9 && !g.long32());
+    if (unsigned && len(v) > 0 && v[0] == '-') {
+        r := strconv.Atoi(v);
+        if (!r.hasError()) return strconv.FormatUint(r.unwrap() -> uint, 10);
+    }
+    if (v == "-9223372036854775808") return "-9223372036854775807 - 1";
+    return v;
+}
+
+// floatLiteral accepts a body that is one decimal floating literal,
+// optionally parenthesized and negated.
+func floatLiteral(body string) string {
+    s := strings.TrimSpace(body);
+    for (len(s) >= 2 && s[0] == '(' && s[len(s) - 1] == ')') s = strings.TrimSpace(s[1:len(s) - 1]);
+    neg := "";
+    if (len(s) > 0 && (s[0] == '-' || s[0] == '+')) { if (s[0] == '-') neg = "-"; s = strings.TrimSpace(s[1:]); }
+    for (len(s) > 0 && (s[len(s) - 1] == 'f' || s[len(s) - 1] == 'F' || s[len(s) - 1] == 'l' || s[len(s) - 1] == 'L')) s = s[0:len(s) - 1];
+    if (s == "" || strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X")) return "";
+    mant := s; exp := "";
+    e := strings.IndexAny(s, "eE");
+    if (e >= 0) { mant = s[0:e]; exp = s[e + 1:]; }
+    dot := strings.IndexByte(mant, '.');
+    intPart := dot >= 0 ? mant[0:dot] : mant;
+    frac := dot >= 0 ? mant[dot + 1:] : "";
+    if (!digits(intPart, true) || !digits(frac, true) || (intPart == "" && frac == "")) return "";
+    if (exp != "") {
+        x := exp;
+        if (x[0] == '+' || x[0] == '-') x = x[1:];
+        if (!digits(x, false)) return "";
+    }
+    if (intPart == "") intPart = "0";
+    if (frac == "") frac = "0";
+    out := neg + intPart + "." + frac;
+    if (exp != "") out += "e" + exp;
+    return out;
+}
+
+func digits(s string, empty bool) bool {
+    if (s == "") return empty;
+    for (i := 0; i < len(s); i++) { if (s[i] < '0' || s[i] > '9') return false; }
+    return true;
+}
+
+// stringLiteral accepts adjacent plain C string literals and re-encodes them
+// as one Ocean string literal.
+func stringLiteral(body string) string {
+    s := strings.TrimSpace(body);
+    for (len(s) >= 2 && s[0] == '(' && s[len(s) - 1] == ')') s = strings.TrimSpace(s[1:len(s) - 1]);
+    out: util.Buf;
+    out.Addc('"');
+    i := 0;
+    sawLit := false;
+    for (i < len(s)) {
+        c := s[i];
+        if (c == ' ' || c == '\t') { i++; continue; }
+        if (c != '"') return "";
+        sawLit = true;
+        i++;
+        for (;;) {
+            if (i >= len(s)) return "";
+            c = s[i];
+            if (c == '"') { i++; break; }
+            v := 0;
+            if (c == '\\') {
+                i++;
+                if (i >= len(s)) return "";
+                e := s[i];
+                i++;
+                if (e == 'n') v = 10;
+                else if (e == 't') v = 9;
+                else if (e == 'r') v = 13;
+                else if (e == '\\' || e == '"' || e == '\'' || e == '?') v = e -> int;
+                else if (e == 'a') v = 7;
+                else if (e == 'b') v = 8;
+                else if (e == 'f') v = 12;
+                else if (e == 'v') v = 11;
+                else if (e == 'x') {
+                    n := 0;
+                    for (i < len(s) && hexDigitOK(s[i])) { v = v * 16 + hexDigit(s[i]); i++; n++; }
+                    if (n == 0 || v > 255) return "";
+                } else if (e >= '0' && e <= '7') {
+                    v = (e - '0') -> int;
+                    for (k := 0; k < 2 && i < len(s) && s[i] >= '0' && s[i] <= '7'; k++) { v = v * 8 + (s[i] - '0') -> int; i++; }
+                    if (v > 255) return "";
+                } else return "";
+            } else { v = (c -> int) & 255; i++; }
+            hex := "0123456789abcdef";
+            if (v == 34 || v == 92) { out.Addc('\\'); out.Addc(v -> i8); }
+            else if (v == 10) out.Add("\\n");
+            else if (v == 9) out.Add("\\t");
+            else if (v == 13) out.Add("\\r");
+            else if (v >= 32 && v < 127) out.Addc(v -> i8);
+            else { out.Add("\\x"); out.Addc(hex[v >> 4]); out.Addc(hex[v & 15]); }
+        }
+    }
+    if (!sawLit) return "";
+    out.Addc('"');
+    return out.String();
+}
+
+func hexDigitOK(c i8) bool { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+
+// ---- output ----
+
+func indent(text string) string {
+    b: util.Buf;
+    for (i, line := range strings.Split(text, "\n")) {
+        if (i > 0) b.Add("\n");
+        if (line != "") b.Add("    ").Add(line);
+    }
+    return b.String();
+}
+
+// selectors names a set of targets for a target block, using a platform or
+// architecture name when the set holds every requested target of it (and
+// there are several of them).
+func selectors(targets []util.Target, set []int) string {
+    parts := make([]string);
+    used := make(map[int]bool);
+    inSet := make(map[int]bool);
+    for (_, k := range set) inSet[k] = true;
+    for (pass := 0; pass < 2; pass++) {
+        for (_, i := range set) {
+            if (isSetI(used, i) || targets[i].Wasm()) continue;
+            name := pass == 0 ? targets[i].system : targets[i].arch;
+            all := true;
+            total := 0;
+            for (j, t := range targets) {
+                if ((pass == 0 ? t.system : t.arch) != name) continue;
+                total++;
+                if (!isSetI(inSet, j)) all = false;
+            }
+            if (!all || total < 2) continue;
+            for (j, t := range targets) { if ((pass == 0 ? t.system : t.arch) == name) used[j] = true; }
+            parts.append(name);
+        }
+    }
+    for (_, i := range set) {
+        if (isSetI(used, i)) continue;
+        used[i] = true;
+        if (targets[i].Wasm()) parts.append("wasm");
+        else parts.append(targets[i].arch + "/" + targets[i].system);
+    }
+    return strings.Join(parts, ", ");
+}
+
+func render(o *Options, gens []*Gen, args []string) string {
+    targets := make([]util.Target);
+    for (_, g := range gens) targets.append(g.target);
+    b: util.Buf;
+    b.Add("// Code generated by \"ocean cgen ").Add(strings.Join(args, " ")).Add("\"; DO NOT EDIT.\n");
+    names := make([]string);
+    for (_, t := range targets) names.append(targetName(t));
+    b.Add("// Generated for ").Add(strings.Join(names, ", ")).Add(len(targets) == 1 ? "; regenerate with --targets for other targets.\n" : ".\n");
+    b.Add("\npackage ").Add(o.pkg).Add(";\n");
+    // keys in section order, then first appearance
+    keys := make([]string);
+    sections := make(map[string]int);
+    for (_, g := range gens) {
+        for (_, d := range g.out) {
+            _, had := sections[d.key];
+            if (!had) { sections[d.key] = d.section; keys.append(d.key); }
+        }
+    }
+    for (i := 1; i < len(keys); i++) {
+        for (j := i; j > 0 && sections[keys[j]] < sections[keys[j - 1]]; j--) { t := keys[j]; keys[j] = keys[j - 1]; keys[j - 1] = t; }
+    }
+    texts := make([]map[string]string);
+    for (_, g := range gens) {
+        m := make(map[string]string);
+        for (_, d := range g.out) m[d.key] = d.text;
+        texts.append(m);
+    }
+    groups := make([]string);           // target-set signature per block, in first-use order
+    blocks := make(map[string]string);
+    sets := make(map[string][]int);
+    lastSection := -1;
+    for (_, k := range keys) {
+        first := "";
+        same := true;
+        set := make([]int);
+        for (i, m := range texts) {
+            t, ok := m[k];
+            if (!ok) { same = false; continue; }
+            if (len(set) == 0) first = t; else if (t != first) same = false;
+            set.append(i);
+        }
+        if (same && len(set) == len(gens)) {
+            if (sections[k] != lastSection) { b.Add("\n"); lastSection = sections[k]; }
+            b.Add(first).Add("\n");
+            if (strings.Contains(first, "\n")) b.Add("\n");
+            continue;
+        }
+        // differing: one entry per distinct text
+        done := make(map[int]bool);
+        for (_, i := range set) {
+            if (isSetI(done, i)) continue;
+            t := texts[i][k];
+            group := make([]int);
+            for (_, j := range set) { if (!isSetI(done, j) && texts[j][k] == t) { group.append(j); done[j] = true; } }
+            sig := "";
+            for (_, j := range group) sig += strconv.Itoa(j) + ",";
+            _, had := blocks[sig];
+            if (!had) { blocks[sig] = ""; groups.append(sig); sets[sig] = group; }
+            blocks[sig] = blocks[sig] + indent(t) + "\n";
+        }
+    }
+    for (_, sig := range groups) {
+        b.Add("\ntarget ").Add(selectors(targets, sets[sig])).Add(" {\n").Add(blocks[sig]).Add("}\n");
+    }
+    skipped := make([]string);
+    seen := make(map[string]bool);
+    for (_, g := range gens) {
+        for (_, s := range g.skipped) {
+            if (isSet(seen, s)) continue;
+            seen[s] = true;
+            skipped.append(s);
+        }
+    }
+    if (len(skipped) > 0) {
+        b.Add("\n// Not translated:\n");
+        for (_, s := range skipped) b.Add("//   ").Add(s).Add("\n");
+    }
+    return b.String();
+}

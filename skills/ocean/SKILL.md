@@ -46,7 +46,8 @@ Override the bootstrap compiler or version with `make OCEAN=/path/to/ocean VERSI
 version, full Git commit hash, commit date, UTC build date, and copyright year from
 the commit date; `ocean logo` prints only the logo. Metadata is injected via
 `-ldflags "-X importpath.name=value"` (supported by `ocean build` and `ocean run` to
-set package-level `string` variables). `SOURCE_DATE_EPOCH` can fix the build timestamp
+set package-level `string` variables). `-ldflags "-lname -Ldir"` links C
+libraries for one build (`ocean build -ldflags "-lraylib -L/opt/raylib/lib"`). `SOURCE_DATE_EPOCH` can fix the build timestamp
 for reproducible builds. The top-level `-v` does not change `ocean test -v` (verbose test reporting).
 
 The compiler repository also contains an interactive release installer in
@@ -1099,6 +1100,30 @@ struct DivT { quot, rem i32; }
 extern DivT div(i32 numerator, i32 denominator);
 func split() int { d := extern.div(17, 5); return d.quot->int; } // 3
 ```
+
+### Generating bindings: `ocean cgen`
+
+`ocean cgen -o zlib/zlib.oc zlib.h` translates C headers into checked-in Ocean
+source using Clang: structs, typedef aliases, enum and constant-macro
+variables, `extern` declarations, and exported wrappers.
+
+```ocean
+// generated
+Z_OK: i32 = 0;
+extern i32 compress2(buffer<u8> dest, *u64 destLen, buffer<u8> source, u64 sourceLen, i32 level);
+func Compress2(dest buffer<u8>, destLen *u64, source buffer<u8>, sourceLen u64, level i32) i32 { return extern.compress2(dest, destLen, source, sourceLen, level); }
+```
+
+Put the output in its own package and add `link z` to `ocean.mod`; other
+packages call the wrappers (`zlib.Compress2(...)`), since externs are
+file-scoped. Names are capitalized to export them (`--raw` keeps C names and
+skips wrappers). Options: `-p package`, `-I dir`, `-D name=value`, and
+`--targets x86_64-linux,aarch64-macos` (or `native`, `all`), which writes
+shared declarations once and target blocks for the differences. Declarations
+come from the named headers, plus their directory for header paths and for
+names like `SDL2/SDL.h`. Unions, bitfield and packed structs become opaque
+storage of the right size; function pointers are `*void`; function-like macros,
+static inline functions, and `va_list` functions are listed as not translated.
 
 ### Exporting functions to C: `extern func`
 

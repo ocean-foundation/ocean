@@ -457,7 +457,8 @@ of the module (directly or through dependencies). Each word is either:
 
 Linker options (anything beginning with `-`) are rejected, so a dependency can
 add libraries and its own files but cannot otherwise change how the program is
-linked; options for one build go on the command line (`-ldflags`, §15).
+linked; options for one build go on the command line (`-ldflags "-lname -Ldir"`,
+§15).
 Inputs are passed after the program's object, dependents before their
 dependencies, each once. Library builds (§4.6) ignore `link`: the program that
 links the library links them.
@@ -2144,6 +2145,45 @@ extern func double(x i32) i32 { return Behavior(x, x); }
 func quadruple(x i32) i32 { return extern.double(extern.double(x)); }
 ```
 
+### 11.10 Translating C headers: `ocean cgen` (informative)
+
+`ocean cgen [-o file.oc] [-p package] [--raw] [--targets list] [-I dir] [-D name[=value]] [-U name] header...`
+writes Ocean source declaring a C library's interface, meant to be checked in.
+Clang is the source of truth: declarations and types come from its AST, macros
+from its preprocessor, and constant values and record layouts from probe
+files Clang evaluates, so no C is parsed by hand.
+
+- **Which declarations.** Those in the named headers. A header path also
+  covers the other headers in its directory; a system header named with a
+  directory (`SDL2/SDL.h`) covers that directory; one named without
+  (`zlib.h`) covers only itself. Types they use from other headers are
+  translated as needed: structs used only through pointers become opaque
+  handles, and other typedefs resolve to their underlying types.
+- **Types.** C integer and float types map by size on each target (`long` is
+  `i32` on Windows and Wasm); `char *` becomes `buffer<i8>`; `void *` and
+  function pointers `*void`; arrays `buffer<T, N>`; typedefs become aliases
+  (`type T = U;`). Structs with natural layout get their fields. Bitfield,
+  packed, or over-aligned structs, and unions, become structs with the C size
+  and alignment and an `_opaque` storage field; functions passing those by
+  value are not translated.
+- **Constants.** Enum constants and object-like macros whose value is an
+  integer, float, or string constant become package variables of the C type
+  (`Z_OK: i32 = 0;`); an enum type becomes `type E = i32;`. Function-like
+  macros are not translated.
+- **Functions.** Each linkable function becomes an `extern` declaration plus,
+  because externs are file-scoped (§11.6), an exported wrapper whose name
+  capitalizes the C name (`deflate` becomes `Deflate`). Types and constants are
+  capitalized the same way (`z_stream` becomes `Z_stream`). `--raw` keeps C
+  names and emits no wrappers. Static or inline functions, functions taking a
+  `va_list`, and declarations using `long double` (where it is not `double`),
+  `__int128`, complex, or vector types are listed in a trailing comment
+  instead.
+- **Targets.** Output is for the build target unless `--targets` lists
+  targets (`x86_64-linux,aarch64-macos`, `native`, or `all`): declarations that
+  are the same everywhere are written once, and the rest go in target blocks
+  (§4.8). Each target needs its C headers (from the managed target, its
+  sysroot, or Clang's own).
+
 ## 12. Memory and ownership
 
 Ocean has no garbage collector and no reference counting; ownership is static.
@@ -2257,11 +2297,15 @@ executable. File paths are relative to the compiler's working directory.
   `ocean run [--static|-s] [-ldflags flags] [location] [args…] [-- literal args]`,
   `ocean check [--all-targets] [location]`, `ocean check --lsp`,
   `ocean test [locations…] [--json] [--outfile|-o path] [--jsonfile path] [--include-passed|-v] [--timeout dur] [-t n] [--single-threaded] [--notty]`,
+  `ocean cgen [options] header...` (§11.10),
   `ocean mod init [name]`, `ocean fetch [<url>[@version]]`,
   `ocean clean --cache`, `ocean fix [locations…]`, `ocean -v|--version`,
   `ocean target --list`, `ocean target --sets`,
   `ocean target [--force | --remove] [--<set>...] [<target>...]`.
-  `-ldflags "-X importpath.name=value"` sets a package-level string variable.
+  `-ldflags "-X importpath.name=value"` sets a package-level string variable;
+  `-ldflags "-lname -Ldir"` (also `-l name`, `-L dir`) adds C libraries and
+  library search directories to the final link of an executable, after the
+  modules' `link` inputs (§4.2).
 - `ocean check --all-targets` runs the checker and IR generation (but not
   Clang, so no target toolchains are needed) for the package and its tests once
   per supported target, selecting each target's target blocks (§4.8), and

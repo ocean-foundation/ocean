@@ -1,0 +1,229 @@
+package cgen;
+import "strconv";
+
+// CT is a parsed C type, from the type spellings ("qualType") in Clang's AST.
+struct CT {
+    kind i8;          // 'b' builtin, 'p' pointer, 'a' array, 'f' function, 'n' typedef name, 's' struct, 'u' union, 'e' enum, '?' unparsed
+    name string;      // builtin name, typedef name, or tag ("" for an unnamed tag)
+    elem *CT;         // pointee, element, or function result
+    n int;            // array length (-1 when unsized)
+    params []*CT;
+    variadic bool;
+}
+
+func noneCT(t *CT) bool { return (t -> int) == 0; }
+
+func mk(kind i8, name string) *CT { t := new(CT); t.kind = kind; t.name = name; t.n = -1; return t; }
+func ptrTo(t *CT) *CT { p := mk('p', ""); p.elem = t; return p; }
+
+struct ctParser { toks []string; pos int; failed bool; }
+
+func ctTokens(s string) []string {
+    out := make([]string);
+    i := 0;
+    for (i < len(s)) {
+        c := s[i];
+        if (c == ' ' || c == '\t' || c == '\n') { i++; continue; }
+        if (isIdentByte(c)) {
+            j := i;
+            for (j < len(s) && isIdentByte(s[j])) j++;
+            out.append(s[i:j]);
+            i = j;
+            continue;
+        }
+        if (c == '.' && i + 2 < len(s) && s[i + 1] == '.' && s[i + 2] == '.') { out.append("..."); i += 3; continue; }
+        out.append(s[i:i + 1]);
+        i++;
+    }
+    return out;
+}
+
+func isIdentByte(c i8) bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
+
+func (p *ctParser) peek() string { return p.pos < len(p.toks) ? p.toks[p.pos] : ""; }
+func (p *ctParser) next() string { t := p.peek(); if (p.pos < len(p.toks)) p.pos++; return t; }
+func (p *ctParser) accept(t string) bool { if (p.peek() == t) { p.pos++; return true; } return false; }
+
+func qualifier(t string) bool {
+    return t == "const" || t == "volatile" || t == "restrict" || t == "__restrict" || t == "__restrict__" ||
+        t == "_Nonnull" || t == "_Nullable" || t == "_Null_unspecified" || t == "__unaligned" || t == "_Atomic" ||
+        t == "__ptr32" || t == "__ptr64" || t == "__sptr" || t == "__uptr";
+}
+
+// parseCType parses a C type name such as "const char *" or "int (*)(void *, int)".
+func parseCType(s string) *CT {
+    p := new(ctParser);
+    p.toks = ctTokens(s);
+    t := p.typeName();
+    if (p.failed || p.pos != len(p.toks)) return mk('?', s);
+    return t;
+}
+
+func (p *ctParser) typeName() *CT {
+    base := p.specifiers();
+    if (p.failed) return base;
+    return p.declarator(base);
+}
+
+func (p *ctParser) skipAttribute() {
+    // __attribute__((...))
+    p.next();
+    depth := 0;
+    for (p.pos < len(p.toks)) {
+        t := p.next();
+        if (t == "(") depth++;
+        else if (t == ")") { depth--; if (depth == 0) return; }
+    }
+}
+
+func (p *ctParser) specifiers() *CT {
+    signed := false; unsigned := false; short := false; longs := 0;
+    word := "";
+    for (p.pos < len(p.toks)) {
+        t := p.peek();
+        if (qualifier(t)) { p.pos++; continue; }
+        if (t == "__attribute__") { p.skipAttribute(); continue; }
+        if (t == "signed" || t == "__signed__") { signed = true; p.pos++; continue; }
+        if (t == "unsigned") { unsigned = true; p.pos++; continue; }
+        if (t == "short") { short = true; p.pos++; continue; }
+        if (t == "long") { longs++; p.pos++; continue; }
+        if (t == "char" || t == "int" || t == "float" || t == "double" || t == "void" || t == "_Bool" || t == "bool" ||
+            t == "__int128" || t == "_Complex" || t == "_Float16" || t == "__fp16" || t == "__bf16" || t == "_Float128" || t == "__float128") {
+            if (t == "_Complex") { word = "complex"; p.pos++; continue; }
+            if (word != "" && word != "complex") { p.failed = true; return mk('?', ""); }
+            if (word == "") word = t;
+            p.pos++;
+            continue;
+        }
+        if (t == "struct" || t == "union" || t == "enum") {
+            p.pos++;
+            kind: i8 = t == "struct" ? 's' : t == "union" ? 'u' : 'e';
+            name := "";
+            for (;;) {
+                if (p.peek() == "(") {
+                    // "(unnamed struct at file:line:col)" / "(anonymous at ...)"
+                    name = "";
+                    depth := 0;
+                    for (p.pos < len(p.toks)) {
+                        x := p.next();
+                        if (x == "(") depth++;
+                        else if (x == ")") { depth--; if (depth == 0) break; }
+                    }
+                } else name = p.next();
+                // a member of an enclosing record: "union S::(anonymous at ...)"
+                if (p.peek() == ":" && p.pos + 1 < len(p.toks) && p.toks[p.pos + 1] == ":") { p.pos += 2; continue; }
+                break;
+            }
+            r := mk(kind, name);
+            for (qualifier(p.peek())) p.pos++;
+            return r;
+        }
+        if (word == "" && !signed && !unsigned && !short && longs == 0 && isIdentByte(t[0]) && !(t[0] >= '0' && t[0] <= '9')) {
+            p.pos++;
+            for (qualifier(p.peek())) p.pos++;
+            if (t == "__builtin_va_list" || t == "va_list" || t == "__va_list_tag") return mk('b', "va_list");
+            return mk('n', t);
+        }
+        break;
+    }
+    if (word == "complex") return mk('b', "complex");
+    if (word == "") word = "int";
+    if (word == "char") return mk('b', unsigned ? "uchar" : signed ? "schar" : "char");
+    if (word == "int") {
+        if (short) return mk('b', unsigned ? "ushort" : "short");
+        if (longs == 1) return mk('b', unsigned ? "ulong" : "long");
+        if (longs >= 2) return mk('b', unsigned ? "ullong" : "llong");
+        return mk('b', unsigned ? "uint" : "int");
+    }
+    if (word == "__int128") return mk('b', unsigned ? "uint128" : "int128");
+    if (word == "double" && longs > 0) return mk('b', "ldouble");
+    if (word == "_Bool") return mk('b', "bool");
+    return mk('b', word);
+}
+
+// declarator parses an abstract declarator applied to base.
+func (p *ctParser) declarator(base *CT) *CT {
+    t := base;
+    for (p.peek() == "*" || p.peek() == "^") {
+        p.pos++;
+        t = ptrTo(t);
+        for (qualifier(p.peek()) || p.peek() == "__attribute__") { if (p.peek() == "__attribute__") p.skipAttribute(); else p.pos++; }
+    }
+    // A parenthesis that starts with '*', '^', '(' or '[' groups a nested declarator.
+    if (p.peek() == "(" && p.pos + 1 < len(p.toks)) {
+        n := p.toks[p.pos + 1];
+        if (n == "*" || n == "^" || n == "(" || n == "[") {
+            open := p.pos;
+            depth := 0;
+            close := -1;
+            for (k := open; k < len(p.toks); k++) {
+                if (p.toks[k] == "(") depth++;
+                else if (p.toks[k] == ")") { depth--; if (depth == 0) { close = k; break; } }
+            }
+            if (close < 0) { p.failed = true; return t; }
+            p.pos = close + 1;
+            outer := p.suffixes(t);
+            if (p.failed) return t;
+            end := p.pos;
+            sub := new(ctParser);
+            sub.toks = p.toks[open + 1:close];
+            r := sub.declarator(outer);
+            if (sub.failed || sub.pos != len(sub.toks)) p.failed = true;
+            p.pos = end;
+            return r;
+        }
+    }
+    return p.suffixes(t);
+}
+
+func (p *ctParser) suffixes(t *CT) *CT {
+    if (p.peek() == "[") {
+        p.pos++;
+        n := -1;
+        if (p.peek() != "]") {
+            r := strconv.Atoi(p.next());
+            if (r.hasError()) { p.failed = true; return t; }
+            n = r.unwrap();
+        }
+        if (!p.accept("]")) { p.failed = true; return t; }
+        inner := p.suffixes(t);
+        a := mk('a', "");
+        a.elem = inner; a.n = n;
+        return a;
+    }
+    if (p.peek() == "(") {
+        p.pos++;
+        f := mk('f', "");
+        if (p.peek() == "void" && p.pos + 1 < len(p.toks) && p.toks[p.pos + 1] == ")") p.pos++;
+        else {
+            for (p.peek() != ")" && p.pos < len(p.toks)) {
+                if (p.accept("...")) { f.variadic = true; break; }
+                f.params.append(p.typeName());
+                if (p.failed) return t;
+                if (!p.accept(",")) break;
+            }
+        }
+        if (!p.accept(")")) { p.failed = true; return t; }
+        for (p.peek() == "__attribute__") p.skipAttribute();
+        f.elem = p.suffixes(t);
+        return f;
+    }
+    return t;
+}
+
+func ctString(t *CT) string {
+    if (noneCT(t)) return "<nil>";
+    switch (t.kind) {
+    case 'p': return ctString(t.elem) + "*";
+    case 'a': return ctString(t.elem) + "[" + strconv.Itoa(t.n) + "]";
+    case 'f':
+        s := ctString(t.elem) + "(";
+        for (i, q := range t.params) { if (i > 0) s += ","; s += ctString(q); }
+        if (t.variadic) s += ",...";
+        return s + ")";
+    case 's': return "struct " + t.name;
+    case 'u': return "union " + t.name;
+    case 'e': return "enum " + t.name;
+    }
+    return t.name;
+}
