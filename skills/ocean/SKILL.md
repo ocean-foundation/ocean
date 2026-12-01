@@ -1184,7 +1184,8 @@ packages call C functions and use C globals under their C names
 (`zlib.compress2(...)`). Type and constant names are capitalized to export
 them (`--raw` keeps all C names and exports nothing). Options: `-p package`, `-I dir`, `-D name=value`, and
 `--targets x86_64-linux,aarch64-macos` (or `native`, `all`), which writes
-shared declarations once and target blocks for the differences. Declarations
+shared declarations once and target blocks for the differences (each
+non-host target needs its headers: `ocean target <name>` or `OCEAN_SYSROOT`). Declarations
 come from the named headers, plus their directory for header paths and for
 names like `SDL2/SDL.h`. C unions become Ocean unions (anonymous members get
 named types like `Outer_member`); bitfield and packed records become opaque
