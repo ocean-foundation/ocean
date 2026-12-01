@@ -2333,9 +2333,14 @@ files Clang evaluates, so no C is parsed by hand.
   declared in a field becomes an anonymous `union { ... }` or `struct { ... }`
   type (§6.7.3) in place (a C11 anonymous member is named `anon1`, `anon2`,
   ...); one that must be opaque, or that C aligns more strictly than its
-  fields, gets a named type `Outer_member` instead. Bitfield, packed, or over-aligned
-  records become structs with the C size and alignment and an `_opaque` storage
-  field; functions passing those by value are not translated.
+  fields, gets a named type `Outer_member` instead. Fields are placed at the
+  offsets Clang gives them: where `aligned` attributes move a field or extend a
+  record, `_padN` byte fields fill the gap, and a record C aligns more strictly
+  than its Ocean fields carries a comment saying so (an Ocean variable of it may
+  be less aligned than C expects). Records with bitfields, or with a field
+  packed below its alignment (including inside an anonymous member), become
+  structs with the C size and an `_opaque` storage field. Functions passing
+  padded, over-aligned, or opaque records by value are not translated.
 - **Constants.** Enum constants and object-like macros whose value is an
   integer, float, or string constant become immutable package variables of
   the C type (`Z_OK: const i32 = 0;`, §6.16). An enum type becomes an alias
