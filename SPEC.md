@@ -1248,9 +1248,9 @@ Value-receiver methods and reading are allowed.
 There are **no pointers to immutable storage**: taking its address (`&Limit`,
 `&s.arr[1]`, `&extern.name` of a const extern variable) is a compile error.
 Const does not reach through pointers: given `s: const S` with a field
-`q *int`, `*s.q = 1` is allowed. An unsized `buffer<T>` is a pointer, so its
-elements stay mutable (taking `xs.data` of a const array into a variable
-loses the const).
+`q *int`, `*s.q = 1` is allowed. An unsized `buffer<T>` is a pointer, so
+`xs.data` of a const array, string, or dynamic array may only be indexed to
+read an element (`xs.data[i]`); any other use of it is a compile error.
 
 Reading a const variable gives an ordinary value: `n := Limit;` declares a
 mutable `int`, since assignment copies (§12).
