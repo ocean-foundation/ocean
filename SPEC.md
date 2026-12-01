@@ -239,7 +239,7 @@ Type        = '*' Type                          (* pointer *)
             | 'func' Params [ Results | Type ]
             | 'extern' 'func' Params [ Type | 'void' ]   (* C function pointer, §6.13 *)
             | 'interface' '{' InterfaceBody '}'
-            | 'struct' '{' Fields '}' .         (* parses; unsupported as a type *)
+            | ( 'struct' | 'union' ) '{' { FieldDecl } '}' .   (* anonymous struct/union, §6.7.3 *)
 NamedType   = ( identifier | 'any' ) { '.' identifier } [ TypeArgs ] { '.' identifier } .
 TypeArgs    = '<' Type { ',' Type } [ ',' ] '>' .
 Dimension   = TernaryExpr .                     (* any expression except assignment/comma *)
@@ -668,8 +668,7 @@ or `rune` types (those names are ordinary identifiers, and a program may
 declare them, e.g. `type byte = u8;`). Using an undeclared `byte` or `rune` as
 a type is an "unresolved type" error.
 
-**Unsupported:** anonymous `struct {…}` type expressions. Structs cannot be
-indexed.
+Structs cannot be indexed.
 
 ### 6.2 Numeric types
 
@@ -951,6 +950,29 @@ bits := x.integer;  // 4607182418800017408: the same 8 bytes read as an int
   through `extern` functions (§11.6, §11.9), as C passes a union of the same
   fields.
 
+#### 6.7.3 Anonymous structs and unions
+
+`struct { FieldDecl... }` and `union { FieldDecl... }` are anonymous types,
+usable anywhere a type is: variables, parameters, results, fields (nested
+members, as in C), elements, pointers, `sizeof`, and composite literals.
+
+```ocean
+v := struct { a int; b string; }{a: 1, b: "x"};
+w: struct { a int; b string; } = {a: 2, b: "y"};
+w = v;                                   // the same type
+struct Outer { tag int; val union { i i32; f f32; }; }
+```
+
+- Identity is structural: two anonymous types are identical when both are
+  structs or both unions with the same field names, identical field types and
+  bitfield widths in the same order, wherever they are written (in any
+  package). They are never identical to a named struct.
+- Fields follow the rules of named structs and unions (§6.7, §6.7.2), except
+  that anonymous types have no type or value parameters, and their fields
+  cannot mention type parameters of an enclosing generic declaration.
+- They have no methods; they are C-compatible (§11.6) under the same rules as
+  named structs.
+
 ### 6.8 Raw buffers
 
 Buffers are unchecked contiguous storage, used mainly for C interop.
@@ -1157,8 +1179,14 @@ and ignored for identity. A final `...T` marks a variadic parameter.
 ### 6.14 Type declarations
 
 ```
-TypeDecl = 'type' identifier [ '=' ] Type ';' .
+TypeDecl = 'type' identifier [ '=' ] Type ';'
+         | 'type' identifier ( 'struct' | 'union' ) '{' { FieldDecl } '}' [ ';' ] .
 ```
+
+- `type Name struct { ... }` (and `type Name union { ... }`) declares exactly
+  what `struct Name { ... }` (`union Name { ... }`) does (§6.7); it cannot
+  take type or value parameters. `type Name = struct { ... };` is an alias of
+  an anonymous struct type (§6.7.3).
 
 - `type N T` (**definition**) creates a new type with `T`'s representation and
   operations but a distinct identity. It is not assignable to/from `T` or other

@@ -520,6 +520,21 @@ positionally the first) and zeroes the rest. Unions are otherwise used like
 structs (methods, pointers, `any`); `==` and map hashing compare their bytes.
 Keep a separate tag, or use an enum, to know which field is meaningful.
 
+Anonymous `struct { ... }` and `union { ... }` types work anywhere a type
+does, with structural identity (same kind, field names, types and order are
+the same type, across packages). `type Name struct { ... }` is the same as
+`struct Name { ... }` (no type/value parameters in that form).
+
+```ocean
+v := struct { a int; b string; }{a: 1, b: "x"};
+w: struct { a int; b string; } = {a: 2, b: "y"};
+w = v;
+struct Outer { tag int; val union { i i32; f f32; }; }   // nested, as in C
+```
+
+Anonymous fields cannot use an enclosing generic's type parameters, and
+anonymous types have no methods.
+
 `const` makes storage immutable. `x: const T = v;` (and `const T`
 parameters) cannot be assigned, incremented, appended to, deleted from, freed,
 or borrowed by pointer-receiver methods, including fields and elements held by
