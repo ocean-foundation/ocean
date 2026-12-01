@@ -2340,6 +2340,10 @@ files Clang evaluates, so no C is parsed by hand.
   (`zlib.deflate(...)`); no wrappers are generated. Types and constants are
   capitalized to export them (`z_stream` becomes `Z_stream`), choosing names
   that do not collide with the exported C function and variable names.
+  Typedef names are chosen before struct, union, and enum tags; a tag whose
+  leading underscores would be stripped keeps them when the stripped name is
+  taken (`typedef struct _XOM *XOM;` gives `struct _XOM` and
+  `type XOM = *_XOM;`).
   `--raw` keeps C names for types and constants and declares functions and
   globals with plain `extern` (not exported). Functions and globals named by
   an Ocean keyword or a predeclared type name (`u64`, `string`, ...), static or inline functions, functions taking a
