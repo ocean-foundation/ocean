@@ -2386,15 +2386,19 @@ files Clang evaluates, so no C is parsed by hand.
   union becomes an Ocean union (§6.7.2), and an unnamed union or struct
   declared in a field becomes an anonymous `union { ... }` or `struct { ... }`
   type (§6.7.3) in place (a C11 anonymous member is named `anon1`, `anon2`,
-  ...); one that must be opaque, or that C aligns more strictly than its
-  fields, gets a named type `Outer_member` instead. Fields are placed at the
-  offsets Clang gives them: where `aligned` attributes move a field or extend a
-  record, `_padN` byte fields fill the gap, and a record C aligns more strictly
-  than its Ocean fields carries a comment saying so (an Ocean variable of it may
-  be less aligned than C expects). Records with bitfields, or with a field
-  packed below its alignment (including inside an anonymous member), become
-  structs with the C size and an `_opaque` storage field. Functions passing
-  padded, over-aligned, or opaque records by value are not translated.
+  ...); one that must be opaque, or that C aligns more strictly than 16
+  bytes, gets a named type `Outer_member` instead. Fields are placed at the
+  offsets Clang gives them: where `packed` and `aligned` attributes (or
+  `#pragma pack`) move a field, it gets `pack` or `align(n)` (§6.7.4); a
+  record C aligns more strictly than its fields gets `align(n)` on its first
+  field; and `_padN` byte fields fill any other gap and reach the C size. A
+  record C aligns to more than 16 bytes carries a comment saying so (an Ocean
+  variable of it may be less aligned than C expects). Records with bitfields,
+  or with an anonymous member whose fields are not at their natural offsets,
+  become structs with the C size and an `_opaque` storage field (aligned
+  with `align(n)` up to 16). Functions passing records with bitfields,
+  padding, `pack`/`align(n)` fields, or opaque storage by value are not
+  translated.
 - **Constants.** Enum constants and object-like macros whose value is an
   integer, float, or string constant become immutable package variables of
   the C type (`Z_OK: const i32 = 0;`, §6.16). An enum type becomes an alias

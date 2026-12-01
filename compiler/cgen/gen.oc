@@ -27,7 +27,26 @@ struct Rec {
 
 // A Plan is how a record is emitted: its field lines (with explicit padding
 // where aligned/packed attributes move fields), or why it must be opaque.
-struct Plan { lines []string; why string; align int; padded bool; }
+// mods and nats parallel lines: a field's modifiers and natural alignment
+// (0 for padding and comment lines).
+struct Plan { lines []string; mods []string; nats []int; why string; align int; padded bool; modified bool; }
+
+// fieldMods spells the modifiers that give a field of natural alignment a
+// the alignment e: pack, align(n), or both.
+func fieldMods(e int, a int) string {
+    if (e == a) return "";
+    if (e > a) return "align(" + strconv.Itoa(e) + ") ";
+    return e == 1 ? "pack " : "pack align(" + strconv.Itoa(e) + ") ";
+}
+
+// placeAlign is the alignment that puts a field of natural alignment a
+// right after cur at offset o, within a record aligned to ra: a itself when
+// it does, else the smallest that does (0 if none up to 16 does).
+func placeAlign(cur int, o int, a int, ra int) int {
+    if (roundUp(cur, a) == o && a <= ra) return a;
+    for (e := 1; e <= 16 && e <= ra; e *= 2) { if (roundUp(cur, e) == o) return e; }
+    return 0;
+}
 
 struct Enm { id string; tag string; node *J; own bool; order int; alias string; needed bool; kind int; }   // kind: probed C integer type (macroType codes), 0 = unknown (int)
 struct Tdef { name string; qual string; node *J; own bool; order int; recId string; enumId string; }
@@ -528,7 +547,16 @@ func storage(size int, align int) string {
     if (size <= 0) return "_opaque u8;";
     a := storageAlign(size, align);
     elem := a == 8 ? "u64" : a == 4 ? "u32" : a == 2 ? "u16" : "u8";
-    return "_opaque buffer<" + elem + ", " + strconv.Itoa(size / a) + ">;";
+    mods := opaqueAlign(size, align) > a ? "align(" + strconv.Itoa(opaqueAlign(size, align)) + ") " : "";
+    return mods + "_opaque buffer<" + elem + ", " + strconv.Itoa(size / a) + ">;";
+}
+
+// opaqueAlign is the alignment of opaque storage: its element's, raised by
+// align(n) to a C alignment above 8 (up to 16).
+func opaqueAlign(size int, align int) int {
+    a := storageAlign(size, align);
+    if (align > a && align <= 16 && size % align == 0) return align;
+    return a;
 }
 
 // storageAlign is the Ocean alignment of opaque storage of a size and C alignment.
@@ -550,7 +578,7 @@ func (g *Gen) abiSafe(r *Rec, depth int) bool {
         s, a, ok := g.naturalSizeAlign(r);
         if (!ok || s != r.size || a != r.align) return false;
         p := g.plan(r, depth);
-        if (p.why != "" || p.padded || p.align != r.align) return false;
+        if (p.why != "" || p.padded || p.modified || p.align != r.align) return false;
     }
     pending := "";
     for (_, f := range r.node.inner()) {
@@ -600,10 +628,12 @@ func (g *Gen) oceanAlign(t *CT, hint string, depth int) int {
 }
 
 // plan lays out a record's fields. With probed C offsets, each field goes
-// at its C offset: padding fills gaps that aligned attributes (or packed
-// records' tails) leave, and tail padding reaches the C size. A field below
-// its Ocean alignment (packed), bitfields, or a C size Ocean cannot round to
-// make the record opaque storage of the C size.
+// at its C offset: `pack` and `align(n)` place fields that packed and
+// aligned attributes move, padding fills any other gap, and tail padding
+// reaches the C size. The first field's align(n) raises the record to a
+// stricter C alignment. Bitfields, anonymous members not at their natural
+// offsets, or a C size Ocean cannot round to make the record opaque storage
+// of the C size.
 func (g *Gen) plan(r *Rec, depth int) *Plan {
     p := new(Plan);
     p.align = 1;
@@ -620,7 +650,7 @@ func (g *Gen) plan(r *Rec, depth int) *Plan {
         if (k == "RecordDecl" || k == "EnumDecl") { pending = f.str("id"); continue; }
         if (k != "FieldDecl") continue;
         ct := parseCType(f.qualType());
-        if (ct.kind == 'a' && ct.n < 0) { p.lines.append("// flexible array member " + f.str("name") + " follows"); continue; }
+        if (ct.kind == 'a' && ct.n < 0) { p.lines.append("// flexible array member " + f.str("name") + " follows"); p.mods.append(""); p.nats.append(0); continue; }
         cname := f.str("name");
         fname := cname;
         if (fname == "" || f.flag("isImplicit")) { anon++; fname = "anon" + strconv.Itoa(anon); }
@@ -634,12 +664,14 @@ func (g *Gen) plan(r *Rec, depth int) *Plan {
         t, w := g.oType(ct, hint, true);
         if (w != "") { p.why = "field " + fname + ": " + w; break; }
         a := g.oceanAlign(ct, hint, depth);
-        if (a > p.align) p.align = a;
+        e := a;
         if (r.probed) {
             s, _, sok := g.sizeAlign(ct, hint, depth + 1);
             if (!sok) { p.why = "field " + fname + " has no known size"; break; }
-            if (r.isUnion) { if (s > cur) cur = s; }
-            else {
+            if (r.isUnion) {
+                if (s > cur) cur = s;
+                if (a > r.align) e = r.align;   // a packed union
+            } else {
                 pos := roundUp(cur, a);
                 key := cname;
                 nested, isRec := g.recs[hint];
@@ -652,17 +684,34 @@ func (g *Gen) plan(r *Rec, depth int) *Plan {
                 }
                 o, has := r.offs[key];
                 if (key == "" || !has) o = pos;
-                if (o < cur || o % a != 0) { p.why = "field " + fname + " is packed below its alignment"; break; }
-                if (o > pos) {
-                    // an aligned attribute moved the field: pad up to it
+                if (o < cur) { p.why = "field " + fname + " overlaps the previous field"; break; }
+                e = placeAlign(cur, o, a, r.align);
+                if (e == 0) {
+                    // no alignment up to 16 lands the field there: pad up to it
+                    if (o % a != 0) { p.why = "field " + fname + " cannot be placed at its C offset"; break; }
                     for (isSet(fieldNames, "_pad" + strconv.Itoa(pads))) pads++;
                     p.lines.append("_pad" + strconv.Itoa(pads) + " buffer<u8, " + strconv.Itoa(o - cur) + ">;");
+                    p.mods.append(""); p.nats.append(0);
                     pads++; p.padded = true;
+                    e = a;
                 }
                 cur = o + s;
             }
         }
+        if (e > p.align) p.align = e;
+        if (e != a) p.modified = true;
         p.lines.append(g.sanitize(fname) + " " + t + ";");
+        p.mods.append(fieldMods(e, a)); p.nats.append(a);
+    }
+    // a stricter C alignment (an aligned attribute on the record) goes on the first field
+    if (p.why == "" && r.probed && p.align < r.align && r.align <= 16) {
+        for (i, fa := range p.nats) {
+            if (fa == 0) continue;
+            p.mods[i] = fieldMods(r.align, fa);
+            break;
+        }
+        p.align = r.align;
+        p.modified = true;
     }
     if (p.why == "" && r.probed) {
         if (r.size < cur || r.size % p.align != 0) p.why = "its C size does not fit its fields' alignment (packed)";
@@ -671,6 +720,7 @@ func (g *Gen) plan(r *Rec, depth int) *Plan {
             n := r.isUnion ? r.size : r.size - cur;
             for (isSet(fieldNames, "_pad" + strconv.Itoa(pads))) pads++;
             p.lines.append("_pad" + strconv.Itoa(pads) + " buffer<u8, " + strconv.Itoa(n) + ">;");
+            p.mods.append(""); p.nats.append(0);
             p.padded = true;
         }
     }
@@ -678,8 +728,11 @@ func (g *Gen) plan(r *Rec, depth int) *Plan {
         p.lines = make([]string);
         s, a := r.size, r.align;
         if (!r.probed) { s2, a2, ok := g.recSizeAlign(r, depth + 1); s = ok ? s2 : 0; a = ok ? a2 : 1; }
-        p.align = storageAlign(s, a);
+        p.align = opaqueAlign(s, a);
+        return p;
     }
+    // modifiers prefix their field lines
+    for (i, m := range p.mods) p.lines[i] = m + p.lines[i];
     return p;
 }
 

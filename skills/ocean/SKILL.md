@@ -1208,8 +1208,8 @@ shared declarations once and target blocks for the differences (each
 non-host target needs its headers: `ocean target <name>` or `OCEAN_SYSROOT`). Declarations
 come from the named headers, plus their directory for header paths and for
 names like `SDL2/SDL.h`. C unions become Ocean unions (anonymous members get
-named types like `Outer_member`); bitfield and packed records become opaque
-storage of the right size; function pointers become `extern func` types (or
+named types like `Outer_member`); packed and aligned fields get `pack` and
+`align(n)`; bitfield records become opaque storage of the right size; function pointers become `extern func` types (or
 `*void` if variadic); globals become `export extern T name;`
 (`cstdio.stdout`); function-like macros,
 static inline functions, and `va_list` functions are listed as not translated.
