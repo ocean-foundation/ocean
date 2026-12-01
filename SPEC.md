@@ -1437,7 +1437,7 @@ Array dimensions in types are `TernaryExpr` expressions and buffer sizes are
 `AdditiveExpr` expressions (§3.3). A **constant length** is an integer
 literal (excluding character literals), a `const` global of integer type
 whose initializer is a constant length (`N`, or `pkg.N` from another
-package), or unary `-`/`^` and binary `+ - * / % << >> & | ^` on constant
+package), or unary `-`/`+`/`~` and binary `+ - * / % << >> & | ^` on constant
 lengths (`[N * 2 + 1]T`); it is a compile-time length (`[0]T` is allowed;
 `buffer<T, 0>` is an error). A struct's value parameter is never constant,
 even when a `const` global has its name. Any other expression — including
