@@ -520,6 +520,23 @@ positionally the first) and zeroes the rest. Unions are otherwise used like
 structs (methods, pointers, `any`); `==` and map hashing compare their bytes.
 Keep a separate tag, or use an enum, to know which field is meaningful.
 
+`const` makes storage immutable. `x: const T = v;` (and `const T`
+parameters) cannot be assigned, incremented, appended to, deleted from, freed,
+or borrowed by pointer-receiver methods, including fields and elements held by
+value. `const *T` is a pointer to an immutable `T` (the pointer variable is
+still assignable; `const const *T` is both). `&constVar` is `const *T`; `*T`
+converts implicitly to `const *T` and `const *void`, never back, even with
+`->` (going through an integer, `(p -> int) -> (*T)`, is the deliberate escape).
+`n := constVar;` gives a mutable copy. Const is shallow through other pointers
+and unsized buffers. Struct fields, results, elements and type arguments
+cannot be `const T` (only `const *T`).
+
+```ocean
+Limit: const int = 10;
+func show(p const *Point) int { return p.x; }   // p.x = 1 is an error
+func main() { pt := Point{x: 1}; show(&pt); }
+```
+
 Integer variables convert implicitly only when the destination represents the full
 source range: `i8` to `i32`, `u8` to `u16`, and `u8` to `i16` work. Narrowing,
 signed-to-unsigned conversions, and unsigned-to-signed conversions without an
@@ -1146,7 +1163,7 @@ variables, and `export extern` declarations (no wrappers).
 
 ```ocean
 // generated
-Z_OK: i32 = 0;
+Z_OK: const i32 = 0;
 export extern i32 compress2(buffer<u8> dest, *u64 destLen, buffer<u8> source, u64 sourceLen, i32 level);
 ```
 
