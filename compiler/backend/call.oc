@@ -345,7 +345,7 @@ func cCallArgs(g *Gen, n *ast.Node, ft *ast.Type, sig *CSig) (string, []string) 
         if (n.flag && i == len(n.list) - 1 && ft.variadic) { fail(g, a, "expanding arrays into C variadic calls is not supported"); break; }
         v: V;
         if (i < len(ft.params)) {
-            if (a.kind == ast.NK.Member && a.sem == ast.Sem.ArrayData && under(typeOf(g, a.a)).kind == ast.TK.String) {
+            if (stringData(g, a)) {
                 // C may write through string data: pass a scratch copy
                 sv := genExpr(g, a.a);
                 r := tmp(g); emit(g, r + " = call ptr @oc_str_cdup(ptr " + sv.r + ")");
@@ -402,14 +402,34 @@ func slotBits(g *Gen, v V) string {
     return r;
 }
 
-// genFFICall performs a C variadic call through libffi.
-// ffiCapture evaluates the fixed arguments and boxes every extra one.
-func ffiCapture(g *Gen, n *ast.Node) []V {
+// stringData reports whether a is `s.data` of a string, which a C call
+// receives as an isolated copy (§11.6).
+func stringData(g *Gen, a *ast.Node) bool {
+    return a.kind == ast.NK.Member && a.sem == ast.Sem.ArrayData && under(typeOf(g, a.a)).kind == ast.TK.String;
+}
+
+// ffiCapture evaluates the fixed arguments and boxes every extra one. A
+// string's .data is passed as a scratch copy, returned to be freed after the
+// call; a deferred call captures a copy of the string itself instead, which
+// the thunk converts (ffiStringData).
+func ffiCapture(g *Gen, n *ast.Node, deferred bool) ([]V, []string) {
     s := n.sym;
     ft := s.ty;
     nfixed := len(ft.params);
     out := make([]V);
-    for (i := 0; i < nfixed; i++) out.append(conv(g, genExpr(g, n.list[i]), ft.params[i]));
+    scratch := make([]string);
+    for (i := 0; i < nfixed; i++) {
+        a := n.list[i];
+        if (stringData(g, a)) {
+            sv := genExpr(g, a.a);
+            if (deferred) { out.append(copyV(g, sv)); continue; }
+            r := tmp(g); emit(g, r + " = call ptr @oc_str_cdup(ptr " + sv.r + ")");
+            scratch.append(r);
+            out.append(mkV(r, ft.params[i]));
+            continue;
+        }
+        out.append(conv(g, genExpr(g, a), ft.params[i]));
+    }
     anyT := check.TAny();
     extras := alloca(g, check.DynOf(anyT));
     emit(g, "store ptr null, ptr " + extras);
@@ -441,6 +461,22 @@ func ffiCapture(g *Gen, n *ast.Node) []V {
     ex := tmp(g); emit(g, ex + " = load ptr, ptr " + extras);
     // The caller or defer record owns the freshly built extras array.
     out.append(freshNoTemp(ex, check.DynOf(anyT)));
+    return out, scratch;
+}
+
+// ffiStringData converts the strings a deferred call captured for .data
+// arguments to the C pointers ffiCall passes.
+func ffiStringData(g *Gen, n *ast.Node, vals []V) []V {
+    ft := n.sym.ty;
+    out := make([]V);
+    for (i, v := range vals) {
+        if (i < len(ft.params) && stringData(g, n.list[i])) {
+            p := tmp(g); emit(g, p + " = call ptr @oc_str_cdata(ptr " + v.r + ")");
+            out.append(mkV(p, ft.params[i]));
+            continue;
+        }
+        out.append(v);
+    }
     return out;
 }
 
@@ -480,9 +516,10 @@ func ffiCall(g *Gen, s *ast.Symbol, vals []V, t *ast.Type) V {
 
 // genFFICall performs a C variadic call through libffi.
 func genFFICall(g *Gen, n *ast.Node, t *ast.Type) V {
-    vals := ffiCapture(g, n);
+    vals, scratch := ffiCapture(g, n, false);
     setSite(g, n);
     result := ffiCall(g, n.sym, vals, t);
+    for (_, r := range scratch) emit(g, "call void @oc_free(ptr " + r + ")");
     nfixed := len(vals) - 1;
     if (g.trackTemps) {
         exSlot := alloca(g, vals[nfixed].t);
