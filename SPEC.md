@@ -2034,9 +2034,10 @@ ExternParam = Type [ identifier | '_' ] .
   of the package under its C name, whatever its case: other packages call,
   read, assign and address it as `pkg.name` exactly as the declaring package
   uses `extern.name` (`clib.abs(-1)`, `clib.opterr = 0`, `&clib.qsort`).
-  An exported extern shares the package namespace (§4.1), so another
-  package-level declaration of the same name is an error; inside its own
-  package a bare `name` is still an error (use `extern.name`). Without
+  An exported extern's name must not collide with another package-level
+  declaration (§4.1). Inside its own package it is still only `extern.name`:
+  it does not shadow anything, so `export extern void free(*void p);` leaves
+  the builtin `free` usable there. Without
   `export`, externs are never visible to other packages. `export` is a keyword
   only directly before `extern` at file scope; elsewhere it is an ordinary
   identifier.
