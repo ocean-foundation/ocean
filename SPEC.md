@@ -2382,7 +2382,8 @@ files Clang evaluates, so no C is parsed by hand.
   toolchain. Only C headers are needed (a sysroot with just libc headers
   works). cgen refuses a target whose `<stdlib.h>` is not found, or is found
   only in the host's include directories, instead of letting Clang fall back
-  to the host's headers.
+  to the host's headers. `OCEAN_SYSROOT` applies to every target and is
+  checked the same way (`OCEAN_SYSROOT=/` gives the host's headers).
 
 ## 12. Memory and ownership
 
