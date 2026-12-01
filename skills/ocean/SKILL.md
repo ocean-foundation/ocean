@@ -340,8 +340,8 @@ also applies to editor overlays and test discovery; it does not select individua
 native OS/architecture combinations. Use inline assembly selectors for those.
 
 Capitalized names are exported (including types, globals, and receiver methods);
-lowercase names remain package-private. Extern declarations are file-scoped and
-are not exported. Import cycles and conflicting declarations fail.
+lowercase names remain package-private. Extern declarations are package-wide
+and exported only with `export extern` (under their C name, any case). Import cycles and conflicting declarations fail.
 
 Unknown external modules are **not** automatically fetched during compilation
 (`ocean build`, `ocean check`, or `ocean test`); declare and fetch remote
@@ -1101,8 +1101,10 @@ func hello() { extern.puts("Hello, Ocean!\0".data); }
 ```
 
 Extern declarations use return-type-first and parameter-type-first syntax,
-end with `;`, and are called as `extern.name(...)`. Redeclare in each calling
-file. Match the host C ABI: use `i32` for typical C `int`, raw buffers for C
+end with `;`, and are called as `extern.name(...)` from any file of the
+package (redeclarations must agree). `export extern i32 abs(i32 x);` also lets
+other packages use it as `pkg.abs(...)` (and `export extern i32 opterr;` as
+`pkg.opterr`); `export` is only a keyword there. Match the host C ABI: use `i32` for typical C `int`, raw buffers for C
 strings, and explicit NUL terminators when required. Ocean collection headers
 are not C pointers; pass `.data`. Use `*void` for C void pointers; conversion
 back to a typed pointer requires a cast. C variadic forwarding uses libffi;
@@ -1140,27 +1142,26 @@ func split() int { d := extern.div(17, 5); return d.quot->int; } // 3
 
 `ocean cgen -o zlib/zlib.oc zlib.h` translates C headers into checked-in Ocean
 source using Clang: structs, typedef aliases, enum and constant-macro
-variables, `extern` declarations, and exported wrappers.
+variables, and `export extern` declarations (no wrappers).
 
 ```ocean
 // generated
 Z_OK: i32 = 0;
-extern i32 compress2(buffer<u8> dest, *u64 destLen, buffer<u8> source, u64 sourceLen, i32 level);
-func Compress2(dest buffer<u8>, destLen *u64, source buffer<u8>, sourceLen u64, level i32) i32 { return extern.compress2(dest, destLen, source, sourceLen, level); }
+export extern i32 compress2(buffer<u8> dest, *u64 destLen, buffer<u8> source, u64 sourceLen, i32 level);
 ```
 
 Put the output in its own package and add `link z` to `ocean.mod`; other
-packages call the wrappers (`zlib.Compress2(...)`), since externs are
-file-scoped. Names are capitalized to export them (`--raw` keeps C names and
-skips wrappers). Options: `-p package`, `-I dir`, `-D name=value`, and
+packages call C functions and use C globals under their C names
+(`zlib.compress2(...)`). Type and constant names are capitalized to export
+them (`--raw` keeps all C names and exports nothing). Options: `-p package`, `-I dir`, `-D name=value`, and
 `--targets x86_64-linux,aarch64-macos` (or `native`, `all`), which writes
 shared declarations once and target blocks for the differences. Declarations
 come from the named headers, plus their directory for header paths and for
 names like `SDL2/SDL.h`. C unions become Ocean unions (anonymous members get
 named types like `Outer_member`); bitfield and packed records become opaque
 storage of the right size; function pointers become `extern func` types (or
-`*void` if variadic); globals become `extern T name;` plus an accessor
-returning their address (`*cstdio.Stdout()`); function-like macros,
+`*void` if variadic); globals become `export extern T name;`
+(`cstdio.stdout`); function-like macros,
 static inline functions, and `va_list` functions are listed as not translated.
 
 ### Exporting functions to C: `extern func`
@@ -1204,9 +1205,10 @@ extern func byValue(a *void, b *void) i32 {
   (no `extern` declaration needed there): `extern.exported(4)`. A bare
   `exported(4)` or `f := exported` is an error, so every C-convention call is
   explicit. `defer extern.exported(4);` works.
-- `extern func`s are **never visible to other packages**, even when
-  capitalized; another package can only reach one through a matching
-  `extern float exported(i32 arg);` declaration (the C symbol).
+- `extern func`s are **not visible to other packages**, even when
+  capitalized, unless declared `export extern func name(...)`: then other
+  packages call it as `pkg.name(...)`. Otherwise another package can only
+  reach one through a matching `extern float exported(i32 arg);` declaration.
 - Only C ABI scalars and C-compatible structs (above) cross the boundary:
   `bool`, floats, 8/16/32/64-bit integers, pointers (`*void`, `*T`), unsized
   `buffer<T>` (a C pointer), and structs of those. At most one result; no

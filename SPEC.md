@@ -78,7 +78,7 @@ type      union     varint    varuint
 `varuint(n)` (§6.2.1) and must always be followed by `(width)`.
 
 **Not keywords** (they are ordinary identifiers that have special meaning only
-in certain positions): `true`, `false`, `sizeof`, `zero`, `make`, `new`, `len`,
+in certain positions): `export` (before `extern`, §11.6), `true`, `false`, `sizeof`, `zero`, `make`, `new`, `len`,
 `free`, `delete`, `recover`, `forward`, `map`, `buffer`, `array`,
 `void`, and all built-in type names (`int`, `string`, …). See §5.1 and §9.10.
 
@@ -416,7 +416,8 @@ Remaining statement grammars are given in §10.
 - Package-level declarations (functions, types, structs, enums, interfaces,
   global variables) are shared across all files of the package. Two package-level
   declarations with the same name (in any files) are an error.
-- **Imports and `extern` declarations are file-scoped** (§4.4, §11.6).
+- **Imports are file-scoped** (§4.4). `extern` declarations are package-wide
+  (§11.6).
 - A directory with no Ocean sources is an error.
 
 ### 4.2 Modules
@@ -518,9 +519,11 @@ Otherwise resolution fails. **Import cycles are errors.**
 - **Methods** follow the same rule: an unexported method cannot be called from
   another package. **Enum variants** likewise: an unexported variant name cannot
   be used from another package.
-- An **`extern func`** (§11.9) is never accessible from another package,
-  whatever its capitalization; it is called as `extern.name(...)` within its
-  own package and, through its C symbol, from C or from `extern` declarations.
+- An **`extern func`** (§11.9) or `extern` declaration (§11.6) is accessible
+  from another package only when declared with `export` (`export extern ...`),
+  whatever its capitalization, and then as `pkg.name` (not through a dot
+  import). Otherwise it is called as `extern.name(...)` within its own package
+  and, through its C symbol, from C or from `extern` declarations.
 - **Struct fields are not access-controlled**: any field of an accessible struct
   value may be read and written from any package.
 - The built-in `Result` and `Optional` types and all their variants and methods
@@ -1933,9 +1936,9 @@ dispatches dynamically.
 ### 11.6 `extern` functions
 
 ```
-ExternDecl = 'extern' ( Type | 'void' ) identifier
+ExternDecl = [ 'export' ] 'extern' ( Type | 'void' ) identifier
              '(' [ 'void' | ExternParam { ',' ExternParam } [ ',' '...' ] ] ')' ';'
-           | 'extern' Type identifier ';' .              (* a C global variable *)
+           | [ 'export' ] 'extern' Type identifier ';' .   (* a C global variable *)
 ExternParam = Type [ identifier | '_' ] .
 ```
 
@@ -1950,9 +1953,20 @@ ExternParam = Type [ identifier | '_' ] .
 
 - C-style order: result type, name, then `type [name]` parameters.
   `()` and `(void)` mean no parameters. Only at file scope.
-- Externs are **file-scoped**: they are visible only in the declaring file,
-  must be redeclared in every file that uses them, and are never exported.
-  Identical redeclarations in one file are merged; conflicting ones are errors.
+- Externs are **package-wide**: a declaration in any file of the package is
+  visible as `extern.name` in all of its files. The same name may be declared
+  again (in the same or another file) only with the same types; conflicting
+  redeclarations are errors.
+- **`export extern`.** `export` before `extern` makes the declaration a member
+  of the package under its C name, whatever its case: other packages call,
+  read, assign and address it as `pkg.name` exactly as the declaring package
+  uses `extern.name` (`clib.abs(-1)`, `clib.opterr = 0`, `&clib.qsort`).
+  An exported extern shares the package namespace (§4.1), so another
+  package-level declaration of the same name is an error; inside its own
+  package a bare `name` is still an error (use `extern.name`). Without
+  `export`, externs are never visible to other packages. `export` is a keyword
+  only directly before `extern` at file scope; elsewhere it is an ordinary
+  identifier.
 - They must be called as `extern.name(args)`; a bare `name(...)` is an error.
   The same applies to `extern func` definitions (§11.9).
 - Types must match the C ABI by hand (C `int` is `i32`; Ocean `int` is 64-bit).
@@ -2121,7 +2135,7 @@ library (`os`).
 ### 11.9 `extern func` definitions
 
 ```
-ExternFuncDecl = 'extern' 'func' identifier Params [ Results | Type ] Block .
+ExternFuncDecl = [ 'export' ] 'extern' 'func' identifier Params [ Results | Type ] Block .
 ```
 
 ```ocean
@@ -2152,12 +2166,14 @@ through the C ABI.
   callback (for example a `qsort` comparator or a `pthread_create` start
   routine); it converts implicitly to `*void`. For a C variadic extern it has
   type `*void`. It names the same symbol `extern.name(...)` calls: an extern
-  func of this package, or the file's `extern` declaration (§11.6), so it also
+  func of this package, or the package's `extern` declaration (§11.6), so it also
   gives the address of a C function. C may call it from any thread, including threads C created: such a call runs ordinary Ocean code
   (allocation, `defer`, `recover`), but that thread is not an Ocean thread, so
   the `threads` APIs that need the calling thread's ID panic there.
 - It is a package-level declaration (§4.1) and shares the package namespace.
-  It is **never exported to other packages** (§4.5), even when capitalized.
+  It is **not exported to other packages** (§4.5), even when capitalized,
+  unless declared `export extern func`; other packages then call it (and take
+  its C function pointer) as `pkg.name`, with the C calling convention.
 - At most one result. Each parameter and the result must be a C ABI scalar:
   `bool`, a float, an integer of 8, 16, 32, or 64 bits (including `varint(n)`
   and `varuint(n)` of those widths), a pointer (including `*void`), or an
@@ -2251,14 +2267,16 @@ files Clang evaluates, so no C is parsed by hand.
   macros are not translated.
 - **Function pointers and globals.** A function pointer becomes an extern func
   type (§6.13), or `*void` when variadic or not expressible. A global variable
-  becomes an extern variable (§11.6) plus, unless `--raw`, an exported
-  accessor returning its address (`stdout` becomes `func Stdout() **FILE`);
-  thread-local globals are not translated.
-- **Functions.** Each linkable function becomes an `extern` declaration plus,
-  because externs are file-scoped (§11.6), an exported wrapper whose name
-  capitalizes the C name (`deflate` becomes `Deflate`). Types and constants are
-  capitalized the same way (`z_stream` becomes `Z_stream`). `--raw` keeps C
-  names and emits no wrappers. Static or inline functions, functions taking a
+  becomes an `export extern` variable (§11.6), used from other packages under
+  its C name (`cstdio.stdout`); thread-local globals are not translated.
+- **Functions.** Each linkable function becomes an `export extern`
+  declaration (§11.6), called from other packages under its C name
+  (`zlib.deflate(...)`); no wrappers are generated. Types and constants are
+  capitalized to export them (`z_stream` becomes `Z_stream`), choosing names
+  that do not collide with the exported C function and variable names.
+  `--raw` keeps C names for types and constants and declares functions and
+  globals with plain `extern` (not exported). Functions and globals named by
+  an Ocean keyword, static or inline functions, functions taking a
   `va_list`, and declarations using `long double` (where it is not `double`),
   `__int128`, complex, or vector types are listed in a trailing comment
   instead.

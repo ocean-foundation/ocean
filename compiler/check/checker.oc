@@ -37,6 +37,7 @@ struct Checker {
     scope *ast.Scope;
     nextId int;
     builtinPkg *ast.Package;
+    externDups []*ast.Node;  // extern declarations repeating an earlier one of the package
     packages []*ast.Package;
     errors int;
     resultSym *ast.Symbol;
@@ -203,6 +204,15 @@ func addPackageSym(c *Checker, p *ast.Package, sym *ast.Symbol, at *ast.Node) {
     p.syms.append(sym);
 }
 
+// exportExtern makes an `export extern` declaration a member of its package
+// scope, so other packages reach it as pkg.name. It is not one of p.syms: it
+// is resolved, laid out and emitted as an extern.
+func exportExtern(c *Checker, p *ast.Package, s *ast.Symbol, at *ast.Node) {
+    old := p.scope.LookupLocal(s.name);
+    if (!nilS(old)) { pkgErr(c, at.src, "exported extern " + s.name + " conflicts with a package declaration of the same name"); return; }
+    p.scope.Insert(s);
+}
+
 func declKind(c *Checker, n *ast.Node) ast.SK {
     switch (n.kind) {
     case ast.NK.Func: return ast.SK.Func;
@@ -222,16 +232,25 @@ func collectPackage(c *Checker, p *ast.Package) {
         if (nilN(src.file)) continue;
         for (_, d := range src.file.list) {
             if (d.kind == ast.NK.Extern) {
-                ex, ok := src.externs[d.name];
+                // extern declarations are package-wide; the same C name may be
+                // declared again (in any file) if it agrees (checked in resolveDecls)
+                ex, ok := p.externs[d.name];
                 if (ok) {
-                    if (!sameExtern(ex.node, d)) pkgErr(c, src, "conflicting extern declarations: " + d.name);
+                    if (ex.src == src && !sameExtern(ex.node, d)) pkgErr(c, src, "conflicting extern declarations: " + d.name);
+                    if (d.export && !ex.exported) { ex.exported = true; exportExtern(c, p, ex, d); }
                     d.sym = ex;
+                    c.externDups.append(d);
                     continue;
                 }
                 s := newSym(c, ast.SK.Extern, d.name, d);
                 s.global = true;
-                src.externs[d.name] = s;
+                p.externs[d.name] = s;
                 d.sym = s;
+                if (d.export) {
+                    // visible to other packages as pkg.name
+                    s.exported = true;
+                    exportExtern(c, p, s, d);
+                }
                 continue;
             }
             if (d.kind == ast.NK.VarDecl) {
@@ -249,7 +268,7 @@ func collectPackage(c *Checker, p *ast.Package) {
             s := newSym(c, declKind(c, d), d.name, d);
             d.sym = s;
             if (p == c.builtinPkg) { s.builtin = true; s.exported = true; }
-            if (d.kind == ast.NK.Func && d.flag2) { s.cexport = true; s.exported = false; }
+            if (d.kind == ast.NK.Func && d.flag2) { s.cexport = true; s.exported = d.export; }
             if (d.kind == ast.NK.Func) c.funcs.append(s);
             declRef(c, src, d.nameLine, d.nameCol, s, zero(*ast.Type));
             addPackageSym(c, p, s, d);
@@ -292,6 +311,42 @@ func sameExtern(a *ast.Node, b *ast.Node) bool {
     if (len(a.list) != len(b.list) || a.flag != b.flag || a.flag3 != b.flag3 || !sameTypeSyntax(a.a, b.a)) return false;
     for (i := 0; i < len(a.list); i++) { if (!sameTypeSyntax(a.list[i].a, b.list[i].a)) return false; }
     return true;
+}
+
+// sortedExterns returns a package's extern declarations in source order.
+func sortedExterns(p *ast.Package) []*ast.Symbol {
+    out := make([]*ast.Symbol);
+    for (_, src := range p.files) {
+        if (nilN(src.file)) continue;
+        for (_, d := range src.file.list) {
+            if (d.kind == ast.NK.Extern && !nilS(d.sym) && d.sym.node == d) out.append(d.sym);
+        }
+    }
+    return out;
+}
+
+// checkExternDups checks that every redeclaration of a package's extern (in
+// another file, resolved in that file's scope) agrees with the first one.
+func checkExternDups(c *Checker, p *ast.Package) {
+    for (_, d := range c.externDups) {
+        if (d.src.pkg != p) continue;
+        ex := d.sym;
+        if (nilT(ex.ty) || d.src == ex.src) continue;
+        c.src = d.src;
+        same := d.flag == ex.node.flag && d.flag3 == ex.node.flag3 && len(d.list) == len(ex.node.list);
+        if (same && d.flag3) same = Identical(resolveType(c, d.a), ex.ty);
+        else if (same) {
+            ft := ex.ty;
+            for (i := 0; same && i < len(d.list); i++) same = Identical(resolveType(c, d.list[i].a), ft.params[i]);
+            rt := tVoid;
+            if (!nilN(d.a)) rt = resolveType(c, d.a);
+            if (same) {
+                if (len(ft.results) == 0) same = rt.kind == ast.TK.Void;
+                else same = Identical(rt, ft.results[0]);
+            }
+        }
+        if (!same) err(c, d, "conflicting extern declarations: " + d.name + " (first declared at " + ex.node.Pos() + ")");
+    }
 }
 
 // collectMethods attaches methods to their receiver type symbols.
@@ -447,10 +502,8 @@ func resolveDecls(c *Checker, p *ast.Package) {
         resolveSymType(c, s);
     }
     checkValueCycles(c, p.syms);
-    for (_, src := range p.files) {
-        c.src = src;
-        for (_, ex := range src.externs) resolveExtern(c, ex);
-    }
+    for (_, ex := range sortedExterns(p)) { c.src = ex.src; resolveExtern(c, ex); }
+    checkExternDups(c, p);
     for (_, s := range p.syms) {
         if (s.kind == ast.SK.Struct || s.kind == ast.SK.Enum || s.kind == ast.SK.TypeDef) {
             for (_, m := range s.methodList) { c.src = m.src; resolveFuncSig(c, m); }
@@ -505,13 +558,11 @@ func checkPackageDeclsLayout(c *Checker, p *ast.Package) {
             }
         }
     }
-    for (_, src := range p.files) {
-        c.src = src;
-        for (_, ex := range src.externs) {
-            if (!nilT(ex.ty) && ex.ty.kind == ast.TK.Func) {
-                for (_, pt := range ex.ty.params) { c.CheckLayoutSize(ex.node, pt); checkInstanceBitfields(c, ex.node, pt); }
-                for (_, rt := range ex.ty.results) { c.CheckLayoutSize(ex.node, rt); checkInstanceBitfields(c, ex.node, rt); }
-            }
+    for (_, ex := range sortedExterns(p)) {
+        c.src = ex.src;
+        if (!nilT(ex.ty) && ex.ty.kind == ast.TK.Func) {
+            for (_, pt := range ex.ty.params) { c.CheckLayoutSize(ex.node, pt); checkInstanceBitfields(c, ex.node, pt); }
+            for (_, rt := range ex.ty.results) { c.CheckLayoutSize(ex.node, rt); checkInstanceBitfields(c, ex.node, rt); }
         }
     }
 }
