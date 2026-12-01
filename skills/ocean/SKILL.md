@@ -1185,7 +1185,8 @@ Put the output in its own package and add `link z` to `ocean.mod`; other
 packages call C functions and use C globals under their C names
 (`zlib.compress2(...)`). Type and constant names are capitalized to export
 them (`--raw` keeps all C names and exports nothing). Options: `-p package`, `-I dir`, `-D name=value`, and
-`--targets x86_64-linux,aarch64-macos` (or `native`, `all`), which writes
+`--targets x86_64-linux,aarch64-macos` (or `native`, `all`, or `installed`
+for the targets whose headers are available), which writes
 shared declarations once and target blocks for the differences (each
 non-host target needs its headers: `ocean target <name>` or `OCEAN_SYSROOT`). Declarations
 come from the named headers, plus their directory for header paths and for

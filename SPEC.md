@@ -2375,7 +2375,8 @@ files Clang evaluates, so no C is parsed by hand.
   `__int128`, complex, or vector types are listed in a trailing comment
   instead.
 - **Targets.** Output is for the build target unless `--targets` lists
-  targets (`x86_64-linux,aarch64-macos`, `native`, or `all`): declarations that
+  targets (`x86_64-linux,aarch64-macos`, `native`, `all`, or `installed`,
+  every target whose C headers are available): declarations that
   are the same everywhere are written once, and the rest go in target blocks
   (§4.8). Each target needs its C headers: the host's own, the managed
   target (`ocean target <name>`), `OCEAN_SYSROOT`, or a system cross
