@@ -20,7 +20,12 @@ struct Rec {
     probed bool;
     needed bool;        // referenced by the current generation pass
     full bool;          // its fields are needed (by value, or declared in an own header)
+    offs map[string]int;   // probed C offset of each named, non-bitfield field
 }
+
+// A Plan is how a record is emitted: its field lines (with explicit padding
+// where aligned/packed attributes move fields), or why it must be opaque.
+struct Plan { lines []string; why string; align int; padded bool; }
 
 struct Enm { id string; tag string; node *J; own bool; order int; alias string; needed bool; kind int; }   // kind: probed C integer type (macroType codes), 0 = unknown (int)
 struct Tdef { name string; qual string; node *J; own bool; order int; recId string; enumId string; }
@@ -467,20 +472,31 @@ func (g *Gen) skip(what string, why string) { g.skipped.append(what + ": " + why
 
 func storage(size int, align int) string {
     if (size <= 0) return "_opaque u8;";
-    a := align;
-    if (a > 8) a = 8;
-    for (a > 1 && size % a != 0) a /= 2;
+    a := storageAlign(size, align);
     elem := a == 8 ? "u64" : a == 4 ? "u32" : a == 2 ? "u16" : "u8";
     return "_opaque buffer<" + elem + ", " + strconv.Itoa(size / a) + ">;";
 }
 
+// storageAlign is the Ocean alignment of opaque storage of a size and C alignment.
+func storageAlign(size int, align int) int {
+    if (size <= 0) return 1;
+    a := align;
+    if (a > 8) a = 8;
+    for (a > 1 && size % a != 0) a /= 2;
+    return a < 1 ? 1 : a;
+}
+
 // abiSafe reports whether a record emitted with real fields passes by value
-// exactly as C passes it. Unions qualify: Ocean unions lower like C's.
+// exactly as C passes it. Unions qualify: Ocean unions lower like C's. A
+// record needing padding fields or with a larger C alignment does not (C
+// classifies its padding bytes differently).
 func (g *Gen) abiSafe(r *Rec, depth int) bool {
     if (none(r.node) || depth > 64) return false;
     if (r.probed) {
         s, a, ok := g.naturalSizeAlign(r);
         if (!ok || s != r.size || a != r.align) return false;
+        p := g.plan(r, depth);
+        if (p.why != "" || p.padded || p.align != r.align) return false;
     }
     pending := "";
     for (_, f := range r.node.inner()) {
@@ -517,30 +533,40 @@ func (g *Gen) recordOf(t *CT, hint string) *Rec {
     return zero(*Rec);
 }
 
-// recordText generates a struct declaration (bodies are generated last, once
-// every by-value use is known).
-func (g *Gen) recordText(r *Rec) string {
+// oceanAlign is the alignment Ocean gives the emitted type of a C type: the
+// C alignment for scalars, and for a record the alignment of its emitted
+// fields or opaque storage (which may be smaller than C's).
+func (g *Gen) oceanAlign(t *CT, hint string, depth int) int {
+    for (t.kind == 'a') t = t.elem;
+    r := g.recordOf(t, hint);
+    if (!noneRec(r) && depth < 64) return g.plan(r, depth + 1).align;
+    _, a, ok := g.sizeAlign(t, hint, depth + 1);
+    if (!ok || a < 1) return 1;
+    return a > 8 ? 8 : a;
+}
+
+// plan lays out a record's fields. With probed C offsets, each field goes
+// at its C offset: padding fills gaps that aligned attributes (or packed
+// records' tails) leave, and tail padding reaches the C size. A field below
+// its Ocean alignment (packed), bitfields, or a C size Ocean cannot round to
+// make the record opaque storage of the C size.
+func (g *Gen) plan(r *Rec, depth int) *Plan {
+    p := new(Plan);
+    p.align = 1;
     name := g.recName(r);
-    what := (r.isUnion ? "union " : "struct ") + (r.tag != "" ? r.tag : r.alias);
-    if (none(r.node)) return "// " + what + " is incomplete in C: use it only through pointers\nstruct " + name + " { _opaque u8; }";
-    if (!r.full && !r.own) return "// " + what + " (opaque here: only used through pointers)\nstruct " + name + " { " + g.opaqueBody(r) + " }";
-    why := "";
-    for (_, f := range r.node.inner()) { if (f.str("kind") == "FieldDecl" && f.flag("isBitfield")) why = "it has bitfields"; }
-    if (why == "" && r.probed) {
-        s, a, ok := g.naturalSizeAlign(r);
-        if (!ok || s != r.size || a != r.align) why = "its C layout is not the natural layout (packed or aligned attributes)";
-    }
-    fields := make([]string);
+    for (_, f := range r.node.inner()) { if (f.str("kind") == "FieldDecl" && f.flag("isBitfield")) p.why = "it has bitfields"; }
     pending := "";
-    anon := 0;
+    anon := 0; pads := 0;
+    cur := 0;
     for (_, f := range r.node.inner()) {
-        if (why != "") break;
+        if (p.why != "") break;
         k := f.str("kind");
         if (k == "RecordDecl") { pending = f.str("id"); continue; }
         if (k != "FieldDecl") continue;
         ct := parseCType(f.qualType());
-        if (ct.kind == 'a' && ct.n < 0) { fields.append("// flexible array member " + f.str("name") + " follows"); continue; }
-        fname := f.str("name");
+        if (ct.kind == 'a' && ct.n < 0) { p.lines.append("// flexible array member " + f.str("name") + " follows"); continue; }
+        cname := f.str("name");
+        fname := cname;
         if (fname == "" || f.flag("isImplicit")) { anon++; fname = "anon" + strconv.Itoa(anon); }
         hint := "";
         if (strings.Contains(f.qualType(), "(unnamed") || strings.Contains(f.qualType(), "(anonymous")) {
@@ -549,14 +575,62 @@ func (g *Gen) recordText(r *Rec) string {
             if (ok && nested.alias == "") nested.alias = name + "_" + fname;
         }
         t, w := g.oType(ct, hint, true);
-        if (w != "") { why = "field " + fname + ": " + w; break; }
-        fields.append(g.sanitize(fname) + " " + t + ";");
+        if (w != "") { p.why = "field " + fname + ": " + w; break; }
+        a := g.oceanAlign(ct, hint, depth);
+        if (a > p.align) p.align = a;
+        if (r.probed) {
+            s, _, sok := g.sizeAlign(ct, hint, depth + 1);
+            if (!sok) { p.why = "field " + fname + " has no known size"; break; }
+            if (r.isUnion) { if (s > cur) cur = s; }
+            else {
+                pos := roundUp(cur, a);
+                o, has := r.offs[cname];
+                if (cname == "" || !has) o = pos;
+                if (o < cur || o % a != 0) { p.why = "field " + fname + " is packed below its alignment"; break; }
+                if (o > pos) {
+                    // an aligned attribute moved the field: pad up to it
+                    p.lines.append("_pad" + strconv.Itoa(pads) + " buffer<u8, " + strconv.Itoa(o - cur) + ">;");
+                    pads++; p.padded = true;
+                }
+                cur = o + s;
+            }
+        }
+        p.lines.append(g.sanitize(fname) + " " + t + ";");
     }
-    if (why != "") return "// " + what + " is opaque: " + why + "\nstruct " + name + " { " + g.opaqueBody(r) + " }";
-    if (len(fields) == 0) return "struct " + name + " { _opaque u8; }";
+    if (p.why == "" && r.probed) {
+        if (r.size < cur || r.size % p.align != 0) p.why = "its C size does not fit its fields' alignment (packed)";
+        else if (roundUp(cur, p.align) != r.size) {
+            // trailing padding from aligned or packed attributes on the record
+            n := r.isUnion ? r.size : r.size - cur;
+            p.lines.append("_pad" + strconv.Itoa(pads) + " buffer<u8, " + strconv.Itoa(n) + ">;");
+            p.padded = true;
+        }
+    }
+    if (p.why != "") {
+        p.lines = make([]string);
+        s, a := r.size, r.align;
+        if (!r.probed) { s2, a2, ok := g.recSizeAlign(r, depth + 1); s = ok ? s2 : 0; a = ok ? a2 : 1; }
+        p.align = storageAlign(s, a);
+    }
+    return p;
+}
+
+// recordText generates a struct declaration (bodies are generated last, once
+// every by-value use is known).
+func (g *Gen) recordText(r *Rec) string {
+    name := g.recName(r);
+    what := (r.isUnion ? "union " : "struct ") + (r.tag != "" ? r.tag : r.alias);
+    if (none(r.node)) return "// " + what + " is incomplete in C: use it only through pointers\nstruct " + name + " { _opaque u8; }";
+    if (!r.full && !r.own) return "// " + what + " (opaque here: only used through pointers)\nstruct " + name + " { " + g.opaqueBody(r) + " }";
+    p := g.plan(r, 0);
+    if (p.why != "") return "// " + what + " is opaque: " + p.why + "\nstruct " + name + " { " + g.opaqueBody(r) + " }";
+    if (len(p.lines) == 0) return "struct " + name + " { _opaque u8; }";
     b: util.Buf;
+    if (r.probed && r.align > p.align) {
+        b.Add("// C aligns ").Add(what).Add(" to ").Add(strconv.Itoa(r.align)).Add(" bytes; this Ocean type is aligned to ").Add(strconv.Itoa(p.align)).Add("\n");
+    }
     b.Add(r.isUnion ? "union " : "struct ").Add(name).Add(" {\n");
-    for (_, f := range fields) b.Add("    ").Add(f).Add("\n");
+    for (_, f := range p.lines) b.Add("    ").Add(f).Add("\n");
     b.Add("}");
     return b.String();
 }
