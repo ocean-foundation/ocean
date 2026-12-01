@@ -226,7 +226,6 @@ spellings are semantically invalid; see §6.)
 
 ```
 Type        = '*' Type                          (* pointer *)
-            | 'const' '*' Type                  (* pointer to an immutable value, §6.16 *)
             | 'const' Type                      (* immutable variable or parameter only, §6.16 *)
             | '[' ']' Type                      (* dynamic array *)
             | '[' Dimension ']' Type            (* array of Dimension elements *)
@@ -762,7 +761,7 @@ of `i8` (§6.6) whose capacity always equals its length.
 - Pointers to `string` and pointers or buffers to mutable values (e.g. `*[]i8`,
   `buffer<i8>`) are not inter-convertible even with a cast.
 - Member access through a pointer auto-dereferences: `p.field`, `p.method()`.
-- `const *T` is a pointer to an immutable `T` (§6.16).
+- There are no pointers to immutable (`const`) storage (§6.16).
 
 ### 6.5 Fixed arrays: `[N]T`, `[n]T`, `array<T>`
 
@@ -1230,40 +1229,31 @@ TypeParamGroup = identifier { ',' identifier } [ Constraint ] .
 
 ### 6.16 `const`
 
-`const` makes storage immutable. It is part of a declared type in two forms:
+`const T` as the type of a variable or parameter (`limit: const int = 10;`,
+`func sum(xs const []int) int`) makes the variable immutable. It is only
+allowed there and in `extern` variables (§11.6); a struct field, element,
+map, result, type argument, pointee, or cast type cannot be `const T`. A
+const variable requires an initializer. `p: const *T` is an immutable pointer
+variable; what it points to is not const.
 
-- **`const T`** as the type of a variable or parameter (`limit: const int = 10;`,
-  `func sum(xs const []int) int`) makes the variable immutable. It is only
-  allowed there and in `extern` variables (§11.6); a struct field, element,
-  map, result, type argument, or cast type cannot be `const T`. A const
-  variable requires an initializer.
-- **`const *T`** is a pointer to an immutable `T`. The pointer variable itself
-  stays assignable; `const const *T` is an immutable variable of type
-  `const *T`. Write `const *T`, not `*const T`.
+Immutable storage is a const variable or parameter and any part of it held by
+value: a struct field, an element of an array, dynamic array, sized buffer, or
+`array.data` indexed directly, or a map entry. It cannot be assigned,
+incremented, appended to, removed from, deleted from (`delete`), released
+(`free`), copied into (`xs.data = {...}`), used as an `asm` operand, or
+borrowed by a pointer-receiver method (`s.bump()` with `func (p *P) bump()`).
+Value-receiver methods and reading are allowed.
 
-Immutable storage is a const variable or parameter, any part of one held by
-value (a struct field, an element of an array, dynamic array, sized buffer, or
-`array.data`, a map entry), and whatever a `const *T` points to (`*p`, `p.f`,
-`p[i]`). It cannot be assigned, incremented, appended to, removed from,
-deleted from (`delete`), released (`free`), copied into (`xs.data = {...}`),
-used as an `asm` operand, or borrowed by a pointer-receiver method
-(`p.bump()` with `func (p *P) bump()`). A `const *T` has only the value-receiver
-methods of `T`, so it satisfies an interface only through those. Value-receiver methods and
-reading are allowed. Const does not reach through other pointers: given
-`s: const S` with a field `q *int`, `*s.q = 1` is allowed. An unsized
-`buffer<T>` is a pointer, so its elements stay mutable (taking `xs.data` of a
-const array into a variable loses the const).
+There are **no pointers to immutable storage**: taking its address (`&limit`,
+`&s.arr[1]`, `&extern.name` of a const extern variable) is a compile error.
+Const does not reach through pointers: given `s: const S` with a field
+`q *int`, `*s.q = 1` is allowed. An unsized `buffer<T>` is a pointer, so its
+elements stay mutable (taking `xs.data` of a const array into a variable
+loses the const).
 
-Taking the address of immutable storage gives a `const *T` (`&limit` is
-`const *int`). Reading a const variable gives an ordinary value: `n := limit;`
-declares a mutable `int`, since assignment copies (§12).
-
-`*T` converts implicitly to `const *T` (§7.2), and both convert implicitly to
-`const *void`. `const *T` never converts to `*T`, `*void`, or a buffer, even
-with `->` (a compile error); it does convert to an integer, and an integer
-converts to `*T`, so `(p -> int) -> (*T)` deliberately drops the const without
-any runtime check. `const *T` and `*T` are distinct types for identity
-(`func(const *T)` is not `func(*T)`).
+Reading a const variable gives an ordinary value: `n := limit;` declares a
+mutable `int`, since assignment copies (§12). `const` is not part of a type's
+identity (`func(const int)` is `func(int)`).
 
 ---
 
@@ -1292,9 +1282,7 @@ assignments, arguments, returns, composite elements, `+=` operands) if:
    interface/`any` and `D` is an interface, or
 5. `A` is `null` and `D` (or its underlying type) is an interface, `any`,
    `Optional<T>`, or union, or
-6. `D` is `*void` and `A` is a pointer (not `const *T`) or unsized buffer; or
-   `D` is `const *void` and `A` is any pointer or unsized buffer; or `A` is
-   `*T` and `D` is `const *T` (§6.16), or
+6. `D` is `*void` and `A` is a pointer or unsized buffer, or
 7. `D` is a type list / type-set interface `A` belongs to (§7.3), or
 8. `D` is a generic family (bare generic struct name `Box`, `buffer`,
    `buffer<T>`, `array<T>`) that `A` belongs to (§7.3), or
@@ -1397,8 +1385,7 @@ are `string`.
   - `bool` → number: 0 or 1;
 - both are raw pointers or buffers (`*T ↔ *U`, `buffer<T> ↔ buffer<U>`):
   reinterpretation of address (except between `*string` and mutable
-  pointers/buffers such as `*[]i8` or `buffer<i8>`, and from `const *T` to
-  `*U` or a buffer, §6.16);
+  pointers/buffers such as `*[]i8` or `buffer<i8>`);
 - both are fixed arrays (`[M]T → [N]U`, e.g. `[8]i32 → [4]i64`): permitted only
   when both element types are **unowned** and total payload byte sizes are equal
   (`M * sizeof(T) == N * sizeof(U)`); mismatched payload byte sizes and
@@ -2017,7 +2004,7 @@ ExternParam = Type [ identifier | '_' ] .
 - **Extern variables.** `extern T name;` declares a C global variable, used
   as `extern.name`: read, assigned, and addressed (`&extern.name` is `*T`)
   like an Ocean variable, with no ownership. `extern const T name;` declares
-  one Ocean cannot assign (its address is `const *T`). `T` must be a C type: a C ABI
+  one Ocean cannot assign or take the address of. `T` must be a C type: a C ABI
   scalar, pointer (including an unsized `buffer<T>`, C's `T *`), extern func
   type, sized `buffer<T, N>` (C's `T name[N]`), or C-compatible struct.
   `extern.name(args)` calls through a variable of extern func type. Variables

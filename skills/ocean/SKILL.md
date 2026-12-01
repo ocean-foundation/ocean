@@ -535,21 +535,18 @@ struct Outer { tag int; val union { i i32; f f32; }; }   // nested, as in C
 Anonymous fields cannot use an enclosing generic's type parameters, and
 anonymous types have no methods.
 
-`const` makes storage immutable. `x: const T = v;` (and `const T`
-parameters) cannot be assigned, incremented, appended to, deleted from, freed,
-or borrowed by pointer-receiver methods, including fields and elements held by
-value. `const *T` is a pointer to an immutable `T` (the pointer variable is
-still assignable; `const const *T` is both). `&constVar` is `const *T`; `*T`
-converts implicitly to `const *T` and `const *void`, never back, even with
-`->` (going through an integer, `(p -> int) -> (*T)`, is the deliberate escape).
-`n := constVar;` gives a mutable copy. Const is shallow through other pointers
-and unsized buffers. Struct fields, results, elements and type arguments
-cannot be `const T` (only `const *T`).
+`const` makes a variable immutable. `x: const T = v;` (and `const T`
+parameters and `extern const T x;`) cannot be assigned, incremented, appended
+to, deleted from, freed, or borrowed by pointer-receiver methods, including
+fields and elements held by value. There are no pointers to const storage:
+`&constVar` is an error. `p: const *T` is an immutable pointer variable (the
+pointee stays mutable: const is shallow through pointers and unsized buffers).
+`n := constVar;` gives a mutable copy. Struct fields, results, elements and
+type arguments cannot be `const T`.
 
 ```ocean
 Limit: const int = 10;
-func show(p const *Point) int { return p.x; }   // p.x = 1 is an error
-func main() { pt := Point{x: 1}; show(&pt); }
+func total(xs const []int) int { t := 0; for (_, x := range xs) t += x; return t; }  // xs[0] = 1 is an error
 ```
 
 Integer variables convert implicitly only when the destination represents the full
