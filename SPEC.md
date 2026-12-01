@@ -226,7 +226,7 @@ spellings are semantically invalid; see §6.)
 
 ```
 Type        = '*' Type                          (* pointer *)
-            | 'const' Type                      (* immutable variable or parameter only, §6.16 *)
+            | 'const' Type                      (* immutable global or extern variable only, §6.16 *)
             | '[' ']' Type                      (* dynamic array *)
             | '[' Dimension ']' Type            (* array of Dimension elements *)
             | '[' '...' ']' Type                (* array sized by its literal; literals only *)
@@ -1229,14 +1229,15 @@ TypeParamGroup = identifier { ',' identifier } [ Constraint ] .
 
 ### 6.16 `const`
 
-`const T` as the type of a variable or parameter (`limit: const int = 10;`,
-`func sum(xs const []int) int`) makes the variable immutable. It is only
-allowed there and in `extern` variables (§11.6); a struct field, element,
-map, result, type argument, pointee, or cast type cannot be `const T`. A
+`const T` as the type of a global variable (`Limit: const int = 10;`) makes
+the variable immutable. It is only allowed there and in `extern` variables
+(§11.6); a local variable, parameter, struct field, element, map, result,
+type argument, pointee, or cast type cannot be `const T` (parameters and
+locals are copies, so const would protect nothing the caller can see). A
 const variable requires an initializer. `p: const *T` is an immutable pointer
 variable; what it points to is not const.
 
-Immutable storage is a const variable or parameter and any part of it held by
+Immutable storage is a const variable and any part of it held by
 value: a struct field, an element of an array, dynamic array, sized buffer, or
 `array.data` indexed directly, or a map entry. It cannot be assigned,
 incremented, appended to, removed from, deleted from (`delete`), released
@@ -1244,16 +1245,15 @@ incremented, appended to, removed from, deleted from (`delete`), released
 borrowed by a pointer-receiver method (`s.bump()` with `func (p *P) bump()`).
 Value-receiver methods and reading are allowed.
 
-There are **no pointers to immutable storage**: taking its address (`&limit`,
+There are **no pointers to immutable storage**: taking its address (`&Limit`,
 `&s.arr[1]`, `&extern.name` of a const extern variable) is a compile error.
 Const does not reach through pointers: given `s: const S` with a field
 `q *int`, `*s.q = 1` is allowed. An unsized `buffer<T>` is a pointer, so its
 elements stay mutable (taking `xs.data` of a const array into a variable
 loses the const).
 
-Reading a const variable gives an ordinary value: `n := limit;` declares a
-mutable `int`, since assignment copies (§12). `const` is not part of a type's
-identity (`func(const int)` is `func(int)`).
+Reading a const variable gives an ordinary value: `n := Limit;` declares a
+mutable `int`, since assignment copies (§12).
 
 ---
 

@@ -535,18 +535,18 @@ struct Outer { tag int; val union { i i32; f f32; }; }   // nested, as in C
 Anonymous fields cannot use an enclosing generic's type parameters, and
 anonymous types have no methods.
 
-`const` makes a variable immutable. `x: const T = v;` (and `const T`
-parameters and `extern const T x;`) cannot be assigned, incremented, appended
+`const` makes a global variable immutable. `X: const T = v;` (and
+`extern const T x;`) cannot be assigned, incremented, appended
 to, deleted from, freed, or borrowed by pointer-receiver methods, including
 fields and elements held by value. There are no pointers to const storage:
 `&constVar` is an error. `p: const *T` is an immutable pointer variable (the
 pointee stays mutable: const is shallow through pointers and unsized buffers).
-`n := constVar;` gives a mutable copy. Struct fields, results, elements and
-type arguments cannot be `const T`.
+`n := constVar;` gives a mutable copy. Locals, parameters, struct fields,
+results, elements and type arguments cannot be `const T`.
 
 ```ocean
 Limit: const int = 10;
-func total(xs const []int) int { t := 0; for (_, x := range xs) t += x; return t; }  // xs[0] = 1 is an error
+Primes: const []int = {2, 3, 5, 7};   // Primes[0] = 1 is an error
 ```
 
 Integer variables convert implicitly only when the destination represents the full
