@@ -31,7 +31,7 @@ struct OcType {
     const OcType *under;
 };
 enum { K_INT = 1, K_FLOAT, K_BOOL, K_STRING, K_PTR, K_DYN, K_ARRAY, K_BUFFER, K_MAP, K_STRUCT, K_ENUM, K_IFACE, K_FUNC, K_BUFLIST, K_CELLLIST, K_ENVPIN, K_RESULTESC };
-enum { F_SIGNED = 1, F_OWNED = 2, F_VARW = 4, F_MIXED = 8, F_NAMED = 16 };
+enum { F_SIGNED = 1, F_OWNED = 2, F_VARW = 4, F_MIXED = 8, F_NAMED = 16, F_UNION = 32 };
 
 typedef struct OcArr { int64_t len, cap; char *data; } OcArr;
 typedef struct { const OcType *t; void *data; } OcAny;
@@ -631,6 +631,7 @@ uint64_t oc_hash(const void *p, const OcType *t) {
         return h;
     }
     case K_STRUCT: {
+        if (t->flags & F_UNION) return mix(hash_bytes(p, t->size) + 17); /* fields overlap: hash the storage */
         uint64_t h = 17;
         for (int64_t i = 0; i < t->nfields; i++) {
             const OcField *f = &t->fields[i];
@@ -705,6 +706,7 @@ int64_t oc_equal(const void *a, const void *b, const OcType *t) {
         for (int64_t i = 0; i < t->bits; i++) if (!oc_equal((const char *)a + i * t->elem->size, (const char *)b + i * t->elem->size, t->elem)) return 0;
         return 1;
     case K_STRUCT:
+        if (t->flags & F_UNION) return memcmp(a, b, (size_t)t->size) == 0; /* fields overlap: compare the storage */
         for (int64_t i = 0; i < t->nfields; i++) {
             const OcField *f = &t->fields[i];
             if (f->bits) {

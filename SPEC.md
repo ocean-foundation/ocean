@@ -71,7 +71,7 @@ any       as        asm       break     case      continue  default
 defer     else      enum      extern    fallthrough         for
 func      goto      if        import    interface match     mixed
 null      package   panic     range     return    struct    switch
-type      varint    varuint
+type      union     varint    varuint
 ```
 
 `varint` and `varuint` begin the parameterized integer types `varint(n)` and
@@ -210,7 +210,7 @@ ImportSpec   = [ identifier | '_' | '.' ] string_lit [ 'as' ( identifier | '_' |
 
 ```
 TopLevelDecl = FuncDecl | MethodDecl | ExternDecl | VarDecl ';'
-             | TypeDecl | StructDecl | EnumDecl | InterfaceDecl
+             | TypeDecl | StructDecl | UnionDecl | EnumDecl | InterfaceDecl
              | 'target' TargetSelectors '{' { TopLevelDecl | ImportDecl } '}' .
 ```
 
@@ -893,6 +893,58 @@ struct Flags { low uint : 4; high uint : 4; ready bool : 1; }
   varint(6)`) and compiles the field. Named types and aliases are exempt:
   `type nibble varint(4); struct P { low nibble : 3; }` compiles silently.
 
+#### 6.7.2 Unions
+
+```
+UnionDecl = 'union' identifier '{' { FieldDecl } '}' .
+```
+
+A **union** is a C-style untagged union: a struct type whose fields all share
+storage starting at offset 0.
+
+```
+union intOrFloat {
+    integer int;    // 64-bit int
+    floating float; // 64-bit float
+}
+
+x := intOrFloat{floating: 1.0};
+bits := x.integer;  // 4607182418800017408: the same 8 bytes read as an int
+```
+
+- **Layout.** The size is that of the largest field, rounded up to the
+  strictest field alignment, which is also the union's alignment, as in C.
+  Writing a field changes the bytes every other field reads; reading a field
+  reinterprets whatever bytes are there. Ocean does not record which field was
+  last written. To know which field is meaningful, keep a separate tag, or use
+  an enum (§6.10).
+- **Fields must be plain data:** `bool`, numeric types (including
+  parameterized integers), pointers (including extern func types), unsized
+  `buffer<T>`, sized `buffer<T, N>` of plain data, and structs or unions whose
+  fields are all plain data. Strings, dynamic arrays, maps, interfaces, `any`,
+  type-list unions, function values, enums, and runtime-sized arrays own or
+  track data that a union could not copy or release correctly, so they are
+  rejected (`union field s has type string, which owns or tracks data; …`).
+  Fixed arrays `[N]T` carry a length header, so they are rejected too; use
+  `buffer<T, N>`. A union owns nothing and is copied bytewise.
+- Unions cannot have type parameters, value parameters, or bitfields (syntax
+  errors), and need at least one field (`union U has no fields`).
+- **Literals** initialize at most one field: `intOrFloat{floating: 1.0}`, or
+  positionally the first field, `intOrFloat{3}`. The union's other bytes are
+  zero. `intOrFloat{integer: 1, floating: 2.0}` is an error (`a union literal
+  initializes at most one field`). The zero value is all zero bytes.
+- Unions otherwise behave like structs: field access through values and
+  pointers, `&u.field`, value and pointer receiver methods, struct fields,
+  collection elements, boxing in `any`, and reflection, which reports every
+  field (each reading the shared bytes).
+- **Equality and hashing** compare the union's bytes (`memcmp`), since no single
+  field is meaningful in general. Bytes beyond the field last written keep their
+  earlier contents, so two unions holding the same narrower field compare equal
+  only if those bytes match too.
+- A union whose fields are C-compatible can be passed and returned by value
+  through `extern` functions (§11.6, §11.9), as C passes a union of the same
+  fields.
+
 ### 6.8 Raw buffers
 
 Buffers are unchecked contiguous storage, used mainly for C interop.
@@ -1437,6 +1489,7 @@ parameters:
 - numbers: numeric equality after the usual conversions; `+0.0 == -0.0`; NaN ≠ NaN.
 - strings and `[]i8`: content equality.
 - structs: field-by-field recursive equality (padding ignored).
+- unions (§6.7.2): bytewise equality of their storage.
 - arrays / dynamic arrays / fixed buffers: equal length and element-wise equal
   (capacity and address ignored). Fixed, runtime-sized, and dynamic arrays with
   matching element types are comparable; different lengths compare unequal.
@@ -1923,7 +1976,7 @@ ExternParam = Type [ identifier | '_' ] .
   - `bool`, a float, an 8, 16, 32 or 64-bit integer (including `varint(n)` and
     `varuint(n)` of those widths), a pointer, or an unsized `buffer<T>`;
   - a sized buffer `buffer<T, N>` of such elements (a C array `T[N]`); or
-  - a C-compatible struct.
+  - a C-compatible struct or union (§6.7.2).
 
   Its Ocean layout is then exactly C's natural layout. Bitfields, fixed arrays
   `[N]T` (which are not laid out like C arrays; use `buffer<T, N>`), strings,
@@ -2187,10 +2240,11 @@ files Clang evaluates, so no C is parsed by hand.
 - **Types.** C integer and float types map by size on each target (`long` is
   `i32` on Windows and Wasm); `char *` becomes `buffer<i8>`; `void *` and
   function pointers extern func types; arrays `buffer<T, N>`; typedefs become aliases
-  (`type T = U;`). Structs with natural layout get their fields. Bitfield,
-  packed, or over-aligned structs, and unions, become structs with the C size
-  and alignment and an `_opaque` storage field; functions passing those by
-  value are not translated.
+  (`type T = U;`). Structs and unions with natural layout get their fields: a C
+  union becomes an Ocean union (§6.7.2), and an anonymous union or struct
+  member becomes a named type `Outer_member`. Bitfield, packed, or over-aligned
+  records become structs with the C size and alignment and an `_opaque` storage
+  field; functions passing those by value are not translated.
 - **Constants.** Enum constants and object-like macros whose value is an
   integer, float, or string constant become package variables of the C type
   (`Z_OK: i32 = 0;`); an enum type becomes `type E = i32;`. Function-like

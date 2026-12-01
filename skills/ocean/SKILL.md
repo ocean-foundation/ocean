@@ -499,6 +499,27 @@ warning and still compiles: `struct Small { num varint(6) : 5; }`. This warning
 does not apply to named types or aliases backed by `varint`, such as
 `type nibble varint(4); struct Packed { low nibble : 3; }`.
 
+`union` declares a C-style untagged union (`union` is a keyword): every field
+starts at offset 0, the size is the largest field's rounded up to the strictest
+field alignment, and writing one field changes what the others read.
+
+```ocean
+union intOrFloat {
+    integer int;    // 64-bit int
+    floating float; // 64-bit float
+}
+x := intOrFloat{floating: 1.0};
+bits := x.integer;  // the same bytes as an int
+```
+
+Fields must be plain data: scalars, pointers, `buffer<T>`, `buffer<T, N>` of
+plain data, and structs/unions of those. Strings, dynamic arrays, maps,
+interfaces, functions, enums and `[N]T` (use `buffer<T, N>`) are rejected. No
+type/value parameters or bitfields. A literal sets at most one field (keyed, or
+positionally the first) and zeroes the rest. Unions are otherwise used like
+structs (methods, pointers, `any`); `==` and map hashing compare their bytes.
+Keep a separate tag, or use an enum, to know which field is meaningful.
+
 Integer variables convert implicitly only when the destination represents the full
 source range: `i8` to `i32`, `u8` to `u16`, and `u8` to `i16` work. Narrowing,
 signed-to-unsigned conversions, and unsigned-to-signed conversions without an
@@ -1091,7 +1112,8 @@ C-compatible structs pass and return by value, lowered exactly as the target's
 C compiler passes the same struct (registers, stack, or pointer to a copy).
 Every field must be `bool`, a float, an 8/16/32/64-bit integer, a pointer, an
 unsized `buffer<T>`, a `buffer<T, N>` of those (C's `T[N]`; Ocean `[N]T` has a
-header and is rejected), or another such struct. Bitfields, empty structs,
+header and is rejected), or another such struct or union (C-compatible unions
+pass by value too). Bitfields, empty structs,
 strings, dynamic arrays, maps, interfaces, functions and enums are rejected
 with the offending field named; pass a pointer instead. Variadic externs
 cannot take or return structs.
@@ -1134,7 +1156,8 @@ skips wrappers). Options: `-p package`, `-I dir`, `-D name=value`, and
 `--targets x86_64-linux,aarch64-macos` (or `native`, `all`), which writes
 shared declarations once and target blocks for the differences. Declarations
 come from the named headers, plus their directory for header paths and for
-names like `SDL2/SDL.h`. Unions, bitfield and packed structs become opaque
+names like `SDL2/SDL.h`. C unions become Ocean unions (anonymous members get
+named types like `Outer_member`); bitfield and packed records become opaque
 storage of the right size; function pointers become `extern func` types (or
 `*void` if variadic); globals become `extern T name;` plus an accessor
 returning their address (`*cstdio.Stdout()`); function-like macros,
