@@ -541,7 +541,9 @@ to, deleted from, freed, or borrowed by pointer-receiver methods, including
 fields and elements held by value. There are no pointers to const storage:
 `&constVar` is an error. `p: const *T` is an immutable pointer variable (the
 pointee stays mutable: const is shallow through pointers and unsized buffers).
-`n := constVar;` gives a mutable copy. Locals, parameters, struct fields,
+`n := constVar;` gives a mutable copy. `.data` of a const array or string
+can only be indexed (`Xs.data[i]`), or for a string passed straight to an
+extern call (C gets a copy). Locals, parameters, struct fields,
 results, elements and type arguments cannot be `const T`.
 
 ```ocean

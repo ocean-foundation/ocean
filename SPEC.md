@@ -1250,7 +1250,9 @@ There are **no pointers to immutable storage**: taking its address (`&Limit`,
 Const does not reach through pointers: given `s: const S` with a field
 `q *int`, `*s.q = 1` is allowed. An unsized `buffer<T>` is a pointer, so
 `xs.data` of a const array, string, or dynamic array may only be indexed to
-read an element (`xs.data[i]`); any other use of it is a compile error. For
+read an element (`xs.data[i]`); any other use of it is a compile error,
+except that a const string's `.data` may be passed directly as an argument
+of an extern call, which receives an isolated copy (§11.6). For
 the same reason a const sized buffer cannot be converted, implicitly or with
 `->`, to an unsized buffer or a pointer.
 
@@ -2079,7 +2081,9 @@ ExternParam = Type [ identifier | '_' ] .
 - A variadic extern (`, ...`) cannot have struct parameters or a struct result,
   and a struct cannot be a C variadic argument.
 - `string.data` / `array.data` may be passed as a buffer argument. For strings,
-  the callee receives an isolated temporary copy, valid only during the call.
+  the callee receives an isolated temporary copy, valid only during the call
+  (a deferred call copies the string when the `defer` runs), so a const
+  string's `.data` may be passed too.
 - **C variadics** (`, ...`): require at least one fixed parameter. Extra
   arguments must be scalars, pointers, buffers, strings, interfaces (`any`), or
   type-list unions, and follow C's default argument
