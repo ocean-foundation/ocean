@@ -2329,8 +2329,11 @@ files Clang evaluates, so no C is parsed by hand.
   `i32` on Windows and Wasm); `char *` becomes `buffer<i8>`; `void *` and
   function pointers extern func types; arrays `buffer<T, N>`; typedefs become aliases
   (`type T = U;`). Structs and unions with natural layout get their fields: a C
-  union becomes an Ocean union (§6.7.2), and an anonymous union or struct
-  member becomes a named type `Outer_member`. Bitfield, packed, or over-aligned
+  union becomes an Ocean union (§6.7.2), and an unnamed union or struct
+  declared in a field becomes an anonymous `union { ... }` or `struct { ... }`
+  type (§6.7.3) in place (a C11 anonymous member is named `anon1`, `anon2`,
+  ...); one that must be opaque, or that C aligns more strictly than its
+  fields, gets a named type `Outer_member` instead. Bitfield, packed, or over-aligned
   records become structs with the C size and alignment and an `_opaque` storage
   field; functions passing those by value are not translated.
 - **Constants.** Enum constants and object-like macros whose value is an
