@@ -2371,7 +2371,9 @@ files Clang evaluates, so no C is parsed by hand.
   Typedef names are chosen before struct, union, and enum tags; a tag whose
   leading underscores would be stripped keeps them when the stripped name is
   taken (`typedef struct _XOM *XOM;` gives `struct _XOM` and
-  `type XOM = *_XOM;`).
+  `type XOM = *_XOM;`). Such a name is unexported, so when no typedef
+  aliases the tag (directly or through pointers), it is prefixed with `S`
+  instead (`struct _Foo` beside `typedef int Foo;` gives `struct S_Foo`).
   `--raw` keeps C names for types and constants and declares functions and
   globals with plain `extern` (not exported). Functions and globals named by
   an Ocean keyword or a predeclared type name (`u64`, `string`, ...), static or inline functions, functions taking a
