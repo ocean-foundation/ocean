@@ -535,6 +535,21 @@ struct Outer { tag int; val union { i i32; f f32; }; }   // nested, as in C
 Anonymous fields cannot use an enclosing generic's type parameters, and
 anonymous types have no methods.
 
+`pack name T;` gives a field alignment 1 (no padding before it), and
+`align(n) name T;` raises it to at least `n` (a constant power of two up to
+16; `pack align(n)` makes it exactly `n`). `pack struct Name { ... }`,
+`pack union`, and `pack struct { ... }` pack every field. These match C's
+`packed`/`aligned(n)`. Packed fields must be plain data, a field placed below
+its natural alignment cannot have its address taken (no `&`, no
+pointer-receiver calls, no sized buffer to `buffer<T>`), and such structs
+cannot pass by value through `extern` functions. `pack` and `align` are
+contextual, so they still work as field names.
+
+```ocean
+struct Header { tag u8; pack length u32; align(16) data buffer<u8, 16>; }
+pack struct Wire { kind u8; id u64; }   // size 9
+```
+
 `const` makes a global variable immutable. `X: const T = v;` (and
 `extern const T x;`) cannot be assigned, incremented, appended
 to, deleted from, freed, or borrowed by pointer-receiver methods, including

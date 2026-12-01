@@ -238,7 +238,7 @@ Type        = '*' Type                          (* pointer *)
             | 'func' Params [ Results | Type ]
             | 'extern' 'func' Params [ Type | 'void' ]   (* C function pointer, §6.13 *)
             | 'interface' '{' InterfaceBody '}'
-            | ( 'struct' | 'union' ) '{' { FieldDecl } '}' .   (* anonymous struct/union, §6.7.3 *)
+            | [ 'pack' ] ( 'struct' | 'union' ) '{' { FieldDecl } '}' .   (* anonymous struct/union, §6.7.3 *)
 NamedType   = ( identifier | 'any' ) { '.' identifier } [ TypeArgs ] { '.' identifier } .
 TypeArgs    = '<' Type { ',' Type } [ ',' ] '>' .
 Dimension   = TernaryExpr .                     (* any expression except assignment/comma *)
@@ -831,10 +831,10 @@ elements. It can grow.
 ### 6.7 Structs
 
 ```
-StructDecl  = 'struct' identifier [ TypeParams ] [ ValueParams ] '{' { FieldDecl } '}' .
+StructDecl  = [ 'pack' ] 'struct' identifier [ TypeParams ] [ ValueParams ] '{' { FieldDecl } '}' .
 ValueParams = '(' [ ValueGroup { ',' ValueGroup } [ ',' ] ] ')' .
 ValueGroup  = identifier { ',' identifier } Constraint .
-FieldDecl   = identifier { ',' identifier } Type [ ':' int_lit ] ';' .
+FieldDecl   = { 'pack' | 'align' '(' Expression ')' } identifier { ',' identifier } Type [ ':' int_lit ] ';' .
 ```
 
 - Fields are `name Type;`; grouped names share a type (`x, y int;`).
@@ -857,6 +857,10 @@ FieldDecl   = identifier { ',' identifier } Type [ ':' int_lit ] ';' .
 - Struct values are copied by value (deeply for owned contents, §12).
 - A **C-compatible** struct can be passed and returned by value through `extern`
   functions (§11.6, §11.9). Enums cannot.
+- Fields are laid out in order, each at the next offset that is a multiple of
+  its alignment, and the size is rounded up to the struct's alignment (the
+  largest field alignment), as in C. `pack` and `align(n)` change this
+  (§6.7.4).
 
 #### 6.7.1 Bitfields
 
@@ -900,7 +904,7 @@ struct Flags { low uint : 4; high uint : 4; ready bool : 1; }
 #### 6.7.2 Unions
 
 ```
-UnionDecl = 'union' identifier '{' { FieldDecl } '}' .
+UnionDecl = [ 'pack' ] 'union' identifier '{' { FieldDecl } '}' .
 ```
 
 A **union** is a C-style untagged union: a struct type whose fields all share
@@ -963,8 +967,8 @@ struct Outer { tag int; val union { i i32; f f32; }; }
 ```
 
 - Identity is structural: two anonymous types are identical when both are
-  structs or both unions with the same field names, identical field types and
-  bitfield widths in the same order, wherever they are written (in any
+  structs or both unions with the same field names, identical field types,
+  bitfield widths, and `pack`/`align(n)` modifiers in the same order, wherever they are written (in any
   package). They are never identical to a named struct.
 - Fields follow the rules of named structs and unions (§6.7, §6.7.2), except
   that anonymous types have no type or value parameters, their fields
@@ -972,6 +976,47 @@ struct Outer { tag int; val union { i i32; f f32; }; }
   array lengths in their fields must be integer literals.
 - They have no methods; they are C-compatible (§11.6) under the same rules as
   named structs.
+
+#### 6.7.4 Packed and aligned fields
+
+```
+struct Header { tag u8; pack length u32; align(16) data buffer<u8, 16>; }
+pack struct Wire { kind u8; id u64; }    // size 9, alignment 1
+```
+
+`pack` and `align` are contextual words, so fields can still be named `pack`
+or `align`.
+
+- **`pack name T;`** gives the field alignment 1: it starts right after the
+  previous field, with no padding. In `Header`, `length` is at offset 1.
+- **`align(n) name T;`** raises the field's alignment to at least `n`. `n` is
+  a constant integer expression, a power of two from 1 through 16 (16 is the
+  alignment every Ocean allocation guarantees). `pack align(n)` sets it to
+  exactly `n`.
+- **`pack struct` / `pack union`**, and `pack struct { ... }` or
+  `pack union { ... }` for an anonymous type, pack every field. A packed
+  struct with no `align(n)` field has alignment 1 and no padding at all.
+- A struct's alignment is its largest field alignment, and its size is
+  rounded up to it, so `align(n)` also aligns every variable, element, and
+  allocation of the struct. These match GCC and Clang's `packed` and
+  `aligned(n)` attributes on members and structs.
+- The modifiers apply to every name in a grouped declaration
+  (`pack a, b u16;`). Bitfields cannot be packed or aligned, and neither can
+  value parameters.
+- **Packed fields must be plain data**, as union fields are (§6.7.2), and
+  cannot have a type-parameter type.
+- A field placed below its type's natural alignment, and everything stored in
+  it, is **not addressable**. These are compile errors:
+  - `&s.field`, or `&` of anything stored in such a field;
+  - calling a pointer-receiver method on such a field;
+  - converting a sized buffer stored in it to `buffer<T>` or a pointer.
+
+  Reading, writing, compound assignment, and `++`/`--` work directly. A
+  pointer to the whole struct is fine.
+- Structs with packed or aligned fields cannot be passed or returned by value
+  through `extern` functions; pass a pointer.
+- Packed and aligned anonymous types differ from unmodified ones:
+  `pack struct { a u8; b i32; }` is not `struct { a u8; b i32; }`.
 
 ### 6.8 Raw buffers
 
@@ -1180,7 +1225,7 @@ and ignored for identity. A final `...T` marks a variadic parameter.
 
 ```
 TypeDecl = 'type' identifier [ '=' ] Type ';'
-         | 'type' identifier ( 'struct' | 'union' ) '{' { FieldDecl } '}' [ ';' ] .
+         | 'type' identifier [ 'pack' ] ( 'struct' | 'union' ) '{' { FieldDecl } '}' [ ';' ] .
 ```
 
 - `type Name struct { ... }` (and `type Name union { ... }`) declares exactly
