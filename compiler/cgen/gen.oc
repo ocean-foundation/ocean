@@ -159,8 +159,17 @@ func (g *Gen) collectRecord(d *J, own bool) {
 // ---- naming ----
 
 func (g *Gen) sanitize(name string) string {
-    if (scanner.IsKeyword(name) || name == "_") return name + "_";
+    if (scanner.IsKeyword(name) || name == "_" || builtinTypeName(name)) return name + "_";
     return name;
+}
+
+// builtinTypeName reports predeclared Ocean type names, which a generated
+// package-level name must not take (it would hide the type in the package).
+func builtinTypeName(n string) bool {
+    for (_, b := range []string{"string", "bool", "int", "uint", "float", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "void", "buffer", "array"}) {
+        if (n == b) return true;
+    }
+    return false;
 }
 
 // exported turns a C name into an exported Ocean identifier.
@@ -245,7 +254,12 @@ func (g *Gen) oType(t *CT, hint string, byValue bool) (string, string) {
     case 'b': return g.builtin(t.name);
     case 'n':
         td, ok := g.typedefType(t.name);
-        if (!ok) return "", "unknown type " + t.name;
+        if (!ok) {
+            // Clang's predefined sugar for size_t and ptrdiff_t (implicit libc builtins)
+            if (t.name == "__size_t") return g.ptrSize == 8 ? "u64" : "u32", "";
+            if (t.name == "__signed_size_t" || t.name == "__ptrdiff_t") return g.ptrSize == 8 ? "i64" : "i32", "";
+            return "", "unknown type " + t.name;
+        }
         if (td.own && g.aliasable(td)) return g.typedefRef(td, byValue);
         if (td.recId != "") {
             r, rok := g.recs[td.recId];
@@ -275,7 +289,7 @@ func (g *Gen) oType(t *CT, hint string, byValue bool) (string, string) {
         if (e.kind == 'b' && e.name == "uchar") return "buffer<u8>", "";
         if (e.kind == 'b' && e.name == "void") return "*void", "";
         if (e.kind == 'f') return g.funcPointer(e), "";
-        inner, why := g.oType(e, "", false);
+        inner, why := g.oType(e, hint, false);
         if (why != "" || inner == "void") return "*void", "";
         return "*" + inner, "";
     case 'a':
@@ -385,7 +399,10 @@ func (g *Gen) sizeAlign(t *CT, hint string, depth int) (int, int, bool) {
     case 'e': return 4, 4, true;
     case 'n':
         td, ok := g.typedefType(t.name);
-        if (!ok) return 0, 0, false;
+        if (!ok) {
+            if (t.name == "__size_t" || t.name == "__signed_size_t" || t.name == "__ptrdiff_t") return g.ptrSize, g.ptrSize, true;
+            return 0, 0, false;
+        }
         if (td.recId != "") { r, rok := g.recs[td.recId]; if (rok) return g.recSizeAlign(r, depth + 1); }
         if (td.enumId != "") return 4, 4, true;
         return g.sizeAlign(parseCType(td.qual), "", depth + 1);
@@ -408,6 +425,7 @@ func (g *Gen) recSizeAlign(r *Rec, depth int) (int, int, bool) {
         if (k != "FieldDecl") continue;
         if (f.flag("isBitfield")) return 0, 0, false;
         ct := parseCType(f.qualType());
+        if (ct.kind == 'a' && ct.n < 0) continue;   // flexible array member: no storage in the Ocean struct
         s, a, ok := g.sizeAlign(ct, pending, depth + 1);
         if (!ok) return 0, 0, false;
         if (a > align) align = a;
@@ -590,20 +608,17 @@ func (g *Gen) generate() {
     }
     for (_, m := range g.macros) {
         if (!m.ok) continue;
+        _, isConst := g.names["v:" + m.name];   // an enum constant re-#defined as itself
+        if (isConst) continue;
         ty := macroType(g, m.kind);
         if (ty == "") continue;
         g.emit("m:" + m.name, 2, 0, g.nameFor("v:" + m.name, m.name) + ": const " + ty + " = " + m.value + ";");
     }
 
-    // functions
-    seen := make(map[string]bool);
-    for (_, f := range g.funcs) {
-        name := f.str("name");
-        if (isSet(seen, name)) continue;
-        seen[name] = true;
-        g.function(f);
-    }
-    for (_, v := range g.vars) g.variable(v);
+    // functions and globals: the last redeclaration has the complete type
+    // (prototype, parameter names, array size), in first-declaration order
+    for (_, f := range lastDecls(g.funcs)) g.function(f);
+    for (_, v := range lastDecls(g.vars)) g.variable(v);
 
     // record bodies, last: generating one can require others by value
     done := make(map[string]bool);
@@ -689,6 +704,19 @@ func macroType(g *Gen, kind int) string {
     return "";
 }
 
+// lastDecls keeps the last declaration of each name, in first-seen order.
+func lastDecls(ds []*J) []*J {
+    at := make(map[string]int);
+    out := make([]*J);
+    for (_, d := range ds) {
+        i, ok := at[d.str("name")];
+        if (ok) { out[i] = d; continue; }
+        at[d.str("name")] = len(out);
+        out.append(d);
+    }
+    return out;
+}
+
 // externKw is how a declaration starts: exported under its C name unless raw.
 func (g *Gen) externKw() string { return g.raw ? "extern " : "export extern "; }
 
@@ -697,10 +725,13 @@ func (g *Gen) function(f *J) {
     name := f.str("name");
     what := "function " + name;
     if (scanner.IsKeyword(name)) { g.skip(what, "its name is an Ocean keyword"); return; }
+    if (builtinTypeName(name)) { g.skip(what, "its name is an Ocean type name"); return; }
     if (f.str("storageClass") == "static") { g.skip(what, "static (not linkable)"); return; }
     if (f.flag("inline") && hasBody(f)) { g.skip(what, "inline function"); return; }
     if (strings.Contains(f.qualType(), "va_list") || strings.Contains(f.qualType(), "__va_list_tag")) { g.skip(what, "takes a va_list"); return; }
     ft := parseCType(f.qualType());
+    // declared through a function typedef (fn_t f;): use the desugared type
+    if (ft.kind != 'f') ft = parseCType(f.get("type").str("desugaredQualType"));
     if (ft.kind != 'f') { g.skip(what, "cannot parse its type " + f.qualType()); return; }
     ret, why := g.cValue(ft.elem, true);
     if (why != "") { g.skip(what, "result: " + why); return; }
@@ -762,6 +793,7 @@ func (g *Gen) variable(v *J) {
     name := v.str("name");
     what := "variable " + name;
     if (scanner.IsKeyword(name)) { g.skip(what, "its name is an Ocean keyword"); return; }
+    if (builtinTypeName(name)) { g.skip(what, "its name is an Ocean type name"); return; }
     if (v.str("storageClass") == "static") { g.skip(what, "static (not linkable)"); return; }
     if (v.str("tls") != "") { g.skip(what, "thread-local"); return; }
     ct := parseCType(v.qualType());

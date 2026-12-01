@@ -968,8 +968,9 @@ struct Outer { tag int; val union { i i32; f f32; }; }
   bitfield widths in the same order, wherever they are written (in any
   package). They are never identical to a named struct.
 - Fields follow the rules of named structs and unions (§6.7, §6.7.2), except
-  that anonymous types have no type or value parameters, and their fields
-  cannot mention type parameters of an enclosing generic declaration.
+  that anonymous types have no type or value parameters, their fields
+  cannot mention type parameters of an enclosing generic declaration, and
+  array lengths in their fields must be integer literals.
 - They have no methods; they are C-compatible (§11.6) under the same rules as
   named structs.
 
@@ -1244,8 +1245,10 @@ Immutable storage is a const variable or parameter, any part of one held by
 value (a struct field, an element of an array, dynamic array, sized buffer, or
 `array.data`, a map entry), and whatever a `const *T` points to (`*p`, `p.f`,
 `p[i]`). It cannot be assigned, incremented, appended to, removed from,
-deleted from (`delete`), released (`free`), or borrowed by a pointer-receiver
-method (`p.bump()` with `func (p *P) bump()`). Value-receiver methods and
+deleted from (`delete`), released (`free`), copied into (`xs.data = {...}`),
+used as an `asm` operand, or borrowed by a pointer-receiver method
+(`p.bump()` with `func (p *P) bump()`). A `const *T` has only the value-receiver
+methods of `T`, so it satisfies an interface only through those. Value-receiver methods and
 reading are allowed. Const does not reach through other pointers: given
 `s: const S` with a field `q *int`, `*s.q = 1` is allowed. An unsized
 `buffer<T>` is a pointer, so its elements stay mutable (taking `xs.data` of a
@@ -2347,7 +2350,7 @@ files Clang evaluates, so no C is parsed by hand.
   that do not collide with the exported C function and variable names.
   `--raw` keeps C names for types and constants and declares functions and
   globals with plain `extern` (not exported). Functions and globals named by
-  an Ocean keyword, static or inline functions, functions taking a
+  an Ocean keyword or a predeclared type name (`u64`, `string`, ...), static or inline functions, functions taking a
   `va_list`, and declarations using `long double` (where it is not `double`),
   `__int128`, complex, or vector types are listed in a trailing comment
   instead.
