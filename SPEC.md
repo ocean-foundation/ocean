@@ -1626,15 +1626,20 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 - A literal prefix must name an array, buffer, dynamic array, `string`, map, or
   struct type (`[]int{…}`, `[3]int{…}`, `buffer<int, 4>{…}`, `buffer<int>{…}`,
   `Box<int>{…}`, `pkg.T{…}`). Enum record construction uses `E.V{…}`.
-- **Untyped `{…}`** takes its type from the destination only in variable
-  declarations with an explicit type, fixed enum variants with an explicit type,
-  and assignments (`x: T = {…}`, `x = {…}`), when nested inside another literal
-  (element/field type), and as a `.data` source. Everywhere else — inferred declarations (`x := {…}`), function
-  arguments, `return` values, operands — it is typed **standalone** as a fixed
-  array `[n]E` (n = entry count, `E` = type of the first entry) and then checked
-  against the destination. So `g({1, 2})` and `return {1, 2};` fail for an
-  `[]int` destination (expected `[]int`, got `[2]int`); write `[]int{1, 2}`.
-- `{}` cannot be typed standalone; `{null, …}` needs an explicit type.
+- **Untyped `{…}`** takes its type from the destination wherever one is known:
+  variable declarations with an explicit type and assignments (`x: T = {…}`,
+  `x = {…}`), fixed enum variants with an explicit type, elements and fields of
+  another literal, `.data` sources, function, method, and variant arguments
+  (`draw({1, 2})`, `ps.append({x: 1})`, `E.V({1, 2})`), `return` values,
+  `switch` cases (`case {1, 2}:` against a struct), map keys (`m[{1, 2}]`,
+  `delete(m, {1, 2})`), and an operand whose other operand is typed
+  (`p == {1, 2}`, `cond ? p : {0, 0}`). The destination must be a struct,
+  union, fixed array, sized buffer, dynamic array, or map; with an interface or
+  generic destination, and in inferred declarations (`x := {…}`), it is typed
+  **standalone** as a fixed array `[n]E` (n = entry count, `E` = type of the
+  first entry) and then checked against the destination.
+- `{}` cannot be typed standalone; `{null, …}` needs an explicit type unless
+  a destination gives it one.
 - Keyed and positional entries cannot be mixed.
 - **Arrays/dynamic arrays:** positional only; for `[]T` the length is the entry
   count. For `[N]T` / `buffer<T, N>`, fewer entries pad with zero values; more

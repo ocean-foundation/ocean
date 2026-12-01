@@ -769,6 +769,8 @@ Choose the collection explicitly; these types have different storage and APIs:
 fixed: [3]int = {1, 2, 3};
 counted := [...]int{4, 5};       // [2]int
 inferred := {6, 7};             // [2]int, not a dynamic array
+total := sum({1, 2, 3});        // untyped {...} takes a known destination type:
+                                // arguments, returns, cases, map keys, p == {1, 2}
 n := 4;
 runtime: [n]int;
 items := make([]int);
