@@ -2324,8 +2324,12 @@ files Clang evaluates, so no C is parsed by hand.
   field; functions passing those by value are not translated.
 - **Constants.** Enum constants and object-like macros whose value is an
   integer, float, or string constant become immutable package variables of
-  the C type (`Z_OK: const i32 = 0;`, §6.16); an enum type becomes
-  `type E = i32;` and its constants `A: const E = 0;`. Function-like
+  the C type (`Z_OK: const i32 = 0;`, §6.16). An enum type becomes an alias
+  of its C integer type as Clang lays it out on the target (`type E = u32;`
+  for an enum with no negative values, `i32`, a 64-bit type for wide values,
+  or a fixed underlying type such as `u8` for `enum E : unsigned char`), and
+  its constants `A: const E = 0;`; constants of an anonymous enum get their
+  own C type. Function-like
   macros are not translated.
 - **Function pointers and globals.** A function pointer becomes an extern func
   type (§6.13), or `*void` when variadic or not expressible. A global variable
