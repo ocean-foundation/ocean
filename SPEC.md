@@ -2379,8 +2379,10 @@ files Clang evaluates, so no C is parsed by hand.
   are the same everywhere are written once, and the rest go in target blocks
   (§4.8). Each target needs its C headers: the host's own, the managed
   target (`ocean target <name>`), `OCEAN_SYSROOT`, or a system cross
-  toolchain that builds the target probe. cgen refuses a target without any
-  of them instead of letting Clang fall back to the host's headers.
+  toolchain. Only C headers are needed (a sysroot with just libc headers
+  works). cgen refuses a target whose `<stdlib.h>` is not found, or is found
+  only in the host's include directories, instead of letting Clang fall back
+  to the host's headers.
 
 ## 12. Memory and ownership
 
