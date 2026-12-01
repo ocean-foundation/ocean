@@ -1250,7 +1250,9 @@ There are **no pointers to immutable storage**: taking its address (`&Limit`,
 Const does not reach through pointers: given `s: const S` with a field
 `q *int`, `*s.q = 1` is allowed. An unsized `buffer<T>` is a pointer, so
 `xs.data` of a const array, string, or dynamic array may only be indexed to
-read an element (`xs.data[i]`); any other use of it is a compile error.
+read an element (`xs.data[i]`); any other use of it is a compile error. For
+the same reason a const sized buffer cannot be converted, implicitly or with
+`->`, to an unsized buffer or a pointer.
 
 Reading a const variable gives an ordinary value: `n := Limit;` declares a
 mutable `int`, since assignment copies (§12).
@@ -1633,7 +1635,10 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
   (`draw({1, 2})`, `ps.append({x: 1})`, `E.V({1, 2})`), `return` values,
   `switch` cases (`case {1, 2}:` against a struct), map keys (`m[{1, 2}]`,
   `delete(m, {1, 2})`), and an operand whose other operand is typed
-  (`p == {1, 2}`, `cond ? p : {0, 0}`). The destination must be a struct,
+  (`p == {1, 2}`, `cond ? p : {0, 0}`). Beside an array, `+` adds the literal as
+  an element when the elements are structs, arrays, or maps (as `+=` does), and
+  a literal beside a fixed array is a fixed array sized by its own entries
+  (`a + {3}`, `a == {1}`). The destination must be a struct,
   union, fixed array, sized buffer, dynamic array, or map; with an interface or
   generic destination, and in inferred declarations (`x := {…}`), it is typed
   **standalone** as a fixed array `[n]E` (n = entry count, `E` = type of the
