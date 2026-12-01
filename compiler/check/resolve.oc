@@ -50,7 +50,7 @@ func resolveSymType(c *Checker, s *ast.Symbol) *ast.Type {
         u := resolveType(c, s.node.a);
         if (u.kind == ast.TK.Void) { err(c, s.node, "void cannot be the underlying type of a distinct type"); u = tInvalid; }
         if (u.kind == ast.TK.Buffer && u.len == -1) err(c, s.node, "runtime-sized buffers cannot be used in type declarations");
-        if (u.kind == ast.TK.Array && u.len == -1) err(c, s.node, "runtime-sized buffers cannot be used in type declarations");
+        if (u.kind == ast.TK.Array && u.len == -1) err(c, s.node, "array lengths in type declarations must be constant");
         s.ty = u;
         // a chain of defined types that leads back here (type A B; type B A)
         cyc := false;
@@ -64,6 +64,7 @@ func resolveSymType(c *Checker, s *ast.Symbol) *ast.Type {
     case ast.SK.Alias:
         t := resolveTypeOrFamily(c, s.node.a);
         if (t.kind == ast.TK.Buffer && t.len == -1) err(c, s.node, "runtime-sized buffers cannot be used in type declarations");
+        if (t.kind == ast.TK.Array && t.len == -1) err(c, s.node, "array lengths in type declarations must be constant");
         s.ty = t;
     case ast.SK.Func: resolveFuncSig(c, s);
     case ast.SK.Var: resolveGlobal(c, s);
@@ -95,6 +96,10 @@ func resolveStruct(c *Checker, s *ast.Symbol) {
         f.ty = resolveTypeOrUnion(c, vp.a);
         s.fields.append(f);
     }
+    // a value parameter hides a const global of its name in field lengths
+    savedHidden := c.lenHidden;
+    c.lenHidden = make([]string);
+    for (_, vp := range n.list2) c.lenHidden.append(vp.name);
     for (_, fd := range n.list) {
         for (_, prev := range s.fields) {
             if (prev.name == fd.name) { err(c, fd, prev.valueParam ? "Struct field duplicates a value parameter" : "duplicate declaration: " + fd.name); }
@@ -109,8 +114,10 @@ func resolveStruct(c *Checker, s *ast.Symbol) {
             f.bits = 0;
             f.ty = tInvalid;
         }
+        if (len(n.list2) == 0 && hasRuntimeLength(f.ty)) err(c, fd, "array lengths in type declarations must be constant");
         s.fields.append(f);
     }
+    c.lenHidden = savedHidden;
     if (s.isUnion) checkUnionFields(c, s);
     // Field dimensions may use value parameters: struct M(n int) { data [n]int; }
     needs := false;
@@ -521,6 +528,7 @@ func resolveGlobal(c *Checker, s *ast.Symbol) {
             if (len(d.list2) == 0) err(c, d, "const variable " + s.name + " requires an initializer");
         }
         if (s.ty.kind == ast.TK.Buffer && s.ty.len == -1) err(c, d, "global buffers require fixed dimensions; use an array for runtime-sized storage");
+        else if (hasRuntimeLength(s.ty)) err(c, d, "global arrays require a constant length");
         return;
     }
     // Inferred: type the matching initializer.
@@ -703,6 +711,12 @@ func resolveTypeOrFamily(c *Checker, n *ast.Node) *ast.Type {
             return ArrayOf(e, v);
         }
         if (n.b.kind == ast.NK.Unary && n.b.op == scanner.Kind.Minus && n.b.a.kind == ast.NK.IntLit) { err(c, n, "array length must be nonnegative"); return tInvalid; }
+        cv, cok := constLength(c, n.b, 0);
+        if (cok) {
+            if (cv < 0) { err(c, n, "array length must be nonnegative"); return tInvalid; }
+            if (cv > maxStaticSize(c)) { err(c, n, "type size exceeds maximum addressable size"); return tInvalid; }
+            return ArrayOf(e, cv);
+        }
         t := ArrayOf(e, -1);
         t.lenNode = n.b;
         return t;
@@ -727,6 +741,12 @@ func resolveTypeOrFamily(c *Checker, n *ast.Node) *ast.Type {
             if (!ok || v > maxStaticSize(c)) { err(c, n, "type size exceeds maximum addressable size"); return tInvalid; }
             if (v <= 0) { err(c, n, "expected buffer<T, size> with a positive size, or buffer<T>"); return tInvalid; }
             return BufferOf(e, v);
+        }
+        cv, cok := constLength(c, n.b, 0);
+        if (cok && cv >= 0) {   // a negative size is a runtime-sized buffer, like buffer<T, -1>
+            if (cv > maxStaticSize(c)) { err(c, n, "type size exceeds maximum addressable size"); return tInvalid; }
+            if (cv == 0) { err(c, n, "expected buffer<T, size> with a positive size, or buffer<T>"); return tInvalid; }
+            return BufferOf(e, cv);
         }
         t := BufferOf(e, -1);
         t.lenNode = n.b;
@@ -760,7 +780,7 @@ func anonStruct(c *Checker, n *ast.Node) *ast.Type {
     for (_, f := range s.fields) {
         if (HasParams(f.ty)) { err(c, f.node, "anonymous struct and union fields cannot use type parameters; declare a named generic struct"); return tInvalid; }
         for (at := f.ty; at.kind == ast.TK.Array; at = at.elem) {
-            if (at.len < 0) { err(c, f.node, "anonymous struct and union fields need array lengths written as integer literals"); return tInvalid; }
+            if (at.len < 0) { err(c, f.node, "anonymous struct and union fields need constant array lengths"); return tInvalid; }
         }
         if (f.ty.kind == ast.TK.Invalid) return tInvalid;
         key += f.name + ":" + TypeKey(f.ty) + ":" + itoa(f.bits) + ";";
@@ -820,6 +840,85 @@ func diagPkg(c *Checker, n *ast.Node, msg string) {
     line := n.nameLine > 0 ? n.nameLine : n.line;
     col := n.nameCol > 0 ? n.nameCol : n.col;
     c.diags.Error(n.src.path, line, col, "package", msg);
+}
+
+// constLength evaluates an array or buffer length known at compile time:
+// integer literals, const globals with such initializers (also pkg.Name),
+// and unary and binary integer arithmetic on them. A runtime length (a local
+// variable, a call) is not constant.
+func constLength(c *Checker, n *ast.Node, depth int) (int, bool) {
+    if (nilN(n) || depth > 64) return 0, false;
+    switch (n.kind) {
+    case ast.NK.IntLit:
+        if (n.flag) return 0, false;   // character literals are not lengths
+        return parseLayoutDim(n.text);
+    case ast.NK.Unary:
+        v, ok := constLength(c, n.a, depth + 1);
+        if (!ok) return 0, false;
+        if (n.op == scanner.Kind.Minus) return -v, true;
+        if (n.op == scanner.Kind.Plus) return v, true;
+        if (n.op == scanner.Kind.Caret || n.op == scanner.Kind.Tilde) return -v - 1, true;
+        return 0, false;
+    case ast.NK.Binary:
+        a, aok := constLength(c, n.a, depth + 1);
+        if (!aok) return 0, false;
+        b, bok := constLength(c, n.b, depth + 1);
+        if (!bok) return 0, false;
+        lim := 4611686018427387904;   // keep intermediate values far from overflow
+        if (a > lim || a < -lim || b > lim || b < -lim) return 0, false;
+        switch (n.op) {
+        case scanner.Kind.Plus: return a + b, true;
+        case scanner.Kind.Minus: return a - b, true;
+        case scanner.Kind.Star:
+            if (a != 0 && (b > lim / (a < 0 ? -a : a) || b < -lim / (a < 0 ? -a : a))) return 0, false;
+            return a * b, true;
+        case scanner.Kind.Slash: if (b == 0) return 0, false; return a / b, true;
+        case scanner.Kind.Percent: if (b == 0) return 0, false; return a % b, true;
+        case scanner.Kind.Shl: if (b < 0 || b > 62 || a < 0 || a > (lim >> b)) return 0, false; return a << b, true;
+        case scanner.Kind.Shr: if (b < 0 || b > 63) return 0, false; return a >> b, true;
+        case scanner.Kind.Amp: return a & b, true;
+        case scanner.Kind.Pipe: return a | b, true;
+        case scanner.Kind.Caret: return a ^ b, true;
+        }
+        return 0, false;
+    case ast.NK.Ident:
+        for (_, h := range c.lenHidden) { if (h == n.name) return 0, false; }
+        return constGlobalValue(c, lookup(c, n.name), depth);
+    case ast.NK.Member:
+        if (nilN(n.a) || n.a.kind != ast.NK.Ident) return 0, false;
+        ps := lookup(c, n.a.name);
+        if (nilS(ps) || ps.kind != ast.SK.Package) return 0, false;
+        s := ps.importPkg.scope.LookupLocal(n.name);
+        if (nilS(s) || !s.exported) return 0, false;
+        return constGlobalValue(c, s, depth);
+    }
+    return 0, false;
+}
+
+// hasRuntimeLength reports an array with a length known only at run time.
+func hasRuntimeLength(t *ast.Type) bool {
+    for (at := t; !nilT(at) && (at.kind == ast.TK.Array || at.kind == ast.TK.Buffer); at = at.elem) {
+        if (at.kind == ast.TK.Array && at.len == -1) return true;
+    }
+    return false;
+}
+
+// constGlobalValue is the value of a const integer global whose initializer
+// is a constant length expression (evaluated in the global's own package).
+func constGlobalValue(c *Checker, s *ast.Symbol, depth int) (int, bool) {
+    if (nilS(s) || s.kind != ast.SK.Var || !s.global || nilN(s.decl)) return 0, false;
+    d := s.decl;
+    if (!constTop(d.a) || len(d.list2) != len(d.list)) return 0, false;
+    sv := enterSym(c, s);
+    t := resolveType(c, d.a.a);
+    v := 0; ok := false;
+    if (IsInteger(t)) {
+        for (i, id := range d.list) {
+            if (id.name == s.name) { r, rok := constLength(c, d.list2[i], depth + 1); v = r; ok = rok; break; }
+        }
+    }
+    leave(c, sv);
+    return v, ok;
 }
 
 func parseLayoutDim(text string) (int, bool) {
