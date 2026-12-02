@@ -10,7 +10,7 @@ import "strings";
 struct V { r string; t *ast.Type; fresh bool; tmp int; }
 
 // Temp is an owned temporary awaiting a move; Local an owned variable slot.
-struct Temp { slot string; t *ast.Type; unwindSlot string; dead bool; }
+struct Temp { slot string; t *ast.Type; unwindSlot string; dead bool; scopeDepth int; }
 // keep: in a function with defer, a local that deferred calls may still reach
 // (through its address, or as the operand of a deferred builtin), so it is
 // released in the epilogue instead of at the end of its block.
@@ -29,7 +29,7 @@ struct Inst {
 }
 
 // GenericCall is an interface call of a generic method instantiation.
-struct GenericCall { method string; dispatch string; targs []*ast.Type; }
+struct GenericCall { method string; dispatch string; targs []*ast.Type; iface *ast.Type; ft *ast.Type; }
 
 struct Loop { node *ast.Node; brk string; cont string; scopeDepth int; tempMark int; }
 
@@ -45,6 +45,8 @@ struct Fn {
     locals map[int]string;     // symbol id -> storage pointer
     loops []*Loop;
     labels map[string]string;
+    labelDepths map[string]int;
+    volatilePtrs map[string]bool;
     resultTypes []*ast.Type;
     resultSlots []string;
     sret string;
@@ -85,6 +87,7 @@ struct Gen {
     fn *Fn;
     env *check.Env;
     strs map[string]string;
+    cstrs map[string]string;
     nstr int;
     descs map[string]string;
     descTypes []*ast.Type;
@@ -100,6 +103,8 @@ struct Gen {
     nlit int;
     matchers []*Matcher;
     matcherKeys map[string]string;
+    blockUnboxers []*BlockUnboxer;
+    blockUnboxerKeys map[string]string;
     usesThreads bool;
     library bool;
     deferThunks int;
@@ -121,6 +126,7 @@ struct Gen {
 }
 
 struct Matcher { name string; term *ast.Type; tilde bool; }
+struct BlockUnboxer { name string; target *ast.Type; }
 
 func NewGen(c *check.Checker) *Gen {
     g := new(Gen);
@@ -305,6 +311,21 @@ func br(g *Gen, l string) { emit(g, "br label %" + l); g.fn.terminated = true; }
 func condBr(g *Gen, c string, a string, b string) { emit(g, "br i1 " + c + ", label %" + a + ", label %" + b); g.fn.terminated = true; }
 func term(g *Gen, s string) { emit(g, s); g.fn.terminated = true; }
 
+func slotAlign(g *Gen, t *ast.Type) int {
+    al := alignOf(g, t);
+    return al > 8 ? al : 8;
+}
+
+func isVol(g *Gen, p string) bool {
+    if ((g.fn -> int) == 0 || !g.fn.hasDefer) return false;
+    v, ok := g.fn.volatilePtrs[p];
+    return ok && v;
+}
+
+func markVolDerived(g *Gen, dst string, src string) {
+    if (isVol(g, src)) g.fn.volatilePtrs[dst] = true;
+}
+
 func alloca(g *Gen, t *ast.Type) string {
     r := tmp(g);
     if (isAgg(t)) {
@@ -313,7 +334,7 @@ func alloca(g *Gen, t *ast.Type) string {
         g.fn.allocas.Add("  ").Add(r).Add(" = alloca [").AddInt(sz).Add(" x i8], align ").AddInt(al < 1 ? 1 : al).Add("\n");
         if (owned(g, t)) g.fn.allocas.Add("  call void @llvm.memset.p0.i64(ptr ").Add(r).Add(", i8 0, i64 ").AddInt(sz).Add(", i1 false)\n");
     } else {
-        g.fn.allocas.Add("  ").Add(r).Add(" = alloca ").Add(ll(t)).Add(", align 8\n");
+        g.fn.allocas.Add("  ").Add(r).Add(" = alloca ").Add(ll(t)).Add(", align ").AddInt(slotAlign(g, t)).Add("\n");
         if (owned(g, t)) g.fn.allocas.Add("  store ").Add(ll(t)).Add(" ").Add(zeroLit(t)).Add(", ptr ").Add(r).Add("\n");
     }
     return r;
@@ -329,24 +350,34 @@ func gep(g *Gen, p string, off int) string {
     if (off == 0) return p;
     r := tmp(g);
     emit(g, r + " = getelementptr inbounds i8, ptr " + p + ", i64 " + itoa(off));
+    markVolDerived(g, r, p);
     return r;
 }
 func gepDyn(g *Gen, p string, idx string, scale int) string {
     r := tmp(g);
-    if (scale == 1) { emit(g, r + " = getelementptr inbounds i8, ptr " + p + ", i64 " + idx); return r; }
+    if (scale == 1) {
+        emit(g, r + " = getelementptr inbounds i8, ptr " + p + ", i64 " + idx);
+        markVolDerived(g, r, p);
+        return r;
+    }
     off := tmp(g);
     emit(g, off + " = mul i64 " + idx + ", " + itoa(scale));
     emit(g, r + " = getelementptr inbounds i8, ptr " + p + ", i64 " + off);
+    markVolDerived(g, r, p);
     return r;
 }
 
-func memcpy(g *Gen, dst string, src string, n int) {
+func memcpyFlags(g *Gen, dst string, src string, n int, vol bool) {
     if (n <= 0 || dst == src) return;
-    emit(g, "call void @llvm.memcpy.p0.p0.i64(ptr " + dst + ", ptr " + src + ", i64 " + itoa(n) + ", i1 false)");
+    emit(g, "call void @llvm.memcpy.p0.p0.i64(ptr " + dst + ", ptr " + src + ", i64 " + itoa(n) + ", i1 " + (vol ? "true" : "false") + ")");
+}
+func memcpy(g *Gen, dst string, src string, n int) {
+    memcpyFlags(g, dst, src, n, isVol(g, dst) || isVol(g, src));
 }
 func memset0(g *Gen, dst string, n int) {
     if (n <= 0) return;
-    emit(g, "call void @llvm.memset.p0.i64(ptr " + dst + ", i8 0, i64 " + itoa(n) + ", i1 false)");
+    vol := isVol(g, dst);
+    emit(g, "call void @llvm.memset.p0.i64(ptr " + dst + ", i8 0, i64 " + itoa(n) + ", i1 " + (vol ? "true" : "false") + ")");
 }
 
 // load reads a value of type t stored at p.
@@ -355,7 +386,7 @@ func load(g *Gen, t *ast.Type, p string) V {
     v.t = t;
     if (isAgg(t)) { v.r = p; return v; }
     r := tmp(g);
-    emit(g, r + " = load " + ll(t) + ", ptr " + p);
+    emit(g, r + " = load " + (isVol(g, p) ? "volatile " : "") + ll(t) + ", ptr " + p);
     v.r = r;
     return v;
 }
@@ -367,10 +398,10 @@ func store(g *Gen, t *ast.Type, p string, v V) {
 }
 func storeRaw(g *Gen, t *ast.Type, p string, v V) {
     if (isAgg(t)) { memcpy(g, p, v.r, sizeOf(g, t)); return; }
-    emit(g, "store " + ll(t) + " " + v.r + ", ptr " + p);
+    emit(g, "store " + (isVol(g, p) ? "volatile " : "") + ll(t) + " " + v.r + ", ptr " + p);
 }
 func storeVolatile(g *Gen, t *ast.Type, p string, v V) {
-    if (isAgg(t)) memcpy(g, p, v.r, sizeOf(g, t));
+    if (isAgg(t)) memcpyFlags(g, p, v.r, sizeOf(g, t), true);
     else emit(g, "store volatile " + ll(t) + " " + v.r + ", ptr " + p);
     consume(g, v);
 }
@@ -397,7 +428,7 @@ func freshV(g *Gen, r string, t *ast.Type) V {
 func trackTemp(g *Gen, slot string, t *ast.Type) int {
     if (!g.trackTemps || !owned(g, t)) return 0;
     tp := new(Temp);
-    tp.slot = slot; tp.t = t;
+    tp.slot = slot; tp.t = t; tp.scopeDepth = len(g.fn.scopes);
     if (g.fn.frame != "") {
         tp.unwindSlot = "%loctab." + itoa(len(g.fn.allLocals));
         l := new(Local); l.slot = "null"; l.t = t;
@@ -411,7 +442,7 @@ func trackTemp(g *Gen, slot string, t *ast.Type) int {
 // tempSlot is a zero-initialized (at function entry) slot for a temporary.
 func tempSlot(g *Gen, t *ast.Type) string {
     r := tmp(g);
-    g.fn.allocas.Add("  ").Add(r).Add(" = alloca ").Add(ll(t)).Add(", align 8\n");
+    g.fn.allocas.Add("  ").Add(r).Add(" = alloca ").Add(ll(t)).Add(", align ").AddInt(slotAlign(g, t)).Add("\n");
     g.fn.allocas.Add("  store ").Add(ll(t)).Add(" ").Add(zeroLit(t)).Add(", ptr ").Add(r).Add("\n");
     return r;
 }
@@ -439,6 +470,18 @@ func dropTemps(g *Gen, mark int, forget bool) {
         }
     }
     if (forget) { for (len(g.fn.temps) > mark) { g.fn.temps[len(g.fn.temps) - 1].dead = true; g.fn.temps.pop(); } }
+}
+
+// dropTempsTo releases live temporaries belonging to scopes at depth or deeper.
+func dropTempsTo(g *Gen, depth int) {
+    if (g.fn.terminated) return;
+    for (i := len(g.fn.temps) - 1; i >= 0; i--) {
+        tp := g.fn.temps[i];
+        if (!tp.dead && tp.scopeDepth >= depth) {
+            emit(g, "call void @oc_drop(ptr " + tp.slot + ", ptr " + desc(g, tp.t) + ")");
+            clearTempEntry(g, tp);
+        }
+    }
 }
 
 func pushScope(g *Gen) {
@@ -580,7 +623,7 @@ func spill(g *Gen, v V) string {
 
 // zeroInto writes the zero value of t to p.
 func zeroInto(g *Gen, t *ast.Type, p string) {
-    if (!isAgg(t)) { emit(g, "store " + ll(t) + " " + zeroLit(t) + ", ptr " + p); return; }
+    if (!isAgg(t)) { emit(g, "store " + (isVol(g, p) ? "volatile " : "") + ll(t) + " " + zeroLit(t) + ", ptr " + p); return; }
     if (needsInit(g, t)) { emit(g, "call void @oc_zero(ptr " + p + ", ptr " + desc(g, t) + ")"); return; }
     memset0(g, p, sizeOf(g, t));
 }
@@ -662,13 +705,12 @@ func strConst(g *Gen, s string) string {
 
 // cstr returns a global NUL-terminated C string.
 func cstr(g *Gen, s string) string {
-    key := "\x00c" + s;
-    name, ok := g.strs[key];
+    name, ok := g.cstrs[s];
     if (ok) return name;
     g.nstr++;
     name = "@oc.cstr." + itoa(g.nstr);
     g.globals.Add(name).Add(" = private unnamed_addr constant [").AddInt(len(s) + 1).Add(" x i8] ").Add(quoteBytes(s + "\x00")).Add("\n");
-    g.strs[key] = name;
+    g.cstrs[s] = name;
     return name;
 }
 
