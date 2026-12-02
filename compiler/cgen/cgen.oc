@@ -410,7 +410,131 @@ func probe(g *Gen, o *Options, dir string, base []string) string {
             if (!or.hasError()) r.offs[f] = or.unwrap();
         }
     }
+    probeAnonymous(g, o, dir, base, recs);
     return "";
+}
+
+// A Layout is a record's size, alignment, and field offsets (one per
+// FieldDecl, in bits) from Clang's record layout dump.
+struct Layout { size int; align int; offsets []int; }
+
+// probeAnonymous gives C11 anonymous members, which have no C type name to
+// probe with sizeof, their C size, alignment, and field offsets. Clang dumps
+// the layout of every record it lays out, so laying out the probed records
+// that contain them is enough.
+func probeAnonymous(g *Gen, o *Options, dir string, base []string, recs []*Rec) {
+    anons := make([]*Rec);
+    b: util.Buf;
+    b.Add(includes(o));
+    for (_, r := range recs) {
+        if (!r.probed) continue;
+        n := len(anons);
+        anonymousMembers(g, r, &anons, 0);
+        if (len(anons) > n) b.Add("enum { __ocl_").Add(strconv.Itoa(r.probe)).Add(" = sizeof(").Add(g.cTypeName(r)).Add(") };\n");
+    }
+    if (len(anons) == 0) return;
+    path := dir + "/layout.c";
+    util.WriteFile(path, b.String());
+    args := make([]string);
+    args.append(base...);
+    args.append("-w", "-fsyntax-only", "-Xclang", "-fdump-record-layouts-simple", path);
+    if (!runTo(args, dir + "/layout.txt", dir + "/layout.err")) return;
+    layouts := parseLayouts(readText(dir + "/layout.txt"));
+    for (_, a := range anons) {
+        l, ok := layouts[anonKey(a.qual)];
+        if (!ok || l.align < 8) continue;
+        a.size = l.size / 8; a.align = l.align / 8; a.probed = true;
+    }
+    for (_, a := range anons) {
+        if (!a.probed) continue;
+        offs, ok := anonOffsets(g, a, layouts, 0);
+        if (!ok) { a.probed = false; continue; }
+        a.offs = offs;
+        lead, lok := offs[firstLeaf(g, a, 0)];
+        if (lok) a.lead = lead;
+    }
+}
+
+// anonymousMembers lists the anonymous member records of r, at any depth,
+// noting each one's C type spelling.
+func anonymousMembers(g *Gen, r *Rec, out *[]*Rec, depth int) {
+    if (none(r.node) || depth > 16) return;
+    pending := "";
+    for (_, f := range r.node.inner()) {
+        k := f.str("kind");
+        if (k == "RecordDecl" || k == "EnumDecl") { pending = f.str("id"); continue; }
+        if (k != "FieldDecl" || f.flag("isBitfield") || !(f.str("name") == "" || f.flag("isImplicit"))) continue;
+        n, ok := g.recs[pending];
+        if (!ok || anonKey(f.qualType()) == "") continue;
+        n.qual = f.qualType();
+        (*out).append(n);
+        anonymousMembers(g, n, out, depth + 1);
+    }
+}
+
+// anonKey is the "(anonymous at file:line:col)" part of an anonymous
+// record's C type, which the layout dump spells the same way.
+func anonKey(qual string) string {
+    i := strings.LastIndex(qual, "(anonymous at ");
+    if (i < 0) return "";
+    return qual[i:];
+}
+
+// anonOffsets maps each named field of an anonymous member, including the
+// fields of anonymous members inside it, to its byte offset in the member.
+func anonOffsets(g *Gen, r *Rec, layouts map[string]Layout, depth int) (map[string]int, bool) {
+    out := make(map[string]int);
+    l, ok := layouts[anonKey(r.qual)];
+    if (!ok || depth > 16) return out, false;
+    pending := "";
+    i := 0;
+    for (_, f := range r.node.inner()) {
+        k := f.str("kind");
+        if (k == "RecordDecl" || k == "EnumDecl") { pending = f.str("id"); continue; }
+        if (k != "FieldDecl") continue;
+        if (i >= len(l.offsets)) return out, false;
+        at := l.offsets[i];
+        i++;
+        if (f.flag("isBitfield")) continue;
+        if (f.str("name") != "" && !f.flag("isImplicit")) { out[f.str("name")] = at / 8; continue; }
+        n, nok := g.recs[pending];
+        if (!nok) continue;
+        inner, iok := anonOffsets(g, n, layouts, depth + 1);
+        if (!iok) return out, false;
+        for (name, off := range inner) out[name] = at / 8 + off;
+    }
+    return out, true;
+}
+
+// parseLayouts reads -fdump-record-layouts-simple output: for each record,
+// "Type: <C type>" followed by Size, Alignment, and FieldOffsets in bits.
+// Anonymous records are keyed by anonKey.
+func parseLayouts(text string) map[string]Layout {
+    out := make(map[string]Layout);
+    key := "";
+    cur: Layout;
+    for (_, line := range strings.Split(text, "\n")) {
+        t := strings.TrimSpace(line);
+        if (strings.HasPrefix(t, "Type: ")) { key = anonKey(t[6:]); cur = zero(Layout); continue; }
+        if (key == "") continue;
+        if (strings.HasPrefix(t, "Size:")) { r := strconv.Atoi(t[5:]); if (!r.hasError()) cur.size = r.unwrap(); }
+        else if (strings.HasPrefix(t, "Alignment:")) { r := strconv.Atoi(t[10:]); if (!r.hasError()) cur.align = r.unwrap(); }
+        else if (strings.HasPrefix(t, "FieldOffsets: [")) {
+            body := t[15:];
+            end := strings.IndexByte(body, ']');
+            if (end >= 0) body = body[0:end];
+            cur.offsets = make([]int);
+            for (_, part := range strings.Split(body, ",")) {
+                p := strings.TrimSpace(part);
+                if (p == "") continue;
+                r := strconv.Atoi(p);
+                if (!r.hasError()) cur.offsets.append(r.unwrap());
+            }
+            out[key] = cur;
+            key = "";
+        }
+    }
+    return out;
 }
 
 // enumTypedef is a typedef naming an unnamed enum, or "".

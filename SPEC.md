@@ -2393,10 +2393,11 @@ files Clang evaluates, so no C is parsed by hand.
   record C aligns more strictly than its fields gets `align(n)` on its first
   field; and `_padN` byte fields fill any other gap and reach the C size. A
   record C aligns to more than 16 bytes carries a comment saying so (an Ocean
-  variable of it may be less aligned than C expects). Records with bitfields,
-  or with an anonymous member whose fields are not at their natural offsets,
-  become structs with the C size and an `_opaque` storage field (aligned
-  with `align(n)` up to 16). Functions passing records with bitfields,
+  variable of it may be less aligned than C expects). C11 anonymous members
+  are laid out the same way from Clang's layout of the member itself.
+  Records with bitfields become structs with the C size and an `_opaque`
+  storage field (aligned with `align(n)` up to 16); an anonymous member with
+  bitfields gets a named opaque type (`Outer_anon1`). Functions passing records with bitfields,
   padding, `pack`/`align(n)` fields, or opaque storage by value are not
   translated.
 - **Constants.** Enum constants and object-like macros whose value is an
