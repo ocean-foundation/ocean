@@ -564,13 +564,52 @@ static uint64_t hash_bytes(const void *p, int64_t n) {
     for (int64_t i = 0; i < n; i++) { h ^= ((const unsigned char *)p)[i]; h *= 1099511628211ULL; }
     return h;
 }
+static uint64_t hash_twos_comp(const unsigned char *b, int64_t n, int neg) {
+    int64_t used = n;
+    while (used > 1) {
+        unsigned char top = b[used - 1];
+        unsigned char prev = b[used - 2];
+        if (neg && top == 0xff && (prev & 0x80)) used--;
+        else if (!neg && top == 0x00) used--;
+        else break;
+    }
+    uint64_t h = 1469598103934665603ULL ^ (uint64_t)(neg ? 1 : 0);
+    for (int64_t i = 0; i < used; i++) { h ^= b[i]; h *= 1099511628211ULL; }
+    return mix(h);
+}
 static uint64_t hash_number(const OcType *t, const void *p) {
     int64_t iv = 0; uint64_t uv = 0; double fv = 0; int us = 0;
     int k = num_of(t, p, &iv, &uv, &fv, &us);
     if (k == 2) {
         if (fv == 0) return mix(0);
-        if (integral(fv) && fv >= -9223372036854775808.0 && fv < 9223372036854775808.0) return mix((uint64_t)(int64_t)fv);
-        if (integral(fv) && fv >= 0 && fv < 18446744073709551616.0) return mix((uint64_t)fv);
+        if (integral(fv)) {
+            if (fv >= -9223372036854775808.0 && fv < 9223372036854775808.0) return mix((uint64_t)(int64_t)fv);
+            if (fv >= 0 && fv < 18446744073709551616.0) return mix((uint64_t)fv);
+            int neg = fv < 0;
+            double af = neg ? -fv : fv;
+            uint64_t bits; memcpy(&bits, &af, 8);
+            int exp = (int)((bits >> 52) & 0x7ff);
+            uint64_t m = (bits & ((1ull << 52) - 1)) | (1ull << 52);
+            int shift = exp - 1075;
+            int nbytes = (shift + 53 + 7) / 8 + 1;
+            unsigned char buf[136] = {0};
+            for (int i = 0; i < nbytes; i++) {
+                int bit = i * 8 - shift;
+                unsigned char b = 0;
+                if (bit >= 0 && bit < 64) b = (unsigned char)(m >> bit);
+                else if (bit < 0 && bit > -8) b = (unsigned char)(m << (-bit));
+                buf[i] = b;
+            }
+            if (neg) {
+                int carry = 1;
+                for (int i = 0; i < nbytes; i++) {
+                    int x = (unsigned char)~buf[i] + carry;
+                    buf[i] = (unsigned char)x;
+                    carry = x >> 8;
+                }
+            }
+            return hash_twos_comp(buf, nbytes, neg);
+        }
         uint64_t bits; memcpy(&bits, &fv, 8); return mix(bits ^ 0x9e3779b97f4a7c15ULL);
     }
     if (k == 1) return mix(us ? uv : (uint64_t)iv);
@@ -581,17 +620,13 @@ static uint64_t hash_number(const OcType *t, const void *p) {
         for (int64_t i = 8; i < n; i++) if (wide_byte(t, p, i, neg) != (neg ? 0xff : 0)) { fits = 0; break; }
         uint64_t low = load_u(p, 8);
         if (fits && (!neg || (int64_t)low < 0)) return mix(low);
-        int64_t used = n;
-        while (used > 1) {
-            int top = wide_byte(t, p, used - 1, neg);
-            int prev = wide_byte(t, p, used - 2, neg);
-            if (neg && top == 0xff && (prev & 0x80)) used--;
-            else if (!neg && top == 0x00) used--;
-            else break;
-        }
-        uint64_t h = 1469598103934665603ULL ^ (uint64_t)(neg ? 1 : 0);
-        for (int64_t i = 0; i < used; i++) { h ^= (unsigned char)wide_byte(t, p, i, neg); h *= 1099511628211ULL; }
-        return mix(h);
+        unsigned char stack_buf[256];
+        size_t buf_sz = checked_i64_size(n);
+        unsigned char *buf = buf_sz <= sizeof(stack_buf) ? stack_buf : xmalloc(buf_sz);
+        for (int64_t i = 0; i < n; i++) buf[i] = (unsigned char)wide_byte(t, p, i, neg);
+        uint64_t h = hash_twos_comp(buf, n, neg);
+        if (buf != stack_buf) free(buf);
+        return h;
     }
     return 0;
 }
@@ -1482,11 +1517,27 @@ typedef struct OcPanic {
     int recovered, active, returnPanic;
 } OcPanic;
 static __thread OcPanic *panicking;
+static __thread int thread_returning;
+static __thread jmp_buf thread_return_jb;
+static __thread OcFrame *thread_return_next;
+static __thread OcFrame *thread_return_cur;
 
 static int is_strict_ancestor(const OcFrame *anc, const OcFrame *f) {
     if (!anc || !f) return 0;
     for (const OcFrame *c = f->prev; c; c = c->prev) if (c == anc) return 1;
     return 0;
+}
+
+static void clear_panics_for_frame(OcFrame *f, int all) {
+    extern const OcType oc_type_string;
+    while (panicking && (all || !is_strict_ancestor(panicking->deferFrame, f))) {
+        OcPanic *old = panicking;
+        panicking = old->outer;
+        if (old->msg) oc_drop(&old->msg, &oc_type_string);
+        free(old->header);
+        old->header = NULL;
+        old->active = 0;
+    }
 }
 
 static void release_defer(OcDefer *d) {
@@ -1577,20 +1628,26 @@ static void unwind(OcArr *msg, int64_t site, OcFrame *start, OcFrame *traceFrom,
     panicking = &p;
     for (OcFrame *f = start; f; f = f->prev) {
         oc_top = f;
+        int on_return_chain = 0;
+        if (thread_returning && (f == thread_return_cur || is_strict_ancestor(f, thread_return_cur))) {
+            on_return_chain = 1;
+            thread_return_cur = f;
+            thread_return_next = f->prev;
+        }
         abandon_active_defers(f);
         if (f->defers) {
             p.deferFrame = f;
             oc_run_defers(f);
-            if (p.recovered && f->jb) {
-                extern const OcType oc_type_string;
-                while (panicking && !is_strict_ancestor(panicking->deferFrame, f)) {
-                    OcPanic *old = panicking;
-                    panicking = old->outer;
-                    if (old->msg) oc_drop(&old->msg, &oc_type_string);
-                    free(old->header);
-                    old->header = NULL;
-                }
+            if (p.recovered && (on_return_chain || f->jb)) {
+                clear_panics_for_frame(f, 0);
                 discard_defers(f);
+                if (on_return_chain) {
+                    drop_locals(f, 0);
+                    oc_in_defer = f->in_defer;
+                    oc_top = f;
+                    thread_return_next = f->prev;
+                    longjmp(thread_return_jb, 1);
+                }
                 drop_locals(f, 1);
                 oc_in_defer = f->in_defer;
                 oc_top = f;
@@ -1598,7 +1655,15 @@ static void unwind(OcArr *msg, int64_t site, OcFrame *start, OcFrame *traceFrom,
             }
         }
         /* the panic continues past this frame: release what it owns */
-        if (f->locals && (p.recovered || recovery_possible(f->prev))) drop_locals(f, 0);
+        if (f->locals && (p.recovered || thread_returning || recovery_possible(f->prev))) drop_locals(f, 0);
+    }
+    if (thread_returning) {
+        clear_panics_for_frame(NULL, 1);
+        oc_in_defer = 0;
+        oc_top = NULL;
+        thread_return_cur = NULL;
+        thread_return_next = NULL;
+        longjmp(thread_return_jb, 1);
     }
     oc_trace(p.header, p.header_length, site, traceFrom, traceSite);
     die();
@@ -1622,9 +1687,13 @@ void oc_return_panic(OcArr *msg, int64_t site) {
     while (target->prev && target->prev->name && (target->site & FORWARD_BIT)) target = target->prev;
     int can_rec = recovery_possible(target);
     for (OcFrame *s = f; s && s != target; s = s->prev) {
+        if (thread_returning && (s == thread_return_cur || is_strict_ancestor(s, thread_return_cur))) {
+            thread_return_cur = s->prev;
+            thread_return_next = s->prev ? s->prev->prev : NULL;
+        }
         abandon_active_defers(s);
         discard_defers(s);
-        if (can_rec) drop_locals(s, 0);
+        if (can_rec || thread_returning) drop_locals(s, 0);
     }
     unwind(msg, target->site & ~FORWARD_BIT, target, f, site);
 }
@@ -1649,12 +1718,26 @@ extern _Noreturn void ocean_threads_exit(void);
 extern void ocean_threads_begin_return(void);
 void ocean_runtime_thread_return(void) {
     if (ocean_threads_begin_return) ocean_threads_begin_return();
-    for (OcFrame *f = oc_top; f; f = f->prev) {
+    clear_panics_for_frame(NULL, 1);
+    thread_returning = 1;
+    thread_return_cur = NULL;
+    thread_return_next = oc_top;
+    if (setjmp(thread_return_jb)) {
+        /* Resumed after a defer panic unwind; continue with thread_return_next. */
+    }
+    while (thread_return_next) {
+        OcFrame *f = thread_return_next;
+        thread_return_cur = f;
+        thread_return_next = f->prev;
         oc_top = f;
         abandon_active_defers(f);
         oc_run_defers(f);
         drop_locals(f, 0);
     }
+    thread_returning = 0;
+    thread_return_cur = NULL;
+    thread_return_next = NULL;
+    oc_in_defer = 0;
     oc_top = NULL;
     if (ocean_threads_exit) ocean_threads_exit();
     exit(0);

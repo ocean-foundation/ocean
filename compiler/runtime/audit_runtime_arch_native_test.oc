@@ -1,0 +1,500 @@
+package runtime;
+import "os";
+import "os/exec";
+import "sync";
+import "testing";
+import "threads";
+import "time";
+
+extern i64 ocean_threads_current();
+
+struct SyncWaiterOutcome {
+    caught bool;
+    msg string;
+    afterReached bool;
+}
+
+struct ReturnRecoverOutcome {
+    innerRecovered string;
+    siblingRecovered string;
+    outerRecovered string;
+    outerDeferRan bool;
+    grandDeferRan bool;
+    afterReturnRan bool;
+    afterCalleeRan bool;
+    afterOuterRan bool;
+}
+
+func pauseMs(ms int) {
+    start := time.Monotonic();
+    limit := ms * 1000000;
+    for (; time.Monotonic() - start < limit;) {}
+}
+
+func assertSyncClosed(t *testing.T, label string, action func()) {
+    caught := false;
+    msg := "";
+    func() {
+        defer func() {
+            v := recover();
+            if (v != null) {
+                caught = true;
+                msg = v.(string);
+            }
+        }();
+        action();
+    }();
+    if (!caught || msg != "synchronization object is closed") {
+        t.Errorf("{}: expected 'synchronization object is closed' panic, got caught={} msg='{}'", label, caught, msg);
+    }
+}
+
+func TestMutexCloseWakesBlockedWaitersWithRecoverablePanic(t *testing.T) {
+    m: sync.Mutex;
+    m.Lock();
+
+    nWaiters := 4;
+    ready: sync.WaitGroup;
+    ready.Add(nWaiters);
+
+    outcomes := make([]*SyncWaiterOutcome);
+    tids := make([]int);
+    for (i := 0; i < nWaiters; i++) {
+        out := new(SyncWaiterOutcome);
+        outcomes.append(out);
+        p := out;
+        tid := threads.Spawn(func() {
+            defer func() {
+                v := recover();
+                if (v != null) {
+                    p.caught = true;
+                    p.msg = v.(string);
+                }
+            }();
+            ready.Done();
+            m.Lock();
+            p.afterReached = true;
+            m.Unlock();
+        });
+        tids.append(tid);
+    }
+
+    ready.Wait();
+    pauseMs(25);
+    m.Close();
+
+    for (_, tid := range tids) threads.Await(tid);
+
+    for (i, out := range outcomes) {
+        if (!out.caught || out.msg != "synchronization object is closed" || out.afterReached) {
+            t.Errorf("waiter {}: caught={} msg='{}' afterReached={}", i, out.caught, out.msg, out.afterReached);
+        }
+        out.msg = "";
+        free(out);
+    }
+
+    assertSyncClosed(t, "mutex Lock after Close", func() { m.Lock(); });
+    assertSyncClosed(t, "mutex TryLock after Close", func() { _ = m.TryLock(); });
+    assertSyncClosed(t, "mutex Unlock after Close", func() { _ = m.Unlock(); });
+    assertSyncClosed(t, "mutex Close after Close", func() { m.Close(); });
+}
+
+func TestWaitGroupCloseWakesBlockedWaitersWithRecoverablePanic(t *testing.T) {
+    wg: sync.WaitGroup;
+    wg.Add(1);
+
+    nWaiters := 4;
+    ready: sync.WaitGroup;
+    ready.Add(nWaiters);
+
+    outcomes := make([]*SyncWaiterOutcome);
+    tids := make([]int);
+    for (i := 0; i < nWaiters; i++) {
+        out := new(SyncWaiterOutcome);
+        outcomes.append(out);
+        p := out;
+        tid := threads.Spawn(func() {
+            defer func() {
+                v := recover();
+                if (v != null) {
+                    p.caught = true;
+                    p.msg = v.(string);
+                }
+            }();
+            ready.Done();
+            wg.Wait();
+            p.afterReached = true;
+        });
+        tids.append(tid);
+    }
+
+    ready.Wait();
+    pauseMs(25);
+    wg.Close();
+
+    for (_, tid := range tids) threads.Await(tid);
+
+    for (i, out := range outcomes) {
+        if (!out.caught || out.msg != "synchronization object is closed" || out.afterReached) {
+            t.Errorf("wg waiter {}: caught={} msg='{}' afterReached={}", i, out.caught, out.msg, out.afterReached);
+        }
+        out.msg = "";
+        free(out);
+    }
+
+    assertSyncClosed(t, "wg Add after Close", func() { wg.Add(1); });
+    assertSyncClosed(t, "wg Done after Close", func() { wg.Done(); });
+    assertSyncClosed(t, "wg Wait after Close", func() { wg.Wait(); });
+    assertSyncClosed(t, "wg Close after Close", func() { wg.Close(); });
+}
+
+func TestSyncCloseRaceStress(t *testing.T) {
+    for (iter := 0; iter < 30; iter++) {
+        m: sync.Mutex;
+        wg: sync.WaitGroup;
+        m.Lock();
+        wg.Add(1);
+
+        t1 := threads.Spawn(func() {
+            defer func() { _ = recover(); }();
+            m.Lock();
+            m.Unlock();
+        });
+        t2 := threads.Spawn(func() {
+            defer func() { _ = recover(); }();
+            wg.Wait();
+        });
+        t3 := threads.Spawn(func() {
+            defer func() { _ = recover(); }();
+            m.Close();
+        });
+        t4 := threads.Spawn(func() {
+            defer func() { _ = recover(); }();
+            wg.Close();
+        });
+
+        threads.Await(t1);
+        threads.Await(t2);
+        threads.Await(t3);
+        threads.Await(t4);
+    }
+}
+
+func selfRecoverDeferAndReturn(p *ReturnRecoverOutcome) {
+    defer func() { p.outerDeferRan = true; }();
+    defer func() {
+        defer func() {
+            v := recover();
+            if (v != null) p.innerRecovered = v.(string);
+        }();
+        panic "inner defer panic";
+    }();
+    threads.Return();
+    p.afterReturnRan = true;
+}
+
+func siblingRecoverDuringReturnCallee(p *ReturnRecoverOutcome) {
+    defer func() {
+        v := recover();
+        if (v != null) p.siblingRecovered = v.(string);
+    }();
+    defer func() {
+        panic "sibling defer panic";
+    }();
+    threads.Return();
+    p.afterReturnRan = true;
+}
+
+func siblingRecoverDuringReturnCaller(p *ReturnRecoverOutcome) {
+    defer func() { p.outerDeferRan = true; }();
+    siblingRecoverDuringReturnCallee(p);
+    p.afterCalleeRan = true;
+}
+
+func unrecoveredDeferDuringReturnInner(p *ReturnRecoverOutcome) {
+    defer func() {
+        panic "escaped inner defer panic";
+    }();
+    threads.Return();
+    p.afterReturnRan = true;
+}
+
+func unrecoveredDeferDuringReturnMiddle(p *ReturnRecoverOutcome) {
+    defer func() {
+        v := recover();
+        if (v != null) p.outerRecovered = v.(string);
+    }();
+    unrecoveredDeferDuringReturnInner(p);
+    p.afterCalleeRan = true;
+}
+
+func unrecoveredDeferDuringReturnOuter(p *ReturnRecoverOutcome) {
+    defer func() { p.grandDeferRan = true; }();
+    unrecoveredDeferDuringReturnMiddle(p);
+    p.afterOuterRan = true;
+}
+
+func nobodyRecoversInner(p *ReturnRecoverOutcome) {
+    defer func() {
+        panic "nobody recovers";
+    }();
+    threads.Return();
+    p.afterReturnRan = true;
+}
+
+func nobodyRecoversOuter(p *ReturnRecoverOutcome) {
+    defer func() { p.outerDeferRan = true; }();
+    nobodyRecoversInner(p);
+    p.afterCalleeRan = true;
+}
+
+func newOutcome() *ReturnRecoverOutcome {
+    return new(ReturnRecoverOutcome);
+}
+
+func freeOutcome(p *ReturnRecoverOutcome) {
+    p.innerRecovered = "";
+    p.siblingRecovered = "";
+    p.outerRecovered = "";
+    free(p);
+}
+
+func TestRecoverInsideDeferDuringThreadReturn(t *testing.T) {
+    // 1. Defer catches its own internal panic; outer defers still run and thread exits.
+    o1 := newOutcome();
+    tid1 := threads.Spawn(func() {
+        selfRecoverDeferAndReturn(o1);
+        o1.afterOuterRan = true;
+    });
+    threads.Await(tid1);
+    if (o1.innerRecovered != "inner defer panic" || !o1.outerDeferRan || o1.afterReturnRan || o1.afterOuterRan) {
+        t.Errorf("self-recover during Return failed: inner='{}' outerDefer={} afterRet={} afterOuter={}",
+            o1.innerRecovered, o1.outerDeferRan, o1.afterReturnRan, o1.afterOuterRan);
+    }
+    freeOutcome(o1);
+
+    // 2. Sibling defer on returning frame recovers first defer's panic: must NOT longjmp to caller.
+    o2 := newOutcome();
+    tid2 := threads.Spawn(func() {
+        siblingRecoverDuringReturnCaller(o2);
+        o2.afterOuterRan = true;
+    });
+    threads.Await(tid2);
+    if (o2.siblingRecovered != "sibling defer panic" || !o2.outerDeferRan || o2.afterReturnRan || o2.afterCalleeRan || o2.afterOuterRan) {
+        t.Errorf("sibling-recover during Return escaped: sib='{}' outerDefer={} afterRet={} afterCallee={} afterOuter={}",
+            o2.siblingRecovered, o2.outerDeferRan, o2.afterReturnRan, o2.afterCalleeRan, o2.afterOuterRan);
+    }
+    freeOutcome(o2);
+
+    // 3. Unrecovered defer panic caught in middle frame's defer: must NOT longjmp into middle/outer user code.
+    o3 := newOutcome();
+    tid3 := threads.Spawn(func() {
+        unrecoveredDeferDuringReturnOuter(o3);
+    });
+    threads.Await(tid3);
+    if (o3.outerRecovered != "escaped inner defer panic" || !o3.grandDeferRan || o3.afterReturnRan || o3.afterCalleeRan || o3.afterOuterRan) {
+        t.Errorf("outer-recover during Return escaped: outer='{}' grand={} afterRet={} afterCallee={} afterOuter={}",
+            o3.outerRecovered, o3.grandDeferRan, o3.afterReturnRan, o3.afterCalleeRan, o3.afterOuterRan);
+    }
+    freeOutcome(o3);
+
+    // 4. Unrecovered defer panic with NO recover anywhere still runs outer defers and exits thread cleanly.
+    o4 := newOutcome();
+    tid4 := threads.Spawn(func() {
+        nobodyRecoversOuter(o4);
+    });
+    threads.Await(tid4);
+    if (!o4.outerDeferRan || o4.afterReturnRan || o4.afterCalleeRan) {
+        t.Errorf("unrecovered defer during Return broke teardown: outerDefer={} afterRet={} afterCallee={}",
+            o4.outerDeferRan, o4.afterReturnRan, o4.afterCalleeRan);
+    }
+    freeOutcome(o4);
+
+    // 5. recover() inside defer during normal Return (no panic) returns null, and pre-existing stale panic is cleared.
+    o5 := newOutcome();
+    o5.outerRecovered = "unset";
+    o5.siblingRecovered = "unset";
+    tid5 := threads.Spawn(func() {
+        defer func() {
+            v := recover();
+            o5.outerRecovered = v == null ? "null" : v.(string);
+        }();
+        threads.Return();
+    });
+    threads.Await(tid5);
+    if (o5.outerRecovered != "null") {
+        t.Errorf("recover during clean Return saw non-null: '{}'", o5.outerRecovered);
+    }
+
+    tid6 := threads.Spawn(func() {
+        defer func() {
+            v := recover();
+            o5.siblingRecovered = v == null ? "null" : v.(string);
+        }();
+        defer func() {
+            threads.Return();
+        }();
+        panic "pre-return panic";
+    });
+    threads.Await(tid6);
+    if (o5.siblingRecovered != "null") {
+        t.Errorf("recover during Return saw stale pre-return panic: '{}'", o5.siblingRecovered);
+    }
+    freeOutcome(o5);
+}
+
+func killTargetMiddle(p *ReturnRecoverOutcome, ready *sync.WaitGroup) {
+    defer func() {
+        v := recover();
+        if (v != null) p.siblingRecovered = v.(string);
+    }();
+    defer func() {
+        defer func() {
+            v := recover();
+            if (v != null) p.innerRecovered = v.(string);
+        }();
+        panic "kill self panic";
+    }();
+    func() {
+        defer func() {
+            panic "kill unrecovered defer panic";
+        }();
+        ready.Done();
+        threads.Yield();
+        p.afterReturnRan = true;
+    }();
+    p.afterCalleeRan = true;
+}
+
+func TestRecoverInsideDeferDuringThreadKill(t *testing.T) {
+    o := newOutcome();
+    ready: sync.WaitGroup;
+    ready.Add(1);
+    tid := threads.Spawn(func() {
+        defer func() { o.grandDeferRan = true; }();
+        killTargetMiddle(o, &ready);
+        o.afterOuterRan = true;
+    });
+    ready.Wait();
+    pauseMs(20);
+    threads.Kill(tid);
+    threads.Await(tid);
+
+    if (o.siblingRecovered != "kill unrecovered defer panic" ||
+        o.innerRecovered != "kill self panic" ||
+        !o.grandDeferRan ||
+        o.afterReturnRan ||
+        o.afterCalleeRan ||
+        o.afterOuterRan) {
+        t.Errorf("Kill defer recover failed: sib='{}' inner='{}' grand={} afterRet={} afterCallee={} afterOuter={}",
+            o.siblingRecovered, o.innerRecovered, o.grandDeferRan, o.afterReturnRan, o.afterCalleeRan, o.afterOuterRan);
+    }
+    freeOutcome(o);
+}
+
+func TestStartupMainThreadAndAwaitZero(t *testing.T) {
+    if (extern.ocean_threads_current() <= 0) {
+        t.Errorf("expected worker test thread id > 0, got {}", extern.ocean_threads_current());
+    }
+    oceanExe := findCompilerExe();
+    if (oceanExe == "") t.Skip("ocean compiler binary not found");
+    dir := os.MkdirTemp("ocean-main-thread-return-").unwrap();
+    defer os.RemoveAll(dir);
+
+    srcPath := dir + "/main.oc";
+    src := "package main;\n" +
+        "import \"sync\";\n" +
+        "import \"threads\";\n" +
+        "extern i64 ocean_threads_current();\n" +
+        "gStartupTid := extern.ocean_threads_current();\n" +
+        "func main() int {\n" +
+        "    if (gStartupTid != 0 || extern.ocean_threads_current() != 0) return 2;\n" +
+        "    ready: sync.WaitGroup;\n" +
+        "    ready.Add(1);\n" +
+        "    wid := threads.Spawn(func() {\n" +
+        "        ready.Done();\n" +
+        "        threads.Await(0);\n" +
+        "    });\n" +
+        "    defer func() {\n" +
+        "        defer func() { _ = recover(); }();\n" +
+        "        panic \"main defer panic\";\n" +
+        "    }();\n" +
+        "    ready.Wait();\n" +
+        "    threads.Return();\n" +
+        "    threads.Await(wid);\n" +
+        "    return 1;\n" +
+        "}\n";
+    os.WriteFile(srcPath, src).unwrap();
+    cmd := exec.Command(oceanExe, "run", srcPath);
+    res := cmd.CombinedOutput();
+    if (res.hasError() || cmd.ExitCode != 0) {
+        t.Errorf("main threads.Return + worker Await(0) failed: exit={} err='{}'",
+            cmd.ExitCode, res.hasError() ? res.error() : "");
+    }
+}
+
+func pow2Float(exp int) float {
+    f := 1.0;
+    for (i := 0; i < exp; i++) f *= 2.0;
+    return f;
+}
+
+func assertAnyIntKeyPair(t *testing.T, m *map[any]int, label string, fKey any, wKey any, tag int) {
+    (*m)[fKey] = tag;
+    v, ok := (*m)[wKey];
+    if (!ok || v != tag) {
+        t.Errorf("{}: lookup by varint missed float key (ok={} v={} want={})", label, ok, v, tag);
+    }
+    (*m)[wKey] = tag + 100;
+    v2, ok2 := (*m)[fKey];
+    if (!ok2 || v2 != tag + 100) {
+        t.Errorf("{}: lookup by float missed updated varint key (ok={} v={} want={})", label, ok2, v2, tag + 100);
+    }
+}
+
+func TestLargeIntegralFloatHashMatchesVarint(t *testing.T) {
+    m := map[any]int{};
+
+    // Zero and negative zero
+    negZero := -0.0;
+    assertAnyIntKeyPair(t, &m, "-0.0 vs varint(128)(0)", negZero, (0 -> varint(128)), 1);
+
+    // 2^63 and -2^63 boundaries
+    assertAnyIntKeyPair(t, &m, "2^63 vs varint(128)", pow2Float(63), (1 -> varint(128)) << (63 -> varint(128)), 2);
+    assertAnyIntKeyPair(t, &m, "-2^63 vs varint(128)", -pow2Float(63), -((1 -> varint(128)) << (63 -> varint(128))), 3);
+
+    // -(2^63 + 2048): below INT64_MIN
+    assertAnyIntKeyPair(t, &m, "-(2^63+2048)", -(pow2Float(63) + 2048.0),
+        -(((1 -> varint(128)) << (63 -> varint(128))) + (2048 -> varint(128))), 4);
+
+    // 2^64: at 2^64 boundary
+    assertAnyIntKeyPair(t, &m, "2^64", pow2Float(64), (1 -> varint(128)) << (64 -> varint(128)), 5);
+
+    // +/- 2^100
+    f100 := 1267650600228229401496703205376.0;
+    w100 := (1 -> varint(128)) << (100 -> varint(128));
+    u100 := (1 -> varuint(128)) << (100 -> varuint(128));
+    assertAnyIntKeyPair(t, &m, "2^100 signed", f100, w100, 6);
+    assertAnyIntKeyPair(t, &m, "2^100 unsigned", f100, u100, 7);
+    assertAnyIntKeyPair(t, &m, "-2^100", -f100, -w100, 8);
+
+    // +/- 2^127 (high-bit boundary of 16 bytes)
+    assertAnyIntKeyPair(t, &m, "2^127 varuint(128)", pow2Float(127), (1 -> varuint(128)) << (127 -> varuint(128)), 9);
+    assertAnyIntKeyPair(t, &m, "2^127 varint(256)", pow2Float(127), (1 -> varint(256)) << (127 -> varint(256)), 10);
+    assertAnyIntKeyPair(t, &m, "-2^127 varint(128)", -pow2Float(127), -((1 -> varint(128)) << (127 -> varint(128))), 11);
+
+    // Multi-word integral floats (2^300 + 2^250) and near DBL_MAX (2^1023)
+    f300 := pow2Float(300) + pow2Float(250);
+    w300 := ((1 -> varint(512)) << (300 -> varint(512))) + ((1 -> varint(512)) << (250 -> varint(512)));
+    assertAnyIntKeyPair(t, &m, "2^300+2^250", f300, w300, 12);
+    assertAnyIntKeyPair(t, &m, "-(2^300+2^250)", -f300, -w300, 13);
+
+    f1023 := pow2Float(1023);
+    w1023 := (1 -> varint(1025)) << (1023 -> varint(1025));
+    assertAnyIntKeyPair(t, &m, "2^1023", f1023, w1023, 14);
+    assertAnyIntKeyPair(t, &m, "-2^1023", -f1023, -w1023, 15);
+
+    // Distinct integer near 2^100 must NOT collide as equal key
+    _, hitOff := m[w100 + (1 -> varint(128))];
+    if (hitOff) t.Error("2^100 + 1 falsely matched 2^100 in map[any]int");
+}

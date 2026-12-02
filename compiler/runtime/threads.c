@@ -174,6 +174,14 @@ static void ensure(void) { if (!InitOnceExecuteOnce(&once, initialize_once, NULL
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static void ensure(void) { checked(pthread_once(&once, initialize)); }
 #endif
+#if defined(_MSC_VER)
+#pragma section(".CRT$XCU", read)
+static void __cdecl ocean_threads_startup(void) { ensure(); }
+__declspec(allocate(".CRT$XCU")) void (__cdecl *ocean_threads_startup_ptr)(void) = ocean_threads_startup;
+#else
+__attribute__((constructor))
+static void ocean_threads_startup(void) { ensure(); }
+#endif
 
 static Thread *find(int64_t id) {
     if (id == 0) return &main_thread;
@@ -199,9 +207,10 @@ static void complete(Thread *t) {
 }
 _Noreturn void ocean_threads_exit(void) {
     ensure();
-    if (!self) abort();
-    if (self != &main_thread) longjmp(self->root, 1);
-    complete(&main_thread);
+    if (self) {
+        if (self != &main_thread) longjmp(self->root, 1);
+        complete(&main_thread);
+    }
 #if defined(_WIN32)
     ExitThread(0);
 #else
@@ -304,7 +313,7 @@ int32_t ocean_threads_await(int64_t id) {
 }
 void ocean_threads_yield(void) {
     ensure();
-    if (!self) abort();
+    if (!self) { ocean_threads_checkpoint(); return; }
     lock(&registry);
     self->yielded = 1;
     while (self->yielded && !cancelled()) cond_wait(&changed, &registry);
@@ -385,6 +394,8 @@ struct Sync {
     Sync *prev, *next;
     Lock gate;
     Cond changed;
+    _Atomic size_t refs;
+    _Atomic int closed;
     int locked;
     int64_t count, waiters;
 };
@@ -397,31 +408,67 @@ static void free_sync(Sync *s) {
 #endif
     free(s);
 }
+static void sync_acquire(Sync *s) {
+    atomic_fetch_add_explicit(&s->refs, 1, memory_order_relaxed);
+}
+static void sync_release(Sync *s) {
+    if (atomic_fetch_sub_explicit(&s->refs, 1, memory_order_acq_rel) == 1) {
+        free_sync(s);
+    }
+}
+static int sync_is_closed(Sync *s) {
+    return atomic_load_explicit(&s->closed, memory_order_acquire);
+}
+static void sync_close_object(Sync *s) {
+    lock(&s->gate);
+    atomic_store_explicit(&s->closed, 1, memory_order_release);
+    broadcast(&s->changed);
+    unlock(&s->gate);
+    sync_release(s);
+}
 static Sync *synchronizer(void *slot) {
+    if (!slot) return NULL;
     _Atomic(uintptr_t) *location = slot;
-    uintptr_t present = atomic_load_explicit(location, memory_order_acquire);
-    if (present == SYNC_CLOSED) oc_panic_sync_closed();
-    if (present) return (Sync *)present;
-
     lock(&registry);
-    present = atomic_load_explicit(location, memory_order_relaxed);
+    uintptr_t present = atomic_load_explicit(location, memory_order_relaxed);
     if (present == SYNC_CLOSED) {
         unlock(&registry);
-        oc_panic_sync_closed();
+        return NULL;
     }
+    Sync *s;
     if (!present) {
-        Sync *value = calloc(1, sizeof(*value));
-        if (!value) abort();
-        lock_init(&value->gate);
-        cond_init(&value->changed);
-        value->next = sync_head;
-        if (sync_head) sync_head->prev = value;
-        sync_head = value;
-        present = (uintptr_t)value;
-        atomic_store_explicit(location, present, memory_order_release);
+        s = calloc(1, sizeof(*s));
+        if (!s) abort();
+        lock_init(&s->gate);
+        cond_init(&s->changed);
+        atomic_init(&s->refs, (size_t)2);
+        atomic_init(&s->closed, 0);
+        s->next = sync_head;
+        if (sync_head) sync_head->prev = s;
+        sync_head = s;
+        atomic_store_explicit(location, (uintptr_t)s, memory_order_release);
+    } else {
+        s = (Sync *)present;
+        if (sync_is_closed(s)) {
+            unlock(&registry);
+            return NULL;
+        }
+        sync_acquire(s);
     }
     unlock(&registry);
-    return (Sync *)present;
+    return s;
+}
+static Sync *sync_enter(void *slot) {
+    ensure();
+    Sync *s = synchronizer(slot);
+    if (!s) oc_panic_sync_closed();
+    lock(&s->gate);
+    if (sync_is_closed(s)) {
+        unlock(&s->gate);
+        sync_release(s);
+        oc_panic_sync_closed();
+    }
+    return s;
 }
 static void destroy_sync_slot(void *slot) {
     if (!slot) return;
@@ -438,67 +485,91 @@ static void destroy_sync_slot(void *slot) {
     if (s->prev) s->prev->next = s->next;
     else sync_head = s->next;
     if (s->next) s->next->prev = s->prev;
+    s->prev = NULL;
+    s->next = NULL;
     unlock(&registry);
-    free_sync(s);
+    sync_close_object(s);
 }
 void ocean_threads_mutex_lock(void *slot) {
-    ensure();
-    Sync *s = synchronizer(slot);
-    lock(&s->gate);
-    while (s->locked) {
-        if (cancelled()) { unlock(&s->gate); ocean_runtime_thread_return(); }
+    Sync *s = sync_enter(slot);
+    while (s->locked && !sync_is_closed(s)) {
+        if (cancelled()) { unlock(&s->gate); sync_release(s); ocean_runtime_thread_return(); }
         cond_wait(&s->changed, &s->gate);
     }
+    if (sync_is_closed(s)) { unlock(&s->gate); sync_release(s); oc_panic_sync_closed(); }
     // Cancel before taking ownership, so an unregistered defer cannot strand it.
-    if (cancelled()) { unlock(&s->gate); ocean_runtime_thread_return(); }
+    if (cancelled()) { unlock(&s->gate); sync_release(s); ocean_runtime_thread_return(); }
     s->locked = 1;
     unlock(&s->gate);
+    sync_release(s);
 }
 int32_t ocean_threads_mutex_try_lock(void *slot) {
-    ensure(); Sync *s = synchronizer(slot); lock(&s->gate);
+    Sync *s = sync_enter(slot);
     int result = !s->locked;
     if (result) s->locked = 1;
-    unlock(&s->gate); return result;
+    unlock(&s->gate);
+    sync_release(s);
+    return result;
 }
 int32_t ocean_threads_mutex_unlock(void *slot) {
-    ensure(); Sync *s = synchronizer(slot); lock(&s->gate);
-    if (!s->locked) { unlock(&s->gate); return -1; }
-    s->locked = 0; broadcast(&s->changed); unlock(&s->gate); return 0;
+    Sync *s = sync_enter(slot);
+    if (!s->locked) { unlock(&s->gate); sync_release(s); return -1; }
+    s->locked = 0;
+    broadcast(&s->changed);
+    unlock(&s->gate);
+    sync_release(s);
+    return 0;
 }
 void ocean_threads_mutex_destroy(void *slot) { destroy_sync_slot(slot); }
 void ocean_threads_mutex_close(void *slot) { destroy_sync_slot(slot); }
 int32_t ocean_threads_group_add(void *slot, int64_t delta) {
-    ensure(); Sync *s = synchronizer(slot); lock(&s->gate);
-    if (delta < -s->count) { unlock(&s->gate); return -1; }
-    if (delta > INT64_MAX - s->count) { unlock(&s->gate); return -2; }
-    if (delta > 0 && s->count == 0 && s->waiters) { unlock(&s->gate); return -3; }
+    Sync *s = sync_enter(slot);
+    if (delta < -s->count) { unlock(&s->gate); sync_release(s); return -1; }
+    if (delta > INT64_MAX - s->count) { unlock(&s->gate); sync_release(s); return -2; }
+    if (delta > 0 && s->count == 0 && s->waiters) { unlock(&s->gate); sync_release(s); return -3; }
     s->count += delta;
     if (!s->count) broadcast(&s->changed);
-    unlock(&s->gate); return 0;
+    unlock(&s->gate);
+    sync_release(s);
+    return 0;
 }
 void ocean_threads_group_wait(void *slot) {
-    ensure(); Sync *s = synchronizer(slot); lock(&s->gate);
+    Sync *s = sync_enter(slot);
     if (s->count) {
         s->waiters++;
-        while (s->count) {
+        while (s->count && !sync_is_closed(s)) {
             if (cancelled()) {
-                s->waiters--; unlock(&s->gate); ocean_runtime_thread_return();
+                s->waiters--; unlock(&s->gate); sync_release(s); ocean_runtime_thread_return();
             }
             cond_wait(&s->changed, &s->gate);
         }
         s->waiters--;
+        if (sync_is_closed(s)) {
+            unlock(&s->gate);
+            sync_release(s);
+            oc_panic_sync_closed();
+        }
     }
-    unlock(&s->gate); ocean_threads_checkpoint();
+    unlock(&s->gate);
+    sync_release(s);
+    ocean_threads_checkpoint();
 }
 void ocean_threads_group_destroy(void *slot) { destroy_sync_slot(slot); }
 void ocean_threads_group_close(void *slot) { destroy_sync_slot(slot); }
 
 static void cleanup_sync(void) {
+    lock(&registry);
     while (sync_head) {
         Sync *s = sync_head;
         sync_head = s->next;
-        free_sync(s);
+        if (sync_head) sync_head->prev = NULL;
+        s->prev = NULL;
+        s->next = NULL;
+        unlock(&registry);
+        sync_close_object(s);
+        lock(&registry);
     }
+    unlock(&registry);
 }
 
 _Noreturn void ocean_threads_panic_exit(int32_t status) { _Exit(status); }
