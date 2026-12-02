@@ -2090,7 +2090,13 @@ ExternParam = Type [ identifier | '_' ] .
 - Externs are **package-wide**: a declaration in any file of the package is
   visible as `extern.name` in all of its files. The same name may be declared
   again (in the same or another file) only with the same types; conflicting
-  redeclarations are errors.
+  redeclarations are errors. Declarations of one C name in different
+  packages must agree at the C level: pointer-like types (`*T`, `*void`,
+  unsized buffers, extern func types) are all one C pointer, and other types
+  must be identical or **mirrors**, identical definitions in each package
+  (`struct Tm { a i32; b i64; }` declared in both): the same name and kind
+  (struct or union, packed or not), and fields with the same names, bitfield
+  widths, `pack`/`align(n)`, and identical or mirrored types.
 - **`export extern`.** `export` before `extern` makes the declaration a member
   of the package under its C name, whatever its case: other packages call,
   read, assign and address it as `pkg.name` exactly as the declaring package
