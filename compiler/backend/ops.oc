@@ -137,7 +137,7 @@ func scalarArith(g *Gen, op scanner.Kind, a V, b V, rt *ast.Type) V {
 
 func genBinary(g *Gen, n *ast.Node, t *ast.Type) V {
     op := n.op;
-    if (op == scanner.Kind.AndAnd || op == scanner.Kind.OrOr) return genLogical(g, n);
+    if (op == scanner.Kind.AndAnd || op == scanner.Kind.OrOr) return genLogical(g, n, t);
     a := genExpr(g, n.a);
     // keep the left value stable against side effects of the right operand
     if ((isAgg(a.t) || owned(g, a.t)) && !a.fresh && !pureExpr(n.b)) a = copyV(g, a);
@@ -147,8 +147,8 @@ func genBinary(g *Gen, n *ast.Node, t *ast.Type) V {
 
 func binaryValues(g *Gen, n *ast.Node, op scanner.Kind, a V, b V, t *ast.Type) V {
     ua := under(a.t); ub := under(b.t);
-    if (typeList(ua) || typeList(ub)) return unionBinary(g, n, op, a, b, t);
     if (op == scanner.Kind.EqEq || op == scanner.Kind.NotEq) return mkV(genEquality(g, n, a, b, op == scanner.Kind.NotEq), check.TBool());
+    if (typeList(ua) || typeList(ub)) return unionBinary(g, n, op, a, b, t);
     if (isCmp(op)) {
         if (ua.kind == ast.TK.String) {
             c := tmp(g); emit(g, c + " = call i64 @oc_str_cmp(ptr " + a.r + ", ptr " + b.r + ")");
@@ -194,7 +194,7 @@ func binaryValues(g *Gen, n *ast.Node, op scanner.Kind, a V, b V, t *ast.Type) V
     return scalarArith(g, op, a, b, rt);
 }
 
-func genLogical(g *Gen, n *ast.Node) V {
+func genLogical(g *Gen, n *ast.Node, t *ast.Type) V {
     a := genExpr(g, n.a);
     from := g.fn.cur;
     rhs := newLabel(g, "rhs"); done := newLabel(g, "logic");
@@ -206,7 +206,7 @@ func genLogical(g *Gen, n *ast.Node) V {
     label(g, done);
     r := tmp(g);
     emit(g, r + " = phi i1 [ " + (n.op == scanner.Kind.AndAnd ? "false" : "true") + ", %" + from + " ], [ " + b.r + ", %" + end + " ]");
-    return mkV(r, check.TBool());
+    return mkV(r, t);
 }
 
 func genTernary(g *Gen, n *ast.Node, t *ast.Type) V {
@@ -253,6 +253,17 @@ func genEquality(g *Gen, n *ast.Node, a V, b V, negate bool) string {
 
 func tagOf(g *Gen, v V) string { r := tmp(g); emit(g, r + " = load i64, ptr " + v.r); return r; }
 
+func isPtrOrUnsizedBuffer(u *ast.Type) bool {
+    return u.kind == ast.TK.Ptr || (u.kind == ast.TK.Buffer && u.len <= 0);
+}
+
+func isByteCollection(g *Gen, u *ast.Type) bool {
+    if (u.kind == ast.TK.String) return true;
+    if (u.kind != ast.TK.Dyn) return false;
+    eu := under(u.elem);
+    return eu.kind == ast.TK.Int && eu.bits == 8 && sizeOf(g, u.elem) == 1;
+}
+
 func equality(g *Gen, n *ast.Node, a V, b V) string {
     ua := under(a.t); ub := under(b.t);
     // enum compared with a variant selector tests only the tag
@@ -296,8 +307,13 @@ func equality(g *Gen, n *ast.Node, a V, b V) string {
         return r;
     }
     if (ua.kind == ast.TK.Bool) { r := tmp(g); emit(g, r + " = icmp eq i1 " + a.r + ", " + b.r); return r; }
-    if (ua.kind == ast.TK.Ptr || (ua.kind == ast.TK.Buffer && ua.len <= 0)) { r := tmp(g); emit(g, r + " = icmp eq ptr " + a.r + ", " + b.r); return r; }
-    if ((ua.kind == ast.TK.String || ua.kind == ast.TK.Dyn) && (ub.kind == ast.TK.String || ub.kind == ast.TK.Dyn) && (ua.kind == ast.TK.String || ub.kind == ast.TK.String || (under(ua.elem).kind == ast.TK.Int && sizeOf(g, ua.elem) == 1))) {
+    if (isPtrOrUnsizedBuffer(ua) && isPtrOrUnsizedBuffer(ub)) {
+        r := tmp(g); emit(g, r + " = icmp eq ptr " + a.r + ", " + b.r); return r;
+    }
+    if (ua.kind == ast.TK.Ptr || ub.kind == ast.TK.Ptr || (ua.kind == ast.TK.Buffer && ub.kind == ast.TK.Buffer && ua.len != ub.len)) {
+        return "false";
+    }
+    if (isByteCollection(g, ua) && isByteCollection(g, ub)) {
         r := tmp(g); emit(g, r + " = call i64 @oc_str_eq(ptr " + a.r + ", ptr " + b.r + ")");
         c := tmp(g); emit(g, c + " = icmp ne i64 " + r + ", 0"); return c;
     }
@@ -384,7 +400,7 @@ func concatValues(g *Gen, a V, b V, t *ast.Type) V {
     emit(g, "store ptr null, ptr " + slot);
     appendSide(g, slot, a, isArraySide(g, a.t, t), elem);
     appendSide(g, slot, b, isArraySide(g, b.t, t), elem);
-    homCheckSlot(g, check.DynOf(elem), slot, "0", "9223372036854775807");
+    homCheckSlot(g, t, slot, "0", "9223372036854775807");
     r := tmp(g); emit(g, r + " = load ptr, ptr " + slot);
     if (u.kind == ast.TK.Dyn) return freshV(g, r, t);
     freshV(g, r, check.DynOf(elem));
@@ -392,7 +408,8 @@ func concatValues(g *Gen, a V, b V, t *ast.Type) V {
     emit(g, blk + " = call ptr @oc_arr_to_block(ptr " + r + ", ptr " + desc(g, elem) + ")");
     if (u.len >= 0) {
         p := alloca(g, t);
-        memcpy(g, p, blk, sizeOf(g, t));
+        memset0(g, p, sizeOf(g, t));
+        memcpy(g, p, blk, g.c.ArrayDataOffset(elem) + u.len * sizeOf(g, elem));
         emit(g, "call void @oc_free(ptr " + blk + ")");
         return freshV(g, p, t);
     }

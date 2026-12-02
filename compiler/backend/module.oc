@@ -110,7 +110,7 @@ func globalDef(g *Gen, s *ast.Symbol) {
     if (isAgg(t)) {
         g.globals.Add(name).Add(" = internal global [").AddInt(sizeOf(g, t)).Add(" x i8] zeroinitializer, align ").AddInt(alignOf(g, t)).Add("\n");
     } else {
-        g.globals.Add(name).Add(" = internal global ").Add(ll(t)).Add(" ").Add(zeroLit(t)).Add(", align 8\n");
+        g.globals.Add(name).Add(" = internal global ").Add(ll(t)).Add(" ").Add(zeroLit(t)).Add(", align ").AddInt(slotAlign(g, t)).Add("\n");
     }
 }
 
@@ -134,8 +134,10 @@ func initFunction(g *Gen, packages []*ast.Package) {
         for (_, src := range p.files) {
             if (nilN(src.file)) continue;
             for (_, d := range src.file.list) {
-                if (d.kind != ast.NK.VarDecl || len(d.list2) == 0) continue;
+                if (d.kind != ast.NK.VarDecl) continue;
+                mark := len(g.fn.temps);
                 genGlobalInit(g, d);
+                dropTemps(g, mark, true);
             }
         }
     }
@@ -149,21 +151,45 @@ func initFunction(g *Gen, packages []*ast.Package) {
 
 func genGlobalInit(g *Gen, d *ast.Node) {
     names := d.list; values := d.list2;
+    if (len(values) == 0) {
+        for (_, id := range names) {
+            if (nilS(id.sym)) continue;
+            vt := sub(g, id.sym.ty);
+            u := under(vt);
+            p := globalRef(g, id.sym);
+            if (u.kind == ast.TK.Array && u.len == -1 && !nilN(vt.lenNode)) {
+                blk := newRuntimeArray(g, vt);
+                storeReplace(g, vt, p, freshNoTemp(blk, vt));
+            } else if (hasRuntimeElems(vt)) {
+                if (g.trackTemps && owned(g, vt)) emit(g, "call void @oc_drop(ptr " + p + ", ptr " + desc(g, vt) + ")");
+                zeroInto(g, vt, p);
+                initRuntimeElems(g, vt, p);
+            }
+        }
+        return;
+    }
     if (len(values) == 1 && len(names) > 1) {
         tv := genExpr(g, values[0]);
         rts := under(tv.t).results;
         for (i, id := range names) {
             if (nilS(id.sym)) continue;
             vt := sub(g, id.sym.ty);
-            store(g, vt, globalRef(g, id.sym), copyV(g, conv(g, load(g, rts[i], gep(g, tv.r, tupleOffset(g, rts, i))), vt)));
+            storeReplace(g, vt, globalRef(g, id.sym), copyV(g, conv(g, load(g, rts[i], gep(g, tv.r, tupleOffset(g, rts, i))), vt)));
         }
         return;
     }
+    vals := make([]V);
+    for (i, v := range values) {
+        id := names[i];
+        vt := nilS(id.sym) ? typeOf(g, v) : sub(g, id.sym.ty);
+        x := genAs(g, v, vt);
+        if (isAgg(x.t) && len(values) > 1) x = copyIntoTemp(g, x);
+        vals.append(x);
+    }
     for (i, id := range names) {
-        if (nilS(id.sym) || i >= len(values)) continue;
+        if (nilS(id.sym) || i >= len(vals)) continue;
         vt := sub(g, id.sym.ty);
-        v := genAs(g, values[i], vt);
-        store(g, vt, globalRef(g, id.sym), conv(g, v, vt));
+        storeReplace(g, vt, globalRef(g, id.sym), conv(g, vals[i], vt));
     }
 }
 
@@ -252,6 +278,8 @@ func GenerateOutput(c *check.Checker, packages []*ast.Package, root *ast.Package
     drain(g);
     emitGenericMethods(g);
     drain(g);
+    emitBlockUnboxers(g);
+    drain(g);
     emitMatchers(g);
     drain(g);
     out := util.NewBuf();
@@ -315,6 +343,7 @@ func emitGenericMethods(g *Gen) {
     done := 0;
     for (;;) {
         entries = make([]string);
+        seenEntries: map[string]bool;
         for (_, gc := range g.genericCalls) {
             for (_, t := range g.descTypes) {
                 if (!concreteBoxable(t)) continue;
@@ -322,8 +351,22 @@ func emitGenericMethods(g *Gen) {
                 if (t.kind == ast.TK.Ptr) { base = t.elem; ptr = true; }
                 if (base.kind != ast.TK.Struct && base.kind != ast.TK.Enum && base.kind != ast.TK.Named) continue;
                 if (nilS(base.sym)) continue;
+                if (!nilT(gc.iface) && under(gc.iface).kind == ast.TK.Interface && !g.c.Implements(t, under(gc.iface))) continue;
                 for (_, m := range base.sym.methodList) {
                     if (m.name != gc.method || len(m.typeParams) != len(gc.targs) || (m.recvPtr && !ptr)) continue;
+                    mr := g.c.FindMethod(base, m.name);
+                    if (!mr.ok) continue;
+                    env := check.MakeEnv(m.recvParams, base.args).Extend(m.typeParams, gc.targs);
+                    ok := true;
+                    for (i, tp := range m.typeParams) {
+                        if (!g.c.Satisfies(gc.targs[i], check.Subst(tp.constraint, env))) { ok = false; break; }
+                    }
+                    if (!ok) continue;
+                    if (!nilT(gc.ft) && !check.Identical(check.Subst(m.ty, env), gc.ft)) continue;
+                    ekey := check.TypeKey(t) + "|" + gc.dispatch;
+                    _, dup := seenEntries[ekey];
+                    if (dup) continue;
+                    seenEntries[ekey] = true;
                     th := genericThunkFor(g, m, base, ptr, gc.targs);
                     entries.append("{ptr, ptr, ptr} {ptr " + desc(g, t) + ", ptr " + methodName(g, gc.dispatch) + ", ptr " + th + "}");
                 }

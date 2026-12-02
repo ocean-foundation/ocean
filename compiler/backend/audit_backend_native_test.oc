@@ -1,0 +1,547 @@
+package backend;
+
+import "strconv";
+import "testing";
+import "threads";
+
+// ---- helpers, globals, types ----
+
+g_rt_arr: [1 + 2]int;
+g_rt_mat: [2][1 + 2]int;
+g_wide_global: varint(128) = (1 -> varint(128)) << (70 -> varint(128));
+func makeGlobalTag() string { return "tag-" + "ok"; }
+g_init_str := makeGlobalTag();
+
+type Flag bool;
+type MyInt int;
+type MyBuf buffer<int>;
+interface NumUnion { int | float }
+interface TilIntUnion { ~int | i32 }
+interface AltNumUnion { i32 | float }
+interface IntUnion { int | i32 }
+
+struct S8 { raw i64; }
+struct BFRes { a varint(4) : 4; b varuint(4) : 4; tag string; }
+struct PairBox { x int; s string; }
+struct NullArrHolder { arr array<int>; }
+struct RMat(n int) { row [n]int; grid [2][1 + 2]int; }
+
+interface Summer { func Sum() int; }
+func (b MyBuf) Sum() int { return b[0] + b[1]; }
+
+interface Greeter { func Greet(suffix string) int; }
+type MyGreeter Greeter;
+
+struct Dog { id int; }
+func (d Dog) Greet(suffix string) int { return d.id + len(suffix); }
+
+interface GenIface { func Apply<T ~int>(x T) int; }
+struct GoodImpl { bias int; }
+func (g GoodImpl) Apply<T ~int>(x T) int { return g.bias + (x -> int); }
+
+// Incompatible generic methods / boxed types to test constraint + signature filtering
+struct BadSigImpl { }
+func (b BadSigImpl) Apply<T ~int>(x T) string { return "bad"; }
+struct BadConstraintImpl { }
+func (b BadConstraintImpl) Apply<T ~string>(x T) int { return len(x); }
+struct UnrelatedBoxed { k int; }
+
+struct GenericBox<T> { val T; }
+func (b *GenericBox<T>) AddPtr(d T) { b.val = d; }
+func (b GenericBox<T>) ReadVal() T { return b.val; }
+
+interface Mutator { func Bump(d int); }
+struct MutCounter { n int; }
+func (c *MutCounter) Bump(d int) { c.n += d; }
+
+extern i32 snprintf(buffer<i8> dst, int n, buffer<i8> fmt, ...);
+extern func ocAuditMutateBuf(p buffer<i8>) {
+    if ((p -> int) != 0 && p[0] != 0) p[0] = 'X';
+}
+
+// ---- 1. cstr vs strConst, wide int alignment, ptr -> varuint(128) ----
+
+func helperNamedMain() string { return "main"; }
+
+func TestStringsAndWideIntAlign(t *testing.T) {
+    // Regression: strConst "\x00cmain" must not collide with cstr("main")
+    s := "\x00cmain";
+    if (len(s) != 6 || s[0] != 0 || s[1] != 'c' || s[2] != 'm') t.Error("strConst cstr collision");
+    if (helperNamedMain() != "main") t.Error("helperNamedMain");
+
+    // varint(128) / varuint(128) global, local, temp, aggregate alignment
+    expected := (1 -> varint(128)) << (70 -> varint(128));
+    if (g_wide_global != expected) t.Error("global wide varint mismatch");
+    localW := (g_wide_global + (7 -> varint(128))) - (7 -> varint(128));
+    if (localW != expected) t.Error("local wide varint arithmetic");
+    arrW := [2]varint(128){expected, expected + (1 -> varint(128))};
+    if (arrW[1] != expected + (1 -> varint(128))) t.Error("wide varint array");
+
+    // ptr -> varuint(128) zero-extends high bit rather than sign-extending
+    hiPtr := (((0x80000000 -> uint) << 32) | 0x1234 -> uint) -> (*void);
+    u128 := hiPtr -> varuint(128);
+    hi := (u128 >> (64 -> varuint(128))) -> uint;
+    if (hi != 0) t.Error("ptr -> varuint(128) sign-extended upper 64 bits");
+    lo := u128 -> uint;
+    if (lo != (((0x80000000 -> uint) << 32) | 0x1234 -> uint)) t.Error("ptr -> varuint(128) low bits");
+}
+
+// ---- 2. global runtime arrays, local nested runtime arrays, null array<T> ----
+
+func TestGlobalsAndRuntimeArrays(t *testing.T) {
+    if (g_init_str != "tag-ok") t.Error("global init string");
+    if (len(g_rt_arr) != 3) t.Error("global runtime array len ", len(g_rt_arr));
+    g_rt_arr[2] = 77;
+    if (g_rt_arr[2] != 77) t.Error("global runtime array elem");
+    if (len(g_rt_mat) != 2 || len(g_rt_mat[1]) != 3) t.Error("global nested runtime array len");
+    g_rt_mat[1][2] = 88;
+    if (g_rt_mat[1][2] != 88) t.Error("global nested runtime array elem");
+
+    nullH := NullArrHolder{};
+    if (len(nullH.arr) != 0 || nullH.arr.size != 0 || (nullH.arr.data -> int) != 0) t.Error("null array<T> len/size/data");
+
+    n := 2;
+    pa := new([2][n]int);
+    (*pa)[0][1] = 11;
+    (*pa)[1][0] = 22;
+    if ((*pa)[0][1] + (*pa)[1][0] != 33) t.Error("new([2][n]int)");
+    free(pa);
+
+    mat: [3][n]int;
+    mat[2][1] = 55;
+    if (mat[2][1] != 55 || len(mat[2]) != 2) t.Error("local [3][n]int");
+
+    row := []int{3, 4}.array();
+    partial := [2][1 + 1]int{row};
+    partial[1][1] = 99;
+    if (partial[0][0] != 3 || partial[1][1] != 99) t.Error("partial [2][1+1]int literal");
+
+    rm := RMat{n: 3};
+    rm.row[2] = 11;
+    rm.grid[1][2] = 66;
+    if (rm.row[2] != 11 || rm.grid[1][2] != 66 || len(rm.grid[0]) != 3) t.Error("value-param struct nested runtime array");
+
+    dynMat := [2][2][1 + 1]int;
+    dynMat[1][1][1] = 44;
+    if (dynMat[1][1][1] != 44) t.Error("[count][2][1+1]int TArray init");
+
+    bufMat := buffer<[1 + 1]int, n>;
+    bufMat[1][1] = 19;
+    if (bufMat[1][1] != 19) t.Error("runtimeBuffer with runtime elements");
+}
+
+// ---- 3. boxed buffer<int>, generic interface methods, **I, unboxing ----
+
+func makeAnyInt() any { return 123; }
+func makeAnyStrSlice() any { return []string{"a", "b"}; }
+
+func TestBoxedBuffersInterfacesAndAssertions(t *testing.T) {
+    // type MyBuf buffer<int> boxed into interface
+    b := buffer<int, 2>{10, 20};
+    mb: MyBuf = b -> (MyBuf);
+    sum: Summer = mb;
+    if (sum.Sum() != 30) t.Error("boxed MyBuf interface dispatch");
+
+    // Touch unrelated boxed types so emitGenericMethods sees them all
+    u1: any = BadSigImpl{};
+    u2: any = BadConstraintImpl{};
+    u3: any = UnrelatedBoxed{k: 7};
+    if (u1 == null || u2 == null || u3 == null) t.Error("boxed sanity");
+
+    // Generic interface dispatch, *I, **I & arg side-effect snapshot
+    gi: GenIface = GoodImpl{bias: 10};
+    if (gi.Apply<int>(5) != 15) t.Error("generic iface call");
+    pi := &gi;
+    if (pi.Apply<int>(7) != 17) t.Error("*I generic iface call");
+    mutateIface := func(out *GenIface) int { *out = GoodImpl{bias: 999}; return 4; };
+    if (gi.Apply<int>(mutateIface(&gi)) != 14) t.Error("iface receiver overwritten by arg");
+
+    gr: Greeter = Dog{id: 10};
+    pgr := &gr;
+    ppgr := &pgr;
+    if (ppgr.Greet("!") != 11) t.Error("**I iface call");
+
+    // Deferred generic interface call
+    defSum := 0;
+    func(acc *int) {
+        g2: GenIface = GoodImpl{bias: 3};
+        defer g2.Apply<int>(2);
+        *acc = g2.Apply<int>(4);
+    }(&defSum);
+    if (defSum != 7) t.Error("deferred generic iface");
+
+    // []any -> []MyGreeter
+    mixedSrc: any = []Dog{Dog{id: 10}, Dog{id: 20}};
+    gs := mixedSrc.([]Greeter);
+    if (len(gs) != 2 || gs[0].Greet("!") + gs[1].Greet("!") != 32) t.Error("x.([]Greeter)");
+    dynAnys: []any = []any{Dog{id: 1}, Dog{id: 2}};
+    myGs: []MyGreeter = dynAnys;
+    if (len(myGs) != 2 || (myGs[1] -> (Greeter)).Greet("") != 2) t.Error("[]any -> []MyGreeter");
+
+    // x.(array<Greeter>) and x.(array<array<int>>)
+    aSrc: any = [2]Dog{Dog{id: 5}, Dog{id: 6}};
+    ag := aSrc.(array<Greeter>);
+    if (len(ag) != 2 || ag[0].Greet("ab") != 7) t.Error("x.(array<Greeter>)");
+
+    aaSrc: any = [2][2]int{{1, 2}, {3, 4}};
+    aa := aaSrc.(array<array<int>>);
+    if (len(aa) != 2 || len(aa[1]) != 2 || aa[1][0] != 3) t.Error("x.(array<array<int>>)");
+
+    // Failed assertOk on fresh temp must not leak or corrupt
+    _, ok1 := makeAnyInt().(Greeter);
+    _, ok2 := makeAnyStrSlice().([]Greeter);
+    if (ok1 || ok2) t.Error("failed interface assertOk should be false");
+}
+
+// ---- 4. unnamed/_ owned params, CallParamMethod/view with defer, named results + recover ----
+
+func dropUnnamed(_ string, _ []int, keep string) int {
+    return len(keep);
+}
+
+func useParamMutWithDefer<T Mutator>(seed int) int {
+    c := MutCounter{n: seed};
+    defer func() { _ = len("ok"); }();
+    p := &c;
+    p.Bump(5);
+    return c.n;
+}
+
+func useConstrainedLocal<T Mutator>(init T, out *int) {
+    {
+        loc := init;
+        defer func(p *int) { _ = *p; }(out);
+        loc.Bump(3);
+    }
+    _ = out;
+}
+
+func namedResultRecover(fail bool) (res int, msg string) {
+    defer func() { recover(); }();
+    res = 42;
+    msg = "survived";
+    if (fail) panic "boom";
+    return;
+}
+
+func namedBitfieldRecover(fail bool) (r BFRes) {
+    defer func() { recover(); }();
+    r.a = -3;
+    r.b = 9;
+    r.tag = "bf";
+    if (fail) panic "boom";
+    return;
+}
+
+func readBufViewSum(out *int, b buffer<int>) { *out += b[0] + b[1]; }
+
+func TestParamsResultsAndThreads(t *testing.T) {
+    if (dropUnnamed("drop1" + "x", []int{1, 2, 3}, "kept") != 4) t.Error("unnamed owned params");
+
+    out1 := 0;
+    mc := MutCounter{n: 10};
+    useConstrainedLocal<*MutCounter>(&mc, &out1);
+    if (mc.n != 13 || useParamMutWithDefer<*MutCounter>(4) != 9) t.Error("CallParamMethod with defer");
+
+    // Implicit buffer<T, N> -> buffer<T> view inside block with defer
+    viewTotal := 0;
+    func(acc *int) {
+        {
+            arr := buffer<int, 2>{30, 12};
+            view: buffer<int> = arr;
+            defer readBufViewSum(acc, view);
+        }
+        z := buffer<int, 4>{1, 1, 1, 1};
+        *acc += z[0] - 1;
+    }(&viewTotal);
+    if (viewTotal != 42) t.Error("implicit buffer<T, N> view in defer fn: ", viewTotal);
+
+    r1, m1 := namedResultRecover(true);
+    if (r1 != 42 || m1 != "survived") t.Error("named result + defer recover");
+    rbf := namedBitfieldRecover(true);
+    if (rbf.a != -3 || rbf.b != 9 || rbf.tag != "bf") t.Error("named bitfield result + defer recover");
+
+    // Threads checkpoint after bindParam with owned param
+    tid := threads.Spawn(func() {
+        checkParam := func(s string) {
+            if (s != "thread-owned") panic "bad thread param";
+        };
+        checkParam("thread-" + "owned");
+    });
+    threads.Await(tid);
+}
+
+// ---- 5. forward, goto cleanup, switch/typeSwitch snapshots ----
+
+func forwardOk() {}
+func returnPanicChild() { return panic "after"; }
+func forwardAndPanic(flag *bool) {
+    defer func() {
+        if (recover() != null) *flag = true;
+    }();
+    forward panic forwardOk();
+    // After forwarded statement finishes normally, FORWARD_BIT must be clear
+    returnPanicChild();
+}
+
+func TestGotoForwardAndSwitchSnapshots(t *testing.T) {
+    caught := false;
+    forwardAndPanic(&caught);
+    if (!caught) t.Error("forward followed by bounds panic not recovered");
+
+    // goto exiting range, switch, typeSwitch, and inner block
+    acc := 0;
+    for (i, s := range []string{"k1" + "a", "k2" + "b"}) {
+        tmp := "inner-" + s;
+        if (i == 0 && len(tmp) > 0) goto afterRange;
+    }
+afterRange:
+    acc += 1;
+
+    switch ("sw" + "tag") {
+    case "swtag":
+        localS := "inside-switch";
+        if (len(localS) > 0) goto afterSwitch;
+    }
+afterSwitch:
+    acc += 2;
+
+    boxed: any = "ts" + "val";
+    switch (x := boxed.(type)) {
+    case string:
+        if (len(x) > 0) goto afterTypeSwitch;
+    }
+afterTypeSwitch:
+    acc += 4;
+
+    loopCnt := 0;
+back:
+    sLoop := "iter-" + "x";
+    loopCnt++;
+    if (loopCnt < 3 && len(sLoop) > 0) goto back;
+    if (acc != 7 || loopCnt != 3) t.Error("goto control flow");
+
+    // switch tag snapshot when case mutates owned tag
+    tagStr := "orig" + "-s";
+    mutCase := func(p *string) string { *p = "mutated"; return "nope"; };
+    hit := 0;
+    switch (tagStr) {
+    case mutCase(&tagStr): hit = 1;
+    case "orig-s": hit = 2;
+    }
+    if (hit != 2 || tagStr != "mutated") t.Error("switch owned tag snapshot");
+
+    // typeSwitch snapshot when case buffer<T> mutates original boxed variable
+    swVal: any = buffer<int, 2>{7, 8};
+    tsSum := 0;
+    switch (buf := swVal.(type)) {
+    case buffer<int>:
+        swVal = null;
+        tsSum = buf[0] + buf[1];
+    }
+    if (tsSum != 15) t.Error("typeSwitch buffer<T> snapshot");
+}
+
+// ---- 6. defer fixes, extern (*string).data, self-spread ----
+
+func makeOwnedStr() string { return "drop-" + "ret"; }
+
+func TestDeferAndExternFixes(t *testing.T) {
+    // **T method receiver (generic)
+    gb := GenericBox<int>{val: 10};
+    pgb := &gb;
+    ppgb := &pgb;
+    gotVal := 0;
+    func(pp **GenericBox<int>, out *int) {
+        defer pp.AddPtr(99);
+        *out = pp.ReadVal();
+    }(ppgb, &gotVal);
+    if (gotVal != 10 || gb.val != 99) t.Error("deferred **T generic receiver");
+
+    // Deferred builtins: len, contains, keys, values, array, free, delete, pop, remove, hom append/prepend/add
+    m := map[string]int{"a": 1, "b": 2};
+    delM := map[string]int{"k": 1};
+    xs := []string{"p" + "1", "p" + "2", "p" + "3"};
+    hom: []any = []any{1, 2};
+    arrs := [][]int{[]int{1, 2}};
+    orig := "hello";
+    sp := &orig;
+    spp := &sp;
+    func() {
+        defer len(xs);
+        defer xs.contains("p2");
+        defer m.keys();
+        defer m.values();
+        defer xs.array();
+        defer makeOwnedStr();
+        defer free(arrs[0]);
+        defer delete(delM, "k");
+        defer xs.pop();
+        defer xs.remove(0);
+        defer hom.append(3);
+        defer hom.prepend(0);
+        defer hom.add(1, 9);
+        defer extern.ocAuditMutateBuf(sp.data);
+        defer extern.ocAuditMutateBuf(spp.data);
+    }();
+    if (orig != "hello") t.Error("deferred extern.f(sp.data) mutated string");
+    if (len(delM) != 0) t.Error("deferred delete failed");
+    if (len(xs) != 1 || xs[0] != "p2") t.Error("deferred pop/remove: ", xs[0]);
+    if (len(hom) != 5 || hom[0].(int) != 0 || hom[1].(int) != 1 || hom[2].(int) != 9 || hom[4].(int) != 3) t.Error("deferred hom append/prepend/add");
+
+    // Direct (*string).data and (**string).data extern scratch copy + .data access
+    if (len(orig) != 5) t.Error("len");
+    extern.ocAuditMutateBuf(sp.data);
+    extern.ocAuditMutateBuf(spp.data);
+    if (orig != "hello") t.Error("direct (*string).data cdup failed");
+    _ = spp.data;
+
+    // FFI array<int> spread
+    cbuf: buffer<i8, 32>;
+    ra := []int{11, 22}.array();
+    nWritten := extern.snprintf(cbuf, 32, "%lld-%lld".data, ra...);
+    if (nWritten != 5 || cbuf[0] != '1' || cbuf[2] != '-' || cbuf[3] != '2') t.Error("FFI array<int> spread");
+
+    // Self-spread with leading elements and *[]int
+    selfXs := []int{1, 2};
+    pSelf := &selfXs;
+    pSelf.append(99, (*pSelf)...);
+    if (len(selfXs) != 5 || selfXs[2] != 99 || selfXs[3] != 1 || selfXs[4] != 2) t.Error("self-spread append");
+
+    // Nested map delete where key mutates outer map
+    nested := map[string]map[string]int{"k": map[string]int{"a": 1, "b": 2}};
+    mutateNested := func() string {
+        for (i := 0; i < 20; i++) nested["extra" + strconv.Itoa(i)] = map[string]int{"z": i};
+        return "a";
+    };
+    delete(nested["k"], mutateNested());
+    if (len(nested["k"]) != 1) t.Error("nested delete with key mutating outer map");
+}
+
+// ---- 7. ops, conversions, map read panic, bounds, indexStore, homogeneousCheck, dataAssign, asm ----
+
+func mustPanic(f func()) bool {
+    panicked := false;
+    func() {
+        defer func() {
+            if (recover() != null) panicked = true;
+        }();
+        f();
+    }();
+    return panicked;
+}
+
+func makeTmpMap() map[string]PairBox { return map[string]PairBox{"k": PairBox{x: 77, s: "ok"}}; }
+
+func TestOpsIndexingConversionsAndAsm(t *testing.T) {
+    // Union == / != and tilde unary (sum produces TK.Union)
+    u1: NumUnion = 5;
+    u2: NumUnion = 5;
+    u3: NumUnion = 6.0;
+    tuA: TilIntUnion = 5 -> (i32);
+    tuB: AltNumUnion = 1.5;
+    usum := tuA + tuB;
+    if (u1 != u2 || u1 == u3 || u1 == null || usum != 6.5 || usum == null) t.Error("union equality");
+    iu: IntUnion = 0;
+    if (~iu != -1) t.Error("union tilde");
+
+    // TK.Union numeric cast
+    if ((usum -> float) != 6.5) t.Error("union numeric conversion cast");
+
+    // Defined bool type in && / ||
+    bt: Flag = true -> (Flag);
+    bf: Flag = false -> (Flag);
+    f1: Flag = bt && bf;
+    f2: Flag = bf || bt;
+    if ((f1 -> bool) || !(f2 -> bool)) t.Error("defined bool logical");
+
+    // []varint(4) equality
+    v4a := []varint(4){3, -2};
+    v4b := []varint(4){3, -2};
+    v4c := []varint(4){3, -1};
+    if (v4a != v4b || v4a == v4c) t.Error("[]varint(4) equality");
+
+    // Buffer equality mismatches (must not OOB or crash)
+    b3 := buffer<int, 3>{1, 2, 3};
+    b4 := buffer<int, 4>{1, 2, 3, 4};
+    bu: buffer<int> = b3 -> (buffer<int>);
+    vp: *void = b4 -> (*void);
+    if ((b3 == b4) || (b4 == b3) || (bu == b4) || (b4 == bu) || (vp == b4) || (b4 == vp)) t.Error("mismatched buffer equality");
+    if (bu != (b3 -> (buffer<int>))) t.Error("same ptr/unsized buffer equality");
+
+    // mixed []any concat and [N]i8 concat
+    mc := (mixed []any{1, "a"}) + (mixed []any{"b", 2});
+    if (len(mc) != 4 || mc[0].(int) != 1 || mc[2].(string) != "b") t.Error("mixed []any concat");
+    c3 := [2]i8{10, 20} + [1]i8{30};
+    if (c3[0] != 10 || c3[1] != 20 || c3[2] != 30) t.Error("[N]i8 concat");
+
+    // Missing map read-only member/index panics without inserting; temp map lookup works
+    mp := map[string]PairBox{"present": PairBox{x: 1, s: "yes"}};
+    if (!mustPanic(func() { _ = mp["missing"].x; })) t.Error("mp[missing].x did not panic");
+    if (!mustPanic(func() { _ = mp["missing"].s[0]; })) t.Error("mp[missing].s[0] did not panic");
+    if (len(mp) != 1) t.Error("missing read inserted into map");
+    if (makeTmpMap()["k"].x != 77) t.Error("temp map field read");
+
+    // convertBlock unowned reinterpretations
+    fa := [2]float{1.5, -2.25};
+    ia := fa -> (array<int>);
+    s8a := ia -> (array<S8>);
+    back := s8a -> ([2]float);
+    if (back[0] != 1.5 || back[1] != -2.25) t.Error("convertBlock byte reinterpretation");
+
+    // Wide index >= 2^64 / < -2^63 must clamp to OOB (-1) rather than wrapping to 0
+    big := (1 -> varuint(128)) << (64 -> varuint(128));
+    sbig := -((1 -> varint(128)) << (64 -> varint(128)));
+    arr := []int{10, 20};
+    _, okBig := arr[big];
+    _, okSBig := arr[sbig];
+    if (okBig || okSBig) t.Error("wide varint(128) ok-index wrapped to in-bounds");
+
+    // genIndexStore evaluates base once and before index
+    trace := "";
+    targetSlice := []int{0, 0};
+    getBase := func() *[]int { trace += "a"; return &targetSlice; };
+    getIdx := func() int { trace += "b"; return 1; };
+    getVal := func() int { trace += "v"; return 55; };
+    (*getBase())[getIdx()] = getVal();
+    if (trace != "abv" || targetSlice[1] != 55) t.Error("genIndexStore eval order: ", trace);
+
+    // homogeneous [3]any skips leading null entries
+    hany := [3]any;
+    hany[1] = 10;
+    hany[2] = 20;
+    if (hany[1].(int) != 10 || hany[2].(int) != 20) t.Error("homogeneous null skip");
+
+    // xs.data = {grow} and xs.data = copy where RHS reallocates xs
+    dxs := []int{1, 2};
+    growLit := func() int { for (i := 0; i < 40; i++) dxs.append(i); return 777; };
+    dxs.data = {growLit(), 888};
+    if (dxs[0] != 777 || dxs[1] != 888) t.Error("genDataAssign literal realloc");
+    dxs2 := []int{1, 2};
+    srcHeap := new(buffer<int, 42>);
+    (*srcHeap)[0] = 333;
+    (*srcHeap)[1] = 444;
+    growSrc := func() buffer<int> {
+        for (i := 0; i < 40; i++) dxs2.append(i);
+        return (*srcHeap) -> (buffer<int>);
+    };
+    dxs2.data = growSrc();
+    free(srcHeap);
+    if (dxs2[0] != 333 || dxs2[1] != 444) t.Error("genDataAssign src realloc");
+
+    // x86_64 asm in closure with captured operands
+    xIn := 21;
+    xOut := 0;
+    runAsm := func() {
+        asm x86_64 {
+            mov rax, ${xIn}
+            add rax, 21
+            mov ${xOut}, rax
+        }
+    };
+    if (true) {
+        // executes on x86_64 (no-op on other architectures)
+        runAsm();
+    }
+    if (xOut != 0 && xOut != 42) t.Error("asm closure operand result ", xOut);
+}

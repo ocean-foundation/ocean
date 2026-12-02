@@ -240,11 +240,31 @@ func genMethodCall(g *Gen, n *ast.Node, t *ast.Type) V {
     return emitCall(g, n, name, ft, "null", "", args, t);
 }
 
+func derefType(t *ast.Type) *ast.Type {
+    for (!nilT(t) && t.kind == ast.TK.Ptr) t = t.elem;
+    return t;
+}
+
+func recordGenericIfaceCall(g *Gen, iface *ast.Type, method string, n *ast.Node, ft *ast.Type) string {
+    if (len(n.targs) == 0) return method;
+    // generic methods dispatch on their instantiation (see emitGenericMethods)
+    targs := make([]*ast.Type);
+    for (_, a := range n.targs) targs.append(sub(g, a));
+    dispatch := method + argsKey(targs);
+    key := check.TypeKey(iface) + "|" + dispatch;
+    _, seen := g.genericKeys[key];
+    if (!seen) {
+        gc := new(GenericCall);
+        gc.method = method; gc.dispatch = dispatch; gc.targs = targs; gc.iface = iface; gc.ft = ft;
+        g.genericCalls.append(gc); g.genericKeys[key] = true;
+    }
+    return dispatch;
+}
+
 func genParamMethodCall(g *Gen, n *ast.Node, t *ast.Type) V {
     mem := memberOf(n);
     rt := typeOf(g, mem.a);
-    base := rt;
-    if (base.kind == ast.TK.Ptr) base = base.elem;
+    base := derefType(rt);
     if (base.kind == ast.TK.Interface) return genIfaceCall(g, n, t);
     mr := g.c.FindMethod(base, mem.text);
     if (!mr.ok) {
@@ -265,27 +285,14 @@ func genParamMethodCall(g *Gen, n *ast.Node, t *ast.Type) V {
 func genIfaceCall(g *Gen, n *ast.Node, t *ast.Type) V {
     mem := memberOf(n);
     iv := genExpr(g, mem.a);
-    if (iv.t.kind == ast.TK.Ptr) iv = load(g, iv.t.elem, iv.r);
+    for (iv.t.kind == ast.TK.Ptr) iv = load(g, iv.t.elem, iv.r);
+    if (!iv.fresh) iv = copyV(g, iv);
     ft := sub(g, mem.ty);
-    if (n.a.kind == ast.NK.Inst) ft = sub(g, n.a.ty);
-    if (len(n.targs) > 0 && !nilT(ft)) {
-        // generic interface methods are not dispatched dynamically yet
-    }
+    if (n.a.kind == ast.NK.Inst && !nilT(n.a.ty)) ft = sub(g, n.a.ty);
     d := extract(g, iv.r, 0);
     data := extract(g, iv.r, 1);
     setSite(g, n);
-    dispatch := mem.text;
-    if (len(n.targs) > 0) {
-        // generic methods dispatch on their instantiation (see emitGenericMethods)
-        targs := make([]*ast.Type);
-        for (_, a := range n.targs) targs.append(sub(g, a));
-        dispatch = mem.text + argsKey(targs);
-        _, seen := g.genericKeys[dispatch];
-        if (!seen) {
-            gc := new(GenericCall); gc.method = mem.text; gc.dispatch = dispatch; gc.targs = targs;
-            g.genericCalls.append(gc); g.genericKeys[dispatch] = true;
-        }
-    }
+    dispatch := recordGenericIfaceCall(g, iv.t, mem.text, n, ft);
     fn := tmp(g);
     emit(g, fn + " = call ptr @oc_method(ptr " + d + ", ptr " + methodName(g, dispatch) + ", i64 " + itoa(site(g, n)) + ")");
     args := argValues(g, n, ft);
@@ -322,9 +329,10 @@ func genExternCall(g *Gen, n *ast.Node, t *ast.Type) V {
         if (n.flag && i == len(n.list) - 1 && ft.variadic) { fail(g, a, "expanding arrays into C variadic calls is not supported"); break; }
         v: V;
         if (i < len(ft.params)) {
-            if (a.kind == ast.NK.Member && a.sem == ast.Sem.ArrayData && under(typeOf(g, a.a)).kind == ast.TK.String) {
+            if (a.kind == ast.NK.Member && a.sem == ast.Sem.ArrayData && under(derefType(typeOf(g, a.a))).kind == ast.TK.String) {
                 // C may write through string data: pass a scratch copy
                 sv := genExpr(g, a.a);
+                for (sv.t.kind == ast.TK.Ptr) sv = load(g, sv.t.elem, sv.r);
                 r := tmp(g); emit(g, r + " = call ptr @oc_str_cdup(ptr " + sv.r + ")");
                 scratch.append(r);
                 if (args != "") args += ", ";
@@ -404,10 +412,11 @@ func ffiCapture(g *Gen, n *ast.Node) []V {
             su := under(sv.t);
             boxed := "";
             boxedSlot := "";
-            if (su.kind == ast.TK.Dyn && check.IsInterface(su.elem)) boxed = sv.r;
+            if (su.kind == ast.TK.Dyn && under(su.elem).kind == ast.TK.Interface) boxed = sv.r;
             else {
+                src := su.kind == ast.TK.Array ? sv.r : spill(g, sv);
                 b := tmp(g);
-                emit(g, b + " = call ptr @oc_box_elements(ptr " + desc(g, sv.t) + ", ptr " + spill(g, sv) + ")");
+                emit(g, b + " = call ptr @oc_box_elements(ptr " + desc(g, sv.t) + ", ptr " + src + ")");
                 boxed = b;
                 boxedSlot = alloca(g, check.DynOf(anyT));
                 emit(g, "store ptr " + b + ", ptr " + boxedSlot);
@@ -508,7 +517,7 @@ func uintT(bits int) *ast.Type { t := ast.NewType(ast.TK.Int); t.bits = bits; re
 // arraySlot returns the address of the dynamic array a method mutates.
 func arraySlot(g *Gen, recv *ast.Node) string {
     rt := typeOf(g, recv);
-    if (rt.kind == ast.TK.Ptr) return genExpr(g, recv).r;
+    if (rt.kind == ast.TK.Ptr) return derefChain(g, genExpr(g, recv)).r;
     return lvalueAddr(g, recv);
 }
 
@@ -535,9 +544,11 @@ func genBuiltin(g *Gen, n *ast.Node, t *ast.Type) V {
     }
     if (name == "delete") {
         mt := under(typeOf(g, n.list[0]));
-        slot := lvalueAddr(g, n.list[0]);
+        lp := captureLPath(g, n.list[0]);
         k := genAs(g, n.list[1], mt.key);
+        slot := resolveLPath(g, lp);
         emit(g, "call void @oc_map_delete(ptr " + slot + ", ptr " + spill(g, k) + ", ptr " + desc(g, mt.key) + ")");
+        dropLPath(g, lp);
         return mkV("", t);
     }
     if (name == "recover") {
@@ -547,11 +558,10 @@ func genBuiltin(g *Gen, n *ast.Node, t *ast.Type) V {
     }
     mem := n.a;
     recv := mem.a;
-    rt := under(typeOf(g, recv));
-    if (rt.kind == ast.TK.Ptr) rt = under(rt.elem);
+    rt := under(derefType(typeOf(g, recv)));
     if (rt.kind == ast.TK.Map) {
         v := genExpr(g, recv);
-        if (v.t.kind == ast.TK.Ptr) v = load(g, v.t.elem, v.r);
+        for (v.t.kind == ast.TK.Ptr) v = load(g, v.t.elem, v.r);
         et := name == "keys" ? rt.key : rt.elem;
         r := tmp(g);
         emit(g, r + " = call ptr @oc_map_" + name + "(ptr " + v.r + ", ptr " + desc(g, et) + ")");
@@ -561,14 +571,14 @@ func genBuiltin(g *Gen, n *ast.Node, t *ast.Type) V {
     es := sizeOf(g, elem);
     if (name == "array") {
         v := genExpr(g, recv);
-        if (v.t.kind == ast.TK.Ptr) v = load(g, v.t.elem, v.r);
+        for (v.t.kind == ast.TK.Ptr) v = load(g, v.t.elem, v.r);
         r := tmp(g);
         emit(g, r + " = call ptr @oc_arr_to_block(ptr " + v.r + ", ptr " + desc(g, elem) + ")");
         return freshV(g, r, t);
     }
     if (name == "contains") {
         v := genExpr(g, recv);
-        if (v.t.kind == ast.TK.Ptr) v = load(g, v.t.elem, v.r);
+        for (v.t.kind == ast.TK.Ptr) v = load(g, v.t.elem, v.r);
         // An argument that could mutate the receiver (directly, through a pointer
         // alias, or via a call) must not affect the search or free the header
         // being read, so snapshot unless the argument is side-effect free.
@@ -586,7 +596,7 @@ func genBuiltin(g *Gen, n *ast.Node, t *ast.Type) V {
         out := alloca(g, elem);
         if (name == "pop") emit(g, "call void @oc_arr_pop(ptr " + slot + ", i64 " + itoa(es) + ", ptr " + out + ", i64 " + itoa(site(g, n)) + ")");
         else {
-            idx := genAs(g, n.list[0], check.TInt());
+            idx := genI64Index(g, n.list[0]);
             if (snap != "") slot = snap;
             emit(g, "call void @oc_arr_remove(ptr " + slot + ", i64 " + idx.r + ", i64 " + itoa(es) + ", ptr " + out + ", i64 " + itoa(site(g, n)) + ")");
         }
@@ -597,12 +607,17 @@ func genBuiltin(g *Gen, n *ast.Node, t *ast.Type) V {
     // append / prepend / add: evaluate every argument first
     start := 0;
     index := "";
-    if (name == "add") { start = 1; index = genAs(g, n.list[0], check.TInt()).r; }
+    if (name == "add") { start = 1; index = genI64Index(g, n.list[0]).r; }
     vals := make([]V);
     spread: V;
     hasSpread := false;
     for (i := start; i < len(n.list); i++) {
-        if (n.flag && i == len(n.list) - 1) { spread = genExpr(g, n.list[i]); hasSpread = true; break; }
+        if (n.flag && i == len(n.list) - 1) {
+            spread = genExpr(g, n.list[i]);
+            if (!spread.fresh) spread = copyV(g, spread);
+            hasSpread = true;
+            break;
+        }
         vals.append(genAs(g, n.list[i], elem));
     }
     slot := snap != "" ? snap : arraySlot(g, recv);
