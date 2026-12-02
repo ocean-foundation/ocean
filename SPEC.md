@@ -2130,7 +2130,9 @@ ExternParam = Type [ identifier | '_' ] .
   Its Ocean layout is then exactly C's natural layout. Bitfields, fixed arrays
   `[N]T` (which are not laid out like C arrays; use `buffer<T, N>`), strings,
   dynamic arrays, maps, interfaces, function values, enums, and empty structs
-  are rejected, naming the offending field. A struct owns nothing, so it is
+  are rejected, naming the offending field. Structs with value parameters
+  (§6.7) are rejected too, at any depth: value parameters are immutable, and
+  a C function could change them. A struct owns nothing, so it is
   copied bytewise into and out of the call. Generic struct instances qualify
   when their fields do.
 - Enums cannot be passed or returned by value; pass a pointer.
