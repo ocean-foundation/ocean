@@ -1,0 +1,294 @@
+package runtime;
+import "github.com/ocean-foundation/ocean/compiler/util";
+import "os";
+import "os/exec";
+import "reflect";
+import "strings";
+import "testing";
+
+extern i32 snprintf(buffer<i8> buf, u64 cap, buffer<i8> fmt, ...);
+extern i32 ocean_process_wait(i64 handle, i64 block, *i64 exit_code, *i64 signal_number);
+extern i32 ocean_process_kill(i64 handle);
+
+struct NanKey {
+    x float;
+    tag string;
+}
+
+func TestMapSlotNaNKeys(t *testing.T) {
+    nan := 0.0 / 0.0;
+
+    counts := map[float]int{};
+    counts[nan] += 1;
+    counts[nan] += 2;
+    sum := 0;
+    for (_, v := range counts) sum += v;
+    if (len(counts) < 2 || sum != 3) t.Errorf("unexpected NaN map slot state: len={} sum={}", len(counts), sum);
+    counts[1.5] += 2;
+    counts[1.5] += 3;
+    if (counts[1.5] != 5) t.Errorf("expected counts[1.5] == 5, got {}", counts[1.5]);
+
+    texts := map[float]string{};
+    texts[nan] += "ok";
+    textCombined := "";
+    for (_, v := range texts) textCombined += v;
+    if (len(texts) < 1 || textCombined != "ok") t.Errorf("unexpected string NaN slot state: len={} text='{}'", len(texts), textCombined);
+
+    structMap := map[NanKey]int{};
+    structMap[NanKey{x: nan, tag: "k"}] += 7;
+    structSum := 0;
+    for (_, v := range structMap) structSum += v;
+    if (len(structMap) < 1 || structSum != 7) t.Errorf("unexpected struct NaN slot state: len={} sum={}", len(structMap), structSum);
+
+    anyMap := map[any]int{};
+    anyMap[nan] += 3;
+    anySum := 0;
+    for (_, v := range anyMap) anySum += v;
+    if (len(anyMap) < 1 || anySum != 3) t.Errorf("unexpected any NaN slot state: len={} sum={}", len(anyMap), anySum);
+}
+
+func TestMapTombstoneRehash(t *testing.T) {
+    m := map[int]string{};
+    for (i := 0; i < 10000; i++) {
+        m[i] = "val";
+        delete(m, i);
+    }
+    if (len(m) != 0) t.Fatalf("expected empty map after delete loop, got {}", len(m));
+    m[1] = "one";
+    m[2] = "two";
+    if (len(m) != 2 || m[1] != "one" || m[2] != "two") t.Error("map corrupted after tombstone rehashes");
+
+    window := map[int]int{};
+    for (i := 0; i < 5000; i++) {
+        window[i] = i * 3;
+        if (i >= 4) delete(window, i - 4);
+    }
+    if (len(window) != 4) t.Fatalf("expected 4 live keys in sliding window, got {}", len(window));
+    for (k := 4996; k < 5000; k++) {
+        v, ok := window[k];
+        if (!ok || v != k * 3) t.Errorf("missing/wrong sliding window entry {}: ok={} v={}", k, ok, v);
+    }
+}
+
+func forwardOkHelper() int { return 7; }
+func directPanicHelper() { panic "direct panic"; }
+func deferredReturnPanicHelper() { return panic "from deferred return panic"; }
+
+func staleForwardNormalExit(recovered *string) {
+    defer func() {
+        v := recover();
+        if (v != null) *recovered = v.(string);
+    }();
+    defer deferredReturnPanicHelper();
+    forward panic forwardOkHelper();
+}
+
+func staleForwardPanicExit(recovered *string) {
+    defer func() {
+        v := recover();
+        if (v != null) *recovered = v.(string);
+    }();
+    defer deferredReturnPanicHelper();
+    forward panic directPanicHelper();
+}
+
+func forwardReturnPanicFrame(skipped *bool) {
+    defer func() { *skipped = false; }();
+    forward panic deferredReturnPanicHelper();
+}
+
+func TestDeferStaleForwardBit(t *testing.T) {
+    got := "";
+    staleForwardNormalExit(&got);
+    if (got != "from deferred return panic") t.Errorf("normal exit stale FORWARD_BIT broke recover: got '{}'", got);
+
+    got2 := "";
+    staleForwardPanicExit(&got2);
+    if (got2 != "from deferred return panic") t.Errorf("panic unwind stale FORWARD_BIT broke recover: got '{}'", got2);
+
+    // Ensure genuine forward panic still forwards return panic past the forwarding frame.
+    skipped := true;
+    outerRecovered := "";
+    func() {
+        defer func() {
+            v := recover();
+            if (v != null) outerRecovered = v.(string);
+        }();
+        forwardReturnPanicFrame(&skipped);
+    }();
+    if (!skipped || outerRecovered != "from deferred return panic") {
+        t.Errorf("legitimate forward panic broke: skipped={} recovered='{}'", skipped, outerRecovered);
+    }
+}
+
+func TestHomogeneousInterfaceWithNull(t *testing.T) {
+    m := mixed []any{null, 42};
+    a: []any = m;
+    a.append(99);
+    if (len(a) != 3 || a[0] != null || a[1].(int) != 42 || a[2].(int) != 99) {
+        t.Error("homogeneous append after mixed conversion with null failed");
+    }
+
+    b := []any{null, 42};
+    b.prepend(10);
+    b.add(1, null);
+    b.append(null);
+    if (len(b) != 5 || b[0].(int) != 10 || b[1] != null || b[2] != null || b[3].(int) != 42 || b[4] != null) {
+        t.Error("homogeneous prepend/insert/append with null failed");
+    }
+
+    c := []any{null, null};
+    c.append(7);
+    c.append(8);
+    if (len(c) != 4 || c[0] != null || c[1] != null || c[2].(int) != 7 || c[3].(int) != 8) {
+        t.Error("homogeneous all-null initialization followed by int appends failed");
+    }
+}
+
+type nibble4 varint(4);
+type unibble3 varuint(3);
+
+struct PackedBits {
+    a varint(5) : 5;
+    b varuint(3) : 3;
+    c i32 : 12;
+}
+
+func TestSubByteVarintDynHashAndStructBitfields(t *testing.T) {
+    // Values constructed via narrowing casts so padding bits could differ in storage if unmasked.
+    k1 := []varint(4){(0x23 -> varint(4)), (-1 -> varint(4))};
+    k2 := []varint(4){(0x03 -> varint(4)), (0x1f -> varint(4))};
+    if (k1 != k2) t.Fatal("[]varint(4) equality mismatch");
+
+    m1 := map[[]varint(4)]string{};
+    m1[k1] = "hit";
+    v1, ok1 := m1[k2];
+    if (!ok1 || v1 != "hit") t.Errorf("[]varint(4) map lookup missed: ok={} v={}", ok1, v1);
+
+    u1 := []varuint(3){(0x15 -> varuint(3)), (0x08 -> varuint(3))};
+    u2 := []varuint(3){(5 -> varuint(3)), (0 -> varuint(3))};
+    if (u1 != u2) t.Fatal("[]varuint(3) equality mismatch");
+
+    m2 := map[[]varuint(3)]int{};
+    m2[u1] = 42;
+    v2, ok2 := m2[u2];
+    if (!ok2 || v2 != 42) t.Errorf("[]varuint(3) map lookup missed: ok={} v={}", ok2, v2);
+
+    b1 := PackedBits{a: -3, b: 5, c: -123};
+    b2 := PackedBits{a: -3, b: 5, c: -123};
+    if (b1 != b2) t.Error("bitfield struct equality failed");
+    bm := map[PackedBits]string{};
+    bm[b1] = "packed";
+    if (bm[b2] != "packed") t.Error("bitfield struct map lookup failed");
+    fields := reflect.Fields(b1);
+    f0 := fields[0].Value.(varint(5)) -> int;
+    f1 := fields[1].Value.(varuint(3)) -> int;
+    f2 := fields[2].Value.(i32);
+    if (len(fields) != 3 || f0 != -3 || f1 != 5 || f2 != -123) {
+        t.Errorf("reflect.Fields on bitfield struct returned len={} f0={} f1={} f2={}", len(fields), f0, f1, f2);
+    }
+}
+
+func TestProcessHandleRejectsOverflow(t *testing.T) {
+    if (os.OS() == "windows") return;
+    ec := 0;
+    sig := 0;
+    if (extern.ocean_process_wait(4294967296, 0, &ec, &sig) != -1) t.Error("wait accepted handle 1<<32");
+    if (extern.ocean_process_wait(4294967295, 0, &ec, &sig) != -1) t.Error("wait accepted handle 0xffffffff");
+    if (extern.ocean_process_kill(4294967296) != -1) t.Error("kill accepted handle 1<<32");
+    if (extern.ocean_process_kill(4294967295) != -1) t.Error("kill accepted handle 0xffffffff");
+}
+
+func TestFFIVariadicUnsigned32(t *testing.T) {
+    buf: [64]i8;
+    u8v: u8 = 255;
+    u16v: u16 = 65535;
+    i32v: i32 = -42;
+    u32v: u32 = 3000000000;
+    bv := true;
+    args := mixed []any{u8v, u16v, i32v, u32v, bv};
+    n := extern.snprintf(buf.data, 64->u64, "%u:%u:%d:%u:%d\0".data, args...);
+    if (n <= 0) t.Fatalf("snprintf returned {}", n);
+    out := make([]i8);
+    for (i := 0; i < n->int; i++) out.append(buf[i]);
+    got := out -> string;
+    want := "255:65535:-42:3000000000:1";
+    if (got != want) t.Errorf("snprintf formatted as '{}', want '{}'", got, want);
+}
+
+func TestInsertFromEmptySpreadBounds(t *testing.T) {
+    xs := []int{10};
+    empty := make([]int);
+    xs.add(0, empty...);
+    xs.add(1, empty...);
+    if (len(xs) != 1 || xs[0] != 10) t.Error("valid empty spread add modified array");
+
+    if (!util.Windows()) {
+        // oc_bounds exits via fatal/die; verify in a forked child without polluting test stderr.
+        for (_, badIdx := range []int{-1, 2}) {
+            pid := util.Fork();
+            if (pid < 0) t.Fatal("fork failed");
+            if (pid == 0) {
+                util.CloseFd(2);
+                arr := []int{10};
+                e := make([]int);
+                arr.add(badIdx, e...);
+                util.ExitNow(99);
+            }
+            st := util.Wait(pid);
+            if (st.Code != 1) t.Errorf("empty spread add at {} exited with code {} (signal {}), expected 1", badIdx, st.Code, st.Signal);
+        }
+    }
+}
+
+func findCompilerExe() string {
+    suffix := os.ExeSuffix();
+    candidates := []string{"build/ocean" + suffix, "../../build/ocean" + suffix};
+    for (_, c := range candidates) {
+        if (os.Exists(c)) {
+            res := os.Realpath(c);
+            if (!res.hasError()) return res.unwrap();
+            return c;
+        }
+    }
+    p := exec.LookPath("ocean");
+    if (!p.hasError()) return p.unwrap();
+    return "";
+}
+
+func TestWorkerCExitPreservesStatus(t *testing.T) {
+    oceanExe := findCompilerExe();
+    if (oceanExe == "") t.Skip("ocean compiler binary not found");
+    dir := os.MkdirTemp("ocean-worker-exit-").unwrap();
+    defer os.RemoveAll(dir);
+
+    cases := []i32{0, 42};
+    for (_, code := range cases) {
+        sub := dir + "/case_" + (code == 0 ? "0" : "42");
+        os.Mkdir(sub).unwrap();
+        srcPath := sub + "/main.oc";
+        src := "package main;\n" +
+            "import \"sync\";\n" +
+            "import \"threads\";\n" +
+            "extern void exit(i32 code);\n" +
+            "func main() int {\n" +
+            "    wg: sync.WaitGroup;\n" +
+            "    wg.Add(1);\n" +
+            "    threads.Spawn(func() { extern.exit(" + (code == 0 ? "0" : "42") + "); });\n" +
+            "    wg.Wait();\n" +
+            "    return 9;\n" +
+            "}\n";
+        os.WriteFile(srcPath, src).unwrap();
+        cmd := exec.Command(oceanExe, "run", srcPath);
+        res := cmd.CombinedOutput();
+        if (code == 0) {
+            if (res.hasError() || cmd.ExitCode != 0) {
+                t.Errorf("worker extern.exit(0) failed: exit={} err='{}'", cmd.ExitCode, res.hasError() ? res.error() : "");
+            }
+        } else {
+            if (cmd.ExitCode != 42) {
+                t.Errorf("worker extern.exit(42) got exit={}, want 42", cmd.ExitCode);
+            }
+        }
+    }
+}
