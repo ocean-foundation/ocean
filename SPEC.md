@@ -2436,7 +2436,9 @@ files Clang evaluates, so no C is parsed by hand.
   targets (`x86_64-linux,aarch64-macos`, `native`, `all`, or `installed`,
   every target whose C headers are available): declarations that
   are the same everywhere are written once, and the rest go in target blocks
-  (§4.8). Each target needs its C headers: the host's own, the managed
+  (§4.8). Generated names are the same on every target: a name that collides
+  on any target (with a C function, global, or typedef there) is renamed on
+  all of them. Each target needs its C headers: the host's own, the managed
   target (`ocean target <name>`), `OCEAN_SYSROOT`, or a system cross
   toolchain. Only C headers are needed (a sysroot with just libc headers
   works). cgen refuses a target whose `<stdlib.h>` is not found, or is found

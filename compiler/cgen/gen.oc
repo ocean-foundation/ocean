@@ -81,6 +81,42 @@ struct Gen {
     skipped []string;
     file string;                // current file while replaying Clang's locations
     ownFiles map[string]bool;
+    base []string;              // the Clang command for this target
+    shared *Naming;             // names chosen for every target, or nil
+}
+
+// A Naming holds the names chosen across targets: each entity key's name,
+// the key owning each name, and the C function and global names of every
+// target (which generated names avoid).
+struct Naming { names map[string]string; owner map[string]string; externs map[string]bool; }
+
+func newNaming() *Naming {
+    n := new(Naming);
+    n.names = make(map[string]string);
+    n.owner = make(map[string]string);
+    n.externs = make(map[string]bool);
+    return n;
+}
+
+// record keeps the names a target chose, for the targets after it.
+func (n *Naming) record(g *Gen) {
+    for (k, v := range g.names) {
+        _, had := n.names[k];
+        _, owned := n.owner[v];
+        if (had || owned) continue;
+        n.names[k] = v; n.owner[v] = k;
+    }
+}
+
+func noneNaming(n *Naming) bool { return (n -> int) == 0; }
+
+// nameTaken reports whether a name is used in this target, or is another
+// entity's name in an earlier target.
+func (g *Gen) nameTaken(name string, key string) bool {
+    if (isSet(g.taken, name)) return true;
+    if (noneNaming(g.shared)) return false;
+    k, ok := g.shared.owner[name];
+    return ok && k != key;
 }
 
 func newGen(target util.Target, raw bool) *Gen {
@@ -231,8 +267,12 @@ func exported(name string) string {
 func (g *Gen) nameFor(key string, cname string) string {
     n, ok := g.names[key];
     if (ok) return n;
+    if (!noneNaming(g.shared)) {
+        s, sok := g.shared.names[key];
+        if (sok && !isSet(g.taken, s)) { g.taken[s] = true; g.names[key] = s; return s; }
+    }
     base := g.raw ? g.sanitize(cname) : g.sanitize(exported(cname));
-    if (!g.raw && isSet(g.taken, base) && len(cname) > 0 && cname[0] == '_') {
+    if (!g.raw && g.nameTaken(base, key) && len(cname) > 0 && cname[0] == '_') {
         i := 0;
         for (i < len(cname) && cname[i] == '_') i++;
         // a tag keeps its underscores (`_Foo` beside `typedef int Foo`); one
@@ -241,7 +281,7 @@ func (g *Gen) nameFor(key string, cname string) string {
         if (i < len(cname)) base = g.sanitize((g.tagAliased(key) ? "" : "S") + cname[0:i] + exported(cname[i:]));
     }
     n = base;
-    for (isSet(g.taken, n)) n += "_";
+    for (g.nameTaken(n, key)) n += "_";
     g.taken[n] = true;
     g.names[key] = n;
     return n;
@@ -250,17 +290,14 @@ func (g *Gen) nameFor(key string, cname string) string {
 // tagAliased reports whether the struct, union, or enum named by a nameFor
 // key is reached through an own typedef alias (`typedef struct _X *X;`).
 func (g *Gen) tagAliased(key string) bool {
-    if (strings.HasPrefix(key, "s:") || strings.HasPrefix(key, "u:")) return isSet(g.aliasedTags, key);
-    if (strings.HasPrefix(key, "e:")) {
-        e, ok := g.enums[key[2:]];
-        return ok && e.tag != "" && isSet(g.aliasedTags, "e:" + e.tag);
-    }
+    if (strings.HasPrefix(key, "s:") || strings.HasPrefix(key, "u:") || strings.HasPrefix(key, "e:")) return isSet(g.aliasedTags, key);
+    if (strings.HasPrefix(key, "ea:")) return false;   // an untagged enum named by its typedef
     return true;
 }
 
 func (g *Gen) recName(r *Rec) string {
     if (r.tag != "") return g.nameFor((r.isUnion ? "u:" : "s:") + r.tag, r.alias != "" && !r.own ? r.alias : r.tag);
-    return g.nameFor("r:" + r.id, r.alias != "" ? r.alias : "anon_" + r.id);
+    return g.nameFor("r:" + (r.alias != "" ? r.alias : r.id), r.alias != "" ? r.alias : "anon_" + r.id);
 }
 
 // ---- type mapping ----
@@ -437,7 +474,9 @@ func (g *Gen) enumType(id string) string {
 }
 
 func (g *Gen) enumName(e *Enm) string {
-    return g.nameFor("e:" + e.id, e.alias != "" ? e.alias : e.tag);
+    // keyed by tag or typedef (not Clang's id), which every target shares
+    if (e.alias != "") return g.nameFor("ea:" + e.alias, e.alias);
+    return g.nameFor("e:" + e.tag, e.tag);
 }
 
 // aliasable reports whether an own typedef is emitted as a `type` alias.
@@ -835,10 +874,10 @@ func (g *Gen) opaqueBody(r *Rec) string {
     return storage(s, a);
 }
 
-// generate produces every declaration for the collected headers. It runs
-// twice: first to discover which records are used (and need probing), then
-// with probed layouts to produce the output.
-func (g *Gen) generate() {
+// claimTypedefs starts naming over: the exported C names are taken, and own
+// typedef aliases claim their names first (records and enums follow). It
+// returns the own typedef names in declaration order.
+func (g *Gen) claimTypedefs() []string {
     g.out = make([]*Decl);
     g.skipped = make([]string);
     g.names = make(map[string]string);
@@ -852,9 +891,8 @@ func (g *Gen) generate() {
     if (!g.raw) {
         for (_, f := range g.funcs) g.taken[f.str("name")] = true;
         for (_, v := range g.vars) g.taken[v.str("name")] = true;
+        if (!noneNaming(g.shared)) { for (n, _ := range g.shared.externs) g.taken[n] = true; }
     }
-
-    // own typedef aliases claim their names first, then records and enums
     tdNames := make([]string);
     for (n, td := range g.tdefs) { if (td.own) tdNames.append(n); }
     sort.Strings(&tdNames);
@@ -869,6 +907,14 @@ func (g *Gen) generate() {
             if ((q.kind == 's' || q.kind == 'u' || q.kind == 'e') && q.name != "") g.aliasedTags[(q.kind == 's' ? "s:" : q.kind == 'u' ? "u:" : "e:") + q.name] = true;
         }
     }
+    return tdNames;
+}
+
+// generate produces every declaration for the collected headers. It runs
+// twice: first to discover which records are used (and need probing), then
+// with probed layouts to produce the output.
+func (g *Gen) generate() {
+    tdNames := g.claimTypedefs();
     recs := g.sortedRecs();
     for (_, r := range recs) {
         // member records are emitted only where their parent uses them

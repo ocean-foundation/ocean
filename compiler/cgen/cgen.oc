@@ -80,12 +80,8 @@ func Main(args []string, clang func(util.Target) []string, headers func(util.Tar
             return 1;
         }
     }
-    gens := make([]*Gen);
-    for (_, t := range o.targets) {
-        g, why := runTarget(o, t, clang(t));
-        if (why != "") { util.Stderr("ocean cgen: " + targetName(t) + ": " + why + "\n"); return 1; }
-        gens.append(g);
-    }
+    gens, why := runTargets(o, clang);
+    if (why != "") { util.Stderr(why); return 1; }
     text := render(o, gens, args);
     if (o.out == "") { util.Stdout(text); return 0; }
     if (!util.WriteFile(o.out, text)) { util.Stderr("ocean cgen: cannot write " + o.out + "\n"); return 1; }
@@ -161,16 +157,44 @@ func includes(o *Options) string {
     return b.String();
 }
 
-func runTarget(o *Options, t util.Target, clang []string) (*Gen, string) {
-    dir, ok := util.MakeTempDir("ocean-cgen-");
-    if (!ok) return zero(*Gen), "cannot create a temporary directory";
-    g, why := runIn(o, t, clang, dir);
+// runTargets reads the headers for every target, then generates each one.
+// Names are chosen once for all targets: every target's C functions and
+// globals are avoided, and a declaration keeps the name an earlier target
+// gave it, so a collision on one target does not rename it on that target
+// alone.
+func runTargets(o *Options, clang func(util.Target) []string) ([]*Gen, string) {
+    gens := make([]*Gen);
+    dirs := make([]string);
+    why := "";
+    for (_, t := range o.targets) {
+        dir, ok := util.MakeTempDir("ocean-cgen-");
+        if (!ok) { why = "ocean cgen: cannot create a temporary directory\n"; break; }
+        dirs.append(dir);
+        g, w := collectTarget(o, t, clang(t), dir);
+        if (w != "") { why = "ocean cgen: " + targetName(t) + ": " + w + "\n"; break; }
+        gens.append(g);
+    }
+    if (why == "") {
+        shared := newNaming();
+        for (_, g := range gens) {
+            for (_, f := range g.funcs) shared.externs[f.str("name")] = true;
+            for (_, v := range g.vars) shared.externs[v.str("name")] = true;
+        }
+        // every target's typedefs claim their names before any record or enum
+        for (_, g := range gens) { g.shared = shared; g.claimTypedefs(); shared.record(g); }
+        for (i, g := range gens) {
+            w := generateTarget(g, o, dirs[i]);
+            if (w != "") { why = "ocean cgen: " + targetName(g.target) + ": " + w + "\n"; break; }
+            shared.record(g);
+        }
+    }
     _, keep := util.Getenv("OCEAN_CGEN_KEEP");
-    if (keep) util.Stderr("ocean cgen: kept " + dir + "\n"); else util.RemoveAll(dir);
-    return g, why;
+    for (_, dir := range dirs) { if (keep) util.Stderr("ocean cgen: kept " + dir + "\n"); else util.RemoveAll(dir); }
+    return gens, why;
 }
 
-func runIn(o *Options, t util.Target, clang []string, dir string) (*Gen, string) {
+// collectTarget preprocesses and parses the headers for one target.
+func collectTarget(o *Options, t util.Target, clang []string, dir string) (*Gen, string) {
     g := newGen(t, o.raw);
     main := dir + "/main.c";
     util.WriteFile(main, includes(o));
@@ -178,6 +202,7 @@ func runIn(o *Options, t util.Target, clang []string, dir string) (*Gen, string)
     base.append(clang...);
     base.append("-x", "c", "-std=gnu17", "-fno-color-diagnostics", "-fno-caret-diagnostics");
     base.append(o.cflags...);
+    g.base = base;
 
     // 1. Preprocess: which files are "own", and their object-like macros.
     pre := make([]string);
@@ -194,13 +219,17 @@ func runIn(o *Options, t util.Target, clang []string, dir string) (*Gen, string)
     docs, jok := parseJSONSeq(readText(dir + "/ast.json"));
     if (!jok || len(docs) != 1) return g, "cannot read Clang's AST dump";
     g.collect(docs[0]);
-
-    // 3. Discover the records in use, evaluate constants and layouts, regenerate.
-    g.generate();
-    why := probe(g, o, dir, base);
-    if (why != "") return g, why;
-    g.generate();
     return g, "";
+}
+
+// generateTarget discovers the records in use, evaluates constants and
+// layouts, and regenerates.
+func generateTarget(g *Gen, o *Options, dir string) string {
+    g.generate();
+    why := probe(g, o, dir, g.base);
+    if (why != "") return why;
+    g.generate();
+    return "";
 }
 
 // ---- preprocessor output ----
