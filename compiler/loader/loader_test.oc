@@ -368,3 +368,104 @@ func TestReplacePathsRootSlashAndTestDiagnostics(t *testing.T) {
     stDir := util.Wait(util.SpawnWith([]string{"true"}.array(), &rDir));
     if (stDir.Code != 127) t.Error("expected 127 on missing chdir, got ", stDir.Code);
 }
+
+func TestRootOnlyReplaceScoping(t *testing.T) {
+    root := writeTree(t, []string{
+        // Case (a)+(c): root replaces example.com/b with relative ../root-local-b,
+        // and replaces example.com/c with cached example.com/c-alt@v2.0.0.
+        // Dependency A (in cache) has its own replace directives and its own sibling ../root-local-b;
+        // both A's replace directives and A-relative path must be ignored.
+        "ws/app/ocean.mod", "module example.com/app\nrequire example.com/a v1.0.0\nreplace example.com/b => ../root-local-b\nreplace example.com/c => example.com/c-alt v2.0.0\n",
+        "ws/app/main.oc", "package main; import \"example.com/a\"; func main() {}\n",
+        "ws/root-local-b/ocean.mod", "module example.com/b\n",
+        "ws/root-local-b/b.oc", "package b; func FromRootLocal() int { return 1; }\n",
+
+        "cache/example.com/a@v1.0.0/ocean.mod", "module example.com/a\nrequire (\n  example.com/b v1.0.0\n  example.com/c v1.0.0\n)\nreplace example.com/b => ./dep-evil-b\nreplace example.com/c => ./dep-evil-c\n",
+        "cache/example.com/a@v1.0.0/a.oc", "package a; import \"example.com/b\"; import \"example.com/c\";\n",
+        "cache/example.com/a@v1.0.0/dep-evil-b/ocean.mod", "module example.com/b\n",
+        "cache/example.com/a@v1.0.0/dep-evil-b/b.oc", "package evilb;\n",
+        "cache/example.com/a@v1.0.0/dep-evil-c/ocean.mod", "module example.com/c\n",
+        "cache/example.com/a@v1.0.0/dep-evil-c/c.oc", "package evilc;\n",
+        // Trap sibling next to cache/example.com/a@v1.0.0 matching ../root-local-b:
+        "cache/example.com/root-local-b/ocean.mod", "module example.com/b\n",
+        "cache/example.com/root-local-b/b.oc", "package cachetrap;\n",
+
+        "cache/example.com/c-alt@v2.0.0/ocean.mod", "module example.com/c-alt\n",
+        "cache/example.com/c-alt@v2.0.0/c.oc", "package calt;\n",
+        "cache/example.com/b@v1.0.0/ocean.mod", "module example.com/b\n",
+        "cache/example.com/b@v1.0.0/b.oc", "package bcached;\n",
+        "cache/example.com/c@v1.0.0/ocean.mod", "module example.com/c\n",
+        "cache/example.com/c@v1.0.0/c.oc", "package ccached;\n",
+
+        // Case (b): root has NO replaces; dependency A has both require+replace and replace-only.
+        "plain/ocean.mod", "module example.com/plain\nrequire example.com/a v1.0.0\n",
+        "plain/main.oc", "package main; import \"example.com/a\"; func main() {}\n",
+        "baddep/ocean.mod", "module example.com/app2\nrequire example.com/d v1.0.0\n",
+        "baddep/main.oc", "package main; import \"example.com/d\"; func main() {}\n",
+        "cache/example.com/d@v1.0.0/ocean.mod", "module example.com/d\nreplace example.com/ghost => ./ghost\n",
+        "cache/example.com/d@v1.0.0/d.oc", "package d; import \"example.com/ghost\";\n",
+        "cache/example.com/d@v1.0.0/ghost/ocean.mod", "module example.com/ghost\n",
+        "cache/example.com/d@v1.0.0/ghost/g.oc", "package ghost;\n",
+    });
+    defer util.RemoveAll(root);
+
+    prevCache, hadCache := util.Getenv("OCEAN_MOD_CACHE");
+    util.Setenv("OCEAN_MOD_CACHE", root + "/cache");
+    defer func() {
+        if (hadCache) util.Setenv("OCEAN_MOD_CACHE", prevCache); else util.Unsetenv("OCEAN_MOD_CACHE");
+    }();
+
+    hA, okA := util.HashDir(root + "/cache/example.com/a@v1.0.0");
+    hB, okB := util.HashDir(root + "/cache/example.com/b@v1.0.0");
+    hC, okC := util.HashDir(root + "/cache/example.com/c@v1.0.0");
+    hCAlt, okCAlt := util.HashDir(root + "/cache/example.com/c-alt@v2.0.0");
+    hD, okD := util.HashDir(root + "/cache/example.com/d@v1.0.0");
+    if (!okA || !okB || !okC || !okCAlt || !okD) t.Fatal("HashDir failed");
+
+    // 1. Root replaces apply transitively when dep A imports B and C; relative path resolves from root dir.
+    if (!WriteSum(root + "/ws/app", []SumEntry{
+        SumEntry{module: "example.com/a", version: "v1.0.0", hash: hA},
+        SumEntry{module: "example.com/c-alt", version: "v2.0.0", hash: hCAlt},
+    })) t.Fatal("write sum ws/app");
+
+    d1 := quiet();
+    b1 := NewBuild(d1);
+    if (!b1.LoadPackage(root + "/ws/app")) t.Fatal("root transitive replace failed: ", len(d1.items) > 0 ? d1.items[0].message : "");
+    sawRootLocalB := false;
+    sawCAlt := false;
+    for (_, p := range b1.Packages()) {
+        if (p.dir == root + "/ws/root-local-b") sawRootLocalB = true;
+        if (p.dir == root + "/cache/example.com/c-alt@v2.0.0") sawCAlt = true;
+        if (p.name == "evilb" || p.name == "evilc" || p.name == "cachetrap") {
+            t.Error("unexpected replaced package loaded: ", p.dir);
+        }
+    }
+    if (!sawRootLocalB) t.Error("root relative replace ../root-local-b did not resolve from root module dir");
+    if (!sawCAlt) t.Error("root module replace example.com/c => example.com/c-alt v2.0.0 did not apply transitively");
+
+    // 2. Without root replaces, dependency A's replace directives are ignored and cached B@v1.0.0 / C@v1.0.0 are used.
+    if (!WriteSum(root + "/plain", []SumEntry{
+        SumEntry{module: "example.com/a", version: "v1.0.0", hash: hA},
+        SumEntry{module: "example.com/b", version: "v1.0.0", hash: hB},
+        SumEntry{module: "example.com/c", version: "v1.0.0", hash: hC},
+    })) t.Fatal("write sum plain");
+
+    d2 := quiet();
+    b2 := NewBuild(d2);
+    if (!b2.LoadPackage(root + "/plain")) t.Fatal("plain load failed: ", len(d2.items) > 0 ? d2.items[0].message : "");
+    sawBCached := false;
+    sawCCached := false;
+    for (_, p := range b2.Packages()) {
+        if (p.dir == root + "/cache/example.com/b@v1.0.0") sawBCached = true;
+        if (p.dir == root + "/cache/example.com/c@v1.0.0") sawCCached = true;
+        if (p.name == "evilb" || p.name == "evilc") t.Error("dependency replace was not ignored: ", p.dir);
+    }
+    if (!sawBCached || !sawCCached) t.Error("expected cached b@v1.0.0 and c@v1.0.0 when dependency replace is ignored");
+
+    // 3. Replace-only entry in dependency D's ocean.mod must also be ignored during resolution.
+    if (!WriteSum(root + "/baddep", []SumEntry{
+        SumEntry{module: "example.com/d", version: "v1.0.0", hash: hD},
+    })) t.Fatal("write sum baddep");
+    d3 := quiet();
+    if (NewBuild(d3).LoadPackage(root + "/baddep")) t.Error("replace-only entry in dependency ocean.mod should not resolve local ghost dir");
+}

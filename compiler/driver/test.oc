@@ -32,6 +32,9 @@ struct Reporter {
     packageOutput string;
     grantFD int;
     held int; waiting int;
+    hadSlot bool;
+    pendingAcquire int;
+    activeSlots int;
     shared bool;
     displayFD int;
     displayPID int;
@@ -241,6 +244,9 @@ func testEvent(r *Reporter, line string) {
     name := jsonField(line, "Test");
     output := jsonField(line, "Output");
     if (action == "acquire" || action == "release") {
+        if (action == "acquire") r.pendingAcquire++;
+        else if (r.activeSlots > 0) r.activeSlots--;
+        else if (r.pendingAcquire > 0) r.pendingAcquire--;
         if (r.shared) emitJSON(r, action, "", "", 0.0);
         else {
             if (action == "acquire") r.waiting++;
@@ -252,6 +258,11 @@ func testEvent(r *Reporter, line string) {
     elapsed := jsonElapsed(line);
     if (action == "complete") { r.completed = true; return; }
     emitJSON(r, action, name, output, elapsed);
+    if (name != "" && action == "run" && r.pendingAcquire > 0) {
+        r.pendingAcquire--;
+        r.activeSlots++;
+        r.hadSlot = true;
+    }
     res := findResult(r, name);
     if (name != "" && action == "run" && nilResult(res)) {
         res = new(TestResult);
@@ -402,7 +413,7 @@ func testExecute(r *Reporter, executable string, displayExe string) int {
     else maps.append(199, 199);
     if (!r.shared) util.SetNonblock(grR);
     argv := []string{executable, "--ocean-test-workers", strconv.Itoa(r.workers)};
-    pid := util.SpawnMapped(argv.array(), maps, r.displayFD >= 0, false);
+    pid := util.SpawnMapped(argv.array(), maps, r.displayFD >= 0, true);
     util.CloseFd(evW); util.CloseFd(outW);
     if (!r.shared) { util.CloseFd(grR); r.grantFD = grW; util.SetNonblock(grW); }
     if (pid < 0) {
@@ -411,31 +422,75 @@ func testExecute(r *Reporter, executable string, displayExe string) int {
         stopDisplay(r, 0.0, 1);
         util.Stderr("ocean test: fork\n"); return 1;
     }
+    r.hadSlot = false; r.pendingAcquire = 0; r.activeSlots = 0;
+    prevHadSlot := false;
+    activeElapsed := 0.0;
+    slotClockStart := start;
+    slotClockRunning := false;
     timedOut := false;
+    timedOutAt := 0.0;
+    pidReaped := false;
+    reapedStatus := util.Status{Code: 0, Signal: 0, Failed: false};
+    exitedAt := 0.0;
     pending := "";
     fds := []int{evR, outR};
     open := 2;
     interrupted := 0;
-    if (!r.shared) signal.Block();
+    interruptedAt := 0.0;
+    signal.Block();
     for (open > 0) {
-        if (!r.shared) {
-            sig := signal.Pending();
-            if (sig == 0 && checkDisplay(r)) sig = 2;
-            if (sig != 0 && interrupted == 0) { interrupted = sig; util.Kill(pid, sig); }
+        sig := signal.Pending();
+        if (sig == 0 && r.displayPID > 0 && checkDisplay(r)) sig = 2;
+        if (sig != 0) {
+            if (interrupted == 0) {
+                interrupted = sig;
+                interruptedAt = util.MonoSeconds();
+                util.KillGroup(pid, sig);
+            } else {
+                util.KillGroup(pid, 9);
+            }
+        }
+        if (r.shared && interrupted != 0 && util.MonoSeconds() - interruptedAt >= 0.5) {
+            util.KillGroup(pid, 9);
         }
         if (!r.shared) grant(r);
-        if (!timedOut && r.timeout > 0.0 && util.MonoSeconds() - start >= r.timeout) {
+        if (!pidReaped) {
+            done, rst := util.WaitNoHang(pid);
+            if (done) {
+                pidReaped = true;
+                reapedStatus = rst;
+                exitedAt = util.MonoSeconds();
+                if (timedOut || interrupted != 0) util.KillGroup(pid, 9);
+            }
+        }
+        now := util.MonoSeconds();
+        budgetUsed := 0.0;
+        if (slotClockRunning) budgetUsed = activeElapsed + (now - slotClockStart);
+        else if (r.hadSlot) budgetUsed = activeElapsed;
+        else if (r.pendingAcquire == 0) budgetUsed = now - start;
+        if (!timedOut && r.timeout > 0.0 && budgetUsed >= r.timeout) {
             timedOut = true;
-            util.Kill(pid, 9);
-            emitJSON(r, "output", "", "test timed out\n", util.MonoSeconds() - start);
+            timedOutAt = now;
+            util.KillGroup(pid, 9);
+            emitJSON(r, "output", "", "test timed out\n", now - start);
             r.packageOutput += "test timed out after " + util.FormatFixed(r.timeout, 3) + "s\n";
         }
         flushDisplay(r);
+        pollMs := 100;
+        if (timedOut || interrupted != 0 || pidReaped) {
+            pollMs = 10;
+        } else if (r.timeout > 0.0 && (slotClockRunning || (!r.hadSlot && r.pendingAcquire == 0) || (r.hadSlot && r.pendingAcquire == 0))) {
+            remMs := ((r.timeout - budgetUsed) * 1000.0) -> int;
+            if (remMs < 1) remMs = 1;
+            if (remMs < pollMs) pollMs = remMs;
+        }
         polled := make([]int); evs := make([]int);
         for (_, f := range fds) { polled.append(f); evs.append(1); }
-        rev := util.Poll(polled, evs, 100);
+        rev := util.Poll(polled, evs, pollMs);
+        activity := false;
         for (i := 0; i < 2; i++) {
             if (fds[i] < 0 || (rev[i] & (1 | 16 | 8)) == 0) continue;
+            activity = true;
             chunk := util.ReadFd(fds[i], 4096);
             if (chunk == "") { util.CloseFd(fds[i]); fds[i] = -1; open--; continue; }
             if (i == 1) { emitJSON(r, "output", "", chunk, 0.0); r.packageOutput += chunk; }
@@ -444,10 +499,32 @@ func testExecute(r *Reporter, executable string, displayExe string) int {
                 for (_, line := range takeLines(&pending)) testEvent(r, line);
             }
         }
+        clockNow := util.MonoSeconds();
+        if (r.hadSlot && !prevHadSlot) {
+            prevHadSlot = true;
+            activeElapsed = 0.0;
+            slotClockStart = clockNow;
+            slotClockRunning = r.activeSlots > 0 || r.pendingAcquire == 0;
+        } else if (r.activeSlots > 0 || r.pendingAcquire == 0) {
+            if (!slotClockRunning && r.hadSlot) {
+                slotClockStart = clockNow;
+                slotClockRunning = true;
+            }
+        } else if (slotClockRunning) {
+            activeElapsed += clockNow - slotClockStart;
+            slotClockRunning = false;
+        }
+        if (!activity) {
+            if (timedOut && (pidReaped || clockNow - timedOutAt >= 0.2)) break;
+            if (pidReaped && clockNow - exitedAt >= 0.2) break;
+        }
+    }
+    for (i := 0; i < 2; i++) {
+        if (fds[i] >= 0) { util.CloseFd(fds[i]); fds[i] = -1; }
     }
     if (pending != "") testEvent(r, pending);
-    st := util.Wait(pid);
-    if (!r.shared) signal.Unblock();
+    st := pidReaped ? reapedStatus : util.Wait(pid);
+    signal.Unblock();
     if (r.grantFD >= 0) { util.CloseFd(r.grantFD); r.grantFD = -1; }
     status := st.Code;
     if (st.Failed) status = 1;
