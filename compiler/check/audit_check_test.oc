@@ -1,0 +1,220 @@
+package check;
+import "github.com/ocean-foundation/ocean/compiler/ast";
+import "github.com/ocean-foundation/ocean/compiler/diag";
+import "github.com/ocean-foundation/ocean/compiler/loader";
+import "github.com/ocean-foundation/ocean/compiler/util";
+import "path" as filepath;
+import "strings";
+import "testing";
+
+func assertValid(t *testing.T, source string) {
+    d := checkFixture(t, source);
+    if (d.errors != 0) t.Error("expected 0 errors for:\n", source, "\ngot: ", d.items[0].message);
+}
+
+func assertInvalid(t *testing.T, source string, want string) {
+    if (!hasError(t, source, want)) t.Error("expected error containing <", want, "> for:\n", source);
+}
+
+func checkMultiFixture(t *testing.T, files []string) *diag.List {
+    dir, ok := util.MakeTempDir("ocean-check-multi-");
+    if (!ok) t.Fatal("create multi fixture dir");
+    defer util.RemoveAll(dir);
+    real, _ := util.Realpath(dir);
+    for (i := 0; i + 1 < len(files); i += 2) {
+        p := real + "/" + files[i];
+        util.MkdirAll(filepath.Dir(p));
+        if (!util.WriteFile(p, files[i + 1])) t.Fatal("write fixture file");
+    }
+    d := diag.NewList(); d.live = false;
+    b := loader.NewBuild(d);
+    if (!b.LoadPackage(real + "/app")) t.Fatal("load multi fixture: ", d.items[0].message);
+    NewChecker(d).Check(b.Order(), b.StandardSource());
+    return d;
+}
+
+func hasDiagMessage(d *diag.List, want string) bool {
+    for (_, item := range d.items) { if (strings.Contains(item.message, want)) return true; }
+    return false;
+}
+
+func TestCheckerCyclesCrashesAndDefer(t *testing.T) {
+    // Self-referential constraint on generic interface must not crash on nil self.
+    assertValid(t, "package p; interface I<T I<int>> {}");
+    assertInvalid(t, "package p; interface I<T I<int>> { get() T; } func f(x I<int>) {}", "does not satisfy its constraint");
+
+    // Recursive signature through generic struct field/method must not stack overflow.
+    assertValid(t, "package p; interface I { Self() Box<S>; } struct S {} func (s S) Self() Box<S> { return zero(Box<S>); } struct Box<T I> { v T; }");
+
+    // Cyclic interface embedding and cyclic type-parameter constraints must diagnose cleanly.
+    assertInvalid(t, "package p; interface A { A | int }", "cyclic");
+    assertInvalid(t, "package p; func f<T T>() {}", "cyclic type constraint");
+    assertInvalid(t, "package p; func f<T U, U T>() {}", "cyclic type constraint");
+
+    // Self-referential generic interface must preserve methods declared after the self-reference.
+    assertValid(t, "package p; interface Node<T> { head() T; next() Node<T>; tail(T) bool; } " +
+        "func useNode(n Node<int>) bool { return n.tail(n.head()); }");
+
+    // Duplicate type parameters must also be rejected in checker even if constructed programmatically / checked.
+    assertInvalid(t, "package p; enum E { A(int) } func f() { defer E.A(1); }", "enum constructor cannot be deferred");
+
+    // nilSrc(c.src) guard in identExpr before accessing c.src.externs.
+    c := new(Checker);
+    c.diags = diag.NewList(); c.diags.live = false;
+    initUniverse(c);
+    c.scope = c.universe;
+    id := new(ast.Node);
+    id.kind = ast.NK.Ident; id.name = "missing_ident";
+    if (identExpr(c, id).kind != ast.TK.Invalid) t.Error("expected tInvalid on missing ident with nil src");
+}
+
+func TestCheckerTildeConstraintsAndGenerics(t *testing.T) {
+    // ~int must NOT satisfy exact int, and distinct ~int types cannot implicitly mix.
+    assertInvalid(t, "package p; func exact<T int>(x T) {} func wrap<U ~int>(u U) { exact<U>(u); }", "does not satisfy its constraint");
+    assertInvalid(t, "package p; type ID int; func exact<T int>(x T) {} func f(id ID) { exact<ID>(id); }", "does not satisfy its constraint");
+    assertInvalid(t, "package p; func add(x any) {} func f<T ~int>(a T) T { return a + 1; }", "operator is not supported");
+    assertInvalid(t, "package p; func f<T ~int>(a T) bool { return a == 1; }", "type mismatch");
+    assertInvalid(t, "package p; func f<T ~int>() T { return 0; }", "type mismatch");
+    assertInvalid(t, "package p; func f<T ~int, U ~int>(a T, b U) T { return a + b; }", "operator is not supported");
+    assertValid(t, "package p; type ID int; func f<T ~int>(a T) T { b := -a; c := ~b; return a + c; } func g(id ID) ID { return f<ID>(id); }");
+
+    // paramBinary computes concrete result type when operands yield a single concrete type.
+    assertValid(t, "package p; func f<T int | float>(x T) float { return x + 1.0; }");
+
+    // Anonymous interface constraint substitutes type parameters inside methods.
+    assertValid(t, "package p; struct S { v int; } func (s S) get() int { return s.v; } " +
+        "func take<T>(x interface { get() T; }) T { return x.get(); } func f() int { return take<int>(S{v: 4}); }");
+
+    // Generic enum record payload carries type arguments distinctly.
+    assertValid(t, "package p; enum E<U> { Rec{val U; extra U} } func f() int { e := E<int>.Rec{val: 1, extra: 2}; return e.(E<int>.Rec).val; }");
+    assertInvalid(t, "package p; enum E<U> { Rec{val U} } func f() string { e := E<int>.Rec{val: 1}; return e.(E<int>.Rec).val; }", "type mismatch");
+
+    // Cross-referencing constraints in type params (Pair<T, U Box<T>>) work in types, calls, methods, func values.
+    assertValid(t, "package p; interface Eq<T> { eq(T) bool; } struct N { v int; } func (n N) eq(o N) bool { return n.v == o.v; } " +
+        "struct Pair<T, U Eq<T>> { a T; b U; } func same<T, U Eq<T>>(a T, b U) bool { return b.eq(a); } " +
+        "func g() bool { fn := same<N, N>; p := zero(Pair<N, N>); return fn(p.a, p.b); }");
+    assertInvalid(t, "package p; interface Eq<T> { eq(T) bool; } struct Bad {} func (b Bad) eq(x string) bool { return true; } " +
+        "struct Pair<T, U Eq<T>> { a T; b U; } func f() { x := zero(Pair<int, Bad>); }", "does not satisfy its constraint");
+    assertInvalid(t, "package p; interface Eq<T> { eq(T) bool; } func same<T, U Eq<T>>(a T, b U) bool { return b.eq(a); } " +
+        "func f() { _ = same<int, int>; }", "does not satisfy its constraint");
+
+    // Stale TK.Family alias receiver method works.
+    assertValid(t, "package p; struct Box<T> { v T; } type Alias = Box; func (b *Alias<T>) set(x T) { b.v = x; } " +
+        "func f() int { b := Box<int>{v: 1}; b.set(9); return b.v; }");
+
+    // Generic ...T sets autoMixed = true so variadic interface arguments pass cleanly.
+    assertValid(t, "package p; interface I { m() int; } struct A {} func (a A) m() int { return 1; } struct B {} func (b B) m() int { return 2; } " +
+        "func count<T>(xs ...T) int { return len(xs); } func f() int { return count<I>(A{}, B{}); }");
+
+    // Type-list interface implements target method interface when all members implement it.
+    assertValid(t, "package p; interface I { m() int; } struct A {} func (a A) m() int { return 1; } struct B {} func (b B) m() int { return 2; } " +
+        "interface AB { A | B } func take(x I) int { return x.m(); } func f(u AB) int { return take(u); }");
+    assertInvalid(t, "package p; interface I { m() int; } struct A {} func (a A) m() int { return 1; } struct C {} " +
+        "interface AC { A | C } func take(x I) int { return x.m(); } func f(u AC) int { return take(u); }", "type mismatch");
+
+    // Generic interface-to-interface method constraint and type-param equivalence.
+    assertValid(t, "package p; interface A { id<T int | i32>(T) T; } interface B { id<U i32 | int>(U) U; } func use(a A) B { return a; }");
+    assertInvalid(t, "package p; interface A { id<T int>(T) T; } interface B { id<U string>(U) U; } func use(a A) B { return a; }", "type mismatch");
+
+    // Interface-valued ifaceCall checks generic method constraints and rejects extra type arguments on non-generic methods.
+    assertInvalid(t, "package p; interface I { id<T int>(T) T; } func f(x I) { x.id<string>(\"a\"); }", "does not satisfy its constraint");
+    assertInvalid(t, "package p; interface I { m() int; } func f(x I) int { return x.m<int>(); }", "does not accept type arguments");
+}
+
+func TestCheckerCrossPackageVisibilityAndScopeOrder(t *testing.T) {
+    // Unexported method in pkg sub must NOT satisfy an interface from pkg app or sub.
+    dPriv := checkMultiFixture(t, []string{
+        "ocean.mod", "module testmod\n",
+        "sub/sub.oc", "package sub; struct Hidden {} func (h Hidden) secret() int { return 1; } func Make() Hidden { return Hidden{}; }",
+        "app/main.oc", "package main; import \"testmod/sub\"; interface Secret { secret() int; } func main() { h: sub.Hidden = sub.Make(); s: Secret = h; _ = s; }",
+    });
+    if (!hasDiagMessage(dPriv, "type mismatch")) t.Error("cross-package unexported method satisfied interface unexpectedly");
+
+    // Package import & dot-import shadow c.universe names cleanly (§5.1).
+    dImp := checkMultiFixture(t, []string{
+        "ocean.mod", "module testmod\n",
+        "shadow/shadow.oc", "package shadow; struct Result { Val int; } Val := 42;",
+        "app/main.oc", "package main; import len \"testmod/shadow\"; import . \"testmod/shadow\"; func main() { a := len.Val; r := Result{Val: a}; _ = r.Val; }",
+    });
+    if (dImp.errors != 0) t.Error("import/dot-import shadowing universe failed: ", dImp.items[0].message);
+}
+
+func TestCheckerTypesVoidGlobalsExternsAndLayout(t *testing.T) {
+    // Extern C reserved runtime symbols added in cnames.oc.
+    for (_, name := range []string{"strncmp", "vsnprintf", "fputs", "fflush", "dprintf", "stdout", "stderr", "environ", "ffi_prep_cif_var", "ffi_call"}) {
+        assertInvalid(t, "package p; extern func " + name + "() {}", "clashes with a C function the Ocean runtime uses");
+    }
+
+    // Extern redeclarations with aliased/identical resolved types (int == i64) must match; different types must fail.
+    assertValid(t, "package p; extern int cex(i64 x); extern i64 cex(int y);");
+    assertInvalid(t, "package p; extern int cex(i32 x); extern int cex(i64 y);", "conflicting extern declaration");
+
+    // Void rejected everywhere invalid; [...]T rejected outside composite literals.
+    assertInvalid(t, "package p; func f(xs ...void) {}", "void");
+    assertInvalid(t, "package p; func f(x array<void>) {}", "void");
+    assertInvalid(t, "package p; struct S(x void) {}", "void");
+    assertInvalid(t, "package p; enum E { R{x void} }", "void");
+    assertInvalid(t, "package p; extern void g(void x);", "void");
+    assertInvalid(t, "package p; extern void g(int, void);", "void");
+    assertInvalid(t, "package p; extern void g(func(int) int);", "Ocean function values");
+    assertInvalid(t, "package p; struct B<T> { v T; } func f() { x := zero(B<void>); }", "void");
+    assertInvalid(t, "package p; func f() { x := zero([5]void); }", "void");
+    assertInvalid(t, "package p; func f() { x := zero(buffer<void, 5>); }", "void");
+    assertInvalid(t, "package p; func f(x any) { _ = x.(void); }", "void");
+    assertInvalid(t, "package p; func f() { x := make([]int); _ = make([...]int); _ = sizeof([...]int); _ = zero([...]int); }", "Inferred array length");
+
+    // Global arity mismatches and invalid uninit global types.
+    assertInvalid(t, "package p; x, y: int = 1;", "initializer count mismatch");
+    assertInvalid(t, "package p; x: array<int>;", "requires an existing array initializer");
+    assertInvalid(t, "package p; x: buffer<int>;", "unsized buffer requires an initializer");
+    assertInvalid(t, "package p; struct P(v int) {} x: P;", "requires an initializer");
+
+    // Concrete field layout overflow check inside []Big / map[int]Big / func(Big).
+    assertInvalid(t, "package p; struct Wrap { xs [][4294967296][4294967296]i8; } func f() { _ = zero(Wrap); }", "exceeds maximum addressable size");
+    assertInvalid(t, "package p; struct Big<T> { a [4294967296]T; } func f() { _ = zero([]Big<[4294967296]i8>); }", "exceeds maximum addressable size");
+}
+
+func TestCheckerStmtsExprsCallsAndAssignFixes(t *testing.T) {
+    // Switch/match goto, labeled break/continue, reachability, shadowed bool, bare buffer asm.
+    assertInvalid(t, "package p; func f() { goto L; switch (1) { case 1: L: x := 1; _ = x; } }", "goto cannot enter");
+    assertInvalid(t, "package p; func f() { switch (1) { case 1: goto L; x := 1; L: _ = x; } }", "goto cannot jump over a variable declaration");
+    assertInvalid(t, "package p; enum E { A } func f(e E) { goto L; match (e) { E.A => L: {} } }", "goto cannot enter");
+    assertInvalid(t, "package p; func f() { L: for (i := 0; i < 1; i++) {} break L; }", "enclosing loop or switch");
+    assertInvalid(t, "package p; func f() int { switch (1) { case 1: case 2: return 1; default: return 2; } }", "reach its end");
+    assertInvalid(t, "package p; enum E { A } func f(e E) int { match (e) { E.A => break; } }", "reach its end");
+    assertInvalid(t, "package p; func f() int { true := false; for (; true; ) {} }", "reach its end");
+    assertInvalid(t, "package p; func f(b buffer) { asm x86_64/linux { mov rax, ${b} }; }", "scalar variables or pointers");
+
+    // Typedef collection methods, void ptr ++, f32 literal overflow, named bools/strings, NumericResult overflow.
+    assertValid(t, "package p; type MyStr string; func (s MyStr) len2() int { return len(s); } func f(s MyStr) MyStr { _ = s.len2(); return s + s; }");
+    assertInvalid(t, "package p; func f(p *void) { p++; }", "invalid pointer arithmetic");
+    assertInvalid(t, "package p; func f(x f32) { x += -1e40; }", "out of range for f32");
+    assertInvalid(t, "package p; type B bool; func f(a B, b bool) bool { return a && b; }", "invalid operands");
+    assertInvalid(t, "package p; type S string; func f(a S, b string) bool { return a < b; }", "invalid operands");
+    assertInvalid(t, "package p; func f(a varint(8388608), b varuint(8388608)) bool { return a < b; }", "wider than 8388608 bits");
+
+    // Parameter len, index, writability, addressability, multi-pointer, receiverOK, extern spread, dataAssign, assign.oc conversions.
+    assertInvalid(t, "package p; func f<T>(x T) int { return len(x); }", "known length");
+    assertInvalid(t, "package p; func f<T int | []int>(x T) int { return len(x); }", "known length");
+    assertValid(t, "package p; func f<T ~[]int | string>(x T) int { return len(x); }");
+    assertInvalid(t, "package p; func f<T [2]int | []string>(x T) { _ = x[0]; }", "not indexable");
+    assertInvalid(t, "package p; func f<T int | []int>(x T) { _ = x[0]; }", "not indexable");
+    assertValid(t, "package p; func f<T [2]int | []int>(x T) int { return x[0]; }");
+
+    assertInvalid(t, "package p; func f() { _ = &([]int{1, 2})[0]; }", "cannot take the address");
+    assertInvalid(t, "package p; struct S(arr [2]int) {} func f(s S) { s.arr.data = {1, 2}; }", "immutable");
+    assertInvalid(t, "package p; func f(a [2]int) { a.data = {1, 2, 3}; }", "too many");
+    assertInvalid(t, "package p; func f(a [2]int, b buffer<string>) { a.data = b; }", "type mismatch");
+    assertValid(t, "package p; struct S { xs []int; } func f(pp **S) { pp.xs.append(1); pp.xs.data = {2}; }");
+
+    assertInvalid(t, "package p; struct S { x int; } extern i32 printf(buffer<i8>, ...); func f(xs []S) { extern.printf(\"%d\", xs...); }", "scalars or pointers");
+    assertInvalid(t, "package p; struct S { x int; } func (s *S) mut() {} func f(xs map[string]S) { xs[\"a\"].mut(); }", "map entry");
+
+    // assign.oc interface slices, invalid numeric casts, buffer/array conversions.
+    assertInvalid(t, "package p; type MyAny any; func f(xs []MyAny) []any { return xs; }", "type mismatch");
+    assertInvalid(t, "package p; type MyAny any; func f(xs []any) []MyAny { return xs; }", "type mismatch");
+    assertInvalid(t, "package p; interface U { int | string } func f(u U) int { return u -> int; }", "invalid conversion");
+    assertInvalid(t, "package p; func f(x int) [2]int { return x -> ([2]int); }", "invalid conversion");
+    assertInvalid(t, "package p; func f(a [2]int) buffer<int> { return a -> (buffer<int>); }", "invalid conversion");
+    assertInvalid(t, "package p; func f(p *void, b buffer) bool { return p == b; }", "type mismatch");
+}
