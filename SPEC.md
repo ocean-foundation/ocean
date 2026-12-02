@@ -1207,7 +1207,12 @@ and ignored for identity. A final `...T` marks a variadic parameter.
   one result, written `void` or omitted for none (`extern func(*void) void`,
   which keeps a following C-style parameter name unambiguous); not variadic.
   - Values come from `&extern.name` (§11.9), from C (results, struct fields,
-    globals), and from `->` conversion of a `*void`.
+    globals), and from `->` conversion of a raw pointer, buffer, or integer.
+  - For `->` it is a raw pointer (§7.5): it converts to and from any pointer
+    type, unsized buffer, or integer, reinterpreting the code address as a C
+    cast does (`f -> *u8` to read code bytes, `p -> extern func(i32) i32`).
+    Using the result as a pointer of another type is unchecked: `f -> *[]int`
+    compiles, and using it reads code as an array.
   - Calling one, `f(args)`, passes the arguments exactly as for an extern call
     (§11.6). Calling a null value panics like an uninitialized function value.
     It cannot be dereferenced, and cannot be called directly in `defer`.
@@ -1434,13 +1439,15 @@ are `string`.
   - `bool` → number: 0 or 1;
 - both are raw pointers or buffers (`*T ↔ *U`, `buffer<T> ↔ buffer<U>`):
   reinterpretation of address (except between `*string` and mutable
-  pointers/buffers such as `*[]i8` or `buffer<i8>`);
+  pointers/buffers such as `*[]i8` or `buffer<i8>`). Extern func types
+  (§6.13) count as raw pointers, so `f -> *T` and `p -> extern func(P) R`
+  convert directly, without going through `*void`;
 - both are fixed arrays (`[M]T → [N]U`, e.g. `[8]i32 → [4]i64`): permitted only
   when both element types are **unowned** and total payload byte sizes are equal
   (`M * sizeof(T) == N * sizeof(U)`); mismatched payload byte sizes and
   cross-element `array<T> → array<U>` casts involving owned element types are
   compile errors;
-- pointer/buffer ↔ integer (address conversion);
+- pointer/buffer/extern func ↔ integer (address conversion);
 - `p->buffer<T, n>` restores a length on a buffer view; `p->[n]T` views a buffer as
   an array of length `n`.
 
