@@ -1,7 +1,9 @@
 package loader;
 import "testing";
+import "github.com/ocean-foundation/ocean/compiler/ast";
 import "github.com/ocean-foundation/ocean/compiler/diag";
 import "github.com/ocean-foundation/ocean/compiler/util";
+import "os";
 import "path" as filepath;
 import "strings";
 
@@ -194,4 +196,175 @@ func TestCacheVersionPaths(t *testing.T) {
     b.sumRoot = root + "/other";
     _, problem := verifyBuildModule(b, "example.com/dep", "latest", cache);
     if (!strings.Contains(problem, "missing ocean.sum entry")) t.Error("verification leaked across checksum manifests");
+}
+
+func TestModuleSecurityAndValidation(t *testing.T) {
+    if (ValidModulePath(".git") || ValidModulePath("example.com/.git") || ValidModulePath("example.com/.git/sub")) {
+        t.Error("ValidModulePath must reject .git segments");
+    }
+
+    root := writeTree(t, []string{
+        "mod/.git/HEAD", "ref: refs/heads/main\n",
+        "mod/sub/.git/config", "a\n",
+        "mod/a.oc", "package a;\n",
+        "bad_syntax/ocean.mod", "module bad path\n",
+        "mismatch/ocean.mod", "module example.com/other\n",
+        "good/ocean.mod", "module example.com/dep\n",
+    });
+    defer util.RemoveAll(root);
+
+    h1, ok1 := util.HashDir(root + "/mod");
+    if (!ok1) t.Fatal("hash mod failed");
+    util.WriteFile(root + "/mod/.git/HEAD", "changed\n");
+    h2, ok2 := util.HashDir(root + "/mod");
+    if (!ok2 || h1 != h2) t.Error("top-level .git should be ignored by HashDir");
+    util.WriteFile(root + "/mod/sub/.git/config", "changed\n");
+    h3, ok3 := util.HashDir(root + "/mod");
+    if (!ok3 || h1 == h3) t.Error("nested sub/.git must affect HashDir");
+
+    if (!strings.Contains(ValidateModuleManifest(root + "/missing", "example.com/dep"), "no ocean.mod")) t.Error("expected missing ocean.mod failure");
+    util.MkdirAll(root + "/dirmod/ocean.mod");
+    if (!strings.Contains(ValidateModuleManifest(root + "/dirmod", "example.com/dep"), "no ocean.mod")) t.Error("expected directory ocean.mod failure");
+    if (!strings.Contains(ValidateModuleManifest(root + "/bad_syntax", "example.com/dep"), "invalid ocean.mod")) t.Error("expected invalid syntax failure");
+    if (!strings.Contains(ValidateModuleManifest(root + "/mismatch", "example.com/dep"), "expected example.com/dep")) t.Error("expected mismatch failure");
+    if (ValidateModuleManifest(root + "/good", "example.com/dep") != "") t.Error("expected valid manifest to pass");
+
+    if (!util.Windows()) {
+        util.MkdirAll(root + "/sym_top");
+        st := util.Run([]string{"ln", "-s", root + "/good/ocean.mod", root + "/sym_top/.git"}.array());
+        if (!st.Failed && st.Code == 0) {
+            _, hok := util.HashDir(root + "/sym_top");
+            if (hok) t.Error("HashDir must reject top-level .git symlink");
+        }
+        util.MkdirAll(root + "/sym_mod");
+        st2 := util.Run([]string{"ln", "-s", root + "/good/ocean.mod", root + "/sym_mod/ocean.mod"}.array());
+        if (!st2.Failed && st2.Code == 0) {
+            if (ValidateModuleManifest(root + "/sym_mod", "example.com/dep") == "") t.Error("symlink ocean.mod must be rejected");
+        }
+        util.MkdirAll(root + "/outside");
+        util.WriteFile(root + "/outside/s.oc", "package escape;\n");
+        util.MkdirAll(root + "/esc");
+        util.WriteFile(root + "/esc/ocean.mod", "module example.com/esc\n");
+        util.WriteFile(root + "/esc/main.oc", "package main; import \"example.com/esc/sub\"; func main() {}\n");
+        st3 := util.Run([]string{"ln", "-s", root + "/outside", root + "/esc/sub"}.array());
+        if (!st3.Failed && st3.Code == 0) {
+            d := quiet();
+            if (NewBuild(d).LoadPackage(root + "/esc")) t.Error("symlink escape out of module root must fail");
+            if (len(d.items) == 0 || !strings.Contains(d.items[0].message, "escapes root")) {
+                t.Error("expected escape diagnostic, got: ", len(d.items) > 0 ? d.items[0].message : "");
+            }
+        }
+    }
+}
+
+func TestLinkerFlagsAndInjectStrings(t *testing.T) {
+    saved := injections;
+    injections = make([]*Injection);
+    defer func() { injections = saved; }();
+
+    if (SetLinkerFlags("-X \"m.v=unclosed")) t.Error("expected unclosed double quote to fail");
+    if (SetLinkerFlags("-X 'm.v=unclosed")) t.Error("expected unclosed single quote to fail");
+    words, wOk := ldWords("-X\r\nm.v=ok\r");
+    if (!wOk || len(words) != 2 || words[0] != "-X" || words[1] != "m.v=ok") t.Error("CRLF ldWords failed");
+
+    if (!SetLinkerFlags("--X=example.com/app.strA=v1 --X=example.com/app.strB=v2 -X=example.com/app.strC=v3")) {
+        t.Fatal("expected --X=spec and -X=spec to parse");
+    }
+    root := writeTree(t, []string{
+        "ocean.mod", "module example.com/app\n",
+        "main.oc", "package main;\nstrA: string;\nstrB: string = \"old\";\nstrC := \"old\";\nfunc main() {}\n",
+        "bad_typed/ocean.mod", "module example.com/bad1\n",
+        "bad_typed/main.oc", "package main; count: int = 1; func main() {}\n",
+        "bad_inferred/ocean.mod", "module example.com/bad2\n",
+        "bad_inferred/main.oc", "package main; count := 1; func main() {}\n",
+    });
+    defer util.RemoveAll(root);
+
+    bGood := NewBuild(quiet());
+    if (!bGood.LoadPackage(root)) t.Fatal("valid string injections failed");
+    decls := bGood.root.files[0].file.list;
+    if (decls[0].list2[0].kind != ast.NK.StrLit || decls[0].list2[0].text != "v1") t.Error("strA not injected");
+    if (decls[1].list2[0].kind != ast.NK.StrLit || decls[1].list2[0].text != "v2") t.Error("strB not injected");
+    if (decls[2].list2[0].kind != ast.NK.StrLit || decls[2].list2[0].text != "v3") t.Error("strC not injected");
+
+    if (!SetLinkerFlags("--X=example.com/bad1.count=nope -X example.com/bad2.count=nope")) t.Fatal("set bad flags");
+    d1 := quiet();
+    if (NewBuild(d1).LoadPackage(root + "/bad_typed")) t.Error("injecting into explicit int must fail");
+    if (len(d1.items) == 0 || !strings.Contains(d1.items[0].message, "string variable")) t.Error("bad_typed diag: ", len(d1.items) > 0 ? d1.items[0].message : "");
+
+    d2 := quiet();
+    if (NewBuild(d2).LoadPackage(root + "/bad_inferred")) t.Error("injecting into inferred int must fail");
+    if (len(d2.items) == 0 || !strings.Contains(d2.items[0].message, "string variable")) t.Error("bad_inferred diag: ", len(d2.items) > 0 ? d2.items[0].message : "");
+}
+
+func TestReplacePathsRootSlashAndTestDiagnostics(t *testing.T) {
+    if (!IsLocalReplace("D:/deps/lib") || !IsLocalReplace("D:\\deps\\lib") || IsLocalReplace("example.com/lib")) {
+        t.Error("IsLocalReplace failed on drive-letter or module path");
+    }
+    if (ResolveLocalReplace("C:/app", "D:/deps/lib") != "D:/deps/lib") t.Error("ResolveLocalReplace drive path failed");
+
+    mUnix := ast.Module{path: "example.com/app", root: "/"};
+    if (modulePackagePath(&mUnix, "/sub") != "example.com/app/sub") t.Error("unix root sub: ", modulePackagePath(&mUnix, "/sub"));
+    if (modulePackagePath(&mUnix, "/") != "example.com/app") t.Error("unix root self");
+    mWin := ast.Module{path: "example.com/app", root: "D:/"};
+    if (modulePackagePath(&mWin, "D:/sub") != "example.com/app/sub") t.Error("win root sub: ", modulePackagePath(&mWin, "D:/sub"));
+
+    root := writeTree(t, []string{
+        "mod/ocean.mod", "module example.com/app\nreplace example.com/dep => example.com/alt v1.0.0\nreplace example.com/dep => ./local\n",
+        "mod/local/ocean.mod", "module example.com/local\n",
+        "mod/main.oc", "package main; func main() {}\n",
+        "ext/ocean.mod", "module example.com/ext\n",
+        "ext/p/p.oc", "package p;\n",
+        "ext/p/ext_test.oc", "package p_test; func Broken(\n",
+        "sum/ocean.mod", "module example.com/sumtest\nrequire example.com/dep v1.0.0\n",
+        "sum/main.oc", "package main; func main() {}\n",
+        "cache/example.com/dep@v1.0.0/ocean.mod", "module example.com/dep\n",
+        "cache/example.com/dep@v1.0.0/dep.oc", "package dep;\n",
+    });
+    defer util.RemoveAll(root);
+
+    bMod := NewBuild(quiet());
+    m := bMod.FindModule(root + "/mod");
+    _, hasStaleVer := m.replaceVersions["example.com/dep"];
+    if (hasStaleVer) t.Error("stale replaceVersions entry was not cleared");
+
+    // External test parse error must be emitted once (not duplicated across internal/external passes).
+    for (_, rec := range []bool{false, true}) {
+        dExt := quiet();
+        bExt := NewBuild(dExt);
+        bExt.SetRecover(rec);
+        if (bExt.LoadTestPackage(root + "/ext/p", root + "/ext/.harness")) t.Error("expected external test parse failure");
+        if (len(dExt.items) != 1) t.Error("expected 1 diagnostic for recover=", rec, ", got ", len(dExt.items));
+    }
+
+    // PackageTestLocation must propagate ocean.sum/cache errors instead of discarding them.
+    if (!WriteSum(root + "/sum", []SumEntry{SumEntry{module: "example.com/dep", version: "v1.0.0", hash: "sha256:0000"}})) t.Fatal("write bad sum");
+    prevCwd := util.Getcwd();
+    prevCache, hadCache := util.Getenv("OCEAN_MOD_CACHE");
+    util.Setenv("OCEAN_MOD_CACHE", root + "/cache");
+    os.Chdir(root + "/sum").unwrap();
+    dSum := quiet();
+    bSum := NewBuild(dSum);
+    if (bSum.PackageTestLocation("example.com/dep") != "") t.Error("expected mismatch to fail");
+    if (bSum.Errors() == 0 || len(dSum.items) == 0 || !strings.Contains(dSum.items[0].message, "checksum mismatch")) {
+        t.Error("expected checksum mismatch diagnostic, got ", len(dSum.items) > 0 ? dSum.items[0].message : "none");
+    }
+    dMissing := quiet();
+    bMissing := NewBuild(dMissing);
+    if (bMissing.PackageTestLocation("no-such-dir") != "" || bMissing.Errors() != 0) {
+        t.Error("plain missing directory should not record package diagnostics");
+    }
+    os.Chdir(prevCwd).unwrap();
+    if (hadCache) util.Setenv("OCEAN_MOD_CACHE", prevCache); else util.Unsetenv("OCEAN_MOD_CACHE");
+
+    // Spawn failure returns exit code 127 when stdinPath or chdir fails.
+    rStdin := util.NewRedirect();
+    rStdin.stdinPath = root + "/no-such-stdin";
+    stStdin := util.Wait(util.SpawnWith([]string{"true"}.array(), &rStdin));
+    if (stStdin.Code != 127) t.Error("expected 127 on missing stdinPath, got ", stStdin.Code);
+
+    rDir := util.NewRedirect();
+    rDir.dir = root + "/no-such-dir";
+    stDir := util.Wait(util.SpawnWith([]string{"true"}.array(), &rDir));
+    if (stDir.Code != 127) t.Error("expected 127 on missing chdir, got ", stDir.Code);
 }

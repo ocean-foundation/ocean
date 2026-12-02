@@ -126,22 +126,43 @@ func jsonElapsed(line string) float {
     p := strings.Index(line, "\"Elapsed\":");
     if (p < 0) return 0.0;
     i := p + 10;
+    for (i < len(line) && (line[i] == ' ' || line[i] == '\t')) i++;
     j := i;
-    for (j < len(line) && (unicode.IsDigit(line[j]) || line[j] == '.' || line[j] == '-' || line[j] == 'e')) j++;
+    for (j < len(line) && (unicode.IsDigit(line[j]) || line[j] == '.' || line[j] == '-' || line[j] == '+' || line[j] == 'e' || line[j] == 'E')) j++;
     return parseFloatText(line[i:j]);
 }
 func parseFloatText(s string) float {
+    if (s == "") return 0.0;
     neg := false; i := 0;
-    if (len(s) > 0 && s[0] == '-') { neg = true; i = 1; }
+    if (s[0] == '-') { neg = true; i = 1; }
+    else if (s[0] == '+') { i = 1; }
     v := 0.0; frac := 0.0; scale := 1.0; seenDot := false;
+    digits := 0;
     for (; i < len(s); i++) {
         c := s[i];
-        if (c == '.') { seenDot = true; continue; }
+        if (c == '.') { if (seenDot) break; seenDot = true; continue; }
         if (!unicode.IsDigit(c)) break;
+        digits++;
         d := (c - '0') -> float;
         if (seenDot) { scale = scale / 10.0; frac = frac + d * scale; } else v = v * 10.0 + d;
     }
+    if (digits == 0) return 0.0;
     v = v + frac;
+    if (i < len(s) && (s[i] == 'e' || s[i] == 'E')) {
+        i++;
+        expNeg := false;
+        if (i < len(s) && (s[i] == '+' || s[i] == '-')) { expNeg = s[i] == '-'; i++; }
+        exp := 0; expDigits := 0;
+        for (; i < len(s) && unicode.IsDigit(s[i]); i++) {
+            expDigits++;
+            if (exp < 1000) exp = exp * 10 + ((s[i] - '0') -> int);
+        }
+        if (expDigits > 0 && v != 0.0) {
+            if (exp >= 350) return 0.0;
+            if (expNeg) { for (k := 0; k < exp; k++) v = v / 10.0; }
+            else { for (k := 0; k < exp; k++) v = v * 10.0; }
+        }
+    }
     return neg ? -v : v;
 }
 
@@ -424,16 +445,18 @@ func testExecute(r *Reporter, executable string, displayExe string) int {
             }
         }
     }
+    if (pending != "") testEvent(r, pending);
     st := util.Wait(pid);
     if (!r.shared) signal.Unblock();
     if (r.grantFD >= 0) { util.CloseFd(r.grantFD); r.grantFD = -1; }
     status := st.Code;
     if (st.Failed) status = 1;
     if (interrupted != 0) status = 128 + interrupted;
+    if (timedOut && status == 0) status = 1;
     if (!r.completed && status == 0) status = 1;
     if (r.failed > 0 && status == 0) status = 1;
     stopDisplay(r, util.MonoSeconds() - start, status);
-    emitJSON(r, status != 0 ? "fail" : "pass", "", !r.completed ? "test process did not complete" : "", util.MonoSeconds() - start);
+    emitJSON(r, (status != 0 || timedOut) ? "fail" : "pass", "", timedOut ? "test timed out" : (!r.completed ? "test process did not complete" : ""), util.MonoSeconds() - start);
     summary(r, util.MonoSeconds() - start, status);
     return status;
 }
@@ -646,6 +669,7 @@ func testOne(args []string, shared bool) int {
         r.jsonFile = util.NewBuf();
         r.jsonFD = util.OpenTrunc(jsonPath);
         if (r.jsonFD < 0) { util.Stderr("ocean test: result file: could not open " + jsonPath + "\n"); util.RemoveAll(dir); return 1; }
+        util.SetCloexec(r.jsonFD);
     }
     pkg, ok := util.Realpath(location);
     if (ok && !util.IsDir(pkg)) pkg = filepath.Dir(pkg);
@@ -678,19 +702,30 @@ func findPackages(list *[]string, path string) bool {
     names, ok := util.ListDir(path);
     if (!ok) { util.Stderr(path + ": cannot read directory\n"); return false; }
     sources := false;
-    for (_, n := range names) { if (len(n) > 3 && strings.HasSuffix(n, ".oc")) sources = true; }
-    if (sources) addLocation(list, path);
+    for (_, n := range names) {
+        if (len(n) > 3 && strings.HasSuffix(n, ".oc") && loader.TargetSource(n) && util.IsRegular(util.JoinPath(path, n))) {
+            sources = true;
+            break;
+        }
+    }
+    if (sources && !addLocation(list, path)) return false;
     for (_, n := range names) {
         if (n[0] == '.' || n == "vendor" || n == "node_modules") continue;
-        child := path + "/" + n;
-        if (util.IsDir(child) && !util.IsSymlink(child)) findPackages(list, child);
+        child := util.JoinPath(path, n);
+        if (util.IsDir(child) && !util.IsSymlink(child)) {
+            if (!findPackages(list, child)) return false;
+        }
     }
     return true;
 }
 
 func addLocation(list *[]string, path string) bool {
-    resolved := loader.NewBuild(newDiags()).PackageTestLocation(path);
-    if (resolved == "") { util.Stderr(path + ": No such file or directory\n"); return false; }
+    b := loader.NewBuild(newDiags());
+    resolved := b.PackageTestLocation(path);
+    if (resolved == "") {
+        if (b.Errors() == 0) util.Stderr(path + ": No such file or directory\n");
+        return false;
+    }
     if (!util.IsDir(resolved)) {
         if (!strings.HasSuffix(resolved, ".oc")) { util.Stderr("ocean test: expected an Ocean file or package directory: " + path + "\n"); return false; }
         resolved = filepath.Dir(resolved);
@@ -737,8 +772,12 @@ func testMain(args []string) int {
             recursive = true;
             base := a == "..." ? "." : a[0:len(a) - 4];
             if (base == "") base = "/";
-            resolved := loader.NewBuild(newDiags()).PackageTestLocation(base);
-            if (resolved == "") { util.Stderr("[.:1:1]: package error: package not found: " + base + "\n" + "ocean test: package not found: " + base + "\n"); failedList = true; }
+            b := loader.NewBuild(newDiags());
+            resolved := b.PackageTestLocation(base);
+            if (resolved == "") {
+                if (b.Errors() == 0) util.Stderr("[.:1:1]: package error: package not found: " + base + "\n" + "ocean test: package not found: " + base + "\n");
+                failedList = true;
+            }
             else if (!findPackages(&list, resolved)) failedList = true;
         } else if (!addLocation(&list, a)) failedList = true;
     }
