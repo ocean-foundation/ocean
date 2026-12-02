@@ -611,7 +611,7 @@ uint64_t oc_hash(const void *p, const OcType *t) {
     case K_STRING: case K_DYN: {
         const OcArr *a = *(OcArr *const *)p;
         if (!a || !a->len) return 3;
-        if (t->kind == K_STRING || (t->elem->kind == K_INT && t->elem->size == 1)) return hash_bytes(a->data, a->len);
+        if (t->kind == K_STRING || (t->elem->kind == K_INT && t->elem->size == 1 && t->elem->bits == 8)) return hash_bytes(a->data, a->len);
         uint64_t h = 5;
         for (int64_t i = 0; i < a->len; i++) h = mix(h * 31 + oc_hash(a->data + i * t->elem->size, t->elem));
         return h;
@@ -635,7 +635,7 @@ uint64_t oc_hash(const void *p, const OcType *t) {
         for (int64_t i = 0; i < t->nfields; i++) {
             const OcField *f = &t->fields[i];
             if (f->bits) {
-                char stack_tmp[16] = {0};
+                _Alignas(16) char stack_tmp[16] = {0};
                 char *tmp = f->type->size > 16 ? xcalloc(1, checked_i64_size(f->type->size)) : stack_tmp;
                 read_bits(p, f, tmp, f->type);
                 uint64_t fh = oc_hash(tmp, f->type);
@@ -708,7 +708,8 @@ int64_t oc_equal(const void *a, const void *b, const OcType *t) {
         for (int64_t i = 0; i < t->nfields; i++) {
             const OcField *f = &t->fields[i];
             if (f->bits) {
-                char sx[16] = {0}, sy[16] = {0};
+                _Alignas(16) char sx[16] = {0};
+                _Alignas(16) char sy[16] = {0};
                 char *x = f->type->size > 16 ? xcalloc(1, checked_i64_size(f->type->size)) : sx;
                 char *y = f->type->size > 16 ? xcalloc(1, checked_i64_size(f->type->size)) : sy;
                 read_bits(a, f, x, f->type); read_bits(b, f, y, f->type);
@@ -751,7 +752,12 @@ int64_t oc_any_equal(const OcType *ta, const void *da, const OcType *tb, const v
 }
 
 /* ---------------- destruction ---------------- */
-typedef struct OcMapHdr { int64_t count, cap, tombs; const OcType *kt, *vt; uint64_t *hashes; char *keys, *vals; } OcMapHdr;
+struct OcMap {
+    int64_t count, cap, tombs;
+    const OcType *kt, *vt;
+    uint64_t *hashes;   /* 0 empty, 1 tombstone, else hash|2 */
+    char *keys, *vals;
+};
 static void destroy_boxed(const OcType *t, void *data);
 /* Release everything owned by the value stored at slot (slot itself stays). */
 void oc_destroy(void *slot, const OcType *t) {
@@ -764,7 +770,7 @@ void oc_destroy(void *slot, const OcType *t) {
     }
     case K_DYN: { OcArr *a = *(OcArr **)slot; oc_arr_free(&a, t->elem); break; }
     case K_MAP: {
-        OcMapHdr *m = *(OcMapHdr **)slot;
+        OcMap *m = *(OcMap **)slot;
         if (!m) break;
         for (int64_t i = 0; i < m->cap; i++) {
             if (m->hashes[i] < 2) continue;
@@ -1050,6 +1056,8 @@ void *oc_arr_insert(OcArr **slot, int64_t index, int64_t count, int64_t es, int6
 }
 void oc_arr_insert_from(OcArr **slot, int64_t index, const void *src, int64_t count, const OcType *elem, int64_t site) {
     if (count < 0) __builtin_trap();
+    int64_t len = alen(*slot);
+    if (index < 0 || index > len) oc_bounds(index, len, site);
     if (count == 0) return;
     int64_t es = elem->size;
     size_t bytes = checked_mul(checked_i64_size(count), checked_i64_size(es));
@@ -1136,14 +1144,25 @@ void oc_arr_free(OcArr **slot, const OcType *elem) {
     *slot = NULL;
 }
 /* Homogeneous interface arrays: elements [start, start+count) must share the
- * dynamic type of the rest of the array (or of element start). */
+ * dynamic type of the rest of the array (or of the non-null elements). */
 void oc_hom_range(OcArr *a, int64_t start, int64_t count) {
     int64_t n = alen(a);
-    if (n < 2 || count <= 0) return;
+    if (n < 2 || count <= 0 || start >= n) return;
+    if (start < 0) {
+        if (start <= -count) return;
+        count += start;
+        start = 0;
+    }
+    int64_t end = count > n - start ? n : start + count;
     OcAny *e = (OcAny *)a->data;
-    int64_t ref = start > 0 ? 0 : (start + count < n ? start + count : start);
-    for (int64_t i = start; i < start + count && i < n; i++)
-        if (e[i].t != e[ref].t) __builtin_trap();
+    const OcType *ref = NULL;
+    for (int64_t i = 0; i < start && !ref; i++) ref = e[i].t;
+    for (int64_t i = end; i < n && !ref; i++) ref = e[i].t;
+    for (int64_t i = start; i < end; i++) {
+        if (!e[i].t) continue;
+        if (!ref) ref = e[i].t;
+        else if (e[i].t != ref) __builtin_trap();
+    }
 }
 
 /* Fixed-array block from a dynamic array (array() method). */
@@ -1158,12 +1177,6 @@ void *oc_arr_to_block(OcArr *a, const OcType *elem) {
 }
 
 /* ---------------- maps ---------------- */
-struct OcMap {
-    int64_t count, cap, tombs;
-    const OcType *kt, *vt;
-    uint64_t *hashes;   /* 0 empty, 1 tombstone, else hash|2 */
-    char *keys, *vals;
-};
 /* Home bucket for a stored hash. Bit 1 is always set (key_hash), so the
  * index comes from the bits above it; otherwise only half the buckets
  * could ever be a key's starting point. */
@@ -1181,7 +1194,7 @@ static int64_t map_find(const OcMap *m, const void *key, uint64_t h) {
 static uint64_t key_hash(const OcType *kt, const void *key) { return oc_hash(key, kt) | 2; }
 static void map_grow(OcMap *m) {
     int64_t old = m->cap; uint64_t *oh = m->hashes; char *ok = m->keys, *ov = m->vals;
-    int64_t cap = old ? checked_i64_mul(old, 2) : 8;
+    int64_t cap = old ? ((m->count + 1) <= old / 2 ? old : checked_i64_mul(old, 2)) : 8;
     while ((m->count + 1) > cap / 2) cap = checked_i64_mul(cap, 2);
     int64_t ks = m->kt->size ? m->kt->size : 1;
     int64_t vs = m->vt->size ? m->vt->size : 1;
@@ -1205,17 +1218,18 @@ void *oc_map_get(OcMap *m, const void *key, const OcType *kt) {
     int64_t i = map_find(m, key, key_hash(kt, key));
     return i < 0 ? NULL : m->vals + i * m->vt->size;
 }
-/* Insert or replace; key and value are copied deeply. */
-void oc_map_set(OcMap **slot, const void *key, const void *val, const OcType *kt, const OcType *vt) {
+/* Insert (or replace when replace != 0) and return the value slot directly. */
+static void *map_put(OcMap **slot, const void *key, const void *val, const OcType *kt, const OcType *vt, int replace) {
     OcMap *m = *slot;
     if (!m) { m = oc_alloc(sizeof(OcMap)); m->kt = kt; m->vt = vt; *slot = m; }
     uint64_t h = key_hash(kt, key);
     int64_t i = map_find(m, key, h);
     if (i >= 0) {
-        /* Replacement reuses the bucket; the copy is made before releasing the old value. */
         char *old = m->vals + i * vt->size;
+        if (!replace) return old;
+        /* Replacement reuses the bucket; the copy is made before releasing the old value. */
         if (owned(vt)) {
-            char stack_tmp[256];
+            _Alignas(16) char stack_tmp[256];
             size_t vsz = vt->size ? checked_i64_size(vt->size) : 1;
             char *tmp = vsz <= sizeof(stack_tmp) ? stack_tmp : xmalloc(vsz);
             oc_copy(tmp, val, vt);
@@ -1223,28 +1237,27 @@ void oc_map_set(OcMap **slot, const void *key, const void *val, const OcType *kt
             if (vt->size) memcpy(old, tmp, (size_t)vt->size);
             if (tmp != stack_tmp) free(tmp);
         } else oc_copy(old, val, vt);
-        return;
+        return old;
     }
-    if ((m->count + m->tombs) * 2 >= m->cap) map_grow(m); /* at most half full */
+    if (m->count + m->tombs >= m->cap / 2) map_grow(m); /* at most half full */
     int64_t j = map_home(h, m->cap);
     while (m->hashes[j] >= 2) j = (j + 1) & (m->cap - 1);
     if (m->hashes[j] == 1) m->tombs--;
     m->hashes[j] = h;
     oc_copy(m->keys + j * kt->size, key, kt);
-    oc_copy(m->vals + j * vt->size, val, vt);
+    char *vslot = m->vals + j * vt->size;
+    if (val) oc_copy(vslot, val, vt);
+    else oc_zero(vslot, vt);
     m->count++;
+    return vslot;
+}
+/* Insert or replace; key and value are copied deeply. */
+void oc_map_set(OcMap **slot, const void *key, const void *val, const OcType *kt, const OcType *vt) {
+    map_put(slot, key, val, kt, vt, 1);
 }
 /* Address of the value for key, inserting a zero value if missing (for m[k] op= v). */
 void *oc_map_slot(OcMap **slot, const void *key, const OcType *kt, const OcType *vt) {
-    void *p = oc_map_get(*slot, key, kt);
-    if (p) return p;
-    char stack_zero[256];
-    size_t vsz = vt->size ? checked_i64_size(vt->size) : 1;
-    char *zero = vsz <= sizeof(stack_zero) ? stack_zero : xmalloc(vsz);
-    oc_zero(zero, vt);
-    oc_map_set(slot, key, zero, kt, vt);
-    if (zero != stack_zero) free(zero);
-    return oc_map_get(*slot, key, kt);
+    return map_put(slot, key, NULL, kt, vt, 0);
 }
 void oc_map_delete(OcMap **slot, const void *key, const OcType *kt) {
     OcMap *m = *slot;
@@ -1330,7 +1343,7 @@ void *oc_reflect_fields(const OcType *t, const void *data) {
             out[i].name = oc_str_c(f->name);
             out[i].value.t = f->type;
             if (f->bits) {
-                char stack_tmp[16] = {0};
+                _Alignas(16) char stack_tmp[16] = {0};
                 char *tmp = f->type->size > 16 ? xcalloc(1, checked_i64_size(f->type->size)) : stack_tmp;
                 read_bits(data, f, tmp, f->type);
                 out[i].value.data = oc_box(f->type, tmp);
@@ -1482,6 +1495,7 @@ static void release_defer(OcDefer *d) {
 }
 
 void oc_run_defers(OcFrame *f) {
+    f->site &= ~FORWARD_BIT;
     while (f->defers) {
         OcDefer *d = f->defers;
         f->defers = d->next;

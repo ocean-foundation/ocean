@@ -340,8 +340,8 @@ static int is_current_os_thread(const Thread *t) {
 static void shutdown_threads(void) {
     lock(&registry);
     if (self != &main_thread && !main_thread.done) {
-        // Unrecovered worker panic: terminate without freeing shared storage.
-        unlock(&registry); _Exit(1);
+        // Worker-initiated exit: preserve caller exit status without freeing shared storage.
+        unlock(&registry); return;
     }
     shutting_down = 1;
     main_thread.done = 1;
