@@ -463,7 +463,10 @@ add libraries and its own files but cannot otherwise change how the program is
 linked; options for one build go on the command line (`-ldflags "-lname -Ldir"`,
 §15).
 Inputs are passed after the program's object, dependents before their
-dependencies, each once. Library builds (§4.6) ignore `link`: the program that
+dependencies, each once. A module's inputs are placed by its first-loaded
+package (the deepest one in the import graph), so when one of its packages
+imports another module that imports another of its packages, its inputs come
+after that module's. Library builds (§4.6) ignore `link`: the program that
 links the library links them.
 
 ### 4.3 Import resolution
