@@ -267,6 +267,11 @@ void oc_data_literal_bounds(int64_t lit, int64_t length, int64_t site) {
     snprintf(b, sizeof b, "Array data literal too large: literal length %lld exceeds array length %lld", (long long)lit, (long long)length);
     fatal(b, site);
 }
+void oc_negative_length(int64_t length, int64_t site) {
+    char b[120];
+    snprintf(b, sizeof b, "Negative length for a runtime-sized array or buffer: %lld", (long long)length);
+    fatal(b, site);
+}
 void oc_array_replace_bounds(int64_t site) { fatal("Array replacement exceeds the destination's storage", site); }
 
 /* ---------------- deep copy / equality / hash ---------------- */
@@ -1086,7 +1091,7 @@ void oc_arr_pop(OcArr **slot, int64_t es, void *out, int64_t site) {
     oc_arr_remove(slot, len - 1, es, out, site);
 }
 OcArr *oc_arr_new(int64_t len, int64_t es, int64_t site) {
-    if (len < 0) oc_bounds(len, 0, site);
+    if (len < 0) oc_negative_length(len, site);
     if (!len) return NULL;
     return arr_make(len, len, es);
 }

@@ -1495,7 +1495,8 @@ integer type; only local variables and the fields of structs with value
 parameters may have runtime lengths. Globals, other struct fields, and type
 declarations require constant lengths. Negative constant counts are
 compile-time errors for arrays; `buffer<T, -1>` is treated as a runtime-sized
-buffer.
+buffer. A negative runtime length stops the program with a runtime error
+naming the length.
 
 `sizeof` and `zero` are evaluated at compile time where applicable, but are
 not accepted as constant lengths.
