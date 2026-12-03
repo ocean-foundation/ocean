@@ -1,4 +1,4 @@
-# ocean
+# Ocean programming language compiler
 
 `ocean` is the self-hosted compiler for [Ocean](https://ocean-lang.dev), a systems language based on a go-inspired syntax and package system, minimal runtime, and no GC.
 Ocean's core design principle is a contract between the programmer and the compiler: use the built-in datatypes, (strings, dynamic arrays, etc.) and you won't leak memory.
