@@ -2441,7 +2441,10 @@ files Clang evaluates, so no C is parsed by hand.
 - **Function pointers and globals.** A function pointer becomes an extern func
   type (§6.13), or `*void` when variadic or not expressible. A global variable
   becomes an `export extern` variable (§11.6), used from other packages under
-  its C name (`cstdio.stdout`); thread-local globals are not translated.
+  its C name (`cstdio.stdout`); thread-local globals are not translated. An
+  array C gives no size (`extern int table[];`) becomes `buffer<T, 1>`, with a
+  comment: index it past 0 (raw buffers are not bounds-checked), or view it
+  as `(&extern.table) -> buffer<T>`.
 - **Functions.** Each linkable function becomes an `export extern`
   declaration (§11.6), called from other packages under its C name
   (`zlib.deflate(...)`); no wrappers are generated. Types and constants are
