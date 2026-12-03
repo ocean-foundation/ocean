@@ -1281,8 +1281,8 @@ extern func byValue(a *void, b *void) i32 {
 - Library limits when called from C: `os.Args()` is empty; `threads.Return()`
   on the C main thread exits the process; the constructor's thread is the
   threads runtime's main thread; only one Ocean library per C program (each
-  embeds the runtime, whose symbols clash); ELF executables need `-rdynamic`
-  for `dlsym` to see extern funcs.
+  embeds the runtime, whose symbols clash). A dynamically linked executable's
+  extern funcs are in its dynamic symbol table, so `dlsym` finds them.
 
 Idiomatic style: keep the behavior in a normal Ocean function (usable from
 other packages and tests) and make the `extern func` a thin wrapper that only

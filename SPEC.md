@@ -2370,9 +2370,9 @@ Ocean `main`:
   (normally the C program's main thread) as the main thread.
 - Only one Ocean library can be linked into a C program: each library contains
   its own copy of the Ocean runtime, whose symbols clash at link time.
-- On ELF platforms, an `extern func` in an *executable* is not in the dynamic
-  symbol table by default; link with `-rdynamic` if shared objects loaded at
-  run time must find it (for example with `dlsym`).
+- An `extern func` in a dynamically linked *executable* is in its dynamic
+  symbol table, so shared objects loaded at run time (and `dlsym`) find it.
+  Other symbols of the executable are not exported.
 
 Idiomatically, keep behavior in ordinary Ocean functions, usable from other
 packages, and make `extern func`s thin wrappers around them:
