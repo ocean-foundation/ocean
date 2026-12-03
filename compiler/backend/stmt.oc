@@ -184,6 +184,7 @@ func genVarDecl(g *Gen, n *ast.Node) {
             v := copyV(g, conv(g, load(g, rts[i], gep(g, tv.r, tupleOffset(g, rts, i))), vt));
             p := ownedLocal(g, id.sym, vt);
             storeReplace(g, vt, p, v);
+            if (under(vt).kind == ast.TK.Buffer && under(vt).len == -1 && v.bufLen != "") setBufLen(g, id.sym, v.bufLen);
         }
         return;
     }
@@ -195,12 +196,13 @@ func genVarDecl(g *Gen, n *ast.Node) {
             p := ownedLocal(g, id.sym, vt);
             if (g.trackTemps && owned(g, vt)) emit(g, "call void @oc_drop(ptr " + p + ", ptr " + desc(g, vt) + ")");
             if (u.kind == ast.TK.Array && u.len == -1 && !nilN(vt.lenNode)) {
-                emit(g, "store ptr " + newRuntimeArray(g, vt) + ", ptr " + p);
+                store(g, vt, p, newRuntimeArrayV(g, vt));
                 continue;
             }
             if (u.kind == ast.TK.Buffer && u.len == -1 && !nilN(vt.lenNode)) {
                 cnt := genI64Index(g, vt.lenNode);
                 emit(g, "store ptr " + runtimeBuffer(g, u.elem, cnt.r) + ", ptr " + p);
+                setBufLen(g, id.sym, cnt.r);
                 continue;
             }
             zeroInto(g, vt, p);
@@ -221,10 +223,9 @@ func genVarDecl(g *Gen, n *ast.Node) {
         if (nilS(id.sym)) continue;
         vt := sub(g, id.sym.ty);
         p := ownedLocal(g, id.sym, vt);
-        // a fixed array that later grows (+=) is stored at its initial type
-        it := vt;
-        if (!nilT(id.ty) && under(id.ty).kind == ast.TK.Array && under(vt).kind == ast.TK.Array && under(id.ty).len >= 0 && under(id.ty).len < under(vt).len) it = sub(g, id.ty);
-        storeReplace(g, it, p, conv(g, vals[i], it));
+        cv := conv(g, vals[i], vt);
+        storeReplace(g, vt, p, cv);
+        if (under(vt).kind == ast.TK.Buffer && under(vt).len == -1 && cv.bufLen != "") setBufLen(g, id.sym, cv.bufLen);
     }
 }
 
@@ -519,6 +520,7 @@ func moveDeferCapture(g *Gen, items []V, i int) {
 
 func releaseDeferItem(g *Gen, rec string, items []V, i int, checkFlag bool) {
     v := items[i];
+    if (v.borrowed && !v.fresh) return;
     drop := ownsDeferCapture(g, v);
     indirect := indirectDeferCapture(v.t);
     if (!drop && !indirect) return;
@@ -628,7 +630,9 @@ func genDefer(g *Gen, n *ast.Node) {
             v := genExpr(g, c.list[0]);
             for (v.t.kind == ast.TK.Ptr) v = load(g, v.t.elem, v.r);
             uv := under(v.t);
-            if (uv.kind == ast.TK.Buffer && uv.len == -1 && !nilN(v.t.lenNode)) {
+            if (v.bufLen != "") {
+                items.append(mkV(v.bufLen, check.TInt()));
+            } else if (uv.kind == ast.TK.Buffer && uv.len == -1 && !nilN(v.t.lenNode)) {
                 items.append(genI64Index(g, v.t.lenNode));
             } else {
                 if (!v.fresh) v = copyV(g, v);
@@ -664,11 +668,13 @@ func genDefer(g *Gen, n *ast.Node) {
         }
     } else if (kind == 3) {
         // extern: copy owned values at defer time before converting string data in the thunk
+        cdups := 0;
         for (i, a := range c.list) {
             if (i < len(c.sym.ty.params) && a.kind == ast.NK.Member && a.sem == ast.Sem.ArrayData && under(derefType(typeOf(g, a.a))).kind == ast.TK.String) {
                 sv := genExpr(g, a.a);
                 for (sv.t.kind == ast.TK.Ptr) sv = load(g, sv.t.elem, sv.r);
                 items.append(copyV(g, sv));
+                cdups++;
                 continue;
             }
             v := genExpr(g, a);
@@ -676,8 +682,19 @@ func genDefer(g *Gen, n *ast.Node) {
             v = copyV(g, v);
             items.append(v);
         }
+        for (k := 0; k < cdups; k++) items.append(mkV("null", check.TVoidPtr()));
     } else if (kind != 4) {
-        for (_, v := range argValues(g, c, ft)) items.append(v);
+        argVals := argValues(g, c, ft);
+        for (i, v := range argVals) {
+            if (v.borrowed && !v.fresh) {
+                stable := !c.flag2 && i < len(c.list) && isStableLvalue(g, c.list[i]);
+                if (!stable) {
+                    v = copyV(g, load(g, v.t, v.r));
+                    v.borrowed = true;
+                }
+            }
+            items.append(v);
+        }
     }
     // record: {next, thunk, capture slots, ownership bytes}
     nslots := len(items);
@@ -685,6 +702,10 @@ func genDefer(g *Gen, n *ast.Node) {
     emit(g, rec + " = call ptr @oc_alloc(i64 " + itoa(16 + nslots * 17) + ")");
     for (i, v := range items) {
         slot := deferSlot(g, rec, i);
+        if (v.borrowed && !v.fresh) {
+            emit(g, "store ptr " + v.r + ", ptr " + slot);
+            continue;
+        }
         if (indirectDeferCapture(v.t)) {
             h := tmp(g);
             emit(g, h + " = call ptr @oc_alloc(i64 " + itoa(sizeOf(g, v.t)) + ")");
@@ -714,13 +735,25 @@ func deferThunk(g *Gen, site0 *ast.Node, c *ast.Node, kind int, callee string, f
     emit(g, invoke + " = icmp ne i32 %invoke, 0");
     condBr(g, invoke, run, discard);
     label(g, discard);
-    for (i := 0; i < len(items); i++) releaseDeferItem(g, "%rec", items, i, true);
+    for (i := 0; i < len(items); i++) {
+        if (kind == 3 && i >= len(c.list)) {
+            p := tmp(g); emit(g, p + " = load ptr, ptr " + deferSlot(g, "%rec", i));
+            emit(g, "call void @oc_free(ptr " + p + ")");
+            continue;
+        }
+        releaseDeferItem(g, "%rec", items, i, true);
+    }
     term(g, "ret void");
     label(g, run);
     vals := make([]V);
-    for (i, v := range items) {
+    argCount := kind == 3 ? len(c.list) : len(items);
+    for (i := 0; i < argCount; i++) {
+        v := items[i];
         slot := deferSlot(g, "%rec", i);
-        if (indirectDeferCapture(v.t)) {
+        if (v.borrowed && !v.fresh) {
+            p := tmp(g); emit(g, p + " = load ptr, ptr " + slot);
+            vals.append(mkV(p, v.t));
+        } else if (indirectDeferCapture(v.t)) {
             h := tmp(g); emit(g, h + " = load ptr, ptr " + slot);
             vals.append(load(g, v.t, h));
         } else vals.append(load(g, v.t, slot));
@@ -829,14 +862,17 @@ func deferThunk(g *Gen, site0 *ast.Node, c *ast.Node, kind int, callee string, f
         for (i, p := range eft.params) { if (i > 0) sig += ", "; sig += ll(under(p)); } // no attributes in a function type
         if (eft.variadic) sig += len(eft.params) > 0 ? ", ..." : "...";
         sig += ")";
-        scratch := make([]string);
+        scratch := make([]int);
+        cdupIdx := len(c.list);
         args := "";
         for (i, v0 := range vals) {
             v := v0;
             if (i < len(eft.params)) {
                 if (c.list[i].kind == ast.NK.Member && c.list[i].sem == ast.Sem.ArrayData && under(v.t).kind == ast.TK.String) {
                     p := tmp(g); emit(g, p + " = call ptr @oc_str_cdup(ptr " + v.r + ")");
-                    scratch.append(p);
+                    emit(g, "store ptr " + p + ", ptr " + deferSlot(g, "%rec", cdupIdx));
+                    scratch.append(cdupIdx);
+                    cdupIdx++;
                     if (args != "") args += ", ";
                     args += cParam(eft.params[i]) + " " + p;
                     continue;
@@ -850,7 +886,12 @@ func deferThunk(g *Gen, site0 *ast.Node, c *ast.Node, kind int, callee string, f
             }
         }
         emit(g, "call " + sig + " @\"" + s.name + "\"(" + args + ")");
-        for (_, r := range scratch) emit(g, "call void @oc_free(ptr " + r + ")");
+        for (_, idx := range scratch) {
+            sl := deferSlot(g, "%rec", idx);
+            p := tmp(g); emit(g, p + " = load ptr, ptr " + sl);
+            emit(g, "call void @oc_free(ptr " + p + ")");
+            emit(g, "store ptr null, ptr " + sl);
+        }
     } else {
         results := make([]*ast.Type);
         for (_, r := range ft.results) results.append(sub(g, r));
@@ -889,7 +930,9 @@ func deferThunk(g *Gen, site0 *ast.Node, c *ast.Node, kind int, callee string, f
         // interface receiver stays with the record while its method runs,
         // and discard releases all remaining owned captures and indirect blocks.
         firstMoved := kind == 5 ? 0 : start;
-        for (i := firstMoved; i < len(items); i++) moveDeferCapture(g, items, i);
+        for (i := firstMoved; i < len(items); i++) {
+            if (!items[i].borrowed) moveDeferCapture(g, items, i);
+        }
         if (rl == "void") emit(g, "call void " + fn + call);
         else {
             r := tmp(g); emit(g, r + " = call " + rl + " " + fn + call);

@@ -1,0 +1,665 @@
+package backend;
+
+import "strconv";
+import "testing";
+
+extern i32 snprintf(buffer<i8> dst, int n, buffer<i8> fmt, ...);
+
+// ---- Helpers & types (arch-prefixed to avoid collisions in package backend) ----
+
+type ArchSizedValRecv buffer<string, 2>;
+func (b ArchSizedValRecv) MutCopy() string {
+    b[0] = "mutated-" + "copy";
+    return b[0];
+}
+
+enum ArchMaybe<T> {
+    None,
+    Some(T)
+}
+
+struct ArchFamilyHolder {
+    gb GenericBox;
+    mb ArchMaybe;
+    buf buffer;
+    tag string;
+}
+
+type ArchScore int;
+interface ArchNumIface { int | i32 | f32 | float }
+interface ArchTilIntIface { ~int | i16 }
+interface ArchNamedNumIface { ArchScore | i16 }
+
+func archPanicInt() int { return panic "arch-panic-int"; }
+func archPanicI32() i32 { return panic "arch-panic-i32"; }
+func archPanicStr() string { return panic "arch-panic-str"; }
+func archPanicIntSlice() []int { return panic "arch-panic-slice"; }
+
+func archMutateIntBuf(b buffer<int, 3>) {
+    b[0] += 100;
+    b[1] += 200;
+    b[2] += 300;
+}
+
+func archMutateStrBuf(b buffer<string, 2>, suffix string) {
+    b[0] = b[0] + "-" + suffix;
+    b[1] = b[1] + "-" + suffix;
+}
+
+func archIgnoreStrBuf(_ buffer<string, 2>) int {
+    return 77;
+}
+
+func archMakeSizedStrBuf(a string, b string) buffer<string, 2> {
+    res := buffer<string, 2>{a + "-made", b + "-made"};
+    return res;
+}
+
+func archTakeTwoStrBufs(a buffer<string, 2>, _ int) string {
+    return a[0] + ":" + a[1];
+}
+
+func archBorrowWithDefer(b buffer<string, 2>, out *string, fail bool) {
+    defer func(x string) {
+        *out = *out + "|" + x;
+    }(b[1]);
+    defer archMutateStrBuf(b, "def");
+    b[0] = b[0] + "-body";
+    if (fail) panic "arch-borrow-defer";
+}
+
+func archDeferSizedCaptureLvalue(out *string) {
+    b := buffer<string, 2>{"init-" + "0", "init-" + "1"};
+    defer func() {
+        *out = b[0] + "/" + b[1];
+    }();
+    b[0] = "after-" + "0";
+    b[1] = "after-" + "1";
+}
+
+func archDeferSizedCaptureRvalue(out *string) {
+    defer archMutateStrBuf(archMakeSizedStrBuf("rv0", "rv1"), "end");
+    defer func(v string) { *out = v; }("ok-" + "rv");
+}
+
+func archDeferRecordLen(dst *int, n int) { *dst = n; }
+func archDeferReadRtBuf(dst *int, b buffer<int>) { *dst = b[0] + b[1]; }
+
+func archAppendIntPtr(out *[]int, p *int) { out.append(*p); }
+func archAppendStrPtr(out *[]string, p *string) { out.append(*p); }
+func archAppendSliceLenPtr(out *[]int, p *[]int) { out.append(len(*p)); }
+func archAppendSizedBufSum(out *[]string, b buffer<string, 2>) { out.append(b[0] + "+" + b[1]); }
+
+func archLoopKeptUnowned(fail bool) (out []int) {
+    for (i := 0; i < 4; i++) {
+        x := (i + 1) * 10;
+        p := &x;
+        defer archAppendIntPtr(&out, p);
+    }
+    if (fail) {
+        // Recover keeps this test verifying per-iteration defer execution under recover.
+        defer func() { recover(); }();
+        panic "arch-loop-unowned";
+    }
+    return;
+}
+
+func archLoopKeptOwned() (strs []string, slens []int, bufs []string) {
+    outer: for (i := 0; i < 5; i++) {
+        if (i == 1) continue outer;
+        if (i == 4) break outer;
+        s := "s-" + strconv.Itoa(i);
+        ps := &s;
+        defer archAppendStrPtr(&strs, ps);
+
+        xs := make([]int);
+        for (j := 0; j <= i; j++) xs.append(j);
+        pxs := &xs;
+        defer archAppendSliceLenPtr(&slens, pxs);
+
+        b := buffer<string, 2>{"b" + strconv.Itoa(i), "z" + strconv.Itoa(i)};
+        defer archAppendSizedBufSum(&bufs, b);
+    }
+    items := []int{100, 200};
+    for (_, v := range items) {
+        tag := "r-" + strconv.Itoa(v);
+        pt := &tag;
+        defer archAppendStrPtr(&strs, pt);
+    }
+    return;
+}
+
+func archLoopPanicUnwindSafe(sink *[]string) {
+    for (i := 0; i < 3; i++) {
+        s := "u-" + strconv.Itoa(i);
+        ps := &s;
+        defer archAppendStrPtr(sink, ps);
+    }
+    panic "arch-loop-panic-safe";
+}
+
+// ---- 1. Sized buffer<T, N> parameter borrowing ----
+
+func TestArchSizedBufferParamBorrowing(t *testing.T) {
+    ib := buffer<int, 3>{10, 20, 30};
+    archMutateIntBuf(ib);
+    if (ib[0] != 110 || ib[1] != 220 || ib[2] != 330) {
+        t.Error("expected sized buffer<int, 3> param to borrow in-place, got: ", ib[0], ib[1], ib[2]);
+    }
+
+    sb := buffer<string, 2>{"alpha-" + "1", "beta-" + "2"};
+    archMutateStrBuf(sb, "p1");
+    archMutateStrBuf(sb, "p2");
+    if (archIgnoreStrBuf(sb) != 77) t.Error("unexpected unnamed sized buffer helper return");
+    if (sb[0] != "alpha-1-p1-p2" || sb[1] != "beta-2-p1-p2") {
+        t.Error("caller lost mutations or ownership on borrowed buffer<string, 2>: ", sb[0], sb[1]);
+    }
+
+    // Rvalue temporary sized buffer arguments are dropped by caller cleanly.
+    r1 := archTakeTwoStrBufs(buffer<string, 2>{"tmp-" + "a", "tmp-" + "b"}, 1);
+    r2 := archTakeTwoStrBufs(archMakeSizedStrBuf("srcA", "srcB"), 2);
+    if (r1 != "tmp-a:tmp-b" || r2 != "srcA-made:srcB-made") {
+        t.Error("rvalue sized buffer arg values bad: ", r1, r2);
+    }
+    for (i := 0; i < 30; i++) {
+        if (!mustPanic(func() {
+            archTakeTwoStrBufs(buffer<string, 2>{"drop-" + strconv.Itoa(i), "ok-" + strconv.Itoa(i)}, archPanicInt());
+        })) t.Error("expected panic on second arg after rvalue buffer temporary");
+    }
+
+    // Value receiver still copies without mutating caller's buffer.
+    vr := ArchSizedValRecv{"orig-" + "0", "orig-" + "1"};
+    if (vr.MutCopy() != "mutated-copy") t.Error("value receiver copy failed");
+    if (vr[0] != "orig-0" || vr[1] != "orig-1") {
+        t.Error("value receiver unexpectedly mutated caller buffer: ", vr[0], vr[1]);
+    }
+
+    // Borrowed param used inside defer (normal exit and panic + recover exit).
+    dOut := "";
+    sb2 := buffer<string, 2>{"h0", "h1"};
+    archBorrowWithDefer(sb2, &dOut, false);
+    if (sb2[0] != "h0-body-def" || sb2[1] != "h1-def" || dOut != "|h1") {
+        t.Error("borrowed param defer failed: ", sb2[0], sb2[1], dOut);
+    }
+
+    dOut2 := "";
+    sb3 := buffer<string, 2>{"p0", "p1"};
+    p3 := &sb3;
+    pOut := &dOut2;
+    if (!mustPanic(func() { archBorrowWithDefer(*p3, pOut, true); })) {
+        t.Error("expected panic in archBorrowWithDefer");
+    }
+    if (sb3[0] != "p0-body-def" || sb3[1] != "p1-def" || dOut2 != "|p1") {
+        t.Error("borrowed param defer on unwind failed: ", sb3[0], sb3[1], dOut2);
+    }
+
+    // Caller defers capturing sized buffer (lvalue vs rvalue).
+    capLval := "";
+    archDeferSizedCaptureLvalue(&capLval);
+    if (capLval != "after-0/after-1") {
+        t.Error("defer sized buffer lvalue failed: ", capLval);
+    }
+    capRval := "";
+    archDeferSizedCaptureRvalue(&capRval);
+    if (capRval != "ok-rv") t.Error("defer sized buffer rvalue failed: ", capRval);
+}
+
+// ---- 2. Runtime-sized buffer cast length metadata ----
+
+func TestArchRuntimeSizedBufferLen(t *testing.T) {
+    raw := []int{10, 20, 30, 40, 50, 60};
+    p := &raw[0];
+    n := 3 + 2;
+    b := p -> buffer<int, n>;
+    if (len(b) != 5) t.Error("runtime cast len(b) expected 5, got ", len(b));
+
+    // Mutating n after cast must not change b's recorded length.
+    n = 999;
+    if (len(b) != 5) t.Error("mutating n changed len(b) to ", len(b));
+
+    // Slicing runtime-sized buffer.
+    sl := b[1:4];
+    if (len(sl) != 3 || sl[0] != 20 || sl[2] != 40) {
+        t.Error("runtime-sized buffer slice bad: ", len(sl), sl[0], sl[2]);
+    }
+
+    // Range loop over runtime-sized buffer variable and inline cast expression.
+    weighted := 0;
+    for (idx, val := range b) weighted += (idx + 1) * val;
+    if (weighted != 10 + 40 + 90 + 160 + 250) {
+        t.Error("range over runtime buffer b bad: ", weighted);
+    }
+
+    m := 4;
+    inlineSum := 0;
+    for (_, val := range ((&raw[1]) -> buffer<int, m>)) inlineSum += val;
+    if (inlineSum != 20 + 30 + 40 + 50) t.Error("range over inline runtime buffer cast bad: ", inlineSum);
+
+    // Ternary, reassignment, multi-assign, and int address cast.
+    k2 := 2; k3 := 3;
+    cond := true;
+    bt := cond ? ((&raw[0]) -> buffer<int, k3>) : ((&raw[2]) -> buffer<int, k2>);
+    cond = false;
+    bf := cond ? ((&raw[0]) -> buffer<int, k3>) : ((&raw[2]) -> buffer<int, k2>);
+    if (len(bt) != 3 || len(bf) != 2 || bt[2] != 30 || bf[1] != 40) {
+        t.Error("ternary runtime buffer len bad: ", len(bt), len(bf));
+    }
+
+    b = (&raw[3]) -> buffer<int, k2>;
+    if (len(b) != 2 || b[0] != 40 || b[1] != 50) t.Error("reassigned runtime buffer len bad: ", len(b));
+
+    b2 := (&raw[0]) -> buffer<int, k2>;
+    flag := 0;
+    b2, flag = (&raw[1]) -> buffer<int, k3>, 42;
+    if (flag != 42 || len(b2) != 3 || b2[0] != 20) t.Error("multi-assign runtime buffer len bad: ", len(b2), b2[0]);
+
+    // Integer address cast + unsized buffer cast.
+    addr := ((&raw[2]) -> int);
+    fromAddr := addr -> buffer<int, k3>;
+    unsized := (&raw[0]) -> buffer<int>;
+    fromUnsized := unsized -> buffer<int, k2>;
+    if (len(fromAddr) != 3 || fromAddr[0] != 30 || len(fromUnsized) != 2 || fromUnsized[1] != 20) {
+        t.Error("int-addr/unsized runtime buffer cast len bad: ", len(fromAddr), len(fromUnsized));
+    }
+
+    // Defer capturing len(b) and b.
+    defLen := -1;
+    defSum := -1;
+    func() {
+        kDef := 4;
+        lb := (&raw[1]) -> buffer<int, kDef>;
+        defer archDeferRecordLen(&defLen, len(lb));
+        defer archDeferReadRtBuf(&defSum, lb -> buffer<int>);
+        kDef = 1;
+    }();
+    if (defLen != 4 || defSum != 50) {
+        t.Error("defer runtime buffer len/data bad: ", defLen, defSum);
+    }
+}
+
+// ---- 3. Loop-declared kept locals + defer ----
+
+func TestArchLoopKeptLocalsDefer(t *testing.T) {
+    u1 := archLoopKeptUnowned(false);
+    if (len(u1) != 4 || u1[0] != 40 || u1[1] != 30 || u1[2] != 20 || u1[3] != 10) {
+        t.Error("unowned loop-kept defer expected [40,30,20,10], got len=", len(u1), u1);
+    }
+
+    u2 := archLoopKeptUnowned(true);
+    if (len(u2) != 4 || u2[0] != 40 || u2[1] != 30 || u2[2] != 20 || u2[3] != 10) {
+        t.Error("recovered unowned loop-kept defer expected [40,30,20,10], got len=", len(u2), u2);
+    }
+
+    strs, slens, bufs := archLoopKeptOwned();
+    // Range added r-100, r-200 after i=0,2,3 (LIFO runs r-200, r-100, s-3, s-2, s-0).
+    if (len(strs) != 5 || strs[0] != "r-200" || strs[1] != "r-100" || strs[2] != "s-3" || strs[3] != "s-2" || strs[4] != "s-0") {
+        t.Error("owned loop string defers bad: ", strs);
+    }
+    // slens LIFO for i=3 (len 4), i=2 (len 3), i=0 (len 1).
+    if (len(slens) != 3 || slens[0] != 4 || slens[1] != 3 || slens[2] != 1) {
+        t.Error("owned loop slice defers bad: ", slens);
+    }
+    if (len(bufs) != 3 || bufs[0] != "b3+z3" || bufs[1] != "b2+z2" || bufs[2] != "b0+z0") {
+        t.Error("owned loop buffer defers bad: ", bufs);
+    }
+
+    // Panic unwind across multiple iterations with loop-kept defer cells.
+    for (k := 0; k < 20; k++) {
+        sink := make([]string);
+        sinkPtr := &sink;
+        if (!mustPanic(func() { archLoopPanicUnwindSafe(sinkPtr); })) {
+            t.Error("expected panic from archLoopPanicUnwindSafe");
+        }
+        if (len(sink) != 3 || sink[0] != "u-2" || sink[1] != "u-1" || sink[2] != "u-0") {
+            t.Error("loop unwind sink bad: ", sink);
+        }
+    }
+}
+
+// ---- 4. mayMutate, MultiAssign, unwind registration, *void cast ----
+
+extern func archCdupCallback(fmt buffer<i8>) i32 {
+    if (fmt[0] == 'X') return panic "arch-cdup-callback";
+    return 9;
+}
+
+func archNamedOwnedResults(fail bool, rec bool) (s string, xs []int, b buffer<string, 2>) {
+    s = "named-" + "str";
+    xs = []int{10, 20, 30};
+    b = buffer<string, 2>{"nb-" + "0", "nb-" + "1"};
+    if (rec) defer func() { recover(); }();
+    if (fail) {
+        s = "after-" + "fail";
+        xs.append(40);
+        b[1] = "updated-" + "1";
+        panic "arch-named-fail";
+    }
+    return s, xs, b;
+}
+
+func archUnnamedOwnedResult(fail bool, rec bool) string {
+    res := "unnamed-" + "res";
+    if (rec) defer func() { recover(); }();
+    if (fail) panic "arch-unnamed-fail";
+    return res;
+}
+
+func archMakeOwnedPairPtr() *PairBox {
+    p := new(PairBox);
+    p.x = 77;
+    p.s = "ptr-" + "owned";
+    return p;
+}
+
+func archPartialArrayInitPanic() {
+    a := [3]PairBox{
+        PairBox{x: 1, s: "elem-" + "0"},
+        PairBox{x: 2, s: archPanicStr()},
+        PairBox{x: 3, s: "elem-" + "2"}
+    };
+    _ = a[0].x;
+}
+
+func archPartialRuntimeArrayPanic(n int) {
+    a := [n]PairBox{
+        PairBox{x: 10, s: "rt-" + "0"},
+        PairBox{x: 20, s: archPanicStr()}
+    };
+    _ = a[0].x;
+}
+
+func TestArchMayMutateMultiAssignUnwindAndVoidCast(t *testing.T) {
+    // mayMutate conservative checks: Call, deref write, post-inc, index write, MultiAssign, Amp.
+    fn := func(x int) int { return x + 100; };
+    mutCall := func(fp *func(int) int) int {
+        *fp = func(x int) int { return x + 999; };
+        return 5;
+    };
+    if (fn(mutCall(&fn)) != 105) t.Error("call callee snapshot mutated unexpectedly");
+    if (fn(1) != 1000) t.Error("expected fn to have updated after call");
+
+    fn2 := func(x int) int { return x + 10; };
+    pf := &fn2;
+    stepMulti := func() int {
+        dummy := 0;
+        fn2, dummy = func(x int) int { return x + 50; }, 1;
+        return 3 + dummy;
+    };
+    if (fn2(stepMulti()) != 14) t.Error("MultiAssign mutation inside arg broke callee snapshot");
+    if (fn2(1) != 51) t.Error("fn2 not updated by MultiAssign");
+
+    arrFn := [2]func(int) int{
+        func(x int) int { return x + 10; },
+        func(x int) int { return x + 20; }
+    };
+    idx := 0;
+    pIdx := &idx;
+    resArr := arrFn[0](func() int {
+        arrFn[0] = func(x int) int { return x + 500; };
+        (*pIdx)++;
+        return 7;
+    }());
+    if (resArr != 17 || idx != 1 || arrFn[0](1) != 501) {
+        t.Error("index/deref/inc mutation check failed: ", resArr, idx);
+    }
+    _ = pf;
+
+    // MultiAssign swapping owned strings, slices, closures, and RHS referencing LHS.
+    ma, mb := "A-" + "1", "B-" + "2";
+    ma, mb = mb, ma;
+    if (ma != "B-2" || mb != "A-1") t.Error("MultiAssign swap strings bad: ", ma, mb);
+
+    mf := func() int { return 11; };
+    mg := func() int { return 22; };
+    mv := 0;
+    mf, mg, mv = mg, mf, mf();
+    if (mf() != 22 || mg() != 11 || mv != 11) t.Error("MultiAssign closure swap/call bad");
+
+    // captureLPath keySlot + genAssign snap panic unwind.
+    mp := map[string]int{"hit": 10};
+    mSlice := map[string][]int{"xs": []int{1, 2}};
+    nested := map[string]map[string]int{"out": map[string]int{"in": 5}};
+    xs := []int{1, 2, 3};
+    xsPtr := &xs;
+    for (i := 0; i < 30; i++) {
+        if (!mustPanic(func() { mp["new-" + strconv.Itoa(i)] = archPanicInt(); })) t.Error("missing map assign panic");
+        if (!mustPanic(func() { mp["hit"] += archPanicInt(); })) t.Error("missing map compound assign panic");
+        if (!mustPanic(func() { mp["miss-" + strconv.Itoa(i)] += archPanicInt(); })) t.Error("missing map miss compound panic");
+        if (!mustPanic(func() { nested["o-" + "1"]["i-" + "2"] = archPanicInt(); })) t.Error("missing nested map panic");
+        if (!mustPanic(func() {
+            xsPtr.append(func() int { (*xsPtr)[0] = 99; return panic "snap-panic"; }());
+        })) t.Error("missing slice append snap panic");
+        if (!mustPanic(func() {
+            mSlice["xs"].append(archPanicInt());
+        })) t.Error("missing map slice snap panic");
+    }
+    if (mp["hit"] != 10 || len(mp) != 1 || xs[0] != 99 || len(xs) != 3) {
+        t.Error("unwind left corrupted map/slice state: ", mp["hit"], len(mp), xs[0], len(xs));
+    }
+
+    // oc_str_cdup unwind & FFI extras/boxedSlot unwind.
+    dst: buffer<i8, 64>;
+    for (i := 0; i < 20; i++) {
+        if (!mustPanic(func() {
+            extern.snprintf(dst, 64, ("fmt-" + "%d").data, archPanicI32());
+        })) t.Error("expected snprintf panic with cdup arg");
+        if (!mustPanic(func() {
+            extern.archCdupCallback(("X-" + strconv.Itoa(i)).data);
+        })) t.Error("expected extern func callback panic");
+        if (!mustPanic(func() {
+            extern.snprintf(dst, 64, "%s %lld".data, ("hi-" + strconv.Itoa(i)).data, archPanicIntSlice()...);
+        })) t.Error("expected variadic FFI spread panic");
+    }
+    // Normal deferred variadic FFI with spread boxing works cleanly.
+    func() {
+        vals := []int{7, 8};
+        defer extern.snprintf(dst, 64, "%lld:%lld".data, vals...);
+    }();
+    if (dst[0] != '7' || dst[1] != ':' || dst[2] != '8') {
+        t.Error("deferred FFI variadic spread failed: ", dst[0], dst[1], dst[2]);
+    }
+
+    // Partial fixed and runtime array initialization panic unwind.
+    for (i := 0; i < 20; i++) {
+        if (!mustPanic(archPartialArrayInitPanic)) t.Error("expected partial fixed array panic");
+        if (!mustPanic(func() { archPartialRuntimeArrayPanic(2); })) t.Error("expected partial runtime array panic");
+    }
+
+    // Owned non-func named and unnamed results (normal, panic, recover).
+    ns, nxs, nb := archNamedOwnedResults(false, false);
+    if (ns != "named-str" || len(nxs) != 3 || nb[0] != "nb-0") t.Error("named results normal failed");
+    rs, rxs, rb := archNamedOwnedResults(true, true);
+    if (rs != "after-fail" || len(rxs) != 4 || rb[1] != "updated-1") {
+        t.Error("named results with recover failed: ", rs, len(rxs), rb[1]);
+    }
+    if (archUnnamedOwnedResult(false, false) != "unnamed-res") t.Error("unnamed normal failed");
+    if (archUnnamedOwnedResult(true, true) != "") t.Error("recovered unnamed result should be zero/empty");
+    for (i := 0; i < 20; i++) {
+        if (!mustPanic(func() { archNamedOwnedResults(true, false); })) t.Error("expected unrecovered named panic");
+        if (!mustPanic(func() { archUnnamedOwnedResult(true, false); })) t.Error("expected unrecovered unnamed panic");
+    }
+
+    // *void casts on owned temporaries & lvalues do not leak or double-drop.
+    p1 := (buffer<string, 2>{"void-" + "1", "void-" + "2"}) -> (*void);
+    p2 := archMakeOwnedPairPtr() -> (*void);
+    p3 := (func() *PairBox { return archMakeOwnedPairPtr(); }()) -> (*void);
+    locStr := "loc-" + "void";
+    p4 := (&locStr) -> (*void);
+    if (p1 == zero(*void) || p2 == zero(*void) || p3 == zero(*void) || p4 == zero(*void)) {
+        t.Error("*void cast produced unexpected null");
+    }
+    free(p2);
+    free(p3);
+}
+
+// ---- 5. TK.Family & bare buffer boxing, equality, descKind 12 ----
+
+func TestArchFamilyAndBareBufferBoxing(t *testing.T) {
+    // Generic struct family (TK.Family)
+    fb: GenericBox = GenericBox<string>{val: "fam-" + "str"};
+    fbSame: GenericBox = GenericBox<string>{val: "fam-" + "str"};
+    fbDiff: GenericBox = GenericBox<string>{val: "fam-" + "other"};
+    fbInt: GenericBox = GenericBox<int>{val: 123};
+
+    if (!(fb == fbSame) || fb != fbSame) t.Error("TK.Family == failed on equal values");
+    if (fb == fbDiff || fb == fbInt) t.Error("TK.Family == true on unequal values");
+    if (fb == GenericBox<int>{val: 123}) t.Error("TK.Family == concrete mismatched type");
+    if (fb != GenericBox<string>{val: "fam-" + "str"}) t.Error("TK.Family == matching concrete value failed");
+
+    uStr, okStr := fb.(GenericBox<string>);
+    if (!okStr || uStr.val != "fam-str") t.Error("TK.Family assertion failed");
+    _, okWrong := fb.(GenericBox<int>);
+    if (okWrong) t.Error("TK.Family assertion matched wrong concrete instantiation");
+
+    // Generic enum family (TK.Family)
+    em: ArchMaybe = ArchMaybe<string>.Some("enum-" + "fam");
+    em2: ArchMaybe = ArchMaybe<string>.Some("enum-" + "fam");
+    emNone: ArchMaybe = ArchMaybe<string>.None;
+    if (em != em2 || em == emNone) t.Error("enum TK.Family equality failed");
+    emCast, okEm := em.(ArchMaybe<string>);
+    if (!okEm) t.Error("enum TK.Family assertion failed");
+    _ = emCast;
+
+    // Bare buffer family (TK.Buffer with nil elem)
+    bb: buffer = buffer<string, 2>{"buf-" + "0", "buf-" + "1"};
+    bbSame: buffer = buffer<string, 2>{"buf-" + "0", "buf-" + "1"};
+    bbDiff: buffer = buffer<string, 2>{"buf-" + "0", "buf-" + "2"};
+    bbInt: buffer = buffer<int, 2>{1, 2};
+
+    if (bb != bbSame || bb == bbDiff || bb == bbInt) t.Error("bare buffer equality failed");
+    bbVal, okBB := bb.(buffer<string, 2>);
+    if (!okBB || bbVal[0] != "buf-0" || bbVal[1] != "buf-1") t.Error("bare buffer assertion failed");
+
+    // Deep copy / destroy / equality through containers & structs (descKind = 12, F_OWNED)
+    arrFam := []GenericBox{fb, fbInt, fbSame};
+    arrFamCopy := arrFam;
+    arrFamCopy.append(fbDiff);
+    if (len(arrFam) != 3 || len(arrFamCopy) != 4 || arrFam[0] != arrFamCopy[0]) {
+        t.Error("[]GenericBox copy/drop bad");
+    }
+
+    arrBuf := []buffer{bb, bbInt, bbSame};
+    arrBuf2 := arrBuf;
+    arrBuf2[1] = bbDiff;
+    if (arrBuf[1] != bbInt || arrBuf2[1] != bbDiff) t.Error("[]buffer copy-on-write/descKind 12 bad");
+
+    h1 := ArchFamilyHolder{gb: fb, mb: em, buf: bb, tag: "holder-" + "1"};
+    h2 := h1;
+    if (h1 != h2) t.Error("struct holding GenericBox/ArchMaybe/buffer equality failed");
+    a1: any = fb;
+    a2: any = bb;
+    if (a1 == a2) t.Error("any <-> TK.Family / bare buffer equality failed");
+
+    // Panic unwind dropping []ArchFamilyHolder cleanly
+    for (i := 0; i < 15; i++) {
+        if (!mustPanic(func() {
+            hs := []ArchFamilyHolder{h1, h2};
+            _ = hs[0].tag;
+            return panic "family-unwind";
+        })) t.Error("expected family unwind panic");
+    }
+}
+
+// ---- 6. Recursive localNamed + g.env-qualified local struct/enum in generics ----
+
+func archRunGenericLocals<T>(seed T, other T) (int, bool, int) {
+    type LocalAlias = GenericBox<T>;
+    struct LocalPair {
+        first T;
+        second int;
+        box LocalAlias;
+    }
+    enum LocalChoice {
+        Empty,
+        One(T),
+        Node { val T; next *LocalChoice; }
+    }
+
+    tail := new(LocalChoice);
+    *tail = LocalChoice.One(other);
+    head := LocalChoice.Node{val: seed, next: tail};
+
+    p1 := LocalPair{first: seed, second: 42, box: LocalAlias{val: seed}};
+    p2 := LocalPair{first: seed, second: 42, box: LocalAlias{val: seed}};
+    p3 := LocalPair{first: other, second: 99, box: LocalAlias{val: other}};
+
+    a1: any = p1;
+    a2: any = p2;
+    a3: any = p3;
+    ae: any = head;
+
+    up, okUp := a1.(LocalPair);
+    ue, okUe := ae.(LocalChoice);
+    eqOk := (a1 == a2) && (a1 != a3) && okUp && okUe && up.second == 42;
+
+    arr := []LocalPair{p1, p3};
+    arr2 := arr;
+    arr2[0] = p2;
+
+    matched := 0;
+    match (ue) {
+        LocalChoice.Node{v = val, np = next} => {
+            if (v == seed && np != zero(*LocalChoice)) matched = 1;
+            match (*np) {
+                LocalChoice.One(ov) => { if (ov == other) matched++; }
+                LocalChoice => {}
+            }
+        }
+        LocalChoice => {}
+    }
+
+    gb := GenericBox<LocalPair>{val: p1};
+    _ = gb.ReadVal();
+    free(tail);
+    return sizeof(LocalPair), eqOk && (arr[1] == p3), matched;
+}
+
+func TestArchGenericLocalNamedTypes(t *testing.T) {
+    szI, eqI, mI := archRunGenericLocals<int>(10, 20);
+    if (!eqI || mI != 2) t.Error("generic local int failed: ", szI, eqI, mI);
+
+    szS, eqS, mS := archRunGenericLocals<string>("one-" + "1", "two-" + "2");
+    if (!eqS || mS != 2 || szS != szI) t.Error("generic local string failed: ", szS, szI, eqS, mS);
+
+    szW, eqW, mW := archRunGenericLocals<varint(128)>(111, 222);
+    if (!eqW || mW != 2 || szW <= szI) t.Error("generic local varint(128) failed: ", szW, eqW, mW);
+
+    szD, eqD, mD := archRunGenericLocals<[]int>([]int{1, 2}, []int{3, 4, 5});
+    if (!eqD || mD != 2) t.Error("generic local []int failed: ", szD, eqD, mD);
+}
+
+// ---- 7. Type-list numeric casts ----
+
+func TestArchTypeListCasts(t *testing.T) {
+    // Numeric casts across int, i32, f32, float, and defined types
+    for (k := 0; k < 4; k++) {
+        u: ArchNumIface = 12;
+        if (k == 1) u = 7->i32;
+        if (k == 2) u = 2.5->f32;
+        if (k == 3) u = 3.75->float;
+        f := u -> float;
+        iv := u -> int;
+        i32v := u -> i32;
+        bv := u -> bool;
+        if (k == 0 && (f != 12.0 || iv != 12 || i32v != 12->i32 || !bv)) t.Error("union k=0 cast failed");
+        if (k == 1 && (f != 7.0 || iv != 7 || i32v != 7->i32 || !bv)) t.Error("union k=1 cast failed");
+        if (k == 2 && (f != 2.5 || iv != 2 || i32v != 2->i32 || !bv)) t.Error("union k=2 cast failed");
+        if (k == 3 && (f != 3.75 || iv != 3 || i32v != 3->i32 || !bv)) t.Error("union k=3 cast failed");
+    }
+
+    // Defined int, smaller int, and zero
+    for (k := 0; k < 3; k++) {
+        tu: ArchNamedNumIface = 0->i16;
+        if (k == 0) tu = 9->ArchScore;
+        if (k == 1) tu = 4->i16;
+        if (k == 0 && ((tu -> float) != 9.0 || (tu -> int) != 9 || !(tu -> bool))) t.Error("named union k=0 failed");
+        if (k == 1 && ((tu -> float) != 4.0 || (tu -> int) != 4 || !(tu -> bool))) t.Error("named union k=1 failed");
+        if (k == 2 && ((tu -> float) != 0.0 || (tu -> int) != 0 || (tu -> bool))) t.Error("named union k=2 failed");
+    }
+}
+
+func TestArchTypeListInterfaceNumericCast(t *testing.T) {
+    a: ArchNumIface = 7->i32;
+    b: ArchTilIntIface = 9->ArchScore;
+    if ((a -> float) != 7.0 || (b -> float) != 9.0) t.Error("type-list numeric cast");
+}

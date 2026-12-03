@@ -80,8 +80,8 @@ func conv(g *Gen, v V, dest0 *ast.Type) V {
     if (isBoxed(ud)) {
         if (isBoxed(ut)) {
             // interface or union narrowing: check the dynamic type when not statically assignable
-            needCheck := (ud.kind == ast.TK.Interface && ut.kind == ast.TK.Interface && !check.IsAny(ud) && !g.c.Implements(ut, ud)) ||
-                (ud.kind == ast.TK.Union && ut.kind == ast.TK.Union && !g.c.Assignable(ut, ud));
+            needCheck := (ud.kind == ast.TK.Interface && !check.IsAny(ud) && !g.c.Implements(ut, ud)) ||
+                (ud.kind == ast.TK.Union && !g.c.Assignable(ut, ud));
             if (needCheck) {
                 d := extract(g, v.r, 0);
                 isNull := tmp(g); emit(g, isNull + " = icmp eq ptr " + d + ", null");
@@ -95,8 +95,8 @@ func conv(g *Gen, v V, dest0 *ast.Type) V {
             }
             v.t = dest; return v;
         }
-        if (ud.kind == ast.TK.Union && !inUnion(g, t, ud)) {
-            w := widenTarget(g, t, ud);
+        if (typeList(ud) && !g.c.InTypeList(t, ud)) {
+            w := g.c.TypeListWidenTarget(t, ud);
             if (!nilT(w)) {
                 nv := mkV(numConv(g, v.r, t, w), w);
                 b := box(g, nv); b.t = dest; return b;
@@ -166,7 +166,12 @@ func conv(g *Gen, v V, dest0 *ast.Type) V {
         r := tmp(g); emit(g, r + " = inttoptr i64 " + x + " to ptr");
         return mkV(r, dest);
     }
-    if (ud.kind == ast.TK.Ptr || ud.kind == ast.TK.Buffer) { v.t = dest; return v; }
+    if (ud.kind == ast.TK.Ptr || (ud.kind == ast.TK.Buffer && ud.len <= 0)) {
+        v2 := mkV(v.r, dest);
+        v2.bufLen = v.bufLen;
+        return v2;
+    }
+    if (ud.kind == ast.TK.Buffer) { v.t = dest; return v; }
     if (ud.kind == ast.TK.Dyn && ut.kind == ast.TK.Dyn && under(ud.elem).kind == ast.TK.Interface && under(ut.elem).kind == ast.TK.Interface) {
         hom := !ud.isMixed;
         de := under(ud.elem);
@@ -189,24 +194,6 @@ func conv(g *Gen, v V, dest0 *ast.Type) V {
     }
     v.t = dest;
     return v;
-}
-
-func inUnion(g *Gen, t *ast.Type, u *ast.Type) bool {
-    for (i, term := range u.terms) {
-        if (u.tilde[i]) { if (check.Identical(under(t), under(term))) return true; continue; }
-        if (check.Identical(t, term)) return true;
-    }
-    return false;
-}
-func widenTarget(g *Gen, t *ast.Type, u *ast.Type) *ast.Type {
-    a := under(t);
-    for (i, term := range u.terms) {
-        if (u.tilde[i]) continue;
-        x := under(term);
-        if (a.kind == ast.TK.Int && x.kind == ast.TK.Int && ((a.signed == x.signed && x.bits >= a.bits) || (!a.signed && x.signed && x.bits > a.bits))) return term;
-        if (a.kind == ast.TK.Float && x.kind == ast.TK.Float && x.bits >= a.bits) return term;
-    }
-    return zero(*ast.Type);
 }
 
 // genAs evaluates n converted to dest, as an owned value (copied when needed).
@@ -312,7 +299,7 @@ func genExpr(g *Gen, n *ast.Node) V {
         r := tmp(g);
         emit(g, r + " = call ptr @oc_alloc(i64 " + itoa(sizeOf(g, et)) + ")");
         ue := under(et);
-        if (ue.kind == ast.TK.Array && ue.len == -1 && !nilN(et.lenNode)) emit(g, "store ptr " + newRuntimeArray(g, et) + ", ptr " + r);
+        if (ue.kind == ast.TK.Array && ue.len == -1 && !nilN(et.lenNode)) store(g, et, r, newRuntimeArrayV(g, et));
         else {
             if (needsInit(g, et)) emit(g, "call void @oc_zero(ptr " + r + ", ptr " + desc(g, et) + ")");
             if (hasRuntimeElems(et)) initRuntimeElems(g, et, r);
@@ -328,15 +315,18 @@ func genExpr(g *Gen, n *ast.Node) V {
         r := tmp(g);
         if (needsInit(g, et)) emit(g, r + " = call ptr @oc_arr_new_init(i64 " + cnt.r + ", ptr " + desc(g, et) + ", i64 " + itoa(site(g, n)) + ")");
         else emit(g, r + " = call ptr @oc_arr_new(i64 " + cnt.r + ", i64 " + itoa(sizeOf(g, et)) + ", i64 " + itoa(site(g, n)) + ")");
+        res := freshV(g, r, t);
         ue := under(et);
         if ((ue.kind == ast.TK.Array && ue.len == -1 && !nilN(et.lenNode)) || hasRuntimeElems(et)) {
-            initBlockRuntimeElems(g, et, arrayDataPtr(g, mkV(r, t)), cnt.r);
+            initBlockRuntimeElems(g, et, arrayDataPtr(g, res), cnt.r);
         }
-        return freshV(g, r, t);
+        return res;
     case ast.NK.TBuffer:
         et := sub(g, n.tyAlt);
         cnt := genI64Index(g, n.b);
-        return freshV(g, runtimeBuffer(g, et, cnt.r), t);
+        v := freshV(g, runtimeBuffer(g, et, cnt.r), t);
+        v.bufLen = cnt.r;
+        return v;
     }
     fail(g, n, "unsupported expression");
     return mkV("undef", t);
@@ -350,7 +340,9 @@ func funcValue(g *Gen, s *ast.Symbol, targs []*ast.Type, t *ast.Type) V {
 func genIdent(g *Gen, n *ast.Node, t *ast.Type) V {
     switch (n.sem) {
     case ast.Sem.LocalVar, ast.Sem.GlobalVar:
-        return load(g, t, storageOf(g, n.sym, n));
+        v := load(g, t, storageOf(g, n.sym, n));
+        if (n.sem == ast.Sem.LocalVar) v.bufLen = getBufLen(g, n.sym);
+        return v;
     case ast.Sem.FuncValue: return funcValue(g, n.sym, make([]*ast.Type), t);
     case ast.Sem.BuiltinName:
         if (n.name == "true") return mkV("true", t);
@@ -552,6 +544,7 @@ func collectionLen(g *Gen, v V) string {
     case ast.TK.Buffer:
         if (u.len > 0) return itoa(u.len);
         if (u.len == -1) {
+            if (v.bufLen != "") return v.bufLen;
             nn := tmp(g); emit(g, nn + " = icmp ne ptr " + v.r + ", null");
             yes := newLabel(g, "buflen"); done := newLabel(g, "buflendone");
             from := g.fn.cur;
@@ -636,9 +629,9 @@ func genMember(g *Gen, n *ast.Node, t *ast.Type) V {
         setTag(g, et, p, n.ival);
         vs := g.c.VariantsOf(under(et));
         v := vs[n.ival];
-        // fixed values are evaluated in the enum's own specialization
+        // fixed values are evaluated in the enum's own specialization (keep enclosing env for local enums)
         savedEnv := g.env;
-        g.env = check.MakeEnv(under(et).sym.typeParams, under(et).args);
+        if (len(under(et).sym.typeParams) > 0) g.env = check.MakeEnv(under(et).sym.typeParams, under(et).args);
         val := genAs(g, v.fixedValue, v.fixedType);
         g.env = savedEnv;
         store(g, v.fixedType, gep(g, p, g.c.EnumPayloadOffset(under(et))), val);
@@ -736,6 +729,7 @@ func convertBlock(g *Gen, v V, dest *ast.Type) V {
     data := arrayDataPtr(g, v);
     blk := tmp(g);
     emit(g, blk + " = call ptr @oc_block_new(i64 " + n + ", ptr " + desc(g, ud.elem) + ")");
+    res := freshV(g, blk, dest);
     out := gep(g, blk, g.c.ArrayDataOffset(ud.elem));
     if (g.c.Assignable(ut.elem, ud.elem) || check.IsAny(ud.elem)) {
         idx := alloca(g, check.TInt());
@@ -753,7 +747,7 @@ func convertBlock(g *Gen, v V, dest *ast.Type) V {
         emit(g, "store i64 " + i2 + ", ptr " + idx);
         br(g, head);
         label(g, done);
-        return freshV(g, blk, dest);
+        return res;
     }
     bytes := tmp(g); emit(g, bytes + " = mul i64 " + n + ", " + itoa(sizeOf(g, ud.elem)));
     nz := tmp(g); emit(g, nz + " = icmp ne i64 " + bytes + ", 0");
@@ -763,7 +757,7 @@ func convertBlock(g *Gen, v V, dest *ast.Type) V {
     emit(g, "call void @llvm.memcpy.p0.p0.i64(ptr " + out + ", ptr " + data + ", i64 " + bytes + ", i1 false)");
     br(g, skip);
     label(g, skip);
-    return freshV(g, blk, dest);
+    return res;
 }
 
 func initBlockRuntimeElems(g *Gen, elem *ast.Type, out string, cnt string) {
@@ -780,8 +774,7 @@ func initBlockRuntimeElems(g *Gen, elem *ast.Type, out string, cnt string) {
     condBr(g, c, body, done);
     label(g, body);
     if (isRt) {
-        inner := newRuntimeArray(g, elem);
-        emit(g, "store ptr " + inner + ", ptr " + gepDyn(g, out, i, g.c.PtrSize()));
+        store(g, elem, gepDyn(g, out, i, g.c.PtrSize()), newRuntimeArrayV(g, elem));
     } else {
         slot := gepDyn(g, out, i, sizeOf(g, elem));
         initRuntimeElems(g, elem, slot);
@@ -792,12 +785,14 @@ func initBlockRuntimeElems(g *Gen, elem *ast.Type, out string, cnt string) {
     label(g, done);
 }
 
-// newRuntimeArray allocates a runtime-sized array, recursively for nested ones.
-func newRuntimeArray(g *Gen, t *ast.Type) string {
+// newRuntimeArrayV allocates a runtime-sized array, registering the block for
+// unwind cleanup before recursively initializing nested elements.
+func newRuntimeArrayV(g *Gen, t *ast.Type) V {
     u := under(t);
     cnt := genI64Index(g, t.lenNode);
     blk := tmp(g);
     emit(g, blk + " = call ptr @oc_block_new(i64 " + cnt.r + ", ptr " + desc(g, u.elem) + ")");
+    res := freshV(g, blk, t);
     e := under(u.elem);
     if (e.kind == ast.TK.Array && e.len == -1 && !nilN(u.elem.lenNode)) {
         initBlockRuntimeElems(g, u.elem, gep(g, blk, g.c.ArrayDataOffset(u.elem)), cnt.r);
@@ -805,7 +800,7 @@ func newRuntimeArray(g *Gen, t *ast.Type) string {
         if (needsInit(g, u.elem)) emit(g, "call void @oc_init_block(ptr " + blk + ", ptr " + desc(g, u.elem) + ")");
         if (hasRuntimeElems(u.elem)) initBlockRuntimeElems(g, u.elem, gep(g, blk, g.c.ArrayDataOffset(u.elem)), cnt.r);
     }
-    return blk;
+    return res;
 }
 
 // runtimeBuffer allocates n elements preceded by a hidden element count, and
@@ -816,8 +811,8 @@ func runtimeBuffer(g *Gen, elem *ast.Type, n string) string {
     blk := tmp(g);
     emit(g, blk + " = call ptr @oc_block_new(i64 " + n + ", ptr " + desc(g, elem) + ")");
     if (needsInit(g, elem)) emit(g, "call void @oc_init_block(ptr " + blk + ", ptr " + desc(g, elem) + ")");
-    initBlockRuntimeElems(g, elem, gep(g, blk, g.c.ArrayDataOffset(elem)), n);
     emit(g, "call void @oc_buf_push(ptr " + scopeBufList(g) + ", ptr " + blk + ", ptr " + desc(g, elem) + ")");
+    initBlockRuntimeElems(g, elem, gep(g, blk, g.c.ArrayDataOffset(elem)), n);
     return gep(g, blk, g.c.ArrayDataOffset(elem));
 }
 
@@ -842,7 +837,7 @@ func initRuntimeElemsFrom(g *Gen, t *ast.Type, p string, start int) {
     e := under(u.elem);
     for (i := start; i < u.len; i++) {
         slot := gep(g, data, i * es);
-        if (e.kind == ast.TK.Array && e.len == -1) emit(g, "store ptr " + newRuntimeArray(g, u.elem) + ", ptr " + slot);
+        if (e.kind == ast.TK.Array && e.len == -1) store(g, u.elem, slot, newRuntimeArrayV(g, u.elem));
         else initRuntimeElems(g, u.elem, slot);
     }
 }
@@ -850,13 +845,14 @@ func initRuntimeElemsFrom(g *Gen, t *ast.Type, p string, start int) {
 // unionUnary applies -x (op 0), x+1 (1), x-1 (2), or ~x (3) to a boxed type-list value
 // by dispatching over its terms; the result is boxed as t.
 func unionUnary(g *Gen, v V, t *ast.Type, op int) V {
-    terms := unionTerms(g, v.t);
+    entries := flatUnionTerms(g, v.t);
     slot := alloca(g, t);
     done := newLabel(g, "uudone");
     d := extract(g, v.r, 0);
-    for (i, x := range terms) {
+    for (_, te := range entries) {
+        x := te.ty;
         body := newLabel(g, "uucase"); next := newLabel(g, "uunext");
-        condBr(g, termTest(g, d, x, unionTilde(v.t, i)), body, next);
+        condBr(g, termTest(g, d, x, te.tilde), body, next);
         label(g, body);
         xv := load(g, under(x), extract(g, v.r, 1));
         xv.t = x;

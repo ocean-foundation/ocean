@@ -22,6 +22,7 @@ struct Parser {
     rewrites []*FixRewrite;
     known map[string]bool;
     typeParamNames []string;
+    shadows []map[string]bool;
     failedTrials map[int]bool;
 }
 
@@ -33,9 +34,60 @@ func trialKey(p *Parser, kind int) int {
 // FixRewrite replaces source bytes [start, end) with text (ocean fix).
 struct FixRewrite { start int; end int; text string; }
 
+func pushShadow(p *Parser) {
+    m: map[string]bool;
+    p.shadows.append(m);
+}
+func popShadow(p *Parser) {
+    if (len(p.shadows) > 0) p.shadows.pop();
+}
+func addShadow(p *Parser, name string) {
+    if (name != "" && name != "_" && len(p.shadows) > 0) p.shadows[len(p.shadows) - 1][name] = true;
+}
+func addShadowNodes(p *Parser, nodes []*ast.Node) {
+    for (_, n := range nodes) { if (n.kind != ast.NK.Blank) addShadow(p, n.name); }
+}
+func isShadowed(p *Parser, name string) bool {
+    if (name == "") return false;
+    for (i := len(p.shadows) - 1; i >= 0; i--) {
+        v, ok := p.shadows[i][name];
+        if (ok && v) return true;
+    }
+    return false;
+}
+
+func seedFileShadows(p *Parser) {
+    depth := 0;
+    n := len(p.toks);
+    for (i := 0; i < n; i++) {
+        k := p.toks[i].kind;
+        if (k == scanner.Kind.LBrace) { depth++; continue; }
+        if (k == scanner.Kind.RBrace) { if (depth > 0) depth--; continue; }
+        if (depth != 0) continue;
+        if (k == scanner.Kind.KwFunc && i + 1 < n && p.toks[i + 1].kind == scanner.Kind.Ident) {
+            addShadow(p, p.toks[i + 1].text);
+            continue;
+        }
+        prevBoundary := i == 0 || p.toks[i - 1].kind == scanner.Kind.Semi || p.toks[i - 1].kind == scanner.Kind.RBrace;
+        if (prevBoundary && (k == scanner.Kind.Ident || k == scanner.Kind.Blank)) {
+            j := i;
+            for (j < n && (p.toks[j].kind == scanner.Kind.Ident || p.toks[j].kind == scanner.Kind.Blank)) {
+                j++;
+                if (j < n && p.toks[j].kind == scanner.Kind.Comma) { j++; continue; }
+                break;
+            }
+            if (j < n && p.toks[j].kind == scanner.Kind.Colon) {
+                for (m := i; m < j; m++) {
+                    if (p.toks[m].kind == scanner.Kind.Ident) addShadow(p, p.toks[m].text);
+                }
+                i = j;
+            }
+        }
+    }
+}
+
 // recordFix records a legacy span starting at token start and skips past it.
 func recordFix(p *Parser, start int, r legacy.Rewrite) {
-    if (p.trial > 1) return;
     w := new(FixRewrite);
     w.start = p.toks[start].off;
     w.end = p.toks[start + r.consumed - 1].end;
@@ -51,16 +103,19 @@ func recordFix(p *Parser, start int, r legacy.Rewrite) {
 func ParseForFix(src *ast.Source, diags *diag.List, known map[string]bool) []*FixRewrite {
     p := new(Parser);
     p.src = src; p.toks = src.tokens; p.diags = diags; p.recover = true; p.fix = true; p.known = known;
-    p.trial = 1;
     if (!is(p, scanner.Kind.KwPackage)) return p.rewrites;
     next(p);
     if (tk(p) == scanner.Kind.Ident) next(p);
     accept(p, scanner.Kind.Semi);
+    pushShadow(p);
+    seedFileShadows(p);
+    f := node(p, ast.NK.File);
     for (!is(p, scanner.Kind.EOF)) {
         start := p.pos;
-        topLevel(p, node(p, ast.NK.File));
+        topLevel(p, f);
         if (p.failed) { p.failed = false; recoverTop(p, start); }
     }
+    popShadow(p);
     return p.rewrites;
 }
 
@@ -104,7 +159,7 @@ func accept(p *Parser, k scanner.Kind) bool {
 func errTok(p *Parser, t *scanner.Token, col int, msg string) {
     if (p.failed) return;
     p.failed = true;
-    if (p.trial > 0) return;
+    if (p.trial > 0 || p.fix) return;
     p.anyError = true;
     p.diags.Error(p.src.path, t.line, col, "syntax", msg);
 }
@@ -112,7 +167,7 @@ func err(p *Parser, msg string) { t := tok(p); errTok(p, t, t.col + p.split, msg
 func errNode(p *Parser, n *ast.Node, msg string) {
     if (p.failed) return;
     p.failed = true;
-    if (p.trial > 0) return;
+    if (p.trial > 0 || p.fix) return;
     p.anyError = true;
     p.diags.Error(p.src.path, n.line, n.col, "syntax", msg);
 }
@@ -342,7 +397,7 @@ func typeParamList(p *Parser, out *[]*ast.Node, close scanner.Kind) {
         pending.append(n);
         (*out).append(n);
         if (!is(p, scanner.Kind.Comma) && !is(p, close) && !(close == scanner.Kind.Gt && (is(p, scanner.Kind.Shr) || is(p, scanner.Kind.GtEq) || is(p, scanner.Kind.ShrEq)))) {
-            c := constraint(p);
+            c := constraintChecked(p);
             for (_, q := range pending) q.a = c;
             pending = make([]*ast.Node);
         }
@@ -551,7 +606,12 @@ func funcDecl(p *Parser) *ast.Node {
         return n;
     }
     p.funcDepth++;
+    pushShadow(p);
+    if (!ast.Nil(n.a)) addShadow(p, n.a.name);
+    addShadowNodes(p, n.list);
+    addShadowNodes(p, n.list2);
     n.b = block(p);
+    popShadow(p);
     p.funcDepth--;
     for (len(p.typeParamNames) > savedTP) p.typeParamNames.pop();
     return finish(p, n);
@@ -863,8 +923,10 @@ func isDeclStart(p *Parser) bool {
             ak := p.toks[typeStart + r.consumed].kind;
             t0 := p.toks[typeStart].text;
             knownT := false;
-            if (p.toks[typeStart].kind == scanner.Kind.Ident) {
-                if (t0 == "buffer" || t0 == "int" || t0 == "i8" || t0 == "i16" || t0 == "i32" || t0 == "i64" ||
+            tk0 := p.toks[typeStart].kind;
+            if (tk0 == scanner.Kind.KwAny) knownT = true;
+            else if (tk0 == scanner.Kind.Ident) {
+                if (t0 == "buffer" || t0 == "map" || t0 == "int" || t0 == "i8" || t0 == "i16" || t0 == "i32" || t0 == "i64" ||
                     t0 == "uint" || t0 == "u8" || t0 == "u16" || t0 == "u32" || t0 == "u64" ||
                     t0 == "float" || t0 == "f32" || t0 == "f64" || t0 == "bool" || t0 == "string") knownT = true;
                 else { kv, kok := p.known[t0]; if (kok && kv) knownT = true; }
@@ -902,6 +964,7 @@ func varDecl(p *Parser) *ast.Node {
             if (!accept(p, scanner.Kind.Comma)) break;
         }
     } else if (ast.Nil(n.a)) { err(p, "Expected equals for variable declaration"); }
+    addShadowNodes(p, n.list);
     return finish(p, n);
 }
 
@@ -910,6 +973,7 @@ func varDecl(p *Parser) *ast.Node {
 func legacyCheck(p *Parser, start int) bool {
     if (p.failed) return false;
     if (!is(p, scanner.Kind.LBrack) && !is(p, scanner.Kind.Star)) return false;
+    if (p.trial > 0 && p.fix && p.toks[start].kind == scanner.Kind.Ident && isShadowed(p, p.toks[start].text)) return false;
     r := legacy.TypeRewrite(&p.toks, start, p.src.text, true);
     if (!r.ok) return false;
     if (p.fix) { recordFix(p, start, r); return true; }

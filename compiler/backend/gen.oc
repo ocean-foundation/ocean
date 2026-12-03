@@ -7,14 +7,14 @@ import "strings";
 
 // V is a generated value. Scalars are SSA operands; aggregates live in memory
 // and r is a pointer to their storage. fresh marks temporaries we own.
-struct V { r string; t *ast.Type; fresh bool; tmp int; }
+struct V { r string; t *ast.Type; fresh bool; tmp int; borrowed bool; bufLen string; }
 
 // Temp is an owned temporary awaiting a move; Local an owned variable slot.
 struct Temp { slot string; t *ast.Type; unwindSlot string; dead bool; scopeDepth int; }
 // keep: in a function with defer, a local that deferred calls may still reach
 // (through its address, or as the operand of a deferred builtin), so it is
 // released in the epilogue instead of at the end of its block.
-struct Local { slot string; t *ast.Type; isBufList bool; isCellList bool; isEnvPin bool; isResultEsc bool; keep bool; }
+struct Local { slot string; t *ast.Type; isBufList bool; isCellList bool; isEnvPin bool; isResultEsc bool; isResMark bool; keep bool; }
 
 struct Inst {
     sym *ast.Symbol;       // function or method (nil for literals)
@@ -72,6 +72,7 @@ struct Fn {
     escapeResults []string; // slots of function-typed named results (copied on exit, §11.8)
     allLocals []*Local;
     lastLoop *Loop;
+    bufLens map[int]string; // symbol id -> i64 slot holding runtime buffer cast length
 }
 
 struct Gen {
@@ -123,6 +124,9 @@ struct Gen {
     usesFFI bool;
     usesCurl bool;
     satDecls map[string]bool;
+    localSpecs map[string]*ast.Type;
+    nextLocalSpec int;
+    resMark string;
 }
 
 struct Matcher { name string; term *ast.Type; tilde bool; }
@@ -154,20 +158,181 @@ func sub(g *Gen, t *ast.Type) *ast.Type {
     return localNamed(g, check.Subst(t, g.env));
 }
 
-// localNamed replaces block-local definitions over type parameters (type L T
-// inside a generic body) by their substituted representation.
+// localNamed recursively specializes block-local type definitions, structs,
+// enums, and interfaces declared inside generic bodies with g.env so distinct
+// instantiations receive distinct substituted types, descriptors, and layouts.
 func localNamed(g *Gen, t *ast.Type) *ast.Type {
+    if (nilT(t) || len(g.env.Params()) == 0) return t;
+    memo: map[int]*ast.Type;
+    return localNamedWalk(g, t, &memo);
+}
+
+func newLocalSpecSym(g *Gen, orig *ast.Symbol) *ast.Symbol {
+    g.nextLocalSpec++;
+    s := new(ast.Symbol);
+    s.kind = orig.kind;
+    s.name = orig.name;
+    s.pkg = orig.pkg;
+    s.id = -g.nextLocalSpec;
+    s.state = 2;
+    s.builtin = orig.builtin;
+    s.valueSyms = orig.valueSyms;
+    s.methods = orig.methods;
+    s.methodList = orig.methodList;
+    return s;
+}
+
+func localNamedWalk(g *Gen, t *ast.Type, memo *map[int]*ast.Type) *ast.Type {
+    if (nilT(t)) return t;
+    cached, ok := (*memo)[t -> int];
+    if (ok) return cached;
     switch (t.kind) {
     case ast.TK.Named:
-        if (t.sym.local && check.HasParams(t.sym.ty)) return localNamed(g, check.Subst(t.sym.ty, g.env));
+        if (!nilS(t.sym) && t.sym.local) {
+            key := itoa(t.sym.id) + "|" + envKey(g.env);
+            sp, sok := g.localSpecs[key];
+            if (sok) return sp;
+            s := newLocalSpecSym(g, t.sym);
+            n := ast.NewType(ast.TK.Named);
+            n.sym = s;
+            s.self = n;
+            g.localSpecs[key] = n;
+            (*memo)[t -> int] = n;
+            s.ty = localNamedWalk(g, check.Subst(t.sym.ty, g.env), memo);
+            return n;
+        }
+    case ast.TK.Struct, ast.TK.Enum:
+        if (!nilS(t.sym) && t.sym.local) {
+            key := itoa(t.sym.id) + "|" + envKey(g.env);
+            sp, sok := g.localSpecs[key];
+            if (sok) return sp;
+            s := newLocalSpecSym(g, t.sym);
+            n := ast.NewType(t.kind);
+            n.sym = s;
+            s.ty = n;
+            s.self = n;
+            g.localSpecs[key] = n;
+            (*memo)[t -> int] = n;
+            if (t.kind == ast.TK.Struct) {
+                for (_, f := range t.sym.fields) {
+                    nf := new(ast.FieldInfo);
+                    nf.name = f.name; nf.bits = f.bits; nf.valueParam = f.valueParam; nf.node = f.node;
+                    nf.ty = localNamedWalk(g, check.Subst(f.ty, g.env), memo);
+                    s.fields.append(nf);
+                }
+            } else {
+                for (_, v := range t.sym.variants) {
+                    nv := new(ast.VariantInfo);
+                    nv.name = v.name; nv.vkind = v.vkind; nv.index = v.index; nv.node = v.node;
+                    nv.fixedValue = v.fixedValue;
+                    if (!nilT(v.fixedType)) nv.fixedType = localNamedWalk(g, check.Subst(v.fixedType, g.env), memo);
+                    for (_, pt := range v.types) nv.types.append(localNamedWalk(g, check.Subst(pt, g.env), memo));
+                    for (_, pf := range v.fields) {
+                        nf := new(ast.FieldInfo);
+                        nf.name = pf.name; nf.node = pf.node;
+                        nf.ty = localNamedWalk(g, check.Subst(pf.ty, g.env), memo);
+                        nv.fields.append(nf);
+                    }
+                    s.variants.append(nv);
+                }
+            }
+            return n;
+        }
+        if (len(t.args) == 0) return t;
+        n := ast.NewType(t.kind);
+        n.sym = t.sym;
+        (*memo)[t -> int] = n;
+        changed := false;
+        for (_, a := range t.args) { q := localNamedWalk(g, a, memo); if (q != a) changed = true; n.args.append(q); }
+        if (!changed) { (*memo)[t -> int] = t; return t; }
+        return n;
+    case ast.TK.Interface:
+        if (!nilS(t.sym) && t.sym.local) {
+            key := itoa(t.sym.id) + "|" + envKey(g.env);
+            sp, sok := g.localSpecs[key];
+            if (sok) return sp;
+            s := newLocalSpecSym(g, t.sym);
+            n := ast.NewType(ast.TK.Interface);
+            n.sym = s;
+            s.ty = n;
+            s.self = n;
+            g.localSpecs[key] = n;
+            (*memo)[t -> int] = n;
+            base := nilT(t.sym.self) ? t : t.sym.self;
+            n.tilde = base.tilde;
+            for (_, m := range base.methods) {
+                nm := new(ast.Method);
+                nm.name = m.name; nm.typeParams = m.typeParams; nm.sym = m.sym;
+                nm.ty = localNamedWalk(g, check.Subst(m.ty, g.env), memo);
+                n.methods.append(nm);
+            }
+            for (_, term := range base.terms) {
+                n.terms.append(localNamedWalk(g, check.Subst(term, g.env), memo));
+            }
+            s.ifaceMethods = n.methods;
+            return n;
+        }
+        if (!nilS(t.sym) && len(t.args) == 0) return t;
+        n := ast.NewType(ast.TK.Interface);
+        n.sym = t.sym; n.tilde = t.tilde;
+        (*memo)[t -> int] = n;
+        changed := false;
+        for (_, a := range t.args) { q := localNamedWalk(g, a, memo); if (q != a) changed = true; n.args.append(q); }
+        if (!nilS(t.sym)) {
+            for (_, term := range t.terms) { q := localNamedWalk(g, term, memo); if (q != term) changed = true; n.terms.append(q); }
+        } else {
+            for (_, m := range t.methods) {
+                qt := localNamedWalk(g, m.ty, memo);
+                if (qt != m.ty) changed = true;
+                nm := new(ast.Method);
+                nm.name = m.name; nm.ty = qt; nm.typeParams = m.typeParams; nm.sym = m.sym;
+                n.methods.append(nm);
+            }
+            for (_, term := range t.terms) { q := localNamedWalk(g, term, memo); if (q != term) changed = true; n.terms.append(q); }
+        }
+        if (!changed) { (*memo)[t -> int] = t; return t; }
+        return n;
     case ast.TK.Ptr, ast.TK.Dyn, ast.TK.Array, ast.TK.Buffer:
         if (nilT(t.elem)) return t;
-        e := localNamed(g, t.elem);
+        e := localNamedWalk(g, t.elem, memo);
         if (e == t.elem) return t;
         n := ast.NewType(t.kind); n.elem = e; n.len = t.len; n.isMixed = t.isMixed; n.lenNode = t.lenNode;
+        if (t.autoMixed && check.IsInterface(e)) n.isMixed = true;
+        else n.autoMixed = t.autoMixed;
+        (*memo)[t -> int] = n;
+        return n;
+    case ast.TK.Map:
+        k := localNamedWalk(g, t.key, memo);
+        v := localNamedWalk(g, t.elem, memo);
+        if (k == t.key && v == t.elem) return t;
+        n := check.MapOf(k, v);
+        (*memo)[t -> int] = n;
+        return n;
+    case ast.TK.Func, ast.TK.Tuple:
+        n := ast.NewType(t.kind);
+        n.variadic = t.variadic;
+        (*memo)[t -> int] = n;
+        changed := false;
+        for (_, p := range t.params) { q := localNamedWalk(g, p, memo); if (q != p) changed = true; n.params.append(q); }
+        for (_, r := range t.results) { q := localNamedWalk(g, r, memo); if (q != r) changed = true; n.results.append(q); }
+        if (!changed) { (*memo)[t -> int] = t; return t; }
+        return n;
+    case ast.TK.Union:
+        n := ast.NewType(ast.TK.Union);
+        n.tilde = t.tilde;
+        (*memo)[t -> int] = n;
+        changed := false;
+        for (_, term := range t.terms) { q := localNamedWalk(g, term, memo); if (q != term) changed = true; n.terms.append(q); }
+        if (!changed) { (*memo)[t -> int] = t; return t; }
         return n;
     }
     return t;
+}
+
+func isSizedBuffer(t *ast.Type) bool {
+    if (nilT(t)) return false;
+    u := under(t);
+    return u.kind == ast.TK.Buffer && u.len > 0;
 }
 
 func under(t *ast.Type) *ast.Type { return check.Underlying(t); }
@@ -227,7 +392,7 @@ func zeroLit(t *ast.Type) string {
 func owned(g *Gen, t *ast.Type) bool {
     u := under(t);
     k := u.kind;
-    if (k != ast.TK.Struct && k != ast.TK.Enum && k != ast.TK.Array && k != ast.TK.Tuple && k != ast.TK.Buffer) return k == ast.TK.Dyn || k == ast.TK.Map || k == ast.TK.String || k == ast.TK.Interface || k == ast.TK.Union || k == ast.TK.Func;
+    if (k != ast.TK.Struct && k != ast.TK.Enum && k != ast.TK.Array && k != ast.TK.Tuple && k != ast.TK.Buffer) return k == ast.TK.Dyn || k == ast.TK.Map || k == ast.TK.String || k == ast.TK.Interface || k == ast.TK.Union || k == ast.TK.Func || k == ast.TK.Family;
     key := check.TypeKey(u);
     v, ok := g.ownedMemo[key];
     if (ok) return v;
@@ -238,9 +403,9 @@ func owned(g *Gen, t *ast.Type) bool {
 }
 func owned1(g *Gen, u *ast.Type) bool {
     switch (u.kind) {
-    case ast.TK.Dyn, ast.TK.Map, ast.TK.String, ast.TK.Interface, ast.TK.Union, ast.TK.Func: return true;
+    case ast.TK.Dyn, ast.TK.Map, ast.TK.String, ast.TK.Interface, ast.TK.Union, ast.TK.Func, ast.TK.Family: return true;
     case ast.TK.Array: return u.len < 0 || owned(g, u.elem);
-    case ast.TK.Buffer: return u.len > 0 && owned(g, u.elem);
+    case ast.TK.Buffer: return nilT(u.elem) || (u.len > 0 && owned(g, u.elem));
     case ast.TK.Struct:
         for (_, f := range g.c.FieldsOf(u)) { if (owned(g, f.ty)) return true; }
         return false;
@@ -423,18 +588,26 @@ func freshV(g *Gen, r string, t *ast.Type) V {
     return v;
 }
 
+func registerUnwindSlot(g *Gen, slot string, t *ast.Type) string {
+    if (!g.trackTemps || !owned(g, t) || g.fn.frame == "") return "";
+    uSlot := "%loctab." + itoa(len(g.fn.allLocals));
+    l := new(Local); l.slot = "null"; l.t = t;
+    g.fn.allLocals.append(l);
+    emit(g, "store ptr " + slot + ", ptr " + uSlot);
+    return uSlot;
+}
+
+func clearUnwindSlot(g *Gen, uSlot string) {
+    if (uSlot != "") emit(g, "store ptr null, ptr " + uSlot);
+}
+
 // trackTemp registers storage whose contents remain owned until the next move
 // or drop. The unwind entry can be cleared independently of the value's bytes.
 func trackTemp(g *Gen, slot string, t *ast.Type) int {
     if (!g.trackTemps || !owned(g, t)) return 0;
     tp := new(Temp);
     tp.slot = slot; tp.t = t; tp.scopeDepth = len(g.fn.scopes);
-    if (g.fn.frame != "") {
-        tp.unwindSlot = "%loctab." + itoa(len(g.fn.allLocals));
-        l := new(Local); l.slot = "null"; l.t = t;
-        g.fn.allLocals.append(l);
-        emit(g, "store ptr " + slot + ", ptr " + tp.unwindSlot);
-    }
+    tp.unwindSlot = registerUnwindSlot(g, slot, t);
     g.fn.temps.append(tp);
     return len(g.fn.temps);
 }
@@ -455,7 +628,7 @@ func consume(g *Gen, v V) {
 }
 
 func clearTempEntry(g *Gen, tp *Temp) {
-    if (tp.unwindSlot != "") emit(g, "store ptr null, ptr " + tp.unwindSlot);
+    clearUnwindSlot(g, tp.unwindSlot);
 }
 
 // dropTemps releases live temporaries registered at index mark or later.
@@ -586,6 +759,38 @@ func shareV(g *Gen, v V) V {
     return freshV(g, r, v.t);
 }
 
+// isKeptInLoop reports non-captured locals declared inside loops (or labeled
+// regions) of a defer-containing function whose address or defer-root lifetime
+// may span iterations until the epilogue, requiring per-iteration heap cells.
+func isKeptInLoop(g *Gen, s *ast.Symbol) bool {
+    if (!g.fn.hasDefer || nilS(s)) return false;
+    if (len(g.fn.loops) == 0 && len(g.fn.labelDepths) == 0) return false;
+    _, addr := g.fn.addressed[s.id];
+    _, root := g.fn.deferRoots[s.id];
+    return addr || root;
+}
+
+func setBufLen(g *Gen, s *ast.Symbol, lenReg string) {
+    if (nilS(s) || lenReg == "") return;
+    slot, ok := g.fn.bufLens[s.id];
+    if (!ok) {
+        slot = alloca(g, check.TInt());
+        g.fn.allocas.Add("  store i64 0, ptr ").Add(slot).Add("\n");
+        if (g.fn.hasDefer) g.fn.volatilePtrs[slot] = true;
+        g.fn.bufLens[s.id] = slot;
+    }
+    emit(g, "store " + (isVol(g, slot) ? "volatile " : "") + "i64 " + lenReg + ", ptr " + slot);
+}
+
+func getBufLen(g *Gen, s *ast.Symbol) string {
+    if (nilS(s)) return "";
+    slot, ok := g.fn.bufLens[s.id];
+    if (!ok) return "";
+    r := tmp(g);
+    emit(g, r + " = load " + (isVol(g, slot) ? "volatile " : "") + "i64, ptr " + slot);
+    return r;
+}
+
 func ownLocal(g *Gen, slot string, t *ast.Type) *Local {
     if (!g.trackTemps || !owned(g, t)) return zero(*Local);
     l := new(Local); l.slot = slot; l.t = t;
@@ -596,7 +801,7 @@ func ownLocal(g *Gen, slot string, t *ast.Type) *Local {
 // ownedLocal allocates storage for a local that owns its value.
 func ownedLocal(g *Gen, s *ast.Symbol, t *ast.Type) string {
     p := localStorage(g, s, t);
-    if (!s.captured) {
+    if (!s.captured && !isKeptInLoop(g, s)) {
         l := ownLocal(g, p, t);
         _, addr := g.fn.addressed[s.id];
         _, root := g.fn.deferRoots[s.id];
@@ -656,7 +861,7 @@ func copyV(g *Gen, v V) V {
         emit(g, r + " = call ptr @oc_str_copy(ptr " + v.r + ")");
         return freshV(g, r, t);
     }
-    if (u.kind == ast.TK.Interface || u.kind == ast.TK.Union || u.kind == ast.TK.Func) {
+    if (isPair(u)) {
         // a function value's copy owns a snapshot of its environment (§11.8)
         p := spill(g, v);
         q := tmpSlotCopy(g, t, p);
@@ -788,7 +993,9 @@ func fail(g *Gen, n *ast.Node, msg string) {
 // homogeneous reports non-mixed dynamic arrays of interface elements.
 func homogeneous(t *ast.Type) bool {
     u := under(t);
-    return u.kind == ast.TK.Dyn && !u.isMixed && isBoxed(u.elem);
+    if (u.kind != ast.TK.Dyn || u.isMixed) return false;
+    elem := under(u.elem);
+    return elem.kind == ast.TK.Interface || elem.kind == ast.TK.Union;
 }
 
 // homCheckSlot verifies a homogeneous array stored at slot (range [start, start+count)).

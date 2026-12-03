@@ -461,10 +461,10 @@ func hasAsm(n *ast.Node) bool {
 func localStorage(g *Gen, s *ast.Symbol, t *ast.Type) string {
     g.fn.declDepth[s.id] = len(g.fn.scopes);
     p := "";
-    if (s.captured) {
+    if (s.captured || isKeptInLoop(g, s)) {
         p = tmp(g);
         emit(g, p + " = call ptr @oc_alloc(i64 " + itoa(sizeOf(g, t)) + ")");
-        d := owned(g, t) ? desc(g, t) : "null";
+        d := g.trackTemps && owned(g, t) ? desc(g, t) : "null";
         emit(g, "call void @oc_cell_push(ptr " + cellList(g) + ", ptr " + p + ", ptr " + d + ")");
     } else p = alloca(g, t);
     g.fn.locals[s.id] = p;
@@ -529,29 +529,39 @@ func emitInst(g *Gen, inst *Inst) {
     // receiver and parameters
     if (!nilT(recvT)) {
         rs := n.a.sym;
-        bindParam(g, rs, recvT, "%recv");
+        bindParam(g, rs, recvT, "%recv", false);
     }
     for (i, p := range params) {
         pt := sub(g, ft.params[i]);
-        bindParam(g, p.sym, pt, "%p" + itoa(i));
+        bindParam(g, p.sym, pt, "%p" + itoa(i), true);
     }
     // results
     for (i, r := range results) {
         rt := resultTypes[i];
         slot := "";
         slot = alloca(g, rt);
-        if (!nilS(r.sym) && r.sym.name != "_") {
+        named := !nilS(r.sym) && r.sym.name != "_";
+        if (named) {
             f.locals[r.sym.id] = slot;
             if (under(rt).kind == ast.TK.Func) f.escapeResults.append(slot);
         }
         if (f.hasDefer && (nilS(r.sym) || !r.sym.captured)) f.volatilePtrs[slot] = true;
         zeroInto(g, rt, slot);
+        if (g.trackTemps && owned(g, rt) && under(rt).kind != ast.TK.Func) {
+            if (named && f.hasDefer) {
+                rm := new(Local); rm.slot = "null"; rm.isResMark = true;
+                f.allLocals.append(rm);
+            }
+            registerUnwindSlot(g, slot, rt);
+        }
         f.resultSlots.append(slot);
     }
     for (i := len(f.resultSlots); i < len(resultTypes); i++) {
-        slot := alloca(g, resultTypes[i]);
+        rt := resultTypes[i];
+        slot := alloca(g, rt);
         if (f.hasDefer) f.volatilePtrs[slot] = true;
-        zeroInto(g, resultTypes[i], slot);
+        zeroInto(g, rt, slot);
+        if (g.trackTemps && owned(g, rt) && under(rt).kind != ast.TK.Func) registerUnwindSlot(g, slot, rt);
         f.resultSlots.append(slot);
     }
     if (g.usesThreads) emit(g, "call void @ocean_threads_checkpoint()");
@@ -595,7 +605,7 @@ func emitLocalTable(g *Gen) {
         f.allocas.Add("  ").Add(e).Add(" = getelementptr inbounds {ptr, ptr}, ptr %loctab, i64 ").AddInt(i).Add("\n");
         f.allocas.Add("  store ptr ").Add(l.slot).Add(", ptr ").Add(e).Add("\n");
         f.allocas.Add("  ").Add(e).Add(".t = getelementptr inbounds i8, ptr ").Add(e).Add(", i64 ").AddInt(g.c.PtrSize()).Add("\n");
-        tyDesc := l.isBufList ? "@oc_type_buflist" : (l.isCellList ? "@oc_type_celllist" : (l.isEnvPin ? "@oc_type_envpin" : (l.isResultEsc ? "@oc_type_resultesc" : desc(g, l.t))));
+        tyDesc := l.isBufList ? "@oc_type_buflist" : (l.isCellList ? "@oc_type_celllist" : (l.isEnvPin ? "@oc_type_envpin" : (l.isResultEsc ? "@oc_type_resultesc" : (l.isResMark ? resMarkDesc(g) : desc(g, l.t)))));
         f.allocas.Add("  store ptr ").Add(tyDesc).Add(", ptr ").Add(e).Add(".t\n");
     }
     f.allocas.Add("  %loctab.end = getelementptr inbounds {ptr, ptr}, ptr %loctab, i64 ").AddInt(n).Add("\n");
@@ -608,8 +618,13 @@ func (inst *Inst) sym_linkage(g *Gen) string {
 }
 
 // bindParam gives a parameter its storage. Parameters live for the whole call,
-// so captured ones stay in the frame too.
-func bindParam(g *Gen, s *ast.Symbol, t *ast.Type, arg string) {
+// so captured ones stay in the frame too. Sized buffer parameters borrow from
+// the caller without copying or dropping.
+func bindParam(g *Gen, s *ast.Symbol, t *ast.Type, arg string, isParam bool) {
+    if (isParam && isSizedBuffer(t)) {
+        if (!nilS(s)) g.fn.locals[s.id] = arg;
+        return;
+    }
     if (nilS(s)) {
         if (g.trackTemps && owned(g, t)) {
             if (isAgg(t)) ownLocal(g, arg, t);
