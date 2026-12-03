@@ -464,29 +464,29 @@ static void format_float(char *out, size_t size, size_t *len,
     }
 
     int use_exp = 0;
-    int frac_prec = prec;
+    int64_t frac_digits = prec;
     if (spec == 'g' || spec == 'G') {
         int p = prec == 0 ? 1 : prec;
         if (nsig > 0) nsig = round_digits(sig, nsig, &exp10, p);
         int eff_exp = nsig > 0 ? exp10 : 0;
         if (eff_exp < -4 || eff_exp >= p) {
             use_exp = 1;
-            frac_prec = (flags & FL_ALT) ? (p - 1) : (nsig > 1 ? nsig - 1 : 0);
+            frac_digits = (flags & FL_ALT) ? (p - 1) : (nsig > 1 ? nsig - 1 : 0);
         } else {
             use_exp = 0;
             if (flags & FL_ALT) {
-                frac_prec = p - 1 - eff_exp;
+                frac_digits = (int64_t)p - 1 - eff_exp;
             } else if (nsig == 0) {
-                frac_prec = 0;
+                frac_digits = 0;
             } else if (eff_exp >= 0) {
-                frac_prec = nsig > eff_exp + 1 ? nsig - (eff_exp + 1) : 0;
+                frac_digits = nsig > eff_exp + 1 ? nsig - (eff_exp + 1) : 0;
             } else {
-                frac_prec = (-eff_exp - 1) + nsig;
+                frac_digits = (-eff_exp - 1) + nsig;
             }
         }
     } else if (spec == 'e' || spec == 'E') {
         use_exp = 1;
-        if (nsig > 0) nsig = round_digits(sig, nsig, &exp10, prec + 1);
+        if (nsig > 0 && prec < nsig) nsig = round_digits(sig, nsig, &exp10, prec + 1);
     } else {
         use_exp = 0;
         if (nsig > 0) {
@@ -495,6 +495,8 @@ static void format_float(char *out, size_t size, size_t *len,
         }
     }
 
+    if (frac_digits > INT32_MAX) { *len = (size_t)INT32_MAX + 1; return; }
+    int frac_prec = (int)frac_digits;
     int eff_exp = nsig > 0 ? exp10 : 0;
     int zero_pad = (flags & FL_ZERO) && !(flags & FL_LEFT);
     int dot = (frac_prec > 0 || (flags & FL_ALT)) ? 1 : 0;
@@ -504,8 +506,9 @@ static void format_float(char *out, size_t size, size_t *len,
         char edigits[12]; int ek = 0;
         do { edigits[ek++] = (char)('0' + (ae % 10)); ae /= 10; } while (ae);
         if (ek < 2) edigits[ek++] = '0';
-        int body_len = 1 + dot + frac_prec + 2 + ek;
-        int total_len = (sign ? 1 : 0) + body_len;
+        int64_t total = 1 + dot + frac_digits + 2 + ek + (sign != 0);
+        if (total > INT32_MAX) { *len = (size_t)INT32_MAX + 1; return; }
+        int total_len = (int)total;
         int pad = width > total_len ? width - total_len : 0;
         if (!(flags & FL_LEFT) && !zero_pad) put_repeat(out, size, len, ' ', pad);
         if (sign) put_char(out, size, len, sign);
@@ -521,8 +524,9 @@ static void format_float(char *out, size_t size, size_t *len,
         if (flags & FL_LEFT) put_repeat(out, size, len, ' ', pad);
     } else {
         int int_len = (nsig > 0 && eff_exp >= 0) ? (eff_exp + 1) : 1;
-        int body_len = int_len + dot + frac_prec;
-        int total_len = (sign ? 1 : 0) + body_len;
+        int64_t total = int_len + dot + frac_digits + (sign != 0);
+        if (total > INT32_MAX) { *len = (size_t)INT32_MAX + 1; return; }
+        int total_len = (int)total;
         int pad = width > total_len ? width - total_len : 0;
         if (!(flags & FL_LEFT) && !zero_pad) put_repeat(out, size, len, ' ', pad);
         if (sign) put_char(out, size, len, sign);
