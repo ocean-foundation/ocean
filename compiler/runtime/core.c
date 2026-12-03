@@ -1665,14 +1665,6 @@ static void unwind(OcArr *msg, int64_t site, OcFrame *start, OcFrame *traceFrom,
         /* the panic continues past this frame: release what it owns */
         if (f->locals && (p.recovered || thread_returning || recovery_possible(f->prev))) drop_locals(f, 0);
     }
-    if (thread_returning) {
-        clear_panics_for_frame(NULL, 1);
-        oc_in_defer = 0;
-        oc_top = NULL;
-        thread_return_cur = NULL;
-        thread_return_next = NULL;
-        longjmp(thread_return_jb, 1);
-    }
     oc_trace(p.header, p.header_length, site, traceFrom, traceSite);
     die();
 }
