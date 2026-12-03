@@ -378,7 +378,7 @@ struct Probe { line string; owner int; kind i8; }   // kind: 't' macro type, 'k'
 
 // probe evaluates macro types and values, enum constants, and record layouts.
 func probe(g *Gen, o *Options, dir string, base []string) string {
-    gen := "_Generic((X), _Bool: 1, char: 2, signed char: 2, unsigned char: 3, short: 4, unsigned short: 5, int: 6, unsigned int: 7, long: 8, unsigned long: 9, long long: 10, unsigned long long: 11, float: 12, double: 13, char *: 14, const char *: 14, long double: 15, default: 0)";
+    gen := "_Generic((X), _Bool: 1, char: 2, signed char: 2, unsigned char: 3, short: 4, unsigned short: 5, int: 6, unsigned int: 7, long: 8, unsigned long: 9, long long: 10, unsigned long long: 11, float: 12, double: 13, char *: 14, const char *: 14, long double: 15, int *: 16, const int *: 16, unsigned int *: 17, const unsigned int *: 17, unsigned short *: 18, const unsigned short *: 18, default: 0)";
     types := make([]*Probe);
     for (i, m := range g.macros) {
         p := new(Probe);
@@ -431,6 +431,18 @@ func probe(g *Gen, o *Options, dir string, base []string) string {
             vals.append(p);
         } else if (m.kind == 12 || m.kind == 13) { m.value = floatLiteral(m.body); m.ok = m.value != ""; }
         else if (m.kind == 14) { m.value = stringLiteral(m.body); m.ok = m.value != ""; }
+        else if (m.kind >= 16 && m.kind <= 18 && wideString(m.body)) {
+            units, wok := wideLiteral(m.body, m.kind == 18 ? 16 : 32);
+            m.ok = wok;
+            if (wok) {
+                b: util.Buf;
+                b.Add("{");
+                for (k, u := range units) { if (k > 0) b.Add(", "); b.AddInt(u); }
+                b.Add("}");
+                m.value = b.String();
+                m.units = len(units);
+            }
+        }
     }
     for (i, c := range g.consts) {
         p := new(Probe);
@@ -836,11 +848,100 @@ func stringLiteral(body string) string {
 }
 
 // wideString reports a body that is a wide or UTF-16/32 C string literal
-// (L"x", u"x", U"x"), which has no Ocean string equivalent.
+// (L"x", u"x", U"x"), which becomes a constant buffer of code units.
 func wideString(body string) bool {
     s := strings.TrimSpace(body);
     for (len(s) >= 2 && s[0] == '(' && s[len(s) - 1] == ')') s = strings.TrimSpace(s[1:len(s) - 1]);
     return len(s) >= 2 && (s[0] == 'L' || s[0] == 'u' || s[0] == 'U') && s[1] == '"';
+}
+
+// wideLiteral decodes adjacent wide (L"x"), UTF-16 (u"x") or UTF-32 (U"x")
+// C string literals, possibly beside plain ones, into code units of the given
+// width, NUL included. UTF-8 source text and \u escapes are encoded as UTF-16
+// or UTF-32; \x and octal escapes are code units as written.
+func wideLiteral(body string, bits int) ([]int, bool) {
+    s := strings.TrimSpace(body);
+    for (len(s) >= 2 && s[0] == '(' && s[len(s) - 1] == ')') s = strings.TrimSpace(s[1:len(s) - 1]);
+    units := make([]int);
+    max := bits == 16 ? 65535 : 4294967295;
+    i := 0;
+    prefix: i8 = 0;
+    for (i < len(s)) {
+        c := s[i];
+        if (c == ' ' || c == '\t') { i++; continue; }
+        if (c == 'L' || c == 'u' || c == 'U') {
+            if (i + 1 >= len(s) || s[i + 1] != '"' || (prefix != 0 && prefix != c)) return units, false;
+            prefix = c; i++; c = s[i];
+        }
+        if (c != '"') return units, false;
+        i++;
+        for (;;) {
+            if (i >= len(s)) return units, false;
+            c = s[i];
+            if (c == '"') { i++; break; }
+            if (c == '\\') {
+                i++;
+                if (i >= len(s)) return units, false;
+                e := s[i];
+                i++;
+                v := -1;
+                if (e == 'n') v = 10;
+                else if (e == 't') v = 9;
+                else if (e == 'r') v = 13;
+                else if (e == '\\' || e == '"' || e == '\'' || e == '?') v = e -> int;
+                else if (e == 'a') v = 7;
+                else if (e == 'b') v = 8;
+                else if (e == 'f') v = 12;
+                else if (e == 'v') v = 11;
+                else if (e == 'x') {
+                    v = 0; n := 0;
+                    for (i < len(s) && hexDigitOK(s[i])) { v = v * 16 + hexDigit(s[i]); i++; n++; if (v > max) return units, false; }
+                    if (n == 0) return units, false;
+                } else if (e >= '0' && e <= '7') {
+                    v = (e - '0') -> int;
+                    for (k := 0; k < 2 && i < len(s) && s[i] >= '0' && s[i] <= '7'; k++) { v = v * 8 + (s[i] - '0') -> int; i++; }
+                } else if (e == 'u' || e == 'U') {
+                    want := e == 'u' ? 4 : 8;
+                    cp := 0;
+                    for (k := 0; k < want; k++) {
+                        if (i >= len(s) || !hexDigitOK(s[i])) return units, false;
+                        cp = cp * 16 + hexDigit(s[i]); i++;
+                    }
+                    if (!addCodePoint(&units, cp, bits)) return units, false;
+                    continue;
+                } else return units, false;
+                units.append(v);
+                continue;
+            }
+            // one UTF-8 encoded code point of the source text
+            b0 := (c -> int) & 255;
+            n := b0 < 0x80 ? 1 : b0 >= 0xf0 ? 4 : b0 >= 0xe0 ? 3 : b0 >= 0xc0 ? 2 : 0;
+            if (n == 0 || i + n > len(s)) return units, false;
+            cp := n == 1 ? b0 : n == 2 ? b0 & 0x1f : n == 3 ? b0 & 0x0f : b0 & 0x07;
+            for (k := 1; k < n; k++) {
+                b := (s[i + k] -> int) & 255;
+                if ((b & 0xc0) != 0x80) return units, false;
+                cp = (cp << 6) | (b & 0x3f);
+            }
+            i += n;
+            if (!addCodePoint(&units, cp, bits)) return units, false;
+        }
+    }
+    if (prefix == 0) return units, false;   // plain strings are not wide
+    units.append(0);
+    return units, true;
+}
+
+// addCodePoint appends a Unicode scalar value as UTF-16 or UTF-32 units.
+func addCodePoint(units *[]int, cp int, bits int) bool {
+    if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return false;
+    if (bits == 16 && cp > 0xffff) {
+        cp -= 0x10000;
+        (*units).append(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+        return true;
+    }
+    (*units).append(cp);
+    return true;
 }
 
 func hexDigitOK(c i8) bool { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }

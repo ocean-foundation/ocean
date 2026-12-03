@@ -2434,10 +2434,13 @@ files Clang evaluates, so no C is parsed by hand.
   for an enum with no negative values, `i32`, a 64-bit type for wide values,
   or a fixed underlying type such as `u8` for `enum E : unsigned char`), and
   its constants `A: const E = 0;`; constants of an anonymous enum get their
-  own C type. String constants must be adjacent plain or `u8` literals.
-  Function-like macros are not translated; `long double`, wide (`L"x"`,
-  `u"x"`, `U"x"`), and non-literal constants are listed in the trailing
-  comment.
+  own C type. String constants must be adjacent plain or `u8` literals. A
+  wide string literal (`L"x"`, `u"x"`, `U"x"`) becomes a constant buffer of
+  its NUL-terminated code units in the target's element type
+  (`W: const buffer<i32, 2> = {120, 0};` for `wchar_t` on Linux; `u16` for
+  `u"x"` and Windows `wchar_t`, `u32` for `U"x"`); copy it into a variable to
+  pass it to C. Function-like macros are not translated; `long double` and
+  non-literal constants are listed in the trailing comment.
 - **Function pointers and globals.** A function pointer becomes an extern func
   type (§6.13), or `*void` when variadic or not expressible. A global variable
   becomes an `export extern` variable (§11.6), used from other packages under
