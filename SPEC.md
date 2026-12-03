@@ -2363,7 +2363,9 @@ through the C ABI.
 **Libraries called from C.** When C calls into an Ocean library, there is no
 Ocean `main`:
 
-- `os.Args()` is empty, since no command line is passed to the library.
+- `os.Args()` holds the host program's command line where the platform
+  makes it available to a library (glibc and other Linux C libraries, macOS,
+  Windows); on WebAssembly it is empty.
 - `threads.Return()` called from an `extern func` running on the C program's
   main thread ends the whole process (status 0); the C caller does not resume.
 - The threads runtime treats the thread that runs the load-time constructor

@@ -1278,8 +1278,8 @@ extern func byValue(a *void, b *void) i32 {
   no per-call initialization check: C code calling an extern func from its own
   constructors may see zero-valued globals, so call into Ocean from `main` or
   later. On WebAssembly they are also module exports.
-- Library limits when called from C: `os.Args()` is empty; `threads.Return()`
-  on the C main thread exits the process; the constructor's thread is the
+- Library limits when called from C: `os.Args()` holds the host's command
+  line (empty on Wasm); `threads.Return()` on the C main thread exits the process; the constructor's thread is the
   threads runtime's main thread; only one Ocean library per C program (each
   embeds the runtime, whose symbols clash). A dynamically linked executable's
   extern funcs are in its dynamic symbol table, so `dlsym` finds them.
