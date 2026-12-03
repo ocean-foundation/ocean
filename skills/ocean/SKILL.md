@@ -1230,7 +1230,9 @@ extern func exported(arg i32) float {
 
 - Use it to give a library (non-`main` root package) its C entry points, or to
   export symbols from an executable that C code linked into it calls by name. A
-  C caller just declares `double exported(int);` and links the object.
+  C caller just declares `double exported(int);` and links the object;
+  `ocean build --header lib.h` (or `-h lib.h`) writes those declarations, with
+  the structs they pass, to a C header.
 - `&extern.f` is its C function pointer, typed `extern func(...)` with its
   signature (assignable to `*void`), for C callbacks such as a `qsort`
   comparator or `pthread_create` start routine (it also works on a file's

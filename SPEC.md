@@ -2578,7 +2578,7 @@ executable. File paths are relative to the compiler's working directory.
 
 ## 15. Compilation targets and tools (informative)
 
-- `ocean build [--check|--emit-llvm|--static|-s] [-ldflags flags] [-o out] [location]`,
+- `ocean build [--check|--emit-llvm|--static|-s] [-ldflags flags] [-o out] [--header|-h out.h] [location]`,
   `ocean run [--static|-s] [-ldflags flags] [location] [args…] [-- literal args]`,
   `ocean check [--all-targets] [location]`, `ocean check --lsp`,
   `ocean test [locations…] [--json] [--outfile|-o path] [--jsonfile path] [--include-passed|-v] [--timeout dur] [-t n] [--single-threaded] [--notty]`,
@@ -2591,6 +2591,14 @@ executable. File paths are relative to the compiler's working directory.
   `-ldflags "-lname -Ldir"` (also `-l name`, `-L dir`) adds C libraries and
   library search directories to the final link of an executable, after the
   modules' `link` inputs (§4.2).
+- `ocean build --header out.h` (also `-h out.h`, `--header=out.h`) also writes
+  a C header declaring the `extern func`s (§11.9) of the program's
+  non-standard packages, with `<stdint.h>` and `<stdbool.h>` types, `extern "C"`
+  for C++, and a definition of each C-compatible struct or union they pass by
+  value or through a pointer. Pointers to types C cannot spell are `void *`;
+  a parameter named with a C keyword is left unnamed. A struct is tagged with
+  its Ocean name, prefixed with its package name (`pkg_Name`) when another
+  package's struct already took it; the built package names its structs first.
 - `ocean check --all-targets` runs the checker and IR generation (but not
   Clang, so no target toolchains are needed) for the package and its tests once
   per supported target, selecting each target's target blocks (§4.8), and

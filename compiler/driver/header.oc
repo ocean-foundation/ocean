@@ -1,0 +1,201 @@
+package driver;
+import "github.com/ocean-foundation/ocean/compiler/ast";
+import "github.com/ocean-foundation/ocean/compiler/check";
+import "github.com/ocean-foundation/ocean/compiler/util";
+import "path" as filepath;
+import "strconv";
+import "strings";
+
+// A C header (ocean build --header, SPEC §15) declares the program's extern
+// funcs (SPEC §11.9) for C callers, with the structs they pass by value.
+
+struct header {
+    c *check.Checker;
+    tags map[string]string;      // struct type key -> C tag
+    owners map[string]string;    // C tag -> struct type key
+    defined map[string]bool;     // struct type key -> definition emitted
+    structs util.Buf;            // struct definitions, dependencies first
+}
+
+// cKeywords are C and C++ keywords that cannot name a parameter or field.
+func cKeyword(name string) bool {
+    for (_, k := range []string{"auto", "break", "case", "char", "const", "continue", "default", "do", "double",
+        "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict",
+        "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned",
+        "void", "volatile", "while", "bool", "true", "false", "class", "delete", "new", "this", "template",
+        "typename", "namespace", "operator", "private", "protected", "public", "virtual", "friend", "using",
+        "catch", "throw", "try", "explicit", "mutable", "export", "nullptr", "alignas", "alignof"}) {
+        if (name == k) return true;
+    }
+    return false;
+}
+
+// cIdent makes an Ocean identifier a C one: non-ASCII bytes become '_'.
+func cIdent(name string) string {
+    b: util.Buf;
+    for (i := 0; i < len(name); i++) {
+        ch := name[i];
+        ok := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || (i > 0 && ch >= '0' && ch <= '9');
+        b.Addc(ok ? ch : '_');
+    }
+    return b.String();
+}
+
+// fieldName is the C spelling of a struct field.
+func fieldName(name string) string {
+    n := cIdent(name);
+    return cKeyword(n) ? n + "_" : n;
+}
+
+// declarator spells t in C around inner (a name, or "" for an abstract type).
+func (h *header) declarator(t *ast.Type, inner string) string {
+    u := check.Underlying(t);
+    switch (u.kind) {
+    case ast.TK.Bool: return join("bool", inner);
+    case ast.TK.Int:
+        return join((u.signed ? "int" : "uint") + strconv.Itoa(u.bits) + "_t", inner);
+    case ast.TK.Float: return join(u.bits == 32 ? "float" : "double", inner);
+    case ast.TK.Ptr:
+        if (check.IsCFunc(u)) return h.funcPointer(u.elem, inner);
+        return h.pointer(u.elem, inner);
+    case ast.TK.Buffer:
+        if (u.len == -2) return h.pointer(u.elem, inner);
+        if (u.len > 0) return h.declarator(u.elem, inner + "[" + strconv.Itoa(u.len) + "]");
+    case ast.TK.Struct: return join(h.structRef(u), inner);
+    }
+    return join("void", inner);
+}
+
+func join(base string, inner string) string { return inner == "" ? base : base + " " + inner; }
+
+// pointer spells a pointer to elem; one to a type C cannot spell is void *.
+func (h *header) pointer(elem *ast.Type, inner string) string {
+    if (check.IsCFunc(elem)) return h.funcPointer(check.Underlying(elem).elem, "*" + inner);
+    e := check.Underlying(elem);
+    if (!h.spellable(e, 0)) return join("void", "*" + inner);
+    if (e.kind == ast.TK.Buffer && e.len > 0) return h.declarator(e, "(*" + inner + ")");
+    return h.declarator(e, "*" + inner);
+}
+
+// spellable reports whether C has a type with t's layout.
+func (h *header) spellable(t *ast.Type, depth int) bool {
+    u := check.Underlying(t);
+    switch (u.kind) {
+    case ast.TK.Bool, ast.TK.Float, ast.TK.Ptr: return true;
+    case ast.TK.Int: return u.bits == 8 || u.bits == 16 || u.bits == 32 || u.bits == 64;
+    case ast.TK.Buffer: return u.len == -2 || (u.len > 0 && depth < 64 && h.spellable(u.elem, depth + 1));
+    case ast.TK.Struct: return check.CStructProblem(h.c, u) == "";
+    }
+    return false;
+}
+
+// funcPointer spells a C function pointer of signature ft.
+func (h *header) funcPointer(ft *ast.Type, inner string) string {
+    return h.result(ft, "(*" + inner + ")(" + h.params(ft, make([]*ast.Node)) + ")");
+}
+
+func (h *header) result(ft *ast.Type, inner string) string {
+    if (len(ft.results) == 0) return "void " + inner;
+    return h.declarator(ft.results[0], inner);
+}
+
+func (h *header) params(ft *ast.Type, names []*ast.Node) string {
+    if (len(ft.params) == 0) return "void";
+    b: util.Buf;
+    for (i, p := range ft.params) {
+        if (i > 0) b.Add(", ");
+        name := "";
+        if (i < len(names) && names[i].name != "" && names[i].name != "_") {
+            name = cIdent(names[i].name);
+            if (cKeyword(name)) name = "";
+        }
+        b.Add(h.declarator(p, name));
+    }
+    return b.String();
+}
+
+// structRef is "struct tag" (or "union tag") for a C-compatible struct,
+// defining it (and the structs it holds) the first time.
+func (h *header) structRef(u *ast.Type) string {
+    key := check.TypeKey(u);
+    kw := u.sym.isUnion ? "union " : "struct ";
+    if (u.sym.anon) return kw + h.body(u);
+    tag, ok := h.tags[key];
+    if (!ok) {
+        tag = cIdent(check.TypeString(u));
+        _, taken := h.owners[tag];
+        if (taken && !strings.HasPrefix(tag, cIdent(u.sym.pkg.name) + "_")) tag = cIdent(u.sym.pkg.name) + "_" + tag;
+        for (n := 2; ; n++) {
+            _, clash := h.owners[tag];
+            if (!clash) break;
+            tag = tag + "_" + strconv.Itoa(n);
+        }
+        h.tags[key] = tag;
+        h.owners[tag] = key;
+    }
+    if (!isSetBool(h.defined, key)) {
+        h.defined[key] = true;
+        body := h.body(u);
+        h.structs.Add(kw).Add(tag).Add(" ").Add(body).Add(";\n\n");
+    }
+    return kw + tag;
+}
+
+func isSetBool(m map[string]bool, k string) bool { v, ok := m[k]; return ok && v; }
+
+// body is a struct's field list in braces; an unnamed field of an anonymous
+// struct type is a C11 anonymous member.
+func (h *header) body(u *ast.Type) string {
+    b: util.Buf;
+    b.Add("{");
+    for (_, f := range h.c.FieldsOf(u)) {
+        b.Add(" ").Add(h.declarator(f.ty, f.name == "" ? "" : fieldName(f.name))).Add(";");
+    }
+    b.Add(" }");
+    return b.String();
+}
+
+// guardName is the include guard for a header path: FOO_H for out/foo.h.
+func guardName(path string) string {
+    base := filepath.Base(path);
+    b: util.Buf;
+    for (i := 0; i < len(base); i++) {
+        ch := base[i];
+        if (ch >= 'a' && ch <= 'z') b.Addc(ch - 32);
+        else if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) b.Addc(ch);
+        else b.Addc('_');
+    }
+    g := b.String();
+    if (len(g) == 0 || (g[0] >= '0' && g[0] <= '9')) g = "OCEAN_" + g;
+    return g;
+}
+
+// CHeader is a C header declaring the extern funcs of the program's
+// non-standard packages, importers before the packages they import.
+func CHeader(p *Program, path string) string {
+    h := new(header);
+    h.c = p.checker;
+    h.tags = make(map[string]string);
+    h.owners = make(map[string]string);
+    h.defined = make(map[string]bool);
+    decls: util.Buf;
+    // the built package first, so its structs keep their own names
+    for (i := len(p.order) - 1; i >= 0; i--) {
+        pkg := p.order[i];
+        if (pkg.std) continue;
+        for (_, s := range pkg.syms) {
+            if (s.kind != ast.SK.Func || !s.cexport || s.ty.kind != ast.TK.Func) continue;
+            decls.Add(h.result(s.ty, s.name + "(" + h.params(s.ty, s.node.list) + ")")).Add(";\n");
+        }
+    }
+    guard := guardName(path);
+    out: util.Buf;
+    out.Add("/* Code generated by ocean build --header. DO NOT EDIT. */\n\n");
+    out.Add("#ifndef ").Add(guard).Add("\n#define ").Add(guard).Add("\n\n");
+    out.Add("#include <stdbool.h>\n#include <stdint.h>\n\n");
+    out.Add("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
+    out.AddBuf(&h.structs);
+    out.AddBuf(&decls);
+    out.Add("\n#ifdef __cplusplus\n}\n#endif\n\n#endif /* ").Add(guard).Add(" */\n");
+    return out.String();
+}
