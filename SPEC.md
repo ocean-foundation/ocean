@@ -755,8 +755,9 @@ elements. It can grow.
   are runtime bounds errors. `array()` also works on strings, yielding a mutable
   `array<i8>`.
 - A mutation method requires a writable (non-immutable) dynamic array.
-- `free(d)` releases the backing storage early; using `d` afterwards (in the
-  same function, before reassigning it) is a compile error.
+- `free(d)` requires writable storage and clears the variable after releasing its
+  value. Using a local variable after freeing it and before reassigning it is a
+  compile error. A closure cannot free a captured array or string variable.
 - **`mixed []I`** (where `I` is an interface or `any`) allows elements of
   different concrete types, each satisfying `I`. A non-mixed `[]I` is
   **homogeneous**: all elements must have the same concrete type (checked at
