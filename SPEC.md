@@ -2183,7 +2183,9 @@ executable. File paths are relative to the compiler's working directory.
   `ocean clean --cache`, `ocean fix [locations…]`, `ocean -v|--version`,
   `ocean target --list`, `ocean target --sets`,
   `ocean target [--force | --remove] [--<set>...] [<target>...]`.
-  `-ldflags "-X importpath.name=value"` sets a package-level string variable.
+  `-ldflags "-X importpath.name=value"` replaces a package-level initializer.
+  Declare the target explicitly as `string` or initialize it with a string
+  literal. When replaced, the original initializer is skipped.
 - `ocean fetch` downloads declared external dependencies into the module cache
   and updates `ocean.mod` and `ocean.sum` (§4.3).
 - `ocean fix` rewrites removed postfix type syntax to prefix syntax in place
