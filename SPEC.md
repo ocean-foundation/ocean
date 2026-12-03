@@ -1713,6 +1713,9 @@ Platform = 'linux' | 'macos' | 'windows' .
   scalar variable (integer, float, `bool`), pointer, or unsized `buffer<T>` as a
   **memory operand** of its storage width. Repeated uses share one operand. At most 4 distinct operands
   for `aarch64` and `riscv64`; none for `wasm`; unlimited for `x86_64`.
+- On x86-64, interpolated operands are staged in stack slots. If the block
+  changes an operand variable's original storage through an alias, that change
+  takes precedence over writes to its interpolated slot.
 - x86-64 uses Intel syntax. The block is treated as clobbering general and
   vector registers, flags, and memory. It must not return, branch out, or unwind,
   and must restore the stack pointer. Reserved registers: x86-64 `rbp`; AArch64
