@@ -1208,6 +1208,19 @@ void oc_hom_range(OcArr *a, int64_t start, int64_t count) {
     }
 }
 
+/* Adjacent initialized slots make sequential writes cheap even when a long
+ * prefix is null. Ignore the replaced slot when choosing the reference type. */
+void oc_hom_store_check(OcArr *a, int64_t index, const OcType *type) {
+    if (!type || alen(a) < 2) return;
+    const OcAny *items = (const OcAny *)a->data;
+    const OcType *ref = index > 0 ? items[index - 1].t : NULL;
+    if (!ref && index < a->len - 1) ref = items[index + 1].t;
+    for (int64_t i = 0; !ref && i < a->len; i++) {
+        if (i != index) ref = items[i].t;
+    }
+    if (ref && ref != type) __builtin_trap();
+}
+
 /* Fixed-array block from a dynamic array (array() method). */
 void *oc_arr_to_block(OcArr *a, const OcType *elem) {
     int64_t n = alen(a), off = array_elems_offset(elem);
