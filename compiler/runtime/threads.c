@@ -494,7 +494,9 @@ void ocean_threads_mutex_lock(void *slot) {
     Sync *s = sync_enter(slot);
     while (s->locked && !sync_is_closed(s)) {
         if (cancelled()) { unlock(&s->gate); sync_release(s); ocean_runtime_thread_return(); }
+        s->waiters++;
         cond_wait(&s->changed, &s->gate);
+        s->waiters--;
     }
     if (sync_is_closed(s)) { unlock(&s->gate); sync_release(s); oc_panic_sync_closed(); }
     // Cancel before taking ownership, so an unregistered defer cannot strand it.
@@ -553,6 +555,14 @@ void ocean_threads_group_wait(void *slot) {
     unlock(&s->gate);
     sync_release(s);
     ocean_threads_checkpoint();
+}
+/* Native regression tests use this snapshot to wait for the actual wait boundary. */
+int64_t ocean_threads_sync_waiters(void *slot) {
+    Sync *s = sync_enter(slot);
+    int64_t count = s->waiters;
+    unlock(&s->gate);
+    sync_release(s);
+    return count;
 }
 void ocean_threads_group_destroy(void *slot) { destroy_sync_slot(slot); }
 void ocean_threads_group_close(void *slot) { destroy_sync_slot(slot); }
