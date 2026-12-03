@@ -287,7 +287,7 @@ enum {
 };
 static void put_char(char *out, size_t size, size_t *len, char c) {
     if (size && *len < size - 1) out[*len] = c;
-    (*len)++;
+    if (*len <= (size_t)INT32_MAX) (*len)++;
 }
 static void put_repeat(char *out, size_t size, size_t *len, char c, int count) {
     while (count-- > 0) put_char(out, size, len, c);
