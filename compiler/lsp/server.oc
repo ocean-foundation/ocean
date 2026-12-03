@@ -332,39 +332,34 @@ func WorkerMain() int {
 
 func isolatedWorkerWith(argv array<string>, timeoutSec float, s *Server, d *Document, method string, params *J) string {
     if (len(argv) == 0 || argv[0] == "") return answer(s, d, method, params);
-    inR, inW, ok1 := util.Pipe();
-    outR, outW, ok2 := util.Pipe();
-    if (!ok1 || !ok2) {
-        if (ok1) { util.CloseFd(inR); util.CloseFd(inW); }
-        if (ok2) { util.CloseFd(outR); util.CloseFd(outW); }
-        return answer(s, d, method, params);
+    deadline := util.MonoSeconds() + timeoutSec;
+    // A worker that never reads stdin cannot block the server on a pipe write.
+    dir, made := util.MakeTempDir("ocean-lsp-worker-");
+    if (!made) return fallback(method);
+    defer util.RemoveAll(dir);
+    request := dir + "/request";
+    if (!util.WriteFileMode(request, encodeWorkerRequest(s, d, method, params), 384)) return fallback(method);
+    inR := util.OpenRead(request);
+    if (inR < 0) return fallback(method);
+    outR, outW, ok := util.Pipe();
+    if (!ok) {
+        util.CloseFd(inR);
+        return fallback(method);
     }
-    util.SetCloexec(inW);
     util.SetCloexec(outR);
     maps := []int{inR, 0, outW, 1};
-    pid := util.SpawnMapped(argv, maps, false, false);
+    pid := util.SpawnMapped(argv, maps, false, true);
     util.CloseFd(inR);
     util.CloseFd(outW);
     if (pid < 0) {
-        util.CloseFd(inW);
         util.CloseFd(outR);
         return fallback(method);
     }
-    payload := encodeWorkerRequest(s, d, method, params);
-    wrote := util.WriteFd(inW, payload);
-    util.CloseFd(inW);
-    if (!wrote) {
-        util.Kill(pid, 9);
-        util.CloseFd(outR);
-        util.Wait(pid);
-        return fallback(method);
-    }
-    deadline := util.MonoSeconds() + timeoutSec;
     outBuf: util.Buf;
     for (;;) {
         rem := deadline - util.MonoSeconds();
         if (rem <= 0.0) {
-            util.Kill(pid, 9);
+            util.KillGroup(pid, 9);
             util.CloseFd(outR);
             util.Wait(pid);
             return fallback(method);
@@ -380,9 +375,17 @@ func isolatedWorkerWith(argv array<string>, timeoutSec float, s *Server, d *Docu
         }
     }
     util.CloseFd(outR);
-    st := util.Wait(pid);
-    if (st.Failed || st.Signal != 0 || st.Code != 0) return fallback(method);
-    return outBuf.String();
+    for (util.MonoSeconds() < deadline) {
+        done, st := util.WaitNoHang(pid);
+        if (done) {
+            if (st.Failed || st.Signal != 0 || st.Code != 0) return fallback(method);
+            return outBuf.String();
+        }
+        util.Poll(make([]int), make([]int), 10);
+    }
+    util.KillGroup(pid, 9);
+    util.Wait(pid);
+    return fallback(method);
 }
 
 func isolatedWorker(s *Server, d *Document, method string, params *J) string {
