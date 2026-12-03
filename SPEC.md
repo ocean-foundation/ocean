@@ -2144,7 +2144,7 @@ forward-referenced globals. Runtime-sized buffer globals are rejected.
 | Calling an uninitialized function value | `Panic: call of an uninitialized function`; recoverable |
 | `panic`, `return panic`, `unwrap` failure | `Panic: <message>` + location + call trace; recoverable |
 | Missing map key on single-value read | `Panic: map key does not exist`; recoverable |
-| Using a closed mutex or wait group, including a waiter woken by closing it | `Panic: synchronizer closed`; recoverable |
+| Using a closed mutex or wait group, including a waiter woken by closing it | `Panic: synchronization object is closed`; recoverable |
 | Method call on null interface | `Panic: method call on null interface`; recoverable |
 | Integer division or remainder by zero | `Panic: ...`; recoverable |
 | Negative shift count | `Panic: ...`; recoverable |
