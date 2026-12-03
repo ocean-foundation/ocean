@@ -1393,8 +1393,8 @@ unrelated struct is an error).
   For `[][]int + []int` the right side is one element.
 - Fixed arrays: `[N]T + [M]T` is `[N+M]T` (or `array<T>` if a length is not static).
 - For a writable dynamic array, `A += B` / `A += e` replaces `A` with the
-  concatenation. `+=` cannot widen the element type to `any`. Use `+` to
-  construct a larger fixed array.
+  concatenation. `+=` cannot widen the element type to `any`. When `+` is used
+  on fixed arrays, it constructs a bigger fixed array.
 - Operands are unchanged; elements are copied by value. Two raw buffers cannot be added.
 
 ### 9.4 Indexing
