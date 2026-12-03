@@ -1250,7 +1250,8 @@ static int64_t map_find(const OcMap *m, const void *key, uint64_t h) {
 static uint64_t key_hash(const OcType *kt, const void *key) { return oc_hash(key, kt) | 2; }
 static void map_grow(OcMap *m) {
     int64_t old = m->cap; uint64_t *oh = m->hashes; char *ok = m->keys, *ov = m->vals;
-    int64_t cap = old ? ((m->count + 1) < old / 2 ? old : checked_i64_mul(old, 2)) : 8;
+    /* Rebuild in place only when clearing tombstones leaves room for churn. */
+    int64_t cap = old ? ((m->count + 1) <= old / 4 ? old : checked_i64_mul(old, 2)) : 8;
     while ((m->count + 1) > cap / 2) cap = checked_i64_mul(cap, 2);
     int64_t ks = m->kt->size ? m->kt->size : 1;
     int64_t vs = m->vt->size ? m->vt->size : 1;
