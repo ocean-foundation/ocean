@@ -612,8 +612,11 @@ int vsnprintf(char *out, size_t size, const char *f, va_list args) {
         if (spec == 's') {
             const char *s = va_arg(args, const char *);
             if (!s) s = "(null)";
-            int slen = 0;
-            while ((precision < 0 || slen < precision) && s[slen]) slen++;
+            size_t scanned = 0;
+            size_t limit = precision < 0 ? (size_t)INT32_MAX + 1 : (size_t)precision;
+            while (scanned < limit && s[scanned]) scanned++;
+            if (scanned > (size_t)INT32_MAX) { len = (size_t)INT32_MAX + 1; break; }
+            int slen = (int)scanned;
             int pad = width > slen ? width - slen : 0;
             if (!(flags & FL_LEFT)) put_repeat(out, size, &len, ' ', pad);
             put_str(out, size, &len, s, slen);
