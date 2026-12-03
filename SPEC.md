@@ -2399,7 +2399,11 @@ files Clang evaluates, so no C is parsed by hand.
 - **Which declarations.** Those in the named headers. A header path also
   covers the other headers in its directory; a system header named with a
   directory (`SDL2/SDL.h`) covers that directory; one named without
-  (`zlib.h`) covers only itself. Types they use from other headers are
+  (`zlib.h`) covers itself. A covered header also covers the `bits/` headers
+  it includes, and a covered header with no declarations of its own (glibc's
+  `poll.h` is only `#include <sys/poll.h>`) covers the headers it includes;
+  names reserved to the C implementation (`__x`, `_X`) in headers covered
+  this way are left out. Types they use from other headers are
   translated as needed: structs used only through pointers become opaque
   handles, and other typedefs resolve to their underlying types.
 - **Types.** C integer and float types map by size on each target (`long` is
