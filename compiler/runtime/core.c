@@ -437,16 +437,22 @@ static int64_t sext_bits(uint64_t v, int64_t bits) {
     v &= ((uint64_t)1 << bits) - 1;
     return (int64_t)((v ^ m) - m);
 }
+/* Loads go through memcpy: a packed field (SPEC 6.7.4) may be misaligned, and
+ * strict-alignment hardware traps on an ordinary access to it. */
 static uint64_t load_u(const void *p, int64_t size) {
     uint64_t v = 0;
     memcpy(&v, p, (size_t)(size > 8 ? 8 : size));
     return v;
 }
+static double load_float(const OcType *t, const void *p) {
+    if (t->bits == 32) { float f; memcpy(&f, p, sizeof f); return f; }
+    double d; memcpy(&d, p, sizeof d); return d;
+}
 
 /* Numeric view of a boxed number for exact cross-type comparison. */
 typedef struct { int kind; /* 0 int, 1 float */ int neg; uint64_t mag[4]; int wide; double f; long double ld; } Num;
 static int num_of(const OcType *t, const void *p, int64_t *ival, uint64_t *uval, double *fval, int *isunsigned) {
-    if (t->kind == K_FLOAT) { *fval = t->bits == 32 ? *(const float *)p : *(const double *)p; return 2; }
+    if (t->kind == K_FLOAT) { *fval = load_float(t, p); return 2; }
     if (t->kind == K_BOOL) return 0;
     if (t->kind != K_INT) return 0;
     if (t->bits > 64) return 3;
@@ -684,7 +690,7 @@ int64_t oc_equal(const void *a, const void *b, const OcType *t) {
         if (t->bits < 64) { uint64_t m = ((uint64_t)1 << t->bits) - 1; x &= m; y &= m; }
         return x == y;
     }
-    case K_FLOAT: return t->bits == 32 ? *(const float *)a == *(const float *)b : *(const double *)a == *(const double *)b;
+    case K_FLOAT: return load_float(t, a) == load_float(t, b);
     case K_BOOL: return (*(const unsigned char *)a & 1) == (*(const unsigned char *)b & 1);
     case K_STRING: return oc_str_eq(*(OcArr *const *)a, *(OcArr *const *)b);
     case K_PTR: return load_u(a, t->size) == load_u(b, t->size);
@@ -1020,7 +1026,7 @@ void oc_data_copy_elems(void *dst, const void *src, int64_t count, const OcType 
 void *oc_box(const OcType *t, const void *value) {
     int64_t size = t->size;
     /* Unsized buffer views box as their address: the view is non-owning. */
-    if (t->kind == K_BUFFER && t->bits <= 0) return *(void *const *)value;
+    if (t->kind == K_BUFFER && t->bits <= 0) { void *view; memcpy(&view, value, sizeof view); return view; }   /* may be a packed field */
     if (t->kind == K_ARRAY && t->bits < 0) return oc_block_copy(*(void *const *)value, t->elem);
     void *d = oc_alloc(size);
     oc_copy(d, value, t);
