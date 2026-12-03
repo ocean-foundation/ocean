@@ -127,7 +127,7 @@ static void insert_free_block(OcBlock *b) {
     OcBlock **prev_link = &free_blocks;
     OcBlock *prev = NULL;
     OcBlock *cur = free_blocks;
-    while (cur && cur < b) {
+    while (cur && (uintptr_t)cur < (uintptr_t)b) {
         prev_link = prev ? &prev->next : &free_blocks;
         prev = cur;
         cur = cur->next;
