@@ -466,7 +466,9 @@ Inputs are passed after the program's object, dependents before their
 dependencies, each once. A module's inputs are placed by its first-loaded
 package (the deepest one in the import graph), so when one of its packages
 imports another module that imports another of its packages, its inputs come
-after that module's. Library builds (§4.6) ignore `link`: the program that
+after that module's. An input that several modules list is passed once, at
+its last position, so a library that both a dependent and its dependency link
+follows the dependency's inputs. Library builds (§4.6) ignore `link`: the program that
 links the library links them.
 
 ### 4.3 Import resolution
