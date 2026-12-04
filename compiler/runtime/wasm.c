@@ -591,7 +591,7 @@ int vsnprintf(char *out, size_t size, const char *f, va_list args) {
                 width = width * 10 + digit;
             }
         }
-        int precision = -1;
+        int precision = -1, precision_overflow = 0;
         if (*f == '.') {
             f++;
             if (*f == '*') {
@@ -602,7 +602,12 @@ int vsnprintf(char *out, size_t size, const char *f, va_list args) {
                 precision = 0;
                 while (*f >= '0' && *f <= '9') {
                     int digit = *f++ - '0';
-                    precision = precision > (INT32_MAX - digit) / 10 ? INT32_MAX : precision * 10 + digit;
+                    if (precision > (INT32_MAX - digit) / 10) {
+                        precision_overflow = 1;
+                        precision = INT32_MAX;
+                    } else {
+                        precision = precision * 10 + digit;
+                    }
                 }
             }
         }
@@ -643,6 +648,7 @@ int vsnprintf(char *out, size_t size, const char *f, va_list args) {
             continue;
         }
         if (spec == 'd' || spec == 'i' || spec == 'u' || spec == 'x' || spec == 'X' || spec == 'o' || spec == 'p') {
+            if (precision_overflow) goto overflow;
             unsigned long long v;
             char sign = 0;
             int nonzero = 0;
