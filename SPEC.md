@@ -1534,8 +1534,10 @@ Array dimensions in types are `TernaryExpr` expressions and buffer sizes are
 literal (excluding character literals), a `const` global of integer type
 whose initializer is a constant length (`N`, or `pkg.N` from another
 package), `sizeof(T)` or `sizeof(expr)` of a type with a fixed layout and no
-type parameters (`buffer<u8, sizeof(Header)>`), or unary `-`/`+`/`~` and
-binary `+ - * / % << >> & | ^` on constant lengths (`[N * 2 + 1]T`); it is a
+type parameters (`buffer<u8, sizeof(Header)>`), a cast of a constant length
+to an integer type, which wraps to that type (`[2 -> I]T`; `(300 -> u8)` is
+44), or unary `-`/`+`/`~` and binary `+ - * / % << >> & | ^` on constant
+lengths (`[N * 2 + 1]T`); it is a
 compile-time length (`[0]T` is allowed; `buffer<T, 0>` is an error). A type
 cannot contain its own size: `struct S { b buffer<u8, sizeof(S)>; }` is an
 error. A struct's value parameter is never constant, even when a `const`
