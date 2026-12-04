@@ -25,6 +25,14 @@ func (e *Env) lookup(s *ast.Symbol) *ast.Type {
 // Subst replaces type parameters bound in env.
 func Subst(t *ast.Type, env *Env) *ast.Type {
     if (nilT(t) || nilE(env) || len(env.params) == 0) return t;
+    memo: map[int]*ast.Type;
+    return substWalk(t, env, &memo);
+}
+
+func substWalk(t *ast.Type, env *Env, memo *map[int]*ast.Type) *ast.Type {
+    if (nilT(t)) return t;
+    cached, ok := (*memo)[t -> int];
+    if (ok) return cached;
     switch (t.kind) {
     case ast.TK.Param:
         r := env.lookup(t.sym);
@@ -32,7 +40,7 @@ func Subst(t *ast.Type, env *Env) *ast.Type {
         return t;
     case ast.TK.Ptr, ast.TK.Dyn, ast.TK.Array, ast.TK.Buffer:
         if (nilT(t.elem)) return t;
-        e := Subst(t.elem, env);
+        e := substWalk(t.elem, env, memo);
         if (e == t.elem) return t;
         n := ast.NewType(t.kind);
         n.elem = e; n.len = t.len; n.isMixed = t.isMixed; n.lenNode = t.lenNode;
@@ -42,40 +50,63 @@ func Subst(t *ast.Type, env *Env) *ast.Type {
         }
         return n;
     case ast.TK.Map:
-        k := Subst(t.key, env); v := Subst(t.elem, env);
+        k := substWalk(t.key, env, memo); v := substWalk(t.elem, env, memo);
         if (k == t.key && v == t.elem) return t;
         return MapOf(k, v);
     case ast.TK.Func, ast.TK.Tuple:
         changed := false;
         ps := make([]*ast.Type); rs := make([]*ast.Type);
-        for (_, p := range t.params) { q := Subst(p, env); if (q != p) changed = true; ps.append(q); }
-        for (_, r := range t.results) { q := Subst(r, env); if (q != r) changed = true; rs.append(q); }
+        for (_, p := range t.params) { q := substWalk(p, env, memo); if (q != p) changed = true; ps.append(q); }
+        for (_, r := range t.results) { q := substWalk(r, env, memo); if (q != r) changed = true; rs.append(q); }
         if (!changed) return t;
         n := ast.NewType(t.kind);
         n.params = ps; n.results = rs; n.variadic = t.variadic;
         return n;
-    case ast.TK.Struct, ast.TK.Enum, ast.TK.Interface:
+    case ast.TK.Struct, ast.TK.Enum:
         if (len(t.args) == 0) return t;
         changed := false;
         argl := make([]*ast.Type);
-        for (_, a := range t.args) { q := Subst(a, env); if (q != a) changed = true; argl.append(q); }
+        for (_, a := range t.args) { q := substWalk(a, env, memo); if (q != a) changed = true; argl.append(q); }
         if (!changed) return t;
         n := ast.NewType(t.kind);
         n.sym = t.sym; n.args = argl;
-        if (t.kind == ast.TK.Interface) {
-            for (_, m := range t.methods) {
-                nm := new(ast.Method);
-                nm.name = m.name; nm.ty = Subst(m.ty, env); nm.typeParams = m.typeParams; nm.sym = m.sym;
-                n.methods.append(nm);
+        return n;
+    case ast.TK.Interface:
+        if (!nilS(t.sym) && len(t.args) == 0) return t;
+        changed := false;
+        argl := make([]*ast.Type);
+        for (_, a := range t.args) { q := substWalk(a, env, memo); if (q != a) changed = true; argl.append(q); }
+        if (!nilS(t.sym)) {
+            if (!changed) return t;
+            n := ast.NewType(ast.TK.Interface);
+            n.sym = t.sym; n.args = argl; n.tilde = t.tilde;
+            (*memo)[t -> int] = n;
+            // Named generic type-list interfaces carry substituted .terms; methods compute lazily via methodsOf.
+            if (len(t.terms) > 0) {
+                for (_, term := range t.terms) n.terms.append(substWalk(term, env, memo));
             }
-            for (_, term := range t.terms) n.terms.append(Subst(term, env));
-            n.tilde = t.tilde;
+            return n;
         }
+        ms := make([]*ast.Method);
+        for (_, m := range t.methods) {
+            nm := substMethod(m, env, memo);
+            if (nm != m) changed = true;
+            ms.append(nm);
+        }
+        ts := make([]*ast.Type);
+        for (_, term := range t.terms) {
+            qt := substWalk(term, env, memo);
+            if (qt != term) changed = true;
+            ts.append(qt);
+        }
+        if (!changed) return t;
+        n := ast.NewType(ast.TK.Interface);
+        n.methods = ms; n.terms = ts; n.tilde = t.tilde;
         return n;
     case ast.TK.Union:
         changed := false;
         ts := make([]*ast.Type);
-        for (_, term := range t.terms) { q := Subst(term, env); if (q != term) changed = true; ts.append(q); }
+        for (_, term := range t.terms) { q := substWalk(term, env, memo); if (q != term) changed = true; ts.append(q); }
         if (!changed) return t;
         n := ast.NewType(ast.TK.Union);
         n.terms = ts; n.tilde = t.tilde;
@@ -90,13 +121,38 @@ func substList(c *Checker, ts []*ast.Type, env *Env) []*ast.Type {
     return out;
 }
 
+func substMethod(m *ast.Method, env *Env, memo *map[int]*ast.Type) *ast.Method {
+    rebind := false;
+    for (_, p := range m.typeParams) {
+        if (substWalk(p.constraint, env, memo) != p.constraint) rebind = true;
+    }
+    params := m.typeParams;
+    ty := substWalk(m.ty, env, memo);
+    if (rebind) {
+        params = make([]*ast.Symbol);
+        args := make([]*ast.Type);
+        for (_, p := range m.typeParams) {
+            clone := new(ast.Symbol);
+            *clone = *p;
+            params.append(clone);
+            clone.ty = ParamType(clone);
+            args.append(clone.ty);
+        }
+        bound := env.Extend(m.typeParams, args);
+        rebound: map[int]*ast.Type;
+        for (i, p := range m.typeParams) params[i].constraint = substWalk(p.constraint, bound, &rebound);
+        ty = substWalk(m.ty, bound, &rebound);
+    }
+    if (!rebind && ty == m.ty) return m;
+    nm := new(ast.Method);
+    nm.name = m.name; nm.ty = ty; nm.typeParams = params; nm.sym = m.sym;
+    return nm;
+}
+
 func substMethods(c *Checker, ms []*ast.Method, env *Env) []*ast.Method {
     out := make([]*ast.Method);
-    for (_, m := range ms) {
-        nm := new(ast.Method);
-        nm.name = m.name; nm.ty = Subst(m.ty, env); nm.typeParams = m.typeParams; nm.sym = m.sym;
-        out.append(nm);
-    }
+    memo: map[int]*ast.Type;
+    for (_, m := range ms) out.append(substMethod(m, env, &memo));
     return out;
 }
 
@@ -111,8 +167,15 @@ func HasParams(t *ast.Type) bool {
         for (_, p := range t.params) { if (HasParams(p)) return true; }
         for (_, r := range t.results) { if (HasParams(r)) return true; }
         return false;
-    case ast.TK.Struct, ast.TK.Enum, ast.TK.Interface:
+    case ast.TK.Struct, ast.TK.Enum:
         for (_, a := range t.args) { if (HasParams(a)) return true; }
+        return false;
+    case ast.TK.Interface:
+        for (_, a := range t.args) { if (HasParams(a)) return true; }
+        if (nilS(t.sym)) {
+            for (_, m := range t.methods) { if (HasParams(m.ty)) return true; }
+            for (_, term := range t.terms) { if (HasParams(term)) return true; }
+        }
         return false;
     case ast.TK.Union:
         for (_, a := range t.terms) { if (HasParams(a)) return true; }
@@ -128,8 +191,10 @@ func (c *Checker) FieldsOf(t *ast.Type) []*ast.FieldInfo {
     resolveSymType(c, s);
     if (len(t.args) == 0 || len(s.typeParams) == 0) return s.fields;
     key := TypeKey(t);
-    cached, ok := c.fieldCache[key];
-    if (ok) return cached;
+    if (s.state == 2) {
+        cached, ok := c.fieldCache[key];
+        if (ok) return cached;
+    }
     env := makeEnv(s.typeParams, t.args);
     out := make([]*ast.FieldInfo);
     for (_, f := range s.fields) {
@@ -138,7 +203,7 @@ func (c *Checker) FieldsOf(t *ast.Type) []*ast.FieldInfo {
         nf.ty = Subst(f.ty, env);
         out.append(nf);
     }
-    c.fieldCache[key] = out;
+    if (s.state == 2) c.fieldCache[key] = out;
     return out;
 }
 
@@ -147,8 +212,10 @@ func (c *Checker) VariantsOf(t *ast.Type) []*ast.VariantInfo {
     resolveSymType(c, s);
     if (len(t.args) == 0 || len(s.typeParams) == 0) return s.variants;
     key := TypeKey(t);
-    cached, ok := c.variantCache[key];
-    if (ok) return cached;
+    if (s.state == 2) {
+        cached, ok := c.variantCache[key];
+        if (ok) return cached;
+    }
     env := makeEnv(s.typeParams, t.args);
     out := make([]*ast.VariantInfo);
     for (_, v := range s.variants) {
@@ -164,7 +231,7 @@ func (c *Checker) VariantsOf(t *ast.Type) []*ast.VariantInfo {
         }
         out.append(nv);
     }
-    c.variantCache[key] = out;
+    if (s.state == 2) c.variantCache[key] = out;
     return out;
 }
 
@@ -174,7 +241,7 @@ func methodsOf(c *Checker, t *ast.Type) []*ast.Method {
     if (!nilS(t.sym)) {
         resolveSymType(c, t.sym);
         if (len(t.args) == 0) return t.sym.self.methods;
-        if (len(t.methods) > 0) return t.methods;
+        if (t.sym.state == 2 && len(t.methods) > 0) return t.methods;
         env := makeEnv(t.sym.typeParams, t.args);
         return substMethods(c, t.sym.self.methods, env);
     }
@@ -199,50 +266,100 @@ func (c *Checker) FindMethod(t *ast.Type, name string) MethodRef {
     return r;
 }
 
-// sameSignature compares a concrete method with an interface requirement.
-func sameSignature(c *Checker, m MethodRef, req *ast.Method) bool {
-    if (len(m.sym.typeParams) != len(req.typeParams)) return false;
-    ty := m.ty;
-    if (len(req.typeParams) > 0) {
+func sameMethodSpec(c *Checker, hTy *ast.Type, hParams []*ast.Symbol, r *ast.Method) bool {
+    if (nilT(hTy) || nilT(r.ty)) return false;
+    if (len(hParams) != len(r.typeParams)) return false;
+    ty := hTy;
+    if (len(r.typeParams) > 0) {
         args := make([]*ast.Type);
-        for (_, tp := range req.typeParams) { if (nilT(tp.ty)) tp.ty = ParamType(tp); args.append(tp.ty); }
-        ty = Subst(ty, makeEnv(m.sym.typeParams, args));
-        for (i, tp := range m.sym.typeParams) {
-            resolveConstraints(c, m.sym.typeParams);
-            resolveConstraints(c, req.typeParams);
-            a := Subst(tp.constraint, makeEnv(m.sym.typeParams, args));
-            if (!sameConstraint(c, a, req.typeParams[i].constraint)) return false;
+        for (_, tp := range r.typeParams) { if (nilT(tp.ty)) tp.ty = ParamType(tp); args.append(tp.ty); }
+        env := makeEnv(hParams, args);
+        ty = Subst(ty, env);
+        if ((c -> int) != 0) {
+            resolveConstraints(c, hParams);
+            resolveConstraints(c, r.typeParams);
+        }
+        for (i, tp := range hParams) {
+            a := Subst(tp.constraint, env);
+            if (!sameConstraint(c, a, r.typeParams[i].constraint)) return false;
         }
     }
-    return Identical(ty, req.ty);
+    return Identical(ty, r.ty);
 }
 
-// Implements reports whether t satisfies a method interface.
+// sameSignature compares a concrete method with an interface requirement.
+func sameSignature(c *Checker, m MethodRef, req *ast.Method) bool {
+    return sameMethodSpec(c, m.ty, m.sym.typeParams, req);
+}
+
+func visitKey(a *ast.Type, b *ast.Type) string { return itoa(a -> int) + ":" + itoa(b -> int); }
+
+// ImplementsIn checks interface satisfaction in the given package.
+func (c *Checker) ImplementsIn(t *ast.Type, iface *ast.Type, pkg *ast.Package) bool {
+    previous := c.pkg;
+    c.pkg = pkg;
+    defer func() { c.pkg = previous; }();
+    return c.Implements(t, iface);
+}
+
+// Implements reports whether t satisfies a method or type-list interface.
 func (c *Checker) Implements(t *ast.Type, iface *ast.Type) bool {
+    seen: map[string]bool;
+    return implementsWalk(c, t, iface, &seen);
+}
+
+func implementsWalk(c *Checker, t *ast.Type, iface *ast.Type, seen *map[string]bool) bool {
+    if (nilT(t) || nilT(iface)) return false;
+    if (t.kind == ast.TK.Void || t.kind == ast.TK.Tuple) return false;
+    if (IsAny(iface)) return true;
+    vk := "I:" + visitKey(t, iface);
+    vv, vok := (*seen)[vk];
+    if ((vok && vv) || len(*seen) > 256) return false;
+    (*seen)[vk] = true;
+    ok := implementsInner(c, t, iface, seen);
+    delete(*seen, vk);
+    return ok;
+}
+
+func implementsInner(c *Checker, t *ast.Type, iface *ast.Type, seen *map[string]bool) bool {
     reqs := methodsOf(c, iface);
-    if (len(iface.terms) > 0 && !inTerms(c, t, iface)) return false;
+    isList := t.kind == ast.TK.Union || (t.kind == ast.TK.Interface && len(t.terms) > 0 && len(methodsOf(c, t)) == 0);
+    if (isList) {
+        if (len(t.terms) == 0) return false;
+        for (i, term := range t.terms) {
+            tilde := i < len(t.tilde) && t.tilde[i];
+            if (tilde) {
+                if (len(reqs) > 0) return false;
+                if (len(iface.terms) > 0 && !satisfiesTilde(c, term, iface, seen)) return false;
+            } else {
+                if (!implementsWalk(c, term, iface, seen)) return false;
+            }
+        }
+        return true;
+    }
+    if (len(iface.terms) > 0 && !inTermsWalk(c, t, iface, seen)) return false;
     if (len(reqs) == 0) return true;
     if (t.kind == ast.TK.Interface) {
         have := methodsOf(c, t);
         for (_, r := range reqs) {
             found := false;
-            for (_, h := range have) { if (h.name == r.name && Identical(h.ty, r.ty)) found = true; }
+            for (_, h := range have) { if (h.name == r.name && sameMethodSpec(c, h.ty, h.typeParams, r)) found = true; }
             if (!found) return false;
         }
         return true;
     }
     if (t.kind == ast.TK.Param) {
         if (nilT(t.sym.constraint)) return false;
-        return c.Implements(t.sym.constraint, iface);
+        return implementsWalk(c, t.sym.constraint, iface, seen);
     }
     base := t;
     ptr := false;
     if (t.kind == ast.TK.Ptr) { base = t.elem; ptr = true; }
     if (base.kind != ast.TK.Struct && base.kind != ast.TK.Enum && base.kind != ast.TK.Named) return false;
-    if (len(base.args) > 0 && !nilS(base.sym) && len(base.sym.typeParams) > 0 && HasParams(base) && false) return false;
     for (_, r := range reqs) {
         m := c.FindMethod(base, r.name);
         if (!m.ok) return false;
+        if (!m.sym.exported && !m.sym.builtin && m.sym.pkg != c.pkg) return false;
         if (m.ptr && !ptr) return false;
         if (!sameSignature(c, m, r)) return false;
     }
@@ -250,25 +367,42 @@ func (c *Checker) Implements(t *ast.Type, iface *ast.Type) bool {
 }
 
 func inTerms(c *Checker, t *ast.Type, u *ast.Type) bool {
+    seen: map[string]bool;
+    return inTermsWalk(c, t, u, &seen);
+}
+
+func inTermsWalk(c *Checker, t *ast.Type, u *ast.Type, seen *map[string]bool) bool {
+    vk := "T:" + visitKey(t, u);
+    vv, vok := (*seen)[vk];
+    if ((vok && vv) || len(*seen) > 256) return false;
+    (*seen)[vk] = true;
+    ok := false;
     for (i, term := range u.terms) {
-        if (matchTerm(c, t, term, u.tilde[i])) return true;
+        tilde := i < len(u.tilde) && u.tilde[i];
+        if (matchTermWalk(c, t, term, tilde, seen)) { ok = true; break; }
     }
-    return false;
+    delete(*seen, vk);
+    return ok;
 }
 
 // matchTerm checks one constraint term against a type.
 func matchTerm(c *Checker, t *ast.Type, term *ast.Type, tilde bool) bool {
+    seen: map[string]bool;
+    return matchTermWalk(c, t, term, tilde, &seen);
+}
+
+func matchTermWalk(c *Checker, t *ast.Type, term *ast.Type, tilde bool, seen *map[string]bool) bool {
     if (tilde) {
         ut := Underlying(t); uterm := Underlying(term);
         if (Identical(ut, uterm)) return true;
-        if (uterm.kind == ast.TK.Buffer || uterm.kind == ast.TK.Array || uterm.kind == ast.TK.Family) return matchTerm(c, ut, uterm, false);
+        if (uterm.kind == ast.TK.Buffer || uterm.kind == ast.TK.Array || uterm.kind == ast.TK.Family) return matchTermWalk(c, ut, uterm, false, seen);
         return false;
     }
     if (Identical(t, term)) return true;
     switch (term.kind) {
     case ast.TK.Interface:
         if (IsAny(term)) return true;
-        return c.Implements(t, term);
+        return implementsWalk(c, t, term, seen);
     case ast.TK.Family:
         return (t.kind == ast.TK.Struct || t.kind == ast.TK.Enum || t.kind == ast.TK.Family) && t.sym == term.sym;
     case ast.TK.Buffer:
@@ -279,13 +413,13 @@ func matchTerm(c *Checker, t *ast.Type, term *ast.Type, tilde bool) bool {
         return false;
     case ast.TK.Array:
         if (t.kind != ast.TK.Array) return false;
-        if (term.len == -2) return IsAny(term.elem) || Identical(t.elem, term.elem) || matchTerm(c, t.elem, term.elem, false);
+        if (term.len == -2) return IsAny(term.elem) || Identical(t.elem, term.elem) || matchTermWalk(c, t.elem, term.elem, false, seen);
         return false;
     case ast.TK.Dyn:
         if (t.kind != ast.TK.Dyn) return false;
         if (!term.isMixed && !t.isMixed && familyMatch(c, t.elem, term.elem)) return true;
-        if (!term.isMixed && !t.isMixed && IsInterface(term.elem) && !IsInterface(t.elem) && satisfies(c, t.elem, term.elem)) return true;
-        if (term.isMixed) return (t.isMixed && Identical(t.elem, term.elem)) || (!t.isMixed && (Identical(t.elem, term.elem) || satisfies(c, t.elem, term.elem)));
+        if (!term.isMixed && !t.isMixed && IsInterface(term.elem) && !IsInterface(t.elem) && satisfiesWalk(c, t.elem, term.elem, seen)) return true;
+        if (term.isMixed) return (t.isMixed && Identical(t.elem, term.elem)) || (!t.isMixed && (Identical(t.elem, term.elem) || satisfiesWalk(c, t.elem, term.elem, seen)));
         return false;
     case ast.TK.Struct, ast.TK.Enum:
         if (t.kind != term.kind || t.sym != term.sym || len(t.args) != len(term.args)) return false;
@@ -295,86 +429,181 @@ func matchTerm(c *Checker, t *ast.Type, term *ast.Type, tilde bool) bool {
         return true;
     case ast.TK.Ptr:
         return t.kind == ast.TK.Ptr && (Identical(t.elem, term.elem) || familyMatch(c, t.elem, term.elem));
-    case ast.TK.Union: return inTerms(c, t, term);
+    case ast.TK.Union: return inTermsWalk(c, t, term, seen);
     }
     return false;
 }
 
+func satisfiesTilde(c *Checker, term *ast.Type, constraint *ast.Type, seen *map[string]bool) bool {
+    if (nilT(constraint) || IsAny(constraint)) return true;
+    if (constraint.kind == ast.TK.Union || (constraint.kind == ast.TK.Interface && len(constraint.terms) > 0 && len(methodsOf(c, constraint)) == 0)) {
+        vk := "U:" + visitKey(term, constraint);
+        vv, vok := (*seen)[vk];
+        if ((vok && vv) || len(*seen) > 256) return false;
+        (*seen)[vk] = true;
+        uterm := Underlying(term);
+        ok := false;
+        for (i, ct := range constraint.terms) {
+            ctilde := i < len(constraint.tilde) && constraint.tilde[i];
+            if (IsAny(ct)) { ok = true; break; }
+            if (ctilde && matchTermWalk(c, uterm, ct, true, seen)) { ok = true; break; }
+            if (!ctilde && (ct.kind == ast.TK.Union || (ct.kind == ast.TK.Interface && len(ct.terms) > 0 && len(methodsOf(c, ct)) == 0))) {
+                if (satisfiesTilde(c, term, ct, seen)) { ok = true; break; }
+            }
+        }
+        delete(*seen, vk);
+        return ok;
+    }
+    return false;
+}
+
+func satisfiesTerm(c *Checker, term *ast.Type, tilde bool, constraint *ast.Type, seen *map[string]bool) bool {
+    if (tilde) return satisfiesTilde(c, term, constraint, seen);
+    return satisfiesWalk(c, term, constraint, seen);
+}
+
 // satisfies checks a (possibly parametric) type against a constraint.
 func satisfies(c *Checker, t *ast.Type, constraint *ast.Type) bool {
+    seen: map[string]bool;
+    return satisfiesWalk(c, t, constraint, &seen);
+}
+
+func satisfiesWalk(c *Checker, t *ast.Type, constraint *ast.Type, seen *map[string]bool) bool {
     if (nilT(constraint) || IsAny(constraint)) return true;
     if (t.kind == ast.TK.Invalid) return true;
+    vk := "S:" + visitKey(t, constraint);
+    vv, vok := (*seen)[vk];
+    if ((vok && vv) || len(*seen) > 256) return false;
+    (*seen)[vk] = true;
+    ok := satisfiesInner(c, t, constraint, seen);
+    delete(*seen, vk);
+    return ok;
+}
+
+func satisfiesInner(c *Checker, t *ast.Type, constraint *ast.Type, seen *map[string]bool) bool {
     if (t.kind == ast.TK.Param) {
         tc := t.sym.constraint;
         if (nilT(tc) || IsAny(tc)) return false;
         if (tc.kind == ast.TK.Union || (tc.kind == ast.TK.Interface && len(tc.terms) > 0)) {
-            for (_, term := range tc.terms) { if (!satisfies(c, term, constraint)) return false; }
+            for (i, term := range tc.terms) {
+                tilde := i < len(tc.tilde) && tc.tilde[i];
+                if (!satisfiesTerm(c, term, tilde, constraint, seen)) return false;
+            }
             return true;
         }
-        if (tc.kind == ast.TK.Interface) return constraint.kind == ast.TK.Interface && c.Implements(t, constraint);
-        return satisfies(c, tc, constraint);
+        if (tc.kind == ast.TK.Interface) return constraint.kind == ast.TK.Interface && implementsWalk(c, t, constraint, seen);
+        return satisfiesWalk(c, tc, constraint, seen);
     }
-    if (t.kind == ast.TK.Union) {
-        for (i, term := range t.terms) { if (t.tilde[i] || !satisfies(c, term, constraint)) return false; }
+    if (t.kind == ast.TK.Union || (t.kind == ast.TK.Interface && len(t.terms) > 0 && len(methodsOf(c, t)) == 0)) {
+        for (i, term := range t.terms) {
+            tilde := i < len(t.tilde) && t.tilde[i];
+            if (!satisfiesTerm(c, term, tilde, constraint, seen)) return false;
+        }
         return true;
     }
-    if (constraint.kind == ast.TK.Union) return inTerms(c, t, constraint);
+    if (constraint.kind == ast.TK.Union) return inTermsWalk(c, t, constraint, seen);
     if (constraint.kind == ast.TK.Interface) {
-        if (len(constraint.terms) > 0 && len(methodsOf(c, constraint)) == 0) return inTerms(c, t, constraint);
-        return c.Implements(t, constraint);
+        if (len(constraint.terms) > 0 && len(methodsOf(c, constraint)) == 0) return inTermsWalk(c, t, constraint, seen);
+        return implementsWalk(c, t, constraint, seen);
     }
-    return matchTerm(c, t, constraint, false);
+    return matchTermWalk(c, t, constraint, false, seen);
 }
 func (c *Checker) Satisfies(t *ast.Type, constraint *ast.Type) bool { return satisfies(c, t, constraint); }
 
-// constraintTerms lists the concrete types a type parameter or union admits
-// (empty when unbounded, e.g. any or a method interface).
-func constraintTerms(c *Checker, t *ast.Type) []*ast.Type {
-    out := make([]*ast.Type);
+struct TermInfo { ty *ast.Type; tilde bool; }
+
+func constraintTermInfos(c *Checker, t *ast.Type) []TermInfo {
+    out := make([]TermInfo);
+    seen: map[int]bool;
+    constraintTermInfosWalk(c, t, &seen, &out);
+    return out;
+}
+
+func constraintTermInfosWalk(c *Checker, t *ast.Type, seen *map[int]bool, out *[]TermInfo) {
+    if (nilT(t)) return;
+    key := t -> int;
+    sv, sok := (*seen)[key];
+    if (sok && sv) return;
+    (*seen)[key] = true;
     if (t.kind == ast.TK.Param) {
         k := t.sym.constraint;
-        if (nilT(k) || IsAny(k)) return out;
-        if (k.kind != ast.TK.Union && k.kind != ast.TK.Interface && k.kind != ast.TK.Family) { out.append(k); return out; }
-        return constraintTerms(c, k);
+        if (!nilT(k) && !IsAny(k)) {
+            if (k.kind != ast.TK.Union && k.kind != ast.TK.Interface && k.kind != ast.TK.Family) {
+                ti: TermInfo; ti.ty = k; ti.tilde = false; (*out).append(ti);
+            } else {
+                constraintTermInfosWalk(c, k, seen, out);
+            }
+        }
+        (*seen)[key] = false;
+        return;
     }
     if (t.kind == ast.TK.Union || (t.kind == ast.TK.Interface && len(t.terms) > 0)) {
         for (i, term := range t.terms) {
-            if (t.tilde[i]) { out.append(term); continue; }
-            sub := constraintTerms(c, term);
-            if (len(sub) > 0) out.append(sub...); else out.append(term);
+            tilde := i < len(t.tilde) && t.tilde[i];
+            if (tilde) { ti: TermInfo; ti.ty = term; ti.tilde = true; (*out).append(ti); continue; }
+            before := len(*out);
+            constraintTermInfosWalk(c, term, seen, out);
+            if (len(*out) == before) { ti: TermInfo; ti.ty = term; ti.tilde = false; (*out).append(ti); }
         }
     }
-    return out;
+    (*seen)[key] = false;
 }
 
 func (e *Env) Args() []*ast.Type { return e.args; }
 func (e *Env) Params() []*ast.Symbol { return e.params; }
 
-// sameConstraint compares constraints by their admitted term sets.
-func sameConstraint(c *Checker, a *ast.Type, b *ast.Type) bool {
-    if (nilT(a) || nilT(b)) return nilT(a) == nilT(b);
-    if (IsAny(a) && IsAny(b)) return true;
-    if (Identical(a, b)) return true;
-    ta := flatTerms(a); tb := flatTerms(b);
-    if (len(ta.terms) == 0 || len(ta.terms) != len(tb.terms)) return false;
-    for (i, x := range ta.terms) {
+func termsSubset(a *ast.Type, b *ast.Type) bool {
+    for (i, x := range a.terms) {
         found := false;
-        for (j, y := range tb.terms) { if (ta.tilde[i] == tb.tilde[j] && Identical(x, y)) found = true; }
+        tx := i < len(a.tilde) && a.tilde[i];
+        for (j, y := range b.terms) {
+            ty := j < len(b.tilde) && b.tilde[j];
+            if (tx == ty && Identical(x, y)) { found = true; break; }
+        }
         if (!found) return false;
     }
     return true;
 }
+
+// sameConstraint compares constraints by their admitted term sets.
+func sameConstraint(c *Checker, a *ast.Type, b *ast.Type) bool {
+    aAny := nilT(a) || IsAny(a);
+    bAny := nilT(b) || IsAny(b);
+    if (aAny || bAny) return aAny && bAny;
+    if (Identical(a, b)) return true;
+    ta := flatTerms(a); tb := flatTerms(b);
+    if (len(ta.terms) == 0 || len(tb.terms) == 0) return false;
+    return termsSubset(ta, tb) && termsSubset(tb, ta);
+}
+
 func flatTerms(t *ast.Type) *ast.Type {
     u := ast.NewType(ast.TK.Union);
-    if (t.kind == ast.TK.Union || (t.kind == ast.TK.Interface && len(t.terms) > 0)) {
-        for (i, x := range t.terms) {
-            if (!t.tilde[i] && (x.kind == ast.TK.Union || (x.kind == ast.TK.Interface && len(x.terms) > 0))) {
-                sub := flatTerms(x);
-                for (j, y := range sub.terms) { u.terms.append(y); u.tilde.append(sub.tilde[j]); }
-            } else { u.terms.append(x); u.tilde.append(t.tilde[i]); }
-        }
-    }
+    seen: map[int]bool;
+    flatTermsWalk(t, &seen, u);
     return u;
+}
+
+func flatTermsWalk(t *ast.Type, seen *map[int]bool, out *ast.Type) {
+    if (nilT(t)) return;
+    if (t.kind == ast.TK.Union || (t.kind == ast.TK.Interface && len(t.terms) > 0 && len(t.methods) == 0)) {
+        key := t -> int;
+        sv, sok := (*seen)[key];
+        if (sok && sv) return;
+        (*seen)[key] = true;
+        for (i, x := range t.terms) {
+            tilde := i < len(t.tilde) && t.tilde[i];
+            if (!tilde && (x.kind == ast.TK.Union || (x.kind == ast.TK.Interface && len(x.terms) > 0 && len(x.methods) == 0))) {
+                flatTermsWalk(x, seen, out);
+            } else {
+                out.terms.append(x);
+                out.tilde.append(tilde);
+            }
+        }
+        (*seen)[key] = false;
+        return;
+    }
+    out.terms.append(t);
+    out.tilde.append(false);
 }
 
 // familyMatch: a type matches a term whose structure contains families

@@ -1,0 +1,70 @@
+package util;
+import "strconv";
+import "strings";
+import "testing";
+
+func TestWindowsTestJobStopsDescendants(t *testing.T) {
+    if (!Windows()) return;
+    root, ok := Getenv("SystemRoot");
+    if (!ok) { t.Fatal("SystemRoot is unavailable"); return; }
+    powershell := root + "/System32/WindowsPowerShell/v1.0/powershell.exe";
+    for (_, normalExit := range []bool{false, true}) {
+        readFD, writeFD, piped := Pipe();
+        if (!piped) { t.Fatal("create test output pipe"); return; }
+        script := "$child = Start-Process -NoNewWindow -PassThru " +
+            "-FilePath powershell.exe -ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 30'; " +
+            "[Console]::WriteLine($child.Id); [Console]::Out.Flush();";
+        if (!normalExit) script += " Start-Sleep -Seconds 30;";
+        argv := []string{powershell, "-NoProfile", "-NonInteractive", "-Command", script};
+        proc := SpawnTestProcess(argv.array(), []int{writeFD, 1, writeFD, 2}, true, -1);
+        CloseFd(writeFD);
+        if (proc.pid < 0) { CloseFd(readFD); t.Fatal("launch test process in a Windows job"); return; }
+        deadline := MonoSeconds() + 10.0;
+        output := "";
+        for (MonoSeconds() < deadline && !strings.Contains(output, "\n")) {
+            ready := Poll([]int{readFD}, []int{1}, 20);
+            if ((ready[0] & (1 | 16)) == 0) continue;
+            chunk := ReadFd(readFD, 4096);
+            if (chunk == "") break;
+            output += chunk;
+        }
+        child := strconv.Atoi(strings.TrimSpace(output)).unwrapOrZero();
+        handle := 0;
+        if (child > 0) handle = winKernelCall("OpenProcess", []int{0x100000, 0, child});
+        if (handle == 0) {
+            t.Error("could not observe a running descendant: ", output);
+        } else if (WinWaitFor(handle, 0) != 258) {
+            t.Error("descendant exited before job cleanup");
+        }
+        if (normalExit) {
+            status := Wait(proc.pid);
+            if (status.Failed || status.Code != 0) t.Error("wrapper failed");
+        } else {
+            StopTestProcess(&proc, 9);
+            status := Wait(proc.pid);
+            if (status.Failed || status.Code == 0) t.Error("wrapper survived job termination");
+        }
+        if (normalExit) CloseTestJob(&proc);
+        if (handle != 0) {
+            if (WinWaitFor(handle, 5000) != 0) t.Error("descendant survived job cleanup");
+            winKernelCall("CloseHandle", []int{handle});
+        }
+        CloseTestJob(&proc);
+        CloseFd(readFD);
+    }
+}
+
+func TestWindowsPhysicalPathUsesFilesystemSpelling(t *testing.T) {
+    if (!Windows()) t.Skip("Windows filesystem spelling");
+    root, ok := MakeTempDir("ocean-physical-path-");
+    if (!ok) t.Fatal("could not create path fixture");
+    defer RemoveAll(root);
+    if (!MkdirAll(root + "/Mixed Case")) t.Fatal("could not create fixture directory");
+    resolved, resolvedOK := PhysicalPath(root + "/Mixed Case");
+    if (!resolvedOK || !strings.HasSuffix(resolved, "/Mixed Case")) t.Errorf("unexpected physical path: {}", resolved);
+    alternate := root + "/mIXed cASE";
+    if (IsDir(alternate)) {
+        alias, ok := PhysicalPath(alternate);
+        if (!ok || alias != resolved) t.Errorf("alternate spelling resolved to {}", alias);
+    }
+}

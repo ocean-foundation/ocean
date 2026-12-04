@@ -10,7 +10,7 @@ struct OcType { int64_t kind, size, align, bits, flags; const OcType *elem, *key
 typedef struct { const OcType *t; void *data; } OcAny;
 typedef struct OcArr { int64_t len, cap; char *data; } OcArr;
 enum { K_INT = 1, K_FLOAT, K_BOOL, K_STRING, K_PTR, K_DYN, K_ARRAY, K_BUFFER, K_MAP, K_STRUCT, K_ENUM, K_IFACE, K_FUNC, K_BUFLIST };
-/* slot kinds: 1 i32, 2 i64, 3 double, 4 float, 5 pointer, 6 i8, 7 i16, 0 void */
+/* slot kinds: 1 i32, 2 i64, 3 double, 4 float, 5 pointer, 6 i8, 7 i16, 8 u8, 9 u16, 10 u32, 0 void */
 static ffi_type *slot_type(int64_t k) {
     switch (k) {
     case 1: return &ffi_type_sint32;
@@ -20,6 +20,9 @@ static ffi_type *slot_type(int64_t k) {
     case 5: return &ffi_type_pointer;
     case 6: return &ffi_type_sint8;
     case 7: return &ffi_type_sint16;
+    case 8: return &ffi_type_uint8;
+    case 9: return &ffi_type_uint16;
+    case 10: return &ffi_type_uint32;
     }
     return &ffi_type_void;
 }
@@ -47,6 +50,15 @@ static void store_slot(int64_t kind, uint64_t raw, uint64_t *dst) {
     } else if (kind == 7) {
         int16_t iv = (int16_t)raw;
         memcpy(dst, &iv, sizeof(iv));
+    } else if (kind == 8) {
+        uint8_t uv = (uint8_t)raw;
+        memcpy(dst, &uv, sizeof(uv));
+    } else if (kind == 9) {
+        uint16_t uv = (uint16_t)raw;
+        memcpy(dst, &uv, sizeof(uv));
+    } else if (kind == 10) {
+        uint32_t uv = (uint32_t)raw;
+        memcpy(dst, &uv, sizeof(uv));
     } else if (kind == 5) {
         void *p = (void *)(uintptr_t)raw;
         memcpy(dst, &p, sizeof(p));
@@ -73,7 +85,7 @@ static void promote(const OcAny *a, int64_t *kind, uint64_t *value) {
         if (bits < 64) raw &= ((uint64_t)1 << bits) - 1;
         int sign = (t->flags & 1) && bits < 64 && ((raw >> (bits - 1)) & 1);
         if (sign) raw |= ~(((uint64_t)1 << bits) - 1);
-        *kind = bits <= 32 ? 1 : 2;
+        *kind = (t->kind == K_INT && !(t->flags & 1) && bits == 32) ? 10 : (bits <= 32 ? 1 : 2);
         store_slot(*kind, raw, value);
         return;
     }
@@ -133,6 +145,9 @@ uint64_t oc_cvar_call(void *fn, int64_t ret, int64_t nfixed, int64_t n, const in
         if (ret == 6) out = (uint64_t)(int64_t)(int8_t)ares;
         else if (ret == 7) out = (uint64_t)(int64_t)(int16_t)ares;
         else if (ret == 1) out = (uint64_t)(int64_t)(int32_t)ares;
+        else if (ret == 8) out = (uint64_t)(uint8_t)ares;
+        else if (ret == 9) out = (uint64_t)(uint16_t)ares;
+        else if (ret == 10) out = (uint64_t)(uint32_t)ares;
         else out = (uint64_t)ares;
     }
     free(types); free(args); free(store); free(k);

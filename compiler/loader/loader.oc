@@ -22,6 +22,7 @@ struct Build {
     noModule map[string]bool;
     byDir map[string]*ast.Package;
     root *ast.Package;
+    rootMod *ast.Module;         // root module governing transitive replace directives
     verifiedModules map[string]string;
     sumRoot string;              // module whose ocean.sum verifies external dependencies
     errors int;
@@ -43,11 +44,11 @@ struct Build {
 struct Injection { path string; name string; value string; }
 injections: []*Injection;
 
-func ldWords(flags string) []string {
+func ldWords(flags string) ([]string, bool) {
     out := make([]string);
     i := 0;
     for (i < len(flags)) {
-        for (i < len(flags) && (flags[i] == ' ' || flags[i] == '\t' || flags[i] == '\n')) i++;
+        for (i < len(flags) && (flags[i] == ' ' || flags[i] == '\t' || flags[i] == '\n' || flags[i] == '\r')) i++;
         if (i >= len(flags)) break;
         b: util.Buf;
         quote: i8 = 0;
@@ -55,22 +56,25 @@ func ldWords(flags string) []string {
             c := flags[i];
             if (quote != 0) { if (c == quote) quote = 0; else b.Addc(c); i++; continue; }
             if (c == '\'' || c == '"') { quote = c; i++; continue; }
-            if (c == ' ' || c == '\t' || c == '\n') break;
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') break;
             b.Addc(c); i++;
         }
+        if (quote != 0) return make([]string), false;
         out.append(b.String());
     }
-    return out;
+    return out, true;
 }
 
 // SetLinkerFlags parses -X specs; false for a malformed flag string.
 func SetLinkerFlags(flags string) bool {
-    words := ldWords(flags);
+    words, ok := ldWords(flags);
+    if (!ok) return false;
     for (i := 0; i < len(words); i++) {
         w := words[i];
         spec := "";
         if (w == "-X" || w == "--X") { i++; if (i >= len(words)) return false; spec = words[i]; }
         else if (strings.HasPrefix(w, "-X=")) spec = w[3:];
+        else if (strings.HasPrefix(w, "--X=")) spec = w[4:];
         else return false;
         eq := strings.IndexByte(spec, '=');
         if (eq < 0) return false;
@@ -94,6 +98,15 @@ func injectStrings(b *Build, p *ast.Package, src *ast.Source, d *ast.Node) {
                 error(b, src.abs, "cannot inject -X " + inj.path + "." + inj.name + ": declare it with its own initializer");
                 continue;
             }
+            if (!ast.Nil(d.a)) {
+                if (d.a.kind != ast.NK.Ident || d.a.name != "string") {
+                    error(b, src.abs, "cannot inject -X " + inj.path + "." + inj.name + ": target must be a string variable");
+                    continue;
+                }
+            } else if (len(d.list2) <= k || d.list2[k].kind != ast.NK.StrLit) {
+                error(b, src.abs, "cannot inject -X " + inj.path + "." + inj.name + ": declare the target as string or use a string literal initializer");
+                continue;
+            }
             lit := new(ast.Node);
             lit.kind = ast.NK.StrLit; lit.text = inj.value; lit.src = src; lit.line = id.line; lit.col = id.col;
             if (len(d.list2) == 0) d.list2.append(lit); else d.list2[k] = lit;
@@ -104,7 +117,37 @@ func injectStrings(b *Build, p *ast.Package, src *ast.Source, d *ast.Node) {
 func NewBuild(diags *diag.List) *Build { b := new(Build); b.diags = diags; return b; }
 
 func isDriveAbs(path string) bool {
-    return len(path) >= 3 && ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) && path[1] == ':' && path[2] == '/';
+    return len(path) >= 3 && ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) && path[1] == ':' && (path[2] == '/' || path[2] == '\\');
+}
+
+func isAbsLocal(path string) bool {
+    norm := util.NormalizePath(path);
+    return util.IsAbs(path) || util.IsAbs(norm) || (len(norm) > 0 && norm[0] == '/') || isDriveAbs(norm);
+}
+
+// IsLocalReplace reports whether a replace target denotes a local filesystem path.
+func IsLocalReplace(target string) bool {
+    return len(target) > 0 && (target[0] == '.' || isAbsLocal(target));
+}
+
+// ResolveLocalReplace resolves a local replace path relative to modRoot.
+func ResolveLocalReplace(modRoot string, target string) string {
+    if (isAbsLocal(target)) return util.NormalizePath(target);
+    return util.JoinPath(modRoot, target);
+}
+
+func joinRootSubpath(root string, sub string) string {
+    if (sub == "") return root;
+    if (sub[0] == '/') sub = sub[1:];
+    if (sub == "") return root;
+    return strings.HasSuffix(root, "/") ? root + sub : root + "/" + sub;
+}
+
+func modulePackagePath(mod *ast.Module, dir string) string {
+    if (dir == mod.root) return mod.path;
+    sub := dir[len(mod.root):];
+    if (len(sub) > 0 && sub[0] != '/') return mod.path + "/" + sub;
+    return mod.path + sub;
 }
 
 func relativeSourcePath(cwd string, path string) string {
@@ -154,13 +197,31 @@ func ValidModulePath(path string) bool {
     if (path == "" || path[0] == '/' || strings.IndexByte(path, '\\') >= 0) return false;
     parts := strings.Split(path, "/");
     for (_, p := range parts) {
-        if (p == "" || p == "." || p == "..") return false;
+        if (p == "" || p == "." || p == ".." || gitPathComponent(p)) return false;
         for (i := 0; i < len(p); i++) {
             c := p[i];
             if (!(unicode.IsLetter(c) || unicode.IsDigit(c) || c == '.' || c == '_' || c == '-' || c == '~')) return false;
         }
     }
     return true;
+}
+
+func gitPathComponent(name string) bool {
+    return len(name) >= 4 && strings.ToLower(strings.TrimRight(name, ".")) == ".git";
+}
+
+// checkedImportDirectory verifies the physical path before any sources are loaded.
+func checkedImportDirectory(b *Build, from string, path string, resolved string, root string) string {
+    location, ok := util.PhysicalPath(resolved);
+    base, rootOK := util.PhysicalPath(root);
+    if (!ok || !rootOK) { error(b, from, "cannot resolve package path: " + path); return ""; }
+    if (location == base) return location;
+    prefix := strings.HasSuffix(base, "/") ? base : base + "/";
+    if (!strings.HasPrefix(location, prefix)) { error(b, from, "package path escapes root: " + path); return ""; }
+    for (_, component := range strings.Split(location[len(prefix):], "/")) {
+        if (gitPathComponent(component)) { error(b, from, "package path resolves inside .git: " + path); return ""; }
+    }
+    return location;
 }
 
 func pathPrefix(path string, base string) bool {
@@ -203,7 +264,7 @@ func (b *Build) FindModule(location string) *ast.Module {
     for (;;) {
         m, ok := b.modules[root];
         if (ok) return m;
-        manifest := root + "/ocean.mod";
+        manifest := util.JoinPath(root, "ocean.mod");
         if (util.Exists(manifest)) {
             mod := new(ast.Module);
             mod.root = root;
@@ -241,6 +302,7 @@ func (b *Build) FindModule(location string) *ast.Module {
                     else {
                         mod.replaces[name] = part[arrow + 1];
                         if (arrow + 2 < n) mod.replaceVersions[name] = part[arrow + 2];
+                        else delete(mod.replaceVersions, name);
                         _, had := mod.requires[name];
                         if (!had) mod.requires[name] = "";
                     }
@@ -255,6 +317,20 @@ func (b *Build) FindModule(location string) *ast.Module {
         root = next;
     }
     return zero(*ast.Module);
+}
+
+// ValidateModuleManifest checks that dir/ocean.mod is a valid regular manifest declaring expectedPath.
+func ValidateModuleManifest(dir string, expectedPath string, replaced bool) string {
+    manifest := dir + "/ocean.mod";
+    if (!util.IsRegular(manifest) || util.IsSymlink(manifest)) return "downloaded module has no ocean.mod: " + expectedPath;
+    d := diag.NewList();
+    d.live = false;
+    b := NewBuild(d);
+    dep := b.FindModule(dir);
+    if (NilModule(dep) || dep.root != dir) return "downloaded module has no ocean.mod: " + expectedPath;
+    if (b.Errors() > 0) return "invalid ocean.mod in " + expectedPath + ": " + d.items[0].message;
+    if (!replaced && dep.path != expectedPath) return "module declares " + dep.path + ", expected " + expectedPath;
+    return "";
 }
 
 func NilModule(m *ast.Module) bool { return (m -> int) == 0; }
@@ -281,6 +357,16 @@ func (b *Build) StandardSource() string {
     return b.stdRoot;
 }
 
+func rootReplaceKey(b *Build, path string) string {
+    replaceKey := "";
+    if (!NilModule(b.rootMod)) {
+        for (name, _ := range b.rootMod.replaces) {
+            if (pathPrefix(path, name) && len(name) > len(replaceKey)) replaceKey = name;
+        }
+    }
+    return replaceKey;
+}
+
 func resolveImport(b *Build, from *ast.Package, path string) *ast.Package {
     if (b.testDirectory != "" && (path == "__ocean_test_internal" || path == "__ocean_test_external")) {
         prev := b.loadingExternal;
@@ -289,81 +375,105 @@ func resolveImport(b *Build, from *ast.Package, path string) *ast.Package {
         b.loadingExternal = prev;
         return r;
     }
-    if (!ValidModulePath(path)) { error(b, from.dir, "invalid import path: " + path); return zero(*ast.Package); }
+    location := resolveImportLocation(b, from, path);
+    if (location == "") return zero(*ast.Package);
+    return loadDirectory(b, location);
+}
+
+func resolveImportLocation(b *Build, from *ast.Package, path string) string {
+    if (!ValidModulePath(path)) { error(b, from.dir, "invalid import path: " + path); return ""; }
     if (from.harness) {
         std := b.StandardSource();
-        if (std == "") { error(b, from.dir, "cannot locate compiler executable for standard library lookup"); return zero(*ast.Package); }
-        resolved, ok := util.Realpath(std + "/" + path);
-        if (!ok || !util.IsDir(resolved)) { error(b, from.dir, "package not found: " + path); return zero(*ast.Package); }
-        return loadDirectory(b, resolved);
+        if (std == "") { error(b, from.dir, "cannot locate compiler executable for standard library lookup"); return ""; }
+        resolved, ok := util.Realpath(joinRootSubpath(std, path));
+        if (!ok || !util.IsDir(resolved)) { error(b, from.dir, "package not found: " + path); return ""; }
+        return checkedImportDirectory(b, from.dir, path, resolved, std);
     }
     location := "";
+    root := "";
     mod := from.module;
     hasMod := !NilModule(mod);
-    if (hasMod && mod.path != "" && pathPrefix(path, mod.path)) {
-        location = mod.root + path[len(mod.path):];
-    } else if (hasMod && util.IsDir(mod.root + "/" + path)) {
-        location = mod.root + "/" + path;
-    } else {
+    replaceKey := rootReplaceKey(b, path);
+    selfImport := hasMod && mod.path != "" && pathPrefix(path, mod.path);
+    nestedReplace := selfImport && len(replaceKey) > len(mod.path);
+    matchedReq := "";
+    isRoot := !NilModule(b.rootMod) && hasMod && mod.root == b.rootMod.root;
+    if (hasMod) {
+        for (name, ver := range mod.requires) {
+            if (!isRoot && ver == "") continue;
+            if (pathPrefix(path, name) && len(name) > len(matchedReq)) matchedReq = name;
+        }
+    }
+    appliesReplace := replaceKey != "" && len(replaceKey) >= len(matchedReq);
+    if (nestedReplace && appliesReplace) {
+        // Resolve the nested module through the root replacement below.
+    } else if (selfImport) {
+        root = mod.root;
+        location = joinRootSubpath(mod.root, path[len(mod.path):]);
+    } else if (!appliesReplace && hasMod && util.IsDir(joinRootSubpath(mod.root, path))) {
+        root = mod.root;
+        location = joinRootSubpath(mod.root, path);
+    } else if (!appliesReplace) {
         std := b.StandardSource();
-        if (std == "") { error(b, from.dir, "cannot locate compiler executable for standard library lookup"); return zero(*ast.Package); }
-        if (util.IsDir(std + "/" + path)) location = std + "/" + path;
+        if (std == "") { error(b, from.dir, "cannot locate compiler executable for standard library lookup"); return ""; }
+        cand := joinRootSubpath(std, path);
+        if (util.IsDir(cand)) { root = std; location = cand; }
     }
     if (location == "") {
-        matched := "";
-        if (hasMod) {
-            for (name, _ := range mod.requires) {
-                if (pathPrefix(path, name) && len(name) > len(matched)) matched = name;
-            }
+        name := matchedReq;
+        replaced := false;
+        replacement := "";
+        if (appliesReplace) {
+            name = replaceKey;
+            replaced = true;
+            replacement, _ = b.rootMod.replaces[replaceKey];
         }
-        name := matched;
         if (name == "") {
             slash := strings.IndexByte(path, '/');
-            if (slash < 0 || strings.IndexByte(path[0:slash], '.') < 0) { error(b, from.dir, "package not found: " + path); return zero(*ast.Package); }
+            if (slash < 0 || strings.IndexByte(path[0:slash], '.') < 0) { error(b, from.dir, "package not found: " + path); return ""; }
             parts := strings.Split(path, "/");
             if (len(parts) > 3) name = parts[0] + "/" + parts[1] + "/" + parts[2];
             else name = path;
         }
-        replacement := "";
-        replaced := false;
-        if (matched != "") { r, ok := mod.replaces[matched]; if (ok) { replacement = r; replaced = true; } }
-        root := "";
-        if (replaced && len(replacement) > 0 && (replacement[0] == '.' || replacement[0] == '/')) {
-            p := replacement[0] == '/' ? replacement : mod.root + "/" + replacement;
+        if (replaced && IsLocalReplace(replacement)) {
+            p := ResolveLocalReplace(b.rootMod.root, replacement);
             r, ok := util.Realpath(p);
             if (ok) root = r;
         } else if (replaced && replacement == "") {
-            error(b, from.dir, "replace target cannot be empty for " + matched);
-            return zero(*ast.Package);
+            error(b, from.dir, "replace target cannot be empty for " + name);
+            return "";
         } else {
             version := "";
-            if (matched != "") {
-                if (replaced) { v, ok := mod.replaceVersions[matched]; if (ok) version = v; }
-                else { v, ok := mod.requires[matched]; if (ok) version = v; }
+            if (replaced) {
+                v, ok := b.rootMod.replaceVersions[name];
+                if (ok) version = v;
+            } else if (matchedReq != "") {
+                v, ok := mod.requires[matchedReq];
+                if (ok) version = v;
             }
             cacheDir, cok := ModuleCacheDir();
             if (!cok) {
                 error(b, from.dir, "cannot locate module cache; set OCEAN_MOD_CACHE or HOME");
-                return zero(*ast.Package);
+                return "";
             }
             resolvedRoot, verr := verifyBuildModule(b, replaced ? replacement : name, version, cacheDir);
             if (verr != "") {
                 error(b, from.dir, verr);
-                return zero(*ast.Package);
+                return "";
             }
             root = resolvedRoot;
         }
-        if (root == "") { error(b, from.dir, "cannot resolve module: " + name); return zero(*ast.Package); }
+        if (root == "") { error(b, from.dir, "cannot resolve module: " + name); return ""; }
         downloaded := b.FindModule(root);
-        if (NilModule(downloaded) || downloaded.root != root) { error(b, root, "module root must contain ocean.mod"); return zero(*ast.Package); }
+        if (NilModule(downloaded) || downloaded.root != root) { error(b, root, "module root must contain ocean.mod"); return ""; }
         if (!replaced && downloaded.path != "" && downloaded.path != name) {
-            error(b, root, "module declares " + downloaded.path + ", expected " + name); return zero(*ast.Package);
+            error(b, root, "module declares " + downloaded.path + ", expected " + name); return "";
         }
-        location = root + path[len(name):];
+        location = joinRootSubpath(root, path[len(name):]);
     }
     resolved, ok := util.Realpath(location);
-    if (!ok || !util.IsDir(resolved)) { error(b, location, "package directory does not exist"); return zero(*ast.Package); }
-    return loadDirectory(b, resolved);
+    if (!ok || !util.IsDir(resolved)) { error(b, location, "package directory does not exist"); return ""; }
+    return checkedImportDirectory(b, from.dir, path, resolved, root);
 }
 
 func verifyBuildModule(b *Build, modPath string, version string, cacheDir string) (string, string) {
@@ -395,6 +505,47 @@ func validPackageName(s string) bool {
     return true;
 }
 
+func skipSpaceAndComments(text string, i int) int {
+    for (i < len(text)) {
+        c := text[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { i++; continue; }
+        if (c == '/' && i + 1 < len(text) && text[i + 1] == '/') {
+            for (i < len(text) && text[i] != '\n') i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < len(text) && text[i + 1] == '*') {
+            depth := 1; i += 2;
+            for (i < len(text) && depth > 0) {
+                if (text[i] == '/' && i + 1 < len(text) && text[i + 1] == '*') { depth++; i += 2; }
+                else if (text[i] == '*' && i + 1 < len(text) && text[i + 1] == '/') { depth--; i += 2; }
+                else i++;
+            }
+            continue;
+        }
+        break;
+    }
+    return i;
+}
+
+func peekPackageName(text string) string {
+    i := skipSpaceAndComments(text, 0);
+    if (i + 7 > len(text) || text[i:i + 7] != "package") return "";
+    if (i + 7 < len(text)) {
+        v, n := scanner.DecodeUTF8(text, i + 7);
+        if (n > 0 && scanner.IsIdentContinue(v)) return "";
+    }
+    i = skipSpaceAndComments(text, i + 7);
+    v0, n0 := scanner.DecodeUTF8(text, i);
+    if (n0 == 0 || !scanner.IsIdentStart(v0)) return "";
+    end := i + n0;
+    for (end < len(text)) {
+        v, n := scanner.DecodeUTF8(text, end);
+        if (n == 0 || !scanner.IsIdentContinue(v)) break;
+        end += n;
+    }
+    return text[i:end];
+}
+
 func loadDirectory(b *Build, location string) *ast.Package {
     target := b.testDirectory != "" && location == b.testDirectory;
     external := target && b.loadingExternal;
@@ -422,7 +573,7 @@ func loadDirectory(b *Build, location string) *ast.Package {
     }
     if (p.path == "") {
         if (!NilModule(p.module) && p.module.path != "") {
-            p.path = p.module.path + location[len(p.module.root):];
+            p.path = modulePackagePath(p.module, location);
             p.isRootModule = location == p.module.root;
         } else p.path = location;
     }
@@ -434,7 +585,7 @@ func loadDirectory(b *Build, location string) *ast.Package {
             if (len(e) < 4 || !strings.HasSuffix(e, ".oc")) continue;
             if (!TargetSource(e)) continue;
             if (IsTestFile(e) ? !target : external) continue;
-            path := location + "/" + e;
+            path := util.JoinPath(location, e);
             if (!util.IsRegular(path)) continue;
             names.append(path);
         }
@@ -458,6 +609,16 @@ func loadDirectory(b *Build, location string) *ast.Package {
     for (_, path := range names) {
         text, ok := readFile(b, path);
         if (!ok) continue;
+        if (target && IsTestFile(path)) {
+            pkgName := peekPackageName(text);
+            baseName := p.name;
+            if (external) {
+                internal, iok := b.byDir[location];
+                if (iok) baseName = internal.name;
+            }
+            isExternal := len(pkgName) > 5 && strings.HasSuffix(pkgName, "_test") && (baseName == "" || pkgName != baseName);
+            if (isExternal != external) continue;
+        }
         src := new(ast.Source);
         src.abs = path;
         src.path = RelativeSourcePath(path);
@@ -470,7 +631,7 @@ func loadDirectory(b *Build, location string) *ast.Package {
         toks, sok := scanner.Scan(src.path, text, b.diags, b.recover);
         if (!sok && !b.recover) {
             b.errors++;
-            util.Stdout("One or more errors encountered during scanning, quitting.\n");
+            util.Stderr("One or more errors encountered during scanning, quitting.\n");
             b.fatal = true;
             break;
         }
@@ -566,6 +727,7 @@ func (b *Build) LoadPackage(location string) bool {
 
 func setSumRoot(b *Build, path string) {
     mod := b.FindModule(path);
+    b.rootMod = mod;
     b.sumRoot = NilModule(mod) ? "" : mod.root;
 }
 
@@ -589,12 +751,16 @@ struct TestFunc { name string; external bool; }
 
 // LoadTestPackage builds the synthesized test harness for a package.
 func (b *Build) LoadTestPackage(location string, harnessDirectory string) bool {
+    return b.LoadTestPackageFrom(location, harnessDirectory, "");
+}
+
+func (b *Build) LoadTestPackageFrom(location string, harnessDirectory string, project string) bool {
     path := canonicalLocation(b, location);
     if (path == "") return false;
     setSumRoot(b, path);
     // The test driver resolves import paths to directories before loading them.
     // A cached package under test still uses the invoking project's checksums.
-    if (!useTestProjectSum(b)) return false;
+    if (!useTestProjectSum(b, project)) return false;
     b.testDirectory = path;
     b.harnessDirectory = harnessDirectory;
     internal := loadDirectory(b, path);
@@ -638,22 +804,32 @@ func (b *Build) LoadTestPackage(location string, harnessDirectory string) bool {
     return b.errors == 0;
 }
 
-func useTestProjectSum(b *Build) bool {
-    if (b.sumRoot == "") return true;
+func useTestProjectSum(b *Build, projectDir string) bool {
+    targetRoot := b.sumRoot;
+    cache := "";
+    spec := "";
     cacheDir, configured := ModuleCacheDir();
-    if (!configured) return true;
-    cache, ok := util.Realpath(cacheDir);
-    if (!ok || !pathPrefix(b.sumRoot, cache) || b.sumRoot == cache) return true;
-    project := b.FindModule(util.Getcwd());
-    if (NilModule(project) || project.root == b.sumRoot) return true;
-
-    spec := b.sumRoot[len(cache) + 1:];
+    if (targetRoot != "" && configured) {
+        path, ok := util.Realpath(cacheDir);
+        if (ok && targetRoot != path && pathPrefix(targetRoot, path)) {
+            cache = path;
+            spec = targetRoot[len(cache) + 1:];
+        }
+    }
     at := strings.LastIndexByte(spec, '@');
-    if (at < 0) return true;
-    version := strings.ReplaceAll(spec[at + 1:], "%2F", "/");
+    if (projectDir == "") {
+        if (at < 0) return true;
+        projectDir = util.Getcwd();
+    }
+    project := b.FindModule(projectDir);
+    if (NilModule(project) || project.root == targetRoot) return true;
+    b.rootMod = project;
     b.sumRoot = project.root;
-    _, errMsg := verifyBuildModule(b, spec[0:at], version, cache);
-    if (errMsg != "") { error(b, project.root, errMsg); return false; }
+    if (at >= 0) {
+        version := strings.ReplaceAll(spec[at + 1:], "%2F", "/");
+        _, errMsg := verifyBuildModule(b, spec[0:at], version, cache);
+        if (errMsg != "") { error(b, project.root, errMsg); return false; }
+    }
     return true;
 }
 
@@ -663,8 +839,14 @@ func (b *Build) PackageTestPath(location string) string {
     if (!ok) return location;
     if (!util.IsDir(path)) path = filepath.Dir(path);
     m := b.FindModule(path);
-    if (!NilModule(m) && m.path != "") return m.path + path[len(m.root):];
+    if (!NilModule(m) && m.path != "") return modulePackagePath(m, path);
     return path;
+}
+
+func isMissingLocationDiag(msg string) bool {
+    return strings.HasPrefix(msg, "invalid import path: ") ||
+        strings.HasPrefix(msg, "package not found: ") ||
+        msg == "package directory does not exist";
 }
 
 // PackageTestLocation resolves a location, accepting import paths too.
@@ -673,22 +855,40 @@ func (b *Build) PackageTestLocation(location string) string {
     if (ok) return path;
     cwd := util.Getcwd();
     setSumRoot(b, cwd);
-    m := b.FindModule(cwd);
-    if (!NilModule(m) && m.path != "" && pathPrefix(location, m.path)) {
-        r, rok := util.Realpath(m.root + location[len(m.path):]);
-        if (rok) return r;
-        return "";
-    }
     from := new(ast.Package);
-    from.dir = cwd; from.module = m;
+    from.dir = cwd; from.module = b.rootMod;
+    prevErrors := b.errors;
+    prevDiags := len(b.diags.items);
+    prevDiagErrors := b.diags.errors;
+    prevDiagWarnings := b.diags.warnings;
     saved := b.diags.live;
     b.diags.live = false;
-    p := resolveImport(b, from, location);
+    resolved := resolveImportLocation(b, from, location);
     b.diags.live = saved;
-    if (ast.NilPkg(p)) return "";
-    return p.dir;
+    if (resolved == "") {
+        kept := make([]*diag.Diagnostic);
+        for (i := 0; i < prevDiags; i++) kept.append(b.diags.items[i]);
+        keptErrors := prevDiagErrors;
+        keptWarnings := prevDiagWarnings;
+        for (i := prevDiags; i < len(b.diags.items); i++) {
+            item := b.diags.items[i];
+            if (isMissingLocationDiag(item.message)) continue;
+            kept.append(item);
+            if (item.severity == "warning") keptWarnings++;
+            else keptErrors++;
+            if (saved) util.Stderr(b.diags.Format(item));
+        }
+        b.diags.items = kept;
+        b.diags.errors = keptErrors;
+        b.diags.warnings = keptWarnings;
+        b.errors = prevErrors + (keptErrors - prevDiagErrors);
+        return "";
+    }
+    return resolved;
 }
 
+func (b *Build) SetRootModule(m *ast.Module) { b.rootMod = m; }
+func (b *Build) RootModule() *ast.Module { return b.rootMod; }
 func (b *Build) AddOverlay(path string, text string) { o := new(Overlay); o.path = path; o.text = text; b.overlays.append(o); }
 func (b *Build) SetRecover(r bool) { b.recover = r; }
 func (b *Build) Root() *ast.Package { return b.root; }

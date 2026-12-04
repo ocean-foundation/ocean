@@ -1,0 +1,273 @@
+package lsp;
+import "github.com/ocean-foundation/ocean/compiler/loader";
+import "github.com/ocean-foundation/ocean/compiler/util";
+import "path" as filepath;
+import "strconv";
+import "strings";
+import "testing";
+
+func writeRenameTree(t *testing.T, files []string) string {
+    dir, ok := util.MakeTempDir("ocean-lsp-rename-");
+    if (!ok) { t.Fatal("temp dir"); return ""; }
+    real, rok := util.Realpath(dir);
+    if (rok) dir = real;
+    for (i := 0; i + 1 < len(files); i += 2) {
+        p := dir + "/" + files[i];
+        util.MkdirAll(filepath.Dir(p));
+        if (!util.WriteFile(p, files[i + 1])) t.Fatal("write fixture: ", p);
+    }
+    return dir;
+}
+
+func newDoc(path string, text string, version int) *Document {
+    d := new(Document);
+    d.uri = pathURI(path);
+    d.path = path;
+    d.text = text;
+    d.version = version;
+    return d;
+}
+
+func analyzeDoc(t *testing.T, docs []*Document, targetIdx int) *Analysis {
+    s := new(Server);
+    for (_, d := range docs) s.docs.append(d);
+    a := analyze(s, docs[targetIdx]);
+    if (nilC(a.checker) || nilSrc(a.src)) t.Fatal("analysis failed");
+    return a;
+}
+
+func offsetAfter(t *testing.T, text string, marker string) int {
+    off := strings.Index(text, marker);
+    if (off < 0) t.Fatal("missing marker: ", marker);
+    return off + len(marker);
+}
+
+func lineCharAt(text string, off int) (int, int) {
+    line := 0;
+    col := 0;
+    for (i := 0; i < off && i < len(text); i++) {
+        if (text[i] == '\n') { line++; col = 0; }
+        else col++;
+    }
+    return line, col;
+}
+
+func TestRenameLocalAndReplaceAllowed(t *testing.T) {
+    dir := writeRenameTree(t, []string{
+        "app/ocean.mod", "module example.com/app\n\nocean 0.1\nreplace example.com/local => ../local\n",
+        "app/main.oc", "package main;\nimport \"example.com/local\";\nstruct Box { val int; }\nfunc (b Box) Get() int { return b.val; }\nfunc helper(x int) int { b := Box{val: x}; return b.Get() + local.Compute(x); }\nfunc main() { _ = helper(3); }\n",
+        "local/ocean.mod", "module example.com/local\n",
+        "local/local.oc", "package local;\nfunc Compute(n int) int { return n + 1; }\n",
+    });
+    defer util.RemoveAll(dir);
+
+    mainPath := dir + "/app/main.oc";
+    localPath := dir + "/local/local.oc";
+    mainText, _ := util.ReadFile(mainPath);
+    localText, _ := util.ReadFile(localPath);
+    dMain := newDoc(mainPath, mainText, 1);
+    dLocal := newDoc(localPath, localText, 1);
+    a := analyzeDoc(t, []*Document{dMain, dLocal}, 0);
+
+    // 1. Local struct and function rename allowed.
+    offBox := offsetAfter(t, mainText, "b := Bo");
+    prepBox := prepareRename(a, offBox);
+    if (prepBox == "null" || !strings.Contains(prepBox, "\"placeholder\":\"Box\"")) t.Error("prepareRename local Box: ", prepBox);
+    renBox := rename(a, offBox, "Item");
+    if (!strings.Contains(renBox, "\"changes\"") || !strings.Contains(renBox, "\"newText\":\"Item\"")) t.Error("rename local Box: ", renBox);
+
+    offHelper := offsetAfter(t, mainText, "_ = hel");
+    renHelper := rename(a, offHelper, "calc");
+    if (!strings.Contains(renHelper, "\"changes\"") || !strings.Contains(renHelper, "\"newText\":\"calc\"")) t.Error("rename local helper: ", renHelper);
+
+    // 2. Local replace symbol rename allowed from caller and updates both files.
+    offCompute := offsetAfter(t, mainText, "local.Comp");
+    prepComp := prepareRename(a, offCompute);
+    if (prepComp == "null" || !strings.Contains(prepComp, "\"placeholder\":\"Compute\"")) t.Error("prepareRename local replace: ", prepComp);
+    renComp := rename(a, offCompute, "Calculate");
+    if (!strings.Contains(renComp, pathURI(mainPath)) || !strings.Contains(renComp, pathURI(localPath)) || !strings.Contains(renComp, "\"newText\":\"Calculate\"")) {
+        t.Error("expected cross-file rename into local replace module, got: ", renComp);
+    }
+}
+
+func TestRenameRefusesStdlibAndCachedDeps(t *testing.T) {
+    dir := writeRenameTree(t, []string{
+        "app/ocean.mod", "module example.com/app\n\nocean 0.1\nrequire example.com/dep v1.0.0\n",
+        "app/main.oc", "package main;\nimport \"strings\";\nimport \"example.com/dep\";\nfunc main() {\n    _ = strings.HasPrefix(\"abc\", \"a\");\n    _ = dep.Value();\n}\n",
+        "realcache/example.com/dep@v1.0.0/ocean.mod", "module example.com/dep\n",
+        "realcache/example.com/dep@v1.0.0/dep.oc", "package dep;\nfunc Value() int { return 42; }\n",
+    });
+    defer util.RemoveAll(dir);
+
+    digest, hok := util.HashDir(dir + "/realcache/example.com/dep@v1.0.0");
+    if (!hok) t.Fatal("HashDir");
+    if (!loader.WriteSum(dir + "/app", []loader.SumEntry{loader.SumEntry{module: "example.com/dep", version: "v1.0.0", hash: digest}})) {
+        t.Fatal("WriteSum");
+    }
+
+    cacheEnv := dir + "/realcache/";
+    if (!util.Windows()) {
+        st := util.Run([]string{"ln", "-s", dir + "/realcache", dir + "/symcache"}.array());
+        if (!st.Failed && st.Code == 0) cacheEnv = dir + "/symcache/";
+    }
+    prevCache, hadCache := util.Getenv("OCEAN_MOD_CACHE");
+    util.Setenv("OCEAN_MOD_CACHE", cacheEnv);
+    defer func() {
+        if (hadCache) util.Setenv("OCEAN_MOD_CACHE", prevCache); else util.Unsetenv("OCEAN_MOD_CACHE");
+    }();
+
+    mainPath := dir + "/app/main.oc";
+    mainText, _ := util.ReadFile(mainPath);
+    dMain := newDoc(mainPath, mainText, 1);
+    a := analyzeDoc(t, []*Document{dMain}, 0);
+
+    // Stdlib symbol must be refused by both prepareRename and rename.
+    offStd := offsetAfter(t, mainText, "strings.HasPre");
+    if (prepareRename(a, offStd) != "null") t.Error("prepareRename should refuse stdlib symbol");
+    renStd := rename(a, offStd, "HasStart");
+    if (!strings.HasPrefix(renStd, "!")) t.Error("rename should refuse stdlib symbol, got: ", renStd);
+
+    // Cached dependency symbol must be refused by both prepareRename and rename (even via symlink + trailing slash).
+    offDep := offsetAfter(t, mainText, "dep.Val");
+    if (prepareRename(a, offDep) != "null") t.Error("prepareRename should refuse cached dependency symbol");
+    renDep := rename(a, offDep, "Amount");
+    if (!strings.HasPrefix(renDep, "!")) t.Error("rename should refuse cached dependency symbol, got: ", renDep);
+
+    // Opening the cached dependency file directly must still refuse renaming its declarations.
+    depPath := dir + "/realcache/example.com/dep@v1.0.0/dep.oc";
+    depText, _ := util.ReadFile(depPath);
+    dDep := newDoc(depPath, depText, 1);
+    aDep := analyzeDoc(t, []*Document{dDep}, 0);
+    offDepDecl := offsetAfter(t, depText, "func Val");
+    if (prepareRename(aDep, offDepDecl) != "null") t.Error("prepareRename inside cached dep should refuse");
+    if (!strings.HasPrefix(rename(aDep, offDepDecl, "Val2"), "!")) t.Error("rename inside cached dep should refuse");
+}
+
+func TestRenameRejectsArrayTypesReservedExternsAndBadIdents(t *testing.T) {
+    dir := writeRenameTree(t, []string{
+        "ocean.mod", "module example.com/rules\n\nocean 0.1\n",
+        "main.oc", "package main;\n" +
+            "struct Pair { a int; }\n" +
+            "enum Color { Red }\n" +
+            "interface Reader { read() int; }\n" +
+            "type Alias int;\n" +
+            "struct Box<T> { v T; }\n" +
+            "func (b Box<U>) get() U { return b.v; }\n" +
+            "extern func custom_c(x i32) i32 { return x; }\n" +
+            "extern i64 incompatible_c(i64);\n" +
+            "extern func other_c(x i32) i32 { return x; }\n" +
+            "func main() {\n" +
+            "    localVar := 1;\n" +
+            "    _ = localVar;\n" +
+            "    _ = zero(Pair);\n" +
+            "    _ = Color.Red;\n" +
+            "    _ = zero(Alias);\n" +
+            "    _ = zero(Box<int>).get();\n" +
+            "    _ = extern /* C ABI */ .\n" +
+            "        custom_c(1);\n" +
+            "}\n",
+    });
+    defer util.RemoveAll(dir);
+
+    mainPath := dir + "/main.oc";
+    text, _ := util.ReadFile(mainPath);
+    doc := newDoc(mainPath, text, 1);
+    a := analyzeDoc(t, []*Document{doc}, 0);
+
+    // Type declarations must refuse "array".
+    for (_, marker := range []string{"struct Pa", "enum Col", "interface Read", "type Ali", "struct Bo"}) {
+        off := offsetAfter(t, text, marker);
+        res := rename(a, off, "array");
+        if (!strings.HasPrefix(res, "!") || !strings.Contains(res, "array")) {
+            t.Error("expected array type rename refusal at marker <", marker, ">, got: ", res);
+        }
+    }
+    // Local variables may be named "array".
+    offVar := offsetAfter(t, text, "localV");
+    if (!strings.Contains(rename(a, offVar, "array"), "\"changes\"")) t.Error("local variable rename to array should be allowed");
+
+    // Invalid identifiers (keywords, blank, whitespace-padded) must be refused.
+    for (_, bad := range []string{"", "_", "func", " Pair2 ", "123x"}) {
+        if (!strings.HasPrefix(rename(a, offVar, bad), "!")) t.Error("expected invalid identifier refusal for <", bad, ">");
+    }
+
+    // extern func must refuse C-reserved / runtime / duplicate names, while allowing valid C names.
+    offExt := offsetAfter(t, text, "        custom_");
+    for (_, badC := range []string{"main", "init", "oc_foo", "ocean_bar", "__priv", "_Upper", "malloc", "exit", "other_c", "incompatible_c"}) {
+        res := rename(a, offExt, badC);
+        if (!strings.HasPrefix(res, "!")) t.Error("expected extern func rename refusal for <", badC, ">, got: ", res);
+    }
+    goodExt := rename(a, offExt, "my_c_helper");
+    if (!strings.Contains(goodExt, "\"changes\"") || !strings.Contains(goodExt, "\"newText\":\"my_c_helper\"") || !strings.Contains(goodExt, "\"character\":8")) {
+        t.Error("expected valid extern func rename to succeed at call and decl, got: ", goodExt);
+    }
+    offExtDecl := offsetAfter(t, text, "extern func custom_");
+    if (!strings.HasPrefix(rename(a, offExtDecl, "free"), "!")) t.Error("expected extern func decl rename to free to fail");
+}
+
+func TestLspWorkerRequestAndIsolation(t *testing.T) {
+    dir := writeRenameTree(t, []string{
+        "ocean.mod", "module example.com/worker\n\nocean 0.1\n",
+        "main.oc", "package main;\nfunc main() {}\n",
+    });
+    defer util.RemoveAll(dir);
+
+    mainPath := dir + "/main.oc";
+    helperPath := dir + "/helper.oc";
+    helperText := "package main;\nfunc Answer() int { return 42; }\n";
+    mainText := "package main;\nfunc main() {\n    val := Answer();\n    _ = val;\n}\n";
+
+    // Keep helper.oc and main.oc only in memory overlays (not updated on disk) to test doc overlay serialization.
+    dMain := newDoc(mainPath, mainText, 2);
+    dHelper := newDoc(helperPath, helperText, 1);
+    s := new(Server);
+    s.docs.append(dMain, dHelper);
+
+    // 1. Diagnostics request over worker JSON serialization.
+    diagReq := encodeWorkerRequest(s, dMain, "diagnostics", zero(*J));
+    diagOut, diagOk := runWorkerRequest(diagReq);
+    if (!diagOk || diagOut != "") t.Error("expected clean diagnostics from overlay worker request, got ok=", diagOk, " out=", diagOut);
+
+    // 2. Hover request over worker JSON serialization with params.
+    hoverOff := offsetAfter(t, mainText, "    va");
+    hl, hc := lineCharAt(mainText, hoverOff);
+    params, pok := Parse("{\"textDocument\":{\"uri\":" + Quote(dMain.uri) + "},\"position\":{\"line\":" + strconv.Itoa(hl) + ",\"character\":" + strconv.Itoa(hc) + "}}");
+    if (!pok) t.Fatal("parse hover params");
+    hoverReq := encodeWorkerRequest(s, dMain, "textDocument/hover", params);
+    hoverOut, hoverOk := runWorkerRequest(hoverReq);
+    if (!hoverOk || !strings.Contains(hoverOut, "val: int")) t.Error("expected hover result from worker request, got: ", hoverOut);
+
+    // 3. Rename request over worker JSON serialization (for unopened disk/overlay doc).
+    renOff := offsetAfter(t, mainText, "Answ");
+    rl, rc := lineCharAt(mainText, renOff);
+    renParams, rpok := Parse("{\"textDocument\":{\"uri\":" + Quote(dMain.uri) + "},\"position\":{\"line\":" + strconv.Itoa(rl) + ",\"character\":" + strconv.Itoa(rc) + "},\"newName\":\"GetAnswer\"}");
+    if (!rpok) t.Fatal("parse rename params");
+    renReq := encodeWorkerRequest(s, dMain, "textDocument/rename", renParams);
+    renOut, renOk := runWorkerRequest(renReq);
+    if (!renOk || !strings.Contains(renOut, "\"newText\":\"GetAnswer\"") || !strings.Contains(renOut, pathURI(helperPath))) {
+        t.Error("expected rename workspace edit across overlays, got: ", renOut);
+    }
+
+    // 4. Malformed worker payloads must be rejected cleanly.
+    if (_, bad := runWorkerRequest("{"); bad) t.Error("malformed JSON should fail");
+    if (_, bad2 := runWorkerRequest("{\"method\":\"diagnostics\",\"docs\":[],\"docIndex\":3}"); bad2) t.Error("out-of-range docIndex should fail");
+
+    // 5. Pipe worker isolation harness: framing, crash containment, and timeout containment.
+    if (!util.Windows()) {
+        okOut := isolatedWorkerWith([]string{"sh", "-c", "cat >/dev/null; printf '{\"ok\":true}'"}.array(), 2.0, s, dMain, "textDocument/hover", params);
+        if (okOut != "{\"ok\":true}") t.Error("worker pipe roundtrip failed: ", okOut);
+
+        crashOut := isolatedWorkerWith([]string{"sh", "-c", "cat >/dev/null; printf 'partial'; exit 2"}.array(), 2.0, s, dMain, "textDocument/hover", params);
+        if (crashOut != "null") t.Error("expected fallback null on crashed worker, got: ", crashOut);
+
+        pidFile := dir + "/worker.pid";
+        t0 := util.MonoSeconds();
+        timeoutOut := isolatedWorkerWith([]string{"sh", "-c", "echo $$ > \"$1\"; exec sleep 5", "sh", pidFile}.array(), 1.0, s, dMain, "textDocument/completion", params);
+        dt := util.MonoSeconds() - t0;
+        if (!strings.Contains(timeoutOut, "\"items\":[]")) t.Error("expected completion fallback on timeout, got: ", timeoutOut);
+        if (dt > 3.0) t.Error("worker timeout took too long: ", dt);
+        pidText, found := util.ReadFile(pidFile);
+        if (!found) t.Error("timeout fixture did not start");
+        else if (util.Run([]string{"kill", "-0", strings.TrimSpace(pidText)}.array()).Code == 0) t.Error("timed-out worker survived");
+    }
+}

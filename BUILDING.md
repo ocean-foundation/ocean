@@ -38,7 +38,7 @@ make test
 The compiler is `build/ocean.exe`; the self-hosted compiler is
 `build/ocean-stage2.exe`. Windows library artifacts use indexed COFF archives.
 The Windows test runner uses the final report rather than the live terminal
-display. LSP analysis runs in the server process because Windows has no `fork`.
+display. Windows runs LSP analysis in separately launched workers with editor overlays.
 
 ## Bootstrap and standard-library location
 
