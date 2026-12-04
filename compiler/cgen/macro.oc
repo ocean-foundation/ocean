@@ -1,0 +1,243 @@
+package cgen;
+import "github.com/ocean-foundation/ocean/compiler/scanner";
+import "github.com/ocean-foundation/ocean/compiler/util";
+import "strings";
+import "strconv";
+
+// ---- function-like macros that alias a translated function ----
+//
+// C has no types for macro parameters, so only aliases are translated: a
+// macro whose body is one call of a translated function,
+//
+//   #define deflateInit(strm, level) deflateInit_((strm), (level), ZLIB_VERSION, (int)sizeof(z_stream))
+//
+// becomes an Ocean function whose parameters take the types of the call's
+// parameters they are passed to:
+//
+//   func DeflateInit(strm Z_streamp, level i32) i32 { return extern.deflateInit_(strm, level, ZLIB_VERSION.data, sizeof(Z_stream) -> i32); }
+//
+// A call argument may be a macro parameter, a number, a string literal, NULL,
+// a translated constant, or a cast or sizeof of a C type.
+
+// An FMacro is a function-like #define from an own header.
+struct FMacro { name string; params []string; body string; }
+
+// An FSig is a translated function's Ocean signature, for aliases of it.
+struct FSig { callee string; params []string; ret string; variadic bool; }
+
+// parseFunctionMacro reads `NAME(a, b) body` (rest follows "#define "), or
+// returns nil for a variadic or malformed macro.
+func parseFunctionMacro(rest string, k int) *FMacro {
+    close := strings.IndexByte(rest, ')');
+    if (close < k) return zero(*FMacro);
+    m := new(FMacro);
+    m.name = rest[0:k];
+    inner := strings.TrimSpace(rest[k + 1:close]);
+    if (inner != "") {
+        for (_, p := range strings.Split(inner, ",")) {
+            p = strings.TrimSpace(p);
+            if (p == "" || p == "..." || strings.HasSuffix(p, "...")) return zero(*FMacro);
+            for (i := 0; i < len(p); i++) { if (!isIdentByte(p[i])) return zero(*FMacro); }
+            m.params.append(p);
+        }
+    }
+    m.body = strings.TrimSpace(rest[close + 1:]);
+    return m;
+}
+
+func noneFM(m *FMacro) bool { return (m -> int) == 0; }
+
+// stripParens removes parentheses that enclose all of s.
+func stripParens(s string) string {
+    s = strings.TrimSpace(s);
+    for (len(s) >= 2 && s[0] == '(' && closingParen(s, 0) == len(s) - 1) s = strings.TrimSpace(s[1:len(s) - 1]);
+    return s;
+}
+
+// closingParen is the index of the ')' matching the '(' at open, or -1.
+func closingParen(s string, open int) int {
+    depth := 0;
+    inStr: i8 = 0;
+    for (i := open; i < len(s); i++) {
+        c := s[i];
+        if (inStr != 0) {
+            if (c == '\\') { i++; continue; }
+            if (c == inStr) inStr = 0;
+            continue;
+        }
+        if (c == '"' || c == '\'') { inStr = c; continue; }
+        if (c == '(') depth++;
+        else if (c == ')') { depth--; if (depth == 0) return i; }
+    }
+    return -1;
+}
+
+// splitArgs splits a call's argument text at its top-level commas.
+func splitArgs(s string) []string {
+    out := make([]string);
+    if (strings.TrimSpace(s) == "") return out;
+    depth := 0; start := 0;
+    inStr: i8 = 0;
+    for (i := 0; i < len(s); i++) {
+        c := s[i];
+        if (inStr != 0) {
+            if (c == '\\') { i++; continue; }
+            if (c == inStr) inStr = 0;
+            continue;
+        }
+        if (c == '"' || c == '\'') { inStr = c; continue; }
+        if (c == '(' || c == '[') depth++;
+        else if (c == ')' || c == ']') depth--;
+        else if (c == ',' && depth == 0) { out.append(strings.TrimSpace(s[start:i])); start = i + 1; }
+    }
+    out.append(strings.TrimSpace(s[start:]));
+    return out;
+}
+
+func isIdent(s string) bool {
+    if (s == "" || (s[0] >= '0' && s[0] <= '9')) return false;
+    for (i := 0; i < len(s); i++) { if (!isIdentByte(s[i])) return false; }
+    return true;
+}
+
+// aliasCall splits an alias body into the callee and its arguments, or ok false.
+func aliasCall(body string) (string, []string, bool) {
+    s := stripParens(body);
+    k := 0;
+    for (k < len(s) && isIdentByte(s[k])) k++;
+    if (k == 0) return "", make([]string), false;
+    callee := s[0:k];
+    rest := strings.TrimSpace(s[k:]);
+    if (len(rest) < 2 || rest[0] != '(' || closingParen(rest, 0) != len(rest) - 1) return "", make([]string), false;
+    return callee, splitArgs(rest[1:len(rest) - 1]), true;
+}
+
+// macroAlias translates a function-like macro that aliases a translated
+// function. A macro whose body calls one is listed as not translated when
+// it cannot be; other function-like macros are left out silently.
+func (g *Gen) macroAlias(m *FMacro) {
+    callee, args, ok := aliasCall(m.body);
+    if (!ok || !isIdent(callee)) return;
+    sig, found := g.fsigs[callee];
+    if (!found) return;
+    what := "macro " + m.name;
+    if (sig.variadic) { g.skip(what, "it calls variadic function " + callee); return; }
+    if (len(args) != len(sig.params)) { g.skip(what, "it passes " + strconv.Itoa(len(args)) + " arguments to " + callee); return; }
+    names := make(map[string]string);   // macro parameter -> Ocean parameter name
+    types := make(map[string]string);   // macro parameter -> Ocean type
+    for (i, p := range m.params) {
+        n := p;
+        if (scanner.IsKeyword(n) || builtinName(n) || n == "_") n = "a" + strconv.Itoa(i);
+        names[p] = n;
+    }
+    out := make([]string);
+    for (i, a := range args) {
+        e, why := g.macroArg(a, sig.params[i], m, &names, &types);
+        if (why != "") { g.skip(what, "argument " + strconv.Itoa(i + 1) + " (" + a + "): " + why); return; }
+        out.append(e);
+    }
+    b: util.Buf;
+    name := g.nameFor("fm:" + m.name, m.name);
+    b.Add("func ").Add(name).Add("(");
+    for (i, p := range m.params) {
+        t, typed := types[p];
+        if (!typed) { g.skip(what, "parameter " + p + " is not passed straight to " + callee + ", so it has no type"); return; }
+        if (i > 0) b.Add(", ");
+        b.Add(names[p]).Add(" ").Add(t);
+    }
+    b.Add(")");
+    call := sig.callee + "(" + strings.Join(out, ", ") + ")";
+    if (sig.ret == "void") b.Add(" { ").Add(call).Add("; }");
+    else b.Add(" ").Add(sig.ret).Add(" { return ").Add(call).Add("; }");
+    g.emit("fm:" + m.name, 4, 0, b.String());
+}
+
+// macroArg translates one argument of an alias call passed as a parameter of
+// Ocean type want.
+func (g *Gen) macroArg(a string, want string, m *FMacro, names *map[string]string, types *map[string]string) (string, string) {
+    s := stripParens(a);
+    if (s == "") return "", "empty";
+    // a macro parameter takes the type of the parameter it is passed to
+    for (_, p := range m.params) {
+        if (s != p) continue;
+        t, had := (*types)[p];
+        if (had && t != want) return "", "parameter " + p + " is passed as both " + t + " and " + want;
+        (*types)[p] = want;
+        return (*names)[p], "";
+    }
+    pointer := want[0] == '*' || strings.HasPrefix(want, "buffer<") || strings.HasPrefix(want, "extern func");
+    if (s == "NULL" || s == "(void *)0" || s == "(void*)0" || (s == "0" && pointer)) {
+        if (!pointer) return "", "NULL passed as " + want;
+        return "zero(" + want + ")", "";
+    }
+    if (s[0] == '"') {
+        lit := stringLiteral(s);
+        if (lit == "") return "", "a string that is not a plain literal";
+        if (!strings.HasPrefix(want, "buffer<")) return "", "a string passed as " + want;
+        return lit + ".data", "";
+    }
+    n := numberLiteral(s);
+    if (n != "") return n, "";
+    // sizeof of a C type, and casts to a C scalar type
+    if (strings.HasPrefix(s, "sizeof")) {
+        r := strings.TrimSpace(s[6:]);
+        if (len(r) < 2 || r[0] != '(' || closingParen(r, 0) != len(r) - 1) return "", "sizeof of an expression";
+        ct := parseCType(r[1:len(r) - 1]);
+        if (ct.kind == '?') return "", "sizeof of an unknown type";
+        t, why := g.oType(ct, "", true);
+        if (why != "" || t == "void") return "", "sizeof of a type with no Ocean equivalent";
+        return want == "int" ? "sizeof(" + t + ")" : "sizeof(" + t + ") -> " + want, "";
+    }
+    if (s[0] == '(') {
+        close := closingParen(s, 0);
+        if (close > 0 && close < len(s) - 1) {
+            ct := parseCType(s[1:close]);
+            if (ct.kind == 'b' || ct.kind == 'n') {
+                t, why := g.oType(ct, "", true);
+                if (why != "" || t == "void") return "", "a cast to a type with no Ocean equivalent";
+                inner, iw := g.macroArg(s[close + 1:], t, m, names, types);
+                if (iw != "") return "", iw;
+                if (t == want) return inner, "";
+                return "(" + inner + ") -> " + want, "";
+            }
+        }
+    }
+    // a translated constant (an enum constant or an object-like macro)
+    if (isIdent(s)) {
+        v, isConst := g.names["v:" + s];
+        if (isConst) {
+            for (_, mc := range g.macros) {
+                if (mc.name == s && mc.kind == 14) {
+                    if (!strings.HasPrefix(want, "buffer<")) return "", "a string passed as " + want;
+                    return v + ".data", "";
+                }
+            }
+            return v, "";
+        }
+    }
+    return "", "not a parameter, number, string, NULL, constant, cast or sizeof";
+}
+
+// numberLiteral copies a C integer or decimal float literal (with an
+// optional sign), dropping suffixes and converting octal, or returns "".
+func numberLiteral(s string) string {
+    neg := "";
+    if (s[0] == '-') { neg = "-"; s = strings.TrimSpace(s[1:]); }
+    if (s == "" || s[0] < '0' || s[0] > '9') return "";
+    f := floatLiteral(s);
+    if (strings.IndexAny(s, ".eE") >= 0 && !strings.HasPrefix(s, "0x") && !strings.HasPrefix(s, "0X")) return f == "" ? "" : neg + f;
+    for (len(s) > 0 && (s[len(s) - 1] == 'u' || s[len(s) - 1] == 'U' || s[len(s) - 1] == 'l' || s[len(s) - 1] == 'L')) s = s[0:len(s) - 1];
+    if (s == "") return "";
+    if (strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X")) {
+        if (len(s) == 2) return "";
+        for (i := 2; i < len(s); i++) { if (!hexDigitOK(s[i])) return ""; }
+        return neg + s;
+    }
+    if (len(s) > 1 && s[0] == '0') {
+        // C octal: Ocean writes it 0o
+        for (i := 1; i < len(s); i++) { if (s[i] < '0' || s[i] > '7') return ""; }
+        return neg + "0o" + s[1:];
+    }
+    for (i := 0; i < len(s); i++) { if (s[i] < '0' || s[i] > '9') return ""; }
+    return neg + s;
+}

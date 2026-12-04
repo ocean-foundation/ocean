@@ -2460,9 +2460,20 @@ files Clang evaluates, so no C is parsed by hand.
   or a fixed underlying type such as `u8` for `enum E : unsigned char`), and
   its constants `A: const E = 0;`; constants of an anonymous enum get their
   own C type. String constants must be adjacent plain or `u8` literals.
-  Function-like macros are not translated; `long double`, wide (`L"x"`,
-  `u"x"`, `U"x"`), and non-literal constants are listed in the trailing
-  comment.
+  `long double`, wide (`L"x"`, `u"x"`, `U"x"`), and non-literal constants
+  are listed in the trailing comment.
+- **Function-like macros.** A macro whose body is one call of a translated
+  function becomes an exported Ocean function that makes the call, its
+  parameters taking the types of the parameters they are passed to:
+  `#define deflateInit(strm, level) deflateInit_((strm), (level), ZLIB_VERSION, (int)sizeof(z_stream))`
+  becomes `func DeflateInit(strm Z_streamp, level i32) i32 { return extern.deflateInit_(strm, level, ZLIB_VERSION.data, sizeof(Z_stream) -> i32); }`.
+  The call's arguments may be macro parameters (each used where its type is
+  known), numbers, string literals and string constants (passed as `.data`),
+  `NULL` (`zero(T)`), other translated constants, and casts or `sizeof` of C
+  types. Such a macro that cannot be translated (it calls a variadic
+  function, passes an expression, or leaves a parameter without a type) is
+  listed in the trailing comment; other function-like macros are not
+  translated.
 - **Function pointers and globals.** A function pointer becomes an extern func
   type (§6.13), or `*void` when variadic or not expressible. A global variable
   becomes an `export extern` variable (§11.6), used from other packages under
