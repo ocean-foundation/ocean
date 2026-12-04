@@ -858,7 +858,7 @@ FieldName   = identifier | '_' .
   zeroed with its struct, copied bytewise with it, and ignored by equality,
   hashing, printing, and reflection. Positional literals skip blank fields
   (`S{1, 2}` sets the first two named fields), and a keyed literal cannot
-  name one. A blank field must be plain data (§6.7.2: scalars, pointers,
+  name one. A blank bitfield is padding bits (§6.7.4). A blank field must be plain data (§6.7.2: scalars, pointers,
   buffers, and structs or unions of them) and cannot be a bitfield.
 - **Value parameters** `struct Config(size int, tag string) { value int; }`
   declare immutable fields placed **before** the body fields, in parameter
@@ -1023,8 +1023,16 @@ or `align`.
   allocation of the struct. These match GCC and Clang's `packed` and
   `aligned(n)` attributes on members and structs.
 - The modifiers apply to every name in a grouped declaration
-  (`pack a, b u16;`). Bitfields cannot be packed or aligned, and neither can
-  value parameters.
+  (`pack a, b u16;`). Value parameters cannot be packed or aligned.
+- **Bitfields.** `pack` and `align(n)` on a bitfield apply to its storage
+  unit (§6.7.1), which takes the modifiers of all its bitfields: a packed
+  unit occupies exactly its bits rounded up to whole bytes and has
+  alignment 1 (exactly `n` with `align(n)`), so it starts right after the
+  previous field; `align(n)` alone raises the unit's alignment to at least
+  `n`. In `struct { c u8; pack a i32 : 20; }`, `a`'s unit is the 3 bytes at
+  offset 1. A blank bitfield `_ T : n` is `n` padding bits in the unit:
+  `struct { pack align(4) a i32 : 30; pack _ u8 : 2; pack b i32 : 4; }`
+  puts `b` at bit 32, as C does when a bitfield would straddle its type.
 - **Packed fields must be plain data**, as union fields are (§6.7.2), and
   cannot have a type-parameter type.
 - A field placed below its type's natural alignment, and everything stored in
@@ -2477,9 +2485,16 @@ files Clang evaluates, so no C is parsed by hand.
   record C aligns to more than 16 bytes carries a comment saying so (an Ocean
   variable of it may be less aligned than C expects). C11 anonymous members
   are laid out the same way from Clang's layout of the member itself.
-  Records with bitfields become structs with the C size and an `_opaque`
-  storage field (aligned with `align(n)` up to 16); an anonymous member with
-  bitfields gets a named opaque type (`Outer_anon1`). Records with `pack`,
+  Records with bitfields get their fields too: each bitfield becomes a packed
+  bitfield, the bits C skips (to keep a bitfield within its type, or after
+  `: 0`) become blank padding bitfields, and the record's alignment goes on
+  its first field (`pack align(4) a u32 : 3;`). cgen checks every bitfield's
+  offset against Clang's layout of the record; a record Ocean cannot lay out
+  the same way, a union with bitfields, or a member record with bitfields
+  becomes a struct with the C size and an `_opaque` storage field (aligned
+  with `align(n)` up to 16), and an anonymous member with bitfields gets a
+  named opaque type (`Outer_anon1`). Records with bitfields are not passed by
+  value. Records with `pack`,
   `align(n)` and blank fields pass by value as C passes them, so functions
   taking or returning them are translated; functions passing records with
   bitfields, opaque storage, or a C alignment above 16 by value are not.
