@@ -412,7 +412,14 @@ func main() int {
 ```
 
 Types: `int`/`i64`, `i32`, `i16`, `i8`, `uint`/`u64`, `u32`, `u16`, `u8`,
-`float`/`f64`, `f32`, `bool`, and `string`. Ocean `int` is signed 64-bit,
+`float`/`f64`, `f32`, `f16`, `bf16`, `f128` (IEEE binary128), `f80` (x87
+extended, x86 targets only), `bool`, and `string`. Literals for `f80`/`f128`
+round once from their exact decimal value, and a literal beside one takes its
+type. `complex<T>` (for those float types but `bf16`; `complex64` and
+`complex128`) is a pair of floats: `z := complex(1.0, 2.0)`, `real(z)`,
+`imag(z)`, `+ - * /`, unary `-`, `==`/`!=`, a real operand of its part type
+promoted, and `z -> complex64` part by part; it is C's `T _Complex` at
+`extern` boundaries. Ocean `int` is signed 64-bit,
 not C `int`. Strings are immutable bytes; indexing reads a signed byte and `len`
 counts bytes. Character literals decode Unicode scalars. Identifiers support
 Unicode; exported names begin with Unicode uppercase letters.
@@ -532,18 +539,21 @@ w = v;
 struct Outer { tag int; val union { i i32; f f32; }; }   // nested, as in C
 ```
 
-Anonymous fields cannot use an enclosing generic's type parameters, and
-anonymous types have no methods.
+Anonymous fields may use an enclosing generic's type parameters (the
+anonymous type is then generic over them); anonymous types have no methods.
 
 `pack name T;` gives a field alignment 1 (no padding before it), and
 `align(n) name T;` raises it to at least `n` (a constant power of two up to
-16; `pack align(n)` makes it exactly `n`). `pack struct Name { ... }`,
-`pack union`, and `pack struct { ... }` pack every field. These match C's
-`packed`/`aligned(n)`. Packed fields must be plain data, a field placed below
-its natural alignment cannot have its address taken (no `&`, no
-pointer-receiver calls, no sized buffer to `buffer<T>`), and such structs
-cannot pass by value through `extern` functions. `pack` and `align` are
-contextual, so they still work as field names.
+4096; `pack align(n)` makes it exactly `n`; alignments above 16 align every
+heap block of the program). `pack struct Name { ... }`, `pack union`, and
+`pack struct { ... }` pack every field. These match C's `packed`/`aligned(n)`,
+and such structs pass by value through `extern` functions as C passes them.
+A packed field may have any type (strings, arrays, maps, interfaces, type
+parameters); a field placed below its natural alignment cannot have its
+address taken (no `&`, no pointer-receiver calls, no sized buffer to
+`buffer<T>`), and a deferred `delete`, `free` or dynamic-array method on it
+is an error. `pack` and `align` are contextual, so they still work as field
+names.
 
 ```ocean
 struct Header { tag u8; pack length u32; align(16) data buffer<u8, 16>; }
@@ -553,13 +563,16 @@ pack struct Wire { kind u8; id u64; }   // size 9
 `const` makes a global variable immutable. `X: const T = v;` (and
 `extern const T x;`) cannot be assigned, incremented, appended
 to, deleted from, freed, or borrowed by pointer-receiver methods, including
-fields and elements held by value. There are no pointers to const storage:
-`&constVar` is an error. `p: const *T` is an immutable pointer variable (the
-pointee stays mutable: const is shallow through pointers and unsized buffers).
-`n := constVar;` gives a mutable copy. `.data` of a const array or string
-can only be indexed (`Xs.data[i]`), or for a string passed straight to an
-extern call (C gets a copy). Locals, parameters, struct fields,
-results, elements and type arguments cannot be `const T`.
+fields and elements held by value. `&constVar` is a `*const T` and `.data`
+of a const array or string a `buffer<const T>` (a string passed straight to
+an extern call gives C a copy). `*const T` and `buffer<const T>` (C's
+`const T *`) are read-only pointers: nothing can be assigned, appended or
+freed through them and pointer-receiver methods cannot be called; `*T`
+converts implicitly to `*const T` (and any pointer to `*const void`), and
+dropping const takes a cast (`p -> (*T)`). `p: const *T` is an immutable
+pointer variable whose pointee stays mutable; const is shallow through
+pointers. `n := constVar;` gives a mutable copy. Locals, parameters, struct
+fields, results, elements and type arguments cannot be `const T`.
 
 ```ocean
 Limit: const int = 10;
@@ -1163,10 +1176,11 @@ C compiler passes the same struct (registers, stack, or pointer to a copy).
 Every field must be `bool`, a float, an 8/16/32/64-bit integer, a pointer, an
 unsized `buffer<T>`, a `buffer<T, N>` of those (C's `T[N]`; Ocean `[N]T` has a
 header and is rejected), or another such struct or union (C-compatible unions
-pass by value too). Bitfields, empty structs,
-strings, dynamic arrays, maps, interfaces, functions and enums are rejected
-with the offending field named; pass a pointer instead. Variadic externs
-cannot take or return structs.
+pass by value too), with `pack`, `align(n)` and blank `_` padding as C's
+attributes and padding. Bitfields, empty structs, `f80`/`f128` fields (except
+in `complex<T>`), strings, dynamic arrays, maps, interfaces, functions and
+enums are rejected with the offending field named; pass a pointer instead.
+Variadic externs may take and return structs, as C passes them.
 
 C global variables are declared `extern T name;` and used as `extern.name`
 (read, assign, `&extern.name`):
@@ -1209,10 +1223,13 @@ non-host target needs its headers: `ocean target <name>` or `OCEAN_SYSROOT`). De
 come from the named headers, plus their directory for header paths and for
 names like `SDL2/SDL.h`. C unions become Ocean unions (anonymous members get
 named types like `Outer_member`); packed and aligned fields get `pack` and
-`align(n)`; bitfield records become opaque storage of the right size; function pointers become `extern func` types (or
+`align(n)`; bitfield records get packed bitfields checked against Clang's layout; function pointers become `extern func` types (or
 `*void` if variadic); globals become `export extern T name;`
-(`cstdio.stdout`); function-like macros,
-static inline functions, and `va_list` functions are listed as not translated.
+(`cstdio.stdout`); `const T *` becomes `*const T` (`const char *` is
+`buffer<const i8>`); `long double` becomes `f80` on x86-64, `f128` on AArch64
+Linux, RISC-V and wasm, and `f64` on ARM64 Windows and macOS; `_Complex`
+types become `complex<T>`; C names that are Ocean keywords get a `_` suffix
+and an `asm("...")` label.
 
 ### Exporting functions to C: `extern func`
 
@@ -1276,14 +1293,14 @@ extern func byValue(a *void, b *void) i32 {
 - Allowed in `*_test.oc` files, but never as a test: an
   `extern func TestX(t *testing.T)` is an error (tests are ordinary `func`s).
 - A library with `extern func`s initializes its globals from a load-time
-  constructor, so they are ready by the time the host's `main` runs. There is
-  no per-call initialization check: C code calling an extern func from its own
-  constructors may see zero-valued globals, so call into Ocean from `main` or
-  later. On WebAssembly they are also module exports.
+  constructor, and each extern func also initializes the library on its first
+  call, so C constructors may call into Ocean. On WebAssembly they are also
+  module exports.
 - Library limits when called from C: `os.Args()` holds the host's command
   line (empty on Wasm); `threads.Return()` on the C main thread exits the process; the constructor's thread is the
-  threads runtime's main thread; only one Ocean library per C program (each
-  embeds the runtime, whose symbols clash). A dynamically linked executable's
+  threads runtime's main thread. Each library carries a private runtime (its
+  only global symbols are its extern funcs, using `llvm-link` and `opt`), so
+  several Ocean libraries link into one C program. A dynamically linked executable's
   extern funcs are in its dynamic symbol table, so `dlsym` finds them.
 
 Idiomatic style: keep the behavior in a normal Ocean function (usable from
