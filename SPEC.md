@@ -1527,11 +1527,14 @@ Array dimensions in types are `TernaryExpr` expressions and buffer sizes are
 `AdditiveExpr` expressions (§3.3). A **constant length** is an integer
 literal (excluding character literals), a `const` global of integer type
 whose initializer is a constant length (`N`, or `pkg.N` from another
-package), or unary `-`/`+`/`~` and binary `+ - * / % << >> & | ^` on constant
-lengths (`[N * 2 + 1]T`); it is a compile-time length (`[0]T` is allowed;
-`buffer<T, 0>` is an error). A struct's value parameter is never constant,
-even when a `const` global has its name. Any other expression — including
-`sizeof` — is evaluated at runtime (once, at the declaration) and must have
+package), `sizeof(T)` or `sizeof(expr)` of a type with a fixed layout and no
+type parameters (`buffer<u8, sizeof(Header)>`), or unary `-`/`+`/`~` and
+binary `+ - * / % << >> & | ^` on constant lengths (`[N * 2 + 1]T`); it is a
+compile-time length (`[0]T` is allowed; `buffer<T, 0>` is an error). A type
+cannot contain its own size: `struct S { b buffer<u8, sizeof(S)>; }` is an
+error. A struct's value parameter is never constant, even when a `const`
+global has its name. Any other expression (including `sizeof` of a type
+parameter) is evaluated at runtime (once, at the declaration) and must have
 integer type; only local variables and the fields of structs with value
 parameters may have runtime lengths. Globals, other struct fields, and type
 declarations require constant lengths. Negative constant counts are
@@ -1539,8 +1542,8 @@ compile-time errors for arrays; `buffer<T, -1>` is treated as a runtime-sized
 buffer. A negative runtime length stops the program with a runtime error
 naming the length.
 
-`sizeof` and `zero` are evaluated at compile time where applicable, but are
-not accepted as constant lengths.
+`zero` is evaluated at compile time where applicable, but is not accepted
+as a constant length.
 
 ---
 
