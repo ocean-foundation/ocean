@@ -2094,7 +2094,7 @@ dispatches dynamically.
 ```
 ExternDecl = [ 'export' ] 'extern' ( Type | 'void' ) identifier
              '(' [ 'void' | ExternParam { ',' ExternParam } [ ',' '...' ] ] ')' [ AsmLabel ] ';'
-           | [ 'export' ] 'extern' Type identifier [ AsmLabel ] ';' .   (* a C global variable *)
+           | [ 'export' ] 'extern' [ 'thread_local' ] Type identifier [ AsmLabel ] ';' .   (* a C global variable *)
 ExternParam = Type [ identifier | '_' ] .
 AsmLabel    = 'asm' '(' string ')' .
 ```
@@ -2118,9 +2118,14 @@ AsmLabel    = 'asm' '(' string ')' .
   one Ocean cannot assign or take the address of. `T` must be a C type: a C ABI
   scalar, pointer (including an unsized `buffer<T>`, C's `T *`), extern func
   type, sized `buffer<T, N>` (C's `T name[N]`), or C-compatible struct.
-  `extern.name(args)` calls through a variable of extern func type. Variables
-  that C defines as macros (`errno`, and `stdin` on macOS) or as thread-local
-  are not reachable this way; Wasm modules cannot import them.
+  `extern.name(args)` calls through a variable of extern func type.
+  `extern thread_local T name;` declares a C thread-local variable
+  (`_Thread_local`): each thread reads, writes and addresses its own
+  instance. `thread_local` is contextual: it is the modifier only when a type
+  and a name follow it, and every declaration of the variable must agree on
+  it. Variables that C defines as macros (`errno`, and `stdin` on macOS) are
+  not reachable this way (`ocean cgen` translates them as accessor
+  functions); Wasm modules cannot import C globals at all.
 
 - C-style order: result type, name, then `type [name]` parameters.
   `()` and `(void)` mean no parameters. Only at file scope.
@@ -2503,7 +2508,13 @@ files Clang evaluates, so no C is parsed by hand.
 - **Function pointers and globals.** A function pointer becomes an extern func
   type (§6.13), or `*void` when variadic or not expressible. A global variable
   becomes an `export extern` variable (§11.6), used from other packages under
-  its C name (`cstdio.stdout`); thread-local globals are not translated.
+  its C name (`cstdio.stdout`), and a thread-local one an `export extern
+  thread_local` variable. A macro that stands for a variable, either
+  dereferencing a call of a translated pointer-returning function without
+  arguments (glibc's `#define errno (*__errno_location ())`) or naming a
+  translated variable (macOS's `#define stdin __stdinp`), becomes an accessor
+  returning a pointer to it, named after the macro with a `_ptr` suffix:
+  `func Errno_ptr() *i32 { return extern.__errno_location(); }`.
 - **Functions.** Each linkable function becomes an `export extern`
   declaration (§11.6), called from other packages under its C name
   (`zlib.deflate(...)`); no wrappers are generated. A function or global
