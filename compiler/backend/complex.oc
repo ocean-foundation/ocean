@@ -1,0 +1,125 @@
+package backend;
+import "github.com/ocean-foundation/ocean/compiler/ast";
+import "github.com/ocean-foundation/ocean/compiler/check";
+import "github.com/ocean-foundation/ocean/compiler/scanner";
+
+// ---- complex<T> (SPEC §6.2.2) ----
+//
+// complex<T> is the builtin struct { re T; im T; }, so it is stored, copied,
+// compared and passed to C as a struct of two floats. Its arithmetic is done
+// part by part in T, or in f32 for complex<f16> (rounded back, as f16 is):
+// the textbook product, and Smith's quotient, which avoids overflow in the
+// denominator. NaN results are not recovered as C's Annex G does.
+
+// complexWork is the float type complex<T>'s arithmetic is done in.
+func complexWork(e *ast.Type) *ast.Type { return is16(e) ? check.TF32() : e; }
+
+// complexPartAddr is the address of part i (0 re, 1 im) of the complex at p.
+func complexPartAddr(g *Gen, p string, e *ast.Type, i int) string {
+    r := gep(g, p, i * sizeOf(g, e));
+    if (isLow(g, p)) g.fn.low[r] = true;
+    return r;
+}
+
+// complexParts gives v's real and imaginary parts in the work type of complex
+// type ct; a real v (of ct's part type) has no imaginary part.
+func complexParts(g *Gen, v V, ct *ast.Type) (string, string) {
+    e := check.ComplexElem(ct);
+    w := complexWork(e);
+    if (!check.IsComplex(v.t)) return numConv(g, v.r, v.t, w), "0.0";
+    re := load(g, e, complexPartAddr(g, v.r, e, 0)).r;
+    im := load(g, e, complexPartAddr(g, v.r, e, 1)).r;
+    return numConv(g, re, e, w), numConv(g, im, e, w);
+}
+
+// complexMake stores parts (in the work type) as a new complex of type ct.
+func complexMake(g *Gen, ct *ast.Type, re string, im string) V {
+    e := check.ComplexElem(ct);
+    w := complexWork(e);
+    p := alloca(g, ct);
+    emit(g, "store " + ll(e) + " " + numConv(g, re, w, e) + ", ptr " + complexPartAddr(g, p, e, 0));
+    emit(g, "store " + ll(e) + " " + numConv(g, im, w, e) + ", ptr " + complexPartAddr(g, p, e, 1));
+    return freshV(g, p, ct);
+}
+
+func fop(g *Gen, op string, w *ast.Type, x string, y string) string {
+    r := tmp(g);
+    emit(g, r + " = " + op + " " + ll(w) + " " + x + ", " + y);
+    return r;
+}
+
+// fabsOf calls llvm.fabs for the work type w.
+func fabsOf(g *Gen, w *ast.Type, x string) string {
+    suffix := ll(w) == "float" ? "f32" : ll(w) == "double" ? "f64" : ll(w) == "x86_fp80" ? "f80" : "f128";
+    name := "llvm.fabs." + suffix;
+    declareSat(g, name, ll(w), ll(w));
+    r := tmp(g);
+    emit(g, r + " = call " + ll(w) + " @" + name + "(" + ll(w) + " " + x + ")");
+    return r;
+}
+
+// complexArith computes a op b (+ - * /) for complex result type ct.
+func complexArith(g *Gen, op scanner.Kind, a V, b V, ct *ast.Type) V {
+    w := complexWork(check.ComplexElem(ct));
+    ar, ai := complexParts(g, a, ct);
+    br, bi := complexParts(g, b, ct);
+    switch (op) {
+    case scanner.Kind.Plus: return complexMake(g, ct, fop(g, "fadd", w, ar, br), fop(g, "fadd", w, ai, bi));
+    case scanner.Kind.Minus: return complexMake(g, ct, fop(g, "fsub", w, ar, br), fop(g, "fsub", w, ai, bi));
+    case scanner.Kind.Star:
+        // (a + bi)(c + di) = (ac - bd) + (ad + bc)i
+        re := fop(g, "fsub", w, fop(g, "fmul", w, ar, br), fop(g, "fmul", w, ai, bi));
+        im := fop(g, "fadd", w, fop(g, "fmul", w, ar, bi), fop(g, "fmul", w, ai, br));
+        return complexMake(g, ct, re, im);
+    }
+    // Smith's algorithm: divide through by the larger part of the divisor
+    ge := tmp(g); emit(g, ge + " = fcmp oge " + ll(w) + " " + fabsOf(g, w, br) + ", " + fabsOf(g, w, bi));
+    // |c| >= |d|: r = d/c, den = c + d*r, ((a + b*r) + (b - a*r)i) / den
+    r1 := fop(g, "fdiv", w, bi, br);
+    den1 := fop(g, "fadd", w, br, fop(g, "fmul", w, bi, r1));
+    re1 := fop(g, "fdiv", w, fop(g, "fadd", w, ar, fop(g, "fmul", w, ai, r1)), den1);
+    im1 := fop(g, "fdiv", w, fop(g, "fsub", w, ai, fop(g, "fmul", w, ar, r1)), den1);
+    // otherwise: r = c/d, den = c*r + d, ((a*r + b) + (b*r - a)i) / den
+    r2 := fop(g, "fdiv", w, br, bi);
+    den2 := fop(g, "fadd", w, fop(g, "fmul", w, br, r2), bi);
+    re2 := fop(g, "fdiv", w, fop(g, "fadd", w, fop(g, "fmul", w, ar, r2), ai), den2);
+    im2 := fop(g, "fdiv", w, fop(g, "fsub", w, fop(g, "fmul", w, ai, r2), ar), den2);
+    re := tmp(g); emit(g, re + " = select i1 " + ge + ", " + ll(w) + " " + re1 + ", " + ll(w) + " " + re2);
+    im := tmp(g); emit(g, im + " = select i1 " + ge + ", " + ll(w) + " " + im1 + ", " + ll(w) + " " + im2);
+    return complexMake(g, ct, re, im);
+}
+
+// complexNeg negates both parts.
+func complexNeg(g *Gen, v V, ct *ast.Type) V {
+    w := complexWork(check.ComplexElem(ct));
+    re, im := complexParts(g, v, ct);
+    nr := tmp(g); emit(g, nr + " = fneg " + ll(w) + " " + re);
+    ni := tmp(g); emit(g, ni + " = fneg " + ll(w) + " " + im);
+    return complexMake(g, ct, nr, ni);
+}
+
+// complexConv converts v (a complex of any part type, or a real number) to
+// complex type ct, part by part.
+func complexConv(g *Gen, v V, ct *ast.Type) V {
+    e := check.ComplexElem(ct);
+    w := complexWork(e);
+    if (!check.IsComplex(v.t)) return complexMake(g, ct, numConv(g, v.r, v.t, w), "0.0");
+    se := check.ComplexElem(v.t);
+    re := load(g, se, complexPartAddr(g, v.r, se, 0)).r;
+    im := load(g, se, complexPartAddr(g, v.r, se, 1)).r;
+    return complexMake(g, ct, numConv(g, re, se, w), numConv(g, im, se, w));
+}
+
+// complexBuiltin lowers complex(re, im), real(z) and imag(z).
+func complexBuiltin(g *Gen, n *ast.Node, t *ast.Type) V {
+    if (n.text == "complex") {
+        e := check.ComplexElem(t);
+        w := complexWork(e);
+        re := conv(g, genExpr(g, n.list[0]), e);
+        im := conv(g, genExpr(g, n.list[1]), e);
+        return complexMake(g, t, numConv(g, re.r, e, w), numConv(g, im.r, e, w));
+    }
+    z := genExpr(g, n.list[0]);
+    e := check.ComplexElem(z.t);
+    return load(g, e, complexPartAddr(g, z.r, e, n.text == "real" ? 0 : 1));
+}

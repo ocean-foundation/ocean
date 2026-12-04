@@ -654,6 +654,7 @@ _, y := f();
 | Unsigned integers | `u8`, `u16`, `u32`, `uint` (= `u64`) |
 | Parameterized integers | `varint(n)` (signed), `varuint(n)` (unsigned), 1 ≤ n ≤ 8,388,608 |
 | Floating point | `f16`, `bf16`, `f32`, `float` (= `f64`), `f80` (x86 only), `f128` |
+| Complex | `complex<T>` for each float type but `bf16`; `complex64`, `complex128` (§6.2.2) |
 | Boolean | `bool` |
 | String | `string` |
 | No value | `void` (only as an extern result or `*void`) |
@@ -744,6 +745,44 @@ mask := 0xff->varuint(12);
 - **Boxing.** Boxing in `any` preserves the exact type, so `boxed.(varuint(128))`
   recovers it, and boxed values are copied with the box. A type guard for a
   parameterized integer must name an exact width, such as `case varuint(128):`.
+
+#### 6.2.2 Complex numbers: `complex<T>`
+
+`complex<T>` is a complex number whose real and imaginary parts are of float
+type `T`: `f16`, `f32`, `float`, `f80` (x86 only) or `f128` (not `bf16`, which
+C has no complex form of). `complex64` is `complex<f32>` and `complex128` is
+`complex<float>`. It is the builtin struct `struct complex<T> { re T; im T; }`,
+so it is laid out as two `T`s (`complex128` is 16 bytes, aligned to 8), and
+copies, zero values (`0 + 0i`), boxing, type assertions, map keys and C
+interop work as for that struct; the fields `re` and `im` are visible.
+
+```ocean
+a := complex(1.0, 2.0);          // complex128: 1 + 2i
+b: complex64 = complex(0.5, -1.0);
+c := a * a / complex(0.0, 1.0);  // complex(re, im) beside a complex takes its type
+r := real(c); i := imag(c);      // float parts
+z: complex128 = 2.5;             // a real literal is the real part: 2.5 + 0i
+w := b -> complex128;            // part by part; also from a real number
+```
+
+- `complex(re, im)` builds one: both parts take the destination's part type,
+  or a typed part's type (the wider of two float types), or `float`.
+  `real(z)` and `imag(z)` give the parts.
+- `+`, `-`, `*`, `/` and unary `-` work on two operands of the same complex
+  type, or one complex and one value of its part type (or an untyped literal),
+  which is promoted with a zero imaginary part. `==` and `!=` compare both
+  parts as floats (a NaN part is unequal; `-0.0` equals `0.0`); complex
+  numbers are not ordered, and `%` and bit operators do not apply.
+- Arithmetic is done part by part in `T` (in `f32` for `complex<f16>`, each
+  result rounded back): the textbook product, and Smith's quotient, which
+  avoids overflow in the divisor. Unlike C's Annex G, a NaN result is not
+  recovered as an infinity.
+- `x -> complex<U>` converts a complex number part by part, or a real number
+  with a zero imaginary part; a typed real value is not converted implicitly.
+- Through extern functions (§11.6) `complex<T>` is C's `T _Complex`
+  (`float _Complex`, `double _Complex`, and `long double _Complex` as
+  `complex<f80>` on x86-64 or `complex<f128>` on AArch64 Linux, RISC-V and
+  WebAssembly), passed and returned as Clang does on every target.
 
 ### 6.3 Strings
 
@@ -1866,6 +1905,7 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 | `free(x)` | release a dynamic array/string's storage, or a pointer's allocation (after releasing the pointee's owned contents, including a heap closure's environment, without following nested pointers); rejects `free(&local)` and `free(&global)`; exactly one argument |
 | `delete(m, k)` | remove map entry |
 | `recover()` | §11.4; returns `any`; no arguments |
+| `complex(re, im)`, `real(z)`, `imag(z)` | build a `complex<T>` from two float parts; its real or imaginary part (§6.2.2) |
 | `[n]T` (expression) | new dynamic array of `n` zero elements (`n ≥ 0`, evaluated once) |
 | `buffer<T, n>` (expression) | new block-scoped raw buffer of `n` elements (§6.8) |
 
@@ -2647,8 +2687,7 @@ files Clang evaluates, so no C is parsed by hand.
   globals with plain `extern` (not exported). Functions and globals named by
   an Ocean keyword or a predeclared type name (`u64`, `string`, ...) are
   declared under another name with an asm label (see Functions), and
-  declarations using complex or vector types are listed in a trailing comment
-  instead.
+  declarations using vector types are listed in a trailing comment instead.
 - **Static and inline functions** defined in a header have no symbol to
   bind, so cgen compiles each for the target: a C wrapper taking every
   argument and the result through one array of pointers is compiled by
@@ -2664,6 +2703,9 @@ files Clang evaluates, so no C is parsed by hand.
   WebAssembly, are listed in the trailing comment. A function-local
   `static` keeps one instance per Ocean program. `__int128` becomes `varint(128)` (`varuint(128)` unsigned),
   `_Float16` and `__fp16` become `f16`, and `__bf16` becomes `bf16`.
+  `float _Complex`, `double _Complex` and `long double _Complex` become
+  `complex64`, `complex128` and `complex<T>` of the target's long double
+  (§6.2.2).
   `long double` becomes the target's: `f80` on x86-64 (MinGW included),
   `f128` on AArch64 Linux, RISC-V and WebAssembly, and `f64` on Windows on
   ARM64 and Apple ARM64; `_Float128` and `__float128` become `f128`. A
