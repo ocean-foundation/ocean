@@ -20,6 +20,11 @@ func intConv(g *Gen, val string, from *ast.Type, to *ast.Type) string {
 func numConv(g *Gen, val string, from *ast.Type, to *ast.Type) string {
     f := under(from); t := under(to);
     if (f.kind == ast.TK.Int && t.kind == ast.TK.Int) return intConv(g, val, f, t);
+    // 16-bit floats convert through a wider float: from double (exact for
+    // integers up to 2^53), to float (which holds every 16-bit value)
+    if (t.kind == ast.TK.Float && t.bits == 16 && (f.kind == ast.TK.Int || f.kind == ast.TK.Bool)) return numConv(g, numConv(g, val, f, check.TFloat()), check.TFloat(), t);
+    if (f.kind == ast.TK.Float && f.bits == 16 && t.kind != ast.TK.Float) return numConv(g, widen16(g, val, f), check.TF32(), t);
+    if (f.kind == ast.TK.Float && t.kind == ast.TK.Float && f.bits == 16 && t.bits == 16 && f.bfloat != t.bfloat) return numConv(g, widen16(g, val, f), check.TF32(), t);
     r := tmp(g);
     if (f.kind == ast.TK.Int && t.kind == ast.TK.Float) { emit(g, r + " = " + (f.signed ? "sitofp " : "uitofp ") + ll(f) + " " + val + " to " + ll(t)); return r; }
     if (f.kind == ast.TK.Float && t.kind == ast.TK.Int) {
@@ -29,7 +34,7 @@ func numConv(g *Gen, val string, from *ast.Type, to *ast.Type) string {
         return r;
     }
     if (f.kind == ast.TK.Float && t.kind == ast.TK.Float) {
-        if (f.bits == t.bits) return val;
+        if (f.bits == t.bits && f.bfloat == t.bfloat) return val;
         emit(g, r + " = " + (f.bits < t.bits ? "fpext " : "fptrunc ") + ll(f) + " " + val + " to " + ll(t));
         return r;
     }
@@ -203,7 +208,7 @@ func widenTarget(g *Gen, t *ast.Type, u *ast.Type) *ast.Type {
         if (u.tilde[i]) continue;
         x := under(term);
         if (a.kind == ast.TK.Int && x.kind == ast.TK.Int && ((a.signed == x.signed && x.bits >= a.bits) || (!a.signed && x.signed && x.bits > a.bits))) return term;
-        if (a.kind == ast.TK.Float && x.kind == ast.TK.Float && x.bits >= a.bits) return term;
+        if (a.kind == ast.TK.Float && x.kind == ast.TK.Float && check.FloatWidens(a, x)) return term;
     }
     return zero(*ast.Type);
 }
@@ -229,10 +234,10 @@ func globalRef(g *Gen, s *ast.Symbol) string {
 
 // externVarRef declares a C global variable (§11.6) and returns its address.
 func externVarRef(g *Gen, s *ast.Symbol) string {
-    name := "@\"" + s.name + "\"";
+    name := cSymRef(s);
     // SPEC §11.6: Wasm modules cannot import C globals (it would silently be address 0)
     if (g.wasm) fail(g, s.node, "extern variable " + s.name + " cannot be used on WebAssembly; Wasm modules cannot import C globals");
-    declare(g, name, name + " = external global [" + itoa(sizeOf(g, s.ty)) + " x i8], align " + itoa(alignOf(g, s.ty)));
+    declare(g, name, name + " = external " + (s.tls ? "thread_local " : "") + "global [" + itoa(sizeOf(g, s.ty)) + " x i8], align " + itoa(alignOf(g, s.ty)));
     return name;
 }
 
@@ -260,7 +265,23 @@ func hex16(bits uint) string {
     return out -> string;
 }
 
+// widen16 extends a 16-bit float to f32, where 16-bit arithmetic and
+// comparisons are done (each result rounds back: exact for f16 and bf16).
+func widen16(g *Gen, val string, t *ast.Type) string {
+    r := tmp(g); emit(g, r + " = fpext " + ll(t) + " " + val + " to float");
+    return r;
+}
+
+// narrow16 rounds an f32 result back to a 16-bit float type.
+func narrow16(g *Gen, val string, t *ast.Type) string {
+    r := tmp(g); emit(g, r + " = fptrunc float " + val + " to " + ll(t));
+    return r;
+}
+
+func is16(t *ast.Type) bool { u := under(t); return u.kind == ast.TK.Float && u.bits == 16; }
+
 func floatConst(g *Gen, text string, t *ast.Type) string {
+    if (is16(t)) return floatHex(check.RoundFloat(scanner.ParseF64(text), under(t)));
     if (under(t).bits == 32) { f := scanner.ParseF32(text); return floatHex(f -> float); }
     return floatHex(scanner.ParseF64(text));
 }
@@ -270,6 +291,7 @@ func intLitV(g *Gen, n *ast.Node, t *ast.Type) V {
     if (u.kind == ast.TK.Int) return mkV(g.c.LiteralLLVM(n, u.bits), t);
     dec := g.c.LiteralDecimal(n);
     if (u.kind == ast.TK.Float) {
+        if (u.bits == 16) return mkV(floatHex(check.RoundFloat(scanner.ParseF64(dec), u)), t);
         if (u.bits == 32) { f := scanner.ParseF32(dec); return mkV(floatHex(f -> float), t); }
         return mkV(floatHex(scanner.ParseF64(dec)), t);
     }
@@ -429,7 +451,8 @@ func addrOf(g *Gen, n *ast.Node) string {
 
 func readBitfield(g *Gen, base string, place *check.FieldPlace, ft *ast.Type) V {
     u := under(ft);
-    unitT := "i" + itoa(sizeBits(place.unitBits));
+    ub := unitStorageBits(place);
+    unitT := "i" + itoa(ub);
     p := fieldAddr(g, base, place);
     w := tmp(g);
     emit(g, w + " = load " + unitT + ", ptr " + p + lowAlign(g, p));
@@ -437,7 +460,7 @@ func readBitfield(g *Gen, base string, place *check.FieldPlace, ft *ast.Type) V 
     if (place.bitOffset > 0) { sh = tmp(g); emit(g, sh + " = lshr " + unitT + " " + w + ", " + itoa(place.bitOffset)); }
     tr := tmp(g);
     fieldT := "i" + itoa(place.bits);
-    if (sizeBits(place.unitBits) == place.bits) tr = sh;
+    if (ub == place.bits) tr = sh;
     else emit(g, tr + " = trunc " + unitT + " " + sh + " to " + fieldT);
     if (u.kind == ast.TK.Bool) {
         if (place.bits == 1) return mkV(tr, ft);
@@ -450,6 +473,11 @@ func readBitfield(g *Gen, base string, place *check.FieldPlace, ft *ast.Type) V 
 }
 
 func sizeBits(bits int) int { return ((bits + 7) / 8) * 8 > 0 ? intStorageBits(bits) : 8; }
+
+// unitStorageBits is the width of a bitfield unit's integer: its storage
+// exactly (a packed unit of 5 bytes is an i40, so nothing outside it is
+// touched), which is the next of 8, 16, 32 or 64 bits otherwise.
+func unitStorageBits(place *check.FieldPlace) int { return place.unitSize > 0 ? place.unitSize * 8 : intStorageBits(place.unitBits); }
 func intStorageBits(bits int) int {
     if (bits <= 8) return 8; if (bits <= 16) return 16; if (bits <= 32) return 32; return 64;
 }
@@ -457,7 +485,7 @@ func intStorageBits(bits int) int {
 // writeBitfield stores v into a bitfield and returns the stored (re-extended) value.
 func writeBitfield(g *Gen, base string, place *check.FieldPlace, ft *ast.Type, v V) V {
     u := under(ft);
-    ub := intStorageBits(place.unitBits);
+    ub := unitStorageBits(place);
     unitT := "i" + itoa(ub);
     fieldT := "i" + itoa(place.bits);
     p := fieldAddr(g, base, place);
@@ -620,6 +648,7 @@ func genUnary(g *Gen, n *ast.Node, t *ast.Type) V {
         if (typeList(under(t))) return unionUnary(g, genExpr(g, n.a), t, 0);
         v := conv(g, genExpr(g, n.a), t);
         r := tmp(g);
+        if (is16(t)) { n16 := tmp(g); emit(g, n16 + " = fneg float " + widen16(g, v.r, t)); return mkV(narrow16(g, n16, t), t); }
         if (under(t).kind == ast.TK.Float) emit(g, r + " = fneg " + ll(t) + " " + v.r);
         else emit(g, r + " = sub " + ll(t) + " 0, " + v.r);
         return mkV(r, t);
@@ -639,7 +668,7 @@ func genUnary(g *Gen, n *ast.Node, t *ast.Type) V {
         if (n.a.kind == ast.NK.ExternRef) {
             // a C function pointer: the symbol itself
             declareExtern(g, n.a.sym);
-            return mkV("@\"" + n.a.sym.name + "\"", t);
+            return mkV(cSymRef(n.a.sym), t);
         }
         return mkV(addrOf(g, n.a), t);
     case scanner.Kind.PlusPlus, scanner.Kind.MinusMinus:
@@ -674,6 +703,9 @@ func genInc(g *Gen, n *ast.Node, target *ast.Node, post bool) V {
     u := under(t);
     if (u.kind == ast.TK.Ptr) {
         emit(g, nv + " = getelementptr inbounds i8, ptr " + old.r + ", i64 " + (up ? "" : "-") + itoa(sizeOf(g, u.elem)));
+    } else if (is16(t)) {
+        w := tmp(g); emit(g, w + " = " + (up ? "fadd " : "fsub ") + "float " + widen16(g, old.r, t) + ", 1.0");
+        emit(g, nv + " = fptrunc float " + w + " to " + ll(t));
     } else if (u.kind == ast.TK.Float) emit(g, nv + " = " + (up ? "fadd " : "fsub ") + ll(t) + " " + old.r + ", 1.0");
     else emit(g, nv + " = " + (up ? "add " : "sub ") + ll(t) + " " + old.r + ", 1");
     store(g, t, p, mkV(nv, t));
@@ -797,7 +829,13 @@ func unionUnary(g *Gen, v V, t *ast.Type, op int) V {
         u := under(x);
         r := tmp(g);
         isF := u.kind == ast.TK.Float;
-        if (op == 0) emit(g, r + (isF ? " = fneg " + ll(x) + " " + xv.r : " = sub " + ll(x) + " 0, " + xv.r));
+        if (is16(x)) {
+            w := tmp(g);
+            if (op == 0) emit(g, w + " = fneg float " + widen16(g, xv.r, x));
+            else emit(g, w + " = " + (op == 1 ? "fadd " : "fsub ") + "float " + widen16(g, xv.r, x) + ", 1.0");
+            emit(g, r + " = fptrunc float " + w + " to " + ll(x));
+        }
+        else if (op == 0) emit(g, r + (isF ? " = fneg " + ll(x) + " " + xv.r : " = sub " + ll(x) + " 0, " + xv.r));
         else emit(g, r + " = " + (isF ? (op == 1 ? "fadd " : "fsub ") : (op == 1 ? "add " : "sub ")) + ll(x) + " " + xv.r + (isF ? ", 1.0" : ", 1"));
         store(g, t, slot, conv(g, mkV(r, x), t));
         br(g, done);

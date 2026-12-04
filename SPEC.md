@@ -142,7 +142,8 @@ exponent  = ( 'e' | 'E' ) [ '+' | '-' ] decimal_digits .   (* decimal only *)
 - Exponents are permitted only on decimal literals. Hexadecimal `p` exponents
   are not supported.
 - Float literals default to `float` (binary64). When a context expects
-  `f32`, the literal is rounded directly to binary32 (§7.4).
+  `f32`, the literal is rounded directly to binary32 (§7.4); when it expects
+  `f16` or `bf16`, it is rounded to binary64 and then to the 16-bit format.
 - A non-finite result at the selected precision is an error.
 
 ### 2.7 Character literals
@@ -649,7 +650,7 @@ _, y := f();
 | Signed integers | `i8`, `i16`, `i32`, `int` (= `i64`) |
 | Unsigned integers | `u8`, `u16`, `u32`, `uint` (= `u64`) |
 | Parameterized integers | `varint(n)` (signed), `varuint(n)` (unsigned), 1 ≤ n ≤ 8,388,608 |
-| Floating point | `f32`, `float` (= `f64`) |
+| Floating point | `f16`, `bf16`, `f32`, `float` (= `f64`) |
 | Boolean | `bool` |
 | String | `string` |
 | No value | `void` (only as an extern result or `*void`) |
@@ -678,7 +679,16 @@ Structs cannot be indexed.
 
 - Integers are two's complement with the stated width. `bool` is 1 bit of
   information.
-- `float` is IEEE-754 binary64; `f32` binary32.
+- `float` is IEEE-754 binary64; `f32` binary32; `f16` binary16 (C's
+  `_Float16`); `bf16` bfloat16 (C's `__bf16`: binary32's sign and 8-bit
+  exponent with a 7-bit fraction). `f16` and `bf16` occupy 2 bytes, aligned
+  to 2.
+- Arithmetic on `f16` and `bf16` is done in `f32` and each result is rounded
+  back to the operand type (correctly rounded, as `f32` holds every exact
+  sum, difference, product and quotient of 16-bit values before rounding);
+  comparisons compare the exact values.
+- Mixing float types in an operation gives the wider type (`f16` with `f32`
+  is `f32`); `f16` with `bf16` gives `f32`, which holds both exactly.
 - Arithmetic on integers **wraps** modulo 2ⁿ of the operation's type.
 
 #### 6.2.1 Parameterized integers: `varint(n)` and `varuint(n)`
@@ -839,10 +849,19 @@ elements. It can grow.
 StructDecl  = [ 'pack' ] 'struct' identifier [ TypeParams ] [ ValueParams ] '{' { FieldDecl } '}' .
 ValueParams = '(' [ ValueGroup { ',' ValueGroup } [ ',' ] ] ')' .
 ValueGroup  = identifier { ',' identifier } Constraint .
-FieldDecl   = { 'pack' | 'align' '(' Expression ')' } identifier { ',' identifier } Type [ ':' int_lit ] ';' .
+FieldDecl   = { 'pack' | 'align' '(' Expression ')' } FieldName { ',' FieldName } Type [ ':' int_lit ] ';' .
+FieldName   = identifier | '_' .
 ```
 
 - Fields are `name Type;`; grouped names share a type (`x, y int;`).
+- **Blank fields** `_ T;` are padding: they take storage and alignment like any
+  field, but have no name. A struct or union may have any number of them.
+  Nothing can name a blank field, so it is never read or written; it is
+  zeroed with its struct, copied bytewise with it, and ignored by equality,
+  hashing, printing, and reflection. Positional literals skip blank fields
+  (`S{1, 2}` sets the first two named fields), and a keyed literal cannot
+  name one. A blank bitfield is padding bits (§6.7.4). A blank field must be plain data (§6.7.2: scalars, pointers,
+  buffers, and structs or unions of them) and cannot be a bitfield.
 - **Value parameters** `struct Config(size int, tag string) { value int; }`
   declare immutable fields placed **before** the body fields, in parameter
   order. The full field order is value parameters then body fields. Value
@@ -976,9 +995,13 @@ struct Outer { tag int; val union { i i32; f f32; }; }
   bitfield widths, and `pack`/`align(n)` modifiers in the same order, wherever they are written (in any
   package). They are never identical to a named struct.
 - Fields follow the rules of named structs and unions (§6.7, §6.7.2), except
-  that anonymous types have no type or value parameters, their fields
-  cannot mention type parameters of an enclosing generic declaration, and
+  that anonymous types have no type or value parameters of their own, and
   array lengths in their fields must be integer literals.
+- Fields may mention type parameters of an enclosing generic declaration:
+  `func pair<T>(a, b T) struct { first T; second T; }`. Each instantiation
+  gives the anonymous type of the substituted fields, so `pair<int>` returns
+  exactly `struct { first int; second int; }`, identical to that type written
+  anywhere else (and boxed values of it assert to it).
 - They have no methods; they are C-compatible (§11.6) under the same rules as
   named structs.
 
@@ -1006,8 +1029,16 @@ or `align`.
   allocation of the struct. These match GCC and Clang's `packed` and
   `aligned(n)` attributes on members and structs.
 - The modifiers apply to every name in a grouped declaration
-  (`pack a, b u16;`). Bitfields cannot be packed or aligned, and neither can
-  value parameters.
+  (`pack a, b u16;`). Value parameters cannot be packed or aligned.
+- **Bitfields.** `pack` and `align(n)` on a bitfield apply to its storage
+  unit (§6.7.1), which takes the modifiers of all its bitfields: a packed
+  unit occupies exactly its bits rounded up to whole bytes and has
+  alignment 1 (exactly `n` with `align(n)`), so it starts right after the
+  previous field; `align(n)` alone raises the unit's alignment to at least
+  `n`. In `struct { c u8; pack a i32 : 20; }`, `a`'s unit is the 3 bytes at
+  offset 1. A blank bitfield `_ T : n` is `n` padding bits in the unit:
+  `struct { pack align(4) a i32 : 30; pack _ u8 : 2; pack b i32 : 4; }`
+  puts `b` at bit 32, as C does when a bitfield would straddle its type.
 - **Packed fields must be plain data**, as union fields are (§6.7.2), and
   cannot have a type-parameter type.
 - A field placed below its type's natural alignment, and everything stored in
@@ -1018,8 +1049,9 @@ or `align`.
 
   Reading, writing, compound assignment, and `++`/`--` work directly. A
   pointer to the whole struct is fine.
-- Structs with packed or aligned fields cannot be passed or returned by value
-  through `extern` functions; pass a pointer.
+- Structs with packed or aligned fields can be passed and returned by value
+  through `extern` functions like C structs with the same `packed` and
+  `aligned` attributes (§11.6).
 - Packed and aligned anonymous types differ from unmodified ones:
   `pack struct { a u8; b i32; }` is not `struct { a u8; b i32; }`.
 
@@ -1336,7 +1368,9 @@ assignments, arguments, returns, composite elements, `+=` operands) if:
    with `width(D) ≥ width(A)`, or `A` unsigned, `D` signed and
    `width(D) > width(A)` (e.g. `u8`→`i16`, `i8`→`i32`; not `int`→`i8`, not
    `u64`→`int`, not signed→unsigned), or
-3. `A` is `f32` and `D` is `float` (`f64`), or
+3. both are float types and every value of `A` is a value of `D`: `f16` and
+   `bf16` to `f32` or `float`, and `f32` to `float` (`f16` and `bf16` do not
+   convert implicitly to each other), or
 4. `D` is `any`, or `D` is an interface `A` satisfies, or `A` is itself an
    interface/`any` and `D` is an interface, or
 5. `A` is `null` and `D` (or its underlying type) is an interface, `any`,
@@ -1370,7 +1404,7 @@ to any floating type (they become float literals). Literals out of range are an
 error ("integer literal is out of range"). An integer literal of any width
 becomes a float rounded once, to nearest-even, directly to the destination width.
 A literal too large for that width becomes infinity with a warning ("integer
-literal is out of range for `f32`/`f64` and becomes infinity; cast it with
+literal is out of range for `f16`/`bf16`/`f32`/`f64` and becomes infinity; cast it with
 `->f64` if that is intended"); this also applies to an explicit `->f32` cast.
 An explicit `->f64` (or `->float`) cast suppresses the warning. An untyped
 literal does not convert to a defined type.
@@ -1422,9 +1456,10 @@ outside the `int` range). In a binary operation with a typed integer operand, th
 literal takes the other operand's type if it fits. For example,
 `y: i8 = -2;` and `z: u32 = 531;` use the stated integer types.
 
-A floating-point literal, optionally negated, takes type `f32` in an
-initializer, assignment, compound assignment, argument, return, or composite
-element that expects `f32`. Otherwise it defaults to `float`. String literals
+A floating-point literal, optionally negated, takes type `f32` (or `f16`,
+`bf16`) in an initializer, assignment, compound assignment, argument, return,
+or composite element that expects that type; one out of its range is an
+error. Otherwise it defaults to `float`. String literals
 are `string`.
 
 ### 7.5 Explicit conversions (`x->T`)
@@ -1498,11 +1533,14 @@ Array dimensions in types are `TernaryExpr` expressions and buffer sizes are
 `AdditiveExpr` expressions (§3.3). A **constant length** is an integer
 literal (excluding character literals), a `const` global of integer type
 whose initializer is a constant length (`N`, or `pkg.N` from another
-package), or unary `-`/`+`/`~` and binary `+ - * / % << >> & | ^` on constant
-lengths (`[N * 2 + 1]T`); it is a compile-time length (`[0]T` is allowed;
-`buffer<T, 0>` is an error). A struct's value parameter is never constant,
-even when a `const` global has its name. Any other expression — including
-`sizeof` — is evaluated at runtime (once, at the declaration) and must have
+package), `sizeof(T)` or `sizeof(expr)` of a type with a fixed layout and no
+type parameters (`buffer<u8, sizeof(Header)>`), or unary `-`/`+`/`~` and
+binary `+ - * / % << >> & | ^` on constant lengths (`[N * 2 + 1]T`); it is a
+compile-time length (`[0]T` is allowed; `buffer<T, 0>` is an error). A type
+cannot contain its own size: `struct S { b buffer<u8, sizeof(S)>; }` is an
+error. A struct's value parameter is never constant, even when a `const`
+global has its name. Any other expression (including `sizeof` of a type
+parameter) is evaluated at runtime (once, at the declaration) and must have
 integer type; only local variables and the fields of structs with value
 parameters may have runtime lengths. Globals, other struct fields, and type
 declarations require constant lengths. Negative constant counts are
@@ -1510,8 +1548,8 @@ compile-time errors for arrays; `buffer<T, -1>` is treated as a runtime-sized
 buffer. A negative runtime length stops the program with a runtime error
 naming the length.
 
-`sizeof` and `zero` are evaluated at compile time where applicable, but are
-not accepted as constant lengths.
+`zero` is evaluated at compile time where applicable, but is not accepted
+as a constant length.
 
 ---
 
@@ -2072,10 +2110,24 @@ dispatches dynamically.
 
 ```
 ExternDecl = [ 'export' ] 'extern' ( Type | 'void' ) identifier
-             '(' [ 'void' | ExternParam { ',' ExternParam } [ ',' '...' ] ] ')' ';'
-           | [ 'export' ] 'extern' Type identifier ';' .   (* a C global variable *)
+             '(' [ 'void' | ExternParam { ',' ExternParam } [ ',' '...' ] ] ')' [ AsmLabel ] ';'
+           | [ 'export' ] 'extern' [ 'thread_local' ] Type identifier [ AsmLabel ] ';' .   (* a C global variable *)
 ExternParam = Type [ identifier | '_' ] .
+AsmLabel    = 'asm' '(' string ')' .
 ```
+
+- **C symbol names.** A declaration binds the C symbol of its name unless an
+  `asm("symbol")` label names the symbol, as C's asm labels do:
+  `extern i32 scanf(buffer<i8> fmt, ...) asm("__isoc99_scanf");` is called
+  as `extern.scanf` but links to `__isoc99_scanf`. The label is the
+  assembler-level name, used exactly: the target's C symbol prefix is not
+  added, so on macOS `asm("_fopen$UNIX2003")` names the symbol that C's
+  `fopen` there binds. It is a non-empty string of letters, digits, `_`,
+  `$`, `.` and `@`. Every redeclaration of the name in its package must give
+  the same label (or none). Agreement between declarations (below) is by C
+  symbol: two declarations of different names that bind one symbol must
+  agree, and `extern T f();` and `extern T g() asm("f");` (`asm("_f")` on
+  macOS) are declarations of one symbol.
 
 - **Extern variables.** `extern T name;` declares a C global variable, used
   as `extern.name`: read, assigned, and addressed (`&extern.name` is `*T`)
@@ -2083,9 +2135,14 @@ ExternParam = Type [ identifier | '_' ] .
   one Ocean cannot assign or take the address of. `T` must be a C type: a C ABI
   scalar, pointer (including an unsized `buffer<T>`, C's `T *`), extern func
   type, sized `buffer<T, N>` (C's `T name[N]`), or C-compatible struct.
-  `extern.name(args)` calls through a variable of extern func type. Variables
-  that C defines as macros (`errno`, and `stdin` on macOS) or as thread-local
-  are not reachable this way; Wasm modules cannot import them.
+  `extern.name(args)` calls through a variable of extern func type.
+  `extern thread_local T name;` declares a C thread-local variable
+  (`_Thread_local`): each thread reads, writes and addresses its own
+  instance. `thread_local` is contextual: it is the modifier only when a type
+  and a name follow it, and every declaration of the variable must agree on
+  it. Variables that C defines as macros (`errno`, and `stdin` on macOS) are
+  not reachable this way (`ocean cgen` translates them as accessor
+  functions); Wasm modules cannot import C globals at all.
 
 - C-style order: result type, name, then `type [name]` parameters.
   `()` and `(void)` mean no parameters. Only at file scope.
@@ -2115,27 +2172,41 @@ ExternParam = Type [ identifier | '_' ] .
 - Types must match the C ABI by hand (C `int` is `i32`; Ocean `int` is 64-bit).
   Use `buffer<i8>` for `char *`, `*void` for `void *`.
 - An extern parameter or result may be `varint(n)` or `varuint(n)` (directly or
-  through a defined type or alias) only when `n` is 8, 16, 32, or 64; these are
-  passed exactly like `i8`…`int` and `u8`…`uint`, including in calls whose
-  arguments are expanded at run time. Any other width, including widths above
-  64 bits, is an error in the declaration itself ("C has no 6-bit integer
+  through a defined type or alias) only when `n` is 8, 16, 32, 64, or 128; the
+  first four are passed exactly like `i8`…`int` and `u8`…`uint`, including in
+  calls whose arguments are expanded at run time, and `varint(128)` and
+  `varuint(128)` exactly like C's `__int128` and `unsigned __int128` (on
+  Windows x86-64, through a pointer to a copy, and returned in XMM0). Any other
+  width is an error in the declaration itself ("C has no 6-bit integer
   type: …"), because C has no integer of that width.
   Declare a C-sized parameter and cast the value with `->`.
-- Passing an integer wider than 64 bits to an extern, including as a variadic
-  argument, is an error ("integers wider than 64 bits require an explicit
-  narrowing cast for C interoperability"). Narrow it with `->`, or pass a pointer
-  to its storage.
+- `f16` and `bf16` are passed like C's `_Float16` and `__bf16`, also as
+  variadic arguments, where they are not promoted. libffi has no 16-bit
+  floats, so they cannot be passed in calls whose arguments are expanded at
+  run time (a compile error for a parameter or result, a panic for an
+  expanded element). C has neither type on WebAssembly.
+- Passing an integer wider than 64 bits to an extern, other than to a 128-bit
+  parameter, including as a variadic argument, is an error ("integers wider
+  than 64 bits require an explicit narrowing cast for C interoperability").
+  Narrow it with `->`, or pass a pointer to its storage.
 - **Structs by value.** A parameter or the result may be a C-compatible struct,
   passed exactly as C passes the struct with the same fields in the same order
   on the build target (in registers, in stack memory, or through a pointer to a
   copy, as that target's C ABI requires). A struct is C-compatible when it has
   at least one field and every field is
-  - `bool`, a float, an 8, 16, 32 or 64-bit integer (including `varint(n)` and
+  - `bool`, a float, an 8, 16, 32, 64 or 128-bit integer (including `varint(n)` and
     `varuint(n)` of those widths), a pointer, or an unsized `buffer<T>`;
   - a sized buffer `buffer<T, N>` of such elements (a C array `T[N]`); or
   - a C-compatible struct or union (§6.7.2).
 
-  Its Ocean layout is then exactly C's natural layout. Bitfields, fixed arrays
+  Its Ocean layout is then exactly C's layout of the same fields: natural, or
+  with `pack` and `align(n)` (§6.7.4) where C has `packed` and `aligned`
+  attributes. Blank fields (§6.7) are padding, as unnamed bytes are in C, so
+  `struct { a u8; _ buffer<u8, 3>; b i32; }` passes as C's
+  `struct { char a; int b; }` does; where a target's convention depends on
+  alignment, Ocean follows Clang (on x86-64 a field below its natural
+  alignment passes the struct in memory; on AArch64 and RISC-V a 16-aligned
+  struct of at most 16 bytes uses an aligned register pair). Bitfields, fixed arrays
   `[N]T` (which are not laid out like C arrays; use `buffer<T, N>`), strings,
   dynamic arrays, maps, interfaces, function values, enums, and empty structs
   are rejected, naming the offending field. Structs with value parameters
@@ -2144,20 +2215,26 @@ ExternParam = Type [ identifier | '_' ] .
   copied bytewise into and out of the call. Generic struct instances qualify
   when their fields do.
 - Enums cannot be passed or returned by value; pass a pointer.
-- A variadic extern (`, ...`) cannot have struct parameters or a struct result,
-  and a struct cannot be a C variadic argument.
+- A variadic extern (`, ...`) may have struct parameters and a struct result,
+  and a C-compatible struct may be a C variadic argument, passed as C passes
+  one there (on RISC-V variadic structs use integer registers, and on Windows
+  on ARM64 every struct of a variadic function does).
 - `string.data` / `array.data` may be passed as a buffer argument. For strings,
   the callee receives an isolated temporary copy, valid only during the call
   (a deferred call copies the string when the `defer` runs), so a const
   string's `.data` may be passed too.
 - **C variadics** (`, ...`): require at least one fixed parameter. Extra
-  arguments must be scalars, pointers, buffers, strings, interfaces (`any`), or
-  type-list unions, and follow C's default argument
+  arguments must be scalars, pointers, buffers, strings, C-compatible structs,
+  interfaces (`any`), or type-list unions, and follow C's default argument
   promotions: `bool` and integers narrower than 32 bits become `i32`, with
   `varint(n)` sign-extended and `varuint(n)` zero-extended; other parameterized
   widths up to 64 bits widen to the next of 32 or 64 bits (so `varint(40)` is
   passed as a 64-bit integer, read with `%lld`); and `f32` becomes `double`. A final array spread
-  (including `...any` packs) passes its elements.
+  (including `...any` packs) passes its elements. A struct among elements
+  expanded at run time passes as C passes a struct of the same members laid
+  out naturally; one with bitfields, value parameters, fields with no C
+  equivalent, union members, or fields off their natural offsets (`pack`,
+  `align(n)`, blank padding elsewhere) panics at the call.
 
 ### 11.7 Entry point
 
@@ -2322,7 +2399,7 @@ through the C ABI.
   unless declared `export extern func`; other packages then call it (and take
   its C function pointer) as `pkg.name`, with the C calling convention.
 - At most one result. Each parameter and the result must be a C ABI scalar:
-  `bool`, a float, an integer of 8, 16, 32, or 64 bits (including `varint(n)`
+  `bool`, a float, an integer of 8, 16, 32, 64, or 128 bits (including `varint(n)`
   and `varuint(n)` of those widths), a pointer (including `*void`), or an
   unsized buffer (`buffer<T>`, received as a C pointer); or a C-compatible
   struct (§11.6), received and returned as C passes it. Strings, arrays,
@@ -2349,14 +2426,17 @@ through the C ABI.
   the definition and must have an identical, non-variadic signature; this is
   how another package can call it through the C symbol.
 - A library that defines any `extern func` runs package initialization
-  (§13.1 steps 1–3) from a load-time constructor (default priority), so it has
-  completed before the host program's `main` starts, or before `dlopen`
-  returns for a shared object. The only guarantee is that ordering: an
-  `extern func` has no initialization check of its own, and C code that calls
-  one from its own load-time constructors may run first and observe package
-  globals that still hold their zero values. Call into an Ocean library from
-  `main` or later. A panic that reaches the outermost Ocean frame of a C call
-  terminates the process as in `main`.
+  (§13.1 steps 1–3) exactly once: from a load-time constructor (default
+  priority), so it has completed before the host program's `main` starts or
+  before `dlopen` returns for a shared object, or earlier from the first
+  `extern func` that C calls before that constructor ran (from C's own
+  load-time constructors). Each `extern func` of a library checks first
+  whether initialization has finished (one atomic load); other threads that
+  call in while it runs wait for it, and package initialization itself may
+  call into the library's `extern func`s (they see the globals initialized so
+  far). Executables are unaffected: `main` runs after initialization. A panic
+  that reaches the outermost Ocean frame of a C call terminates the process
+  as in `main`.
 - On WebAssembly each `extern func` is also exported from the module under its
   name.
 
@@ -2418,15 +2498,24 @@ files Clang evaluates, so no C is parsed by hand.
   offsets Clang gives them: where `packed` and `aligned` attributes (or
   `#pragma pack`) move a field, it gets `pack` or `align(n)` (§6.7.4); a
   record C aligns more strictly than its fields gets `align(n)` on its first
-  field; and `_padN` byte fields fill any other gap and reach the C size. A
+  field; and blank `_ buffer<u8, N>` fields (§6.7) fill any other gap and
+  reach the C size. A
   record C aligns to more than 16 bytes carries a comment saying so (an Ocean
   variable of it may be less aligned than C expects). C11 anonymous members
   are laid out the same way from Clang's layout of the member itself.
-  Records with bitfields become structs with the C size and an `_opaque`
-  storage field (aligned with `align(n)` up to 16); an anonymous member with
-  bitfields gets a named opaque type (`Outer_anon1`). Functions passing records with bitfields,
-  padding, `pack`/`align(n)` fields, or opaque storage by value are not
-  translated.
+  Records with bitfields get their fields too: each bitfield becomes a packed
+  bitfield, the bits C skips (to keep a bitfield within its type, or after
+  `: 0`) become blank padding bitfields, and the record's alignment goes on
+  its first field (`pack align(4) a u32 : 3;`). cgen checks every bitfield's
+  offset against Clang's layout of the record; a record Ocean cannot lay out
+  the same way, a union with bitfields, or a member record with bitfields
+  becomes a struct with the C size and an `_opaque` storage field (aligned
+  with `align(n)` up to 16), and an anonymous member with bitfields gets a
+  named opaque type (`Outer_anon1`). Records with bitfields are not passed by
+  value. Records with `pack`,
+  `align(n)` and blank fields pass by value as C passes them, so functions
+  taking or returning them are translated; functions passing records with
+  bitfields, opaque storage, or a C alignment above 16 by value are not.
 - **Constants.** Enum constants and object-like macros whose value is an
   integer, float, or string constant become immutable package variables of
   the C type (`Z_OK: const i32 = 0;`, §6.16). An enum type becomes an alias
@@ -2439,18 +2528,42 @@ files Clang evaluates, so no C is parsed by hand.
   its NUL-terminated code units in the target's element type
   (`W: const buffer<i32, 2> = {120, 0};` for `wchar_t` on Linux; `u16` for
   `u"x"` and Windows `wchar_t`, `u32` for `U"x"`); copy it into a variable to
-  pass it to C. Function-like macros are not translated; `long double` and
+  pass it to C. `long double` and
   non-literal constants are listed in the trailing comment.
+- **Function-like macros.** A macro whose body is one call of a translated
+  function becomes an exported Ocean function that makes the call, its
+  parameters taking the types of the parameters they are passed to:
+  `#define deflateInit(strm, level) deflateInit_((strm), (level), ZLIB_VERSION, (int)sizeof(z_stream))`
+  becomes `func DeflateInit(strm Z_streamp, level i32) i32 { return extern.deflateInit_(strm, level, ZLIB_VERSION.data, sizeof(Z_stream) -> i32); }`.
+  The call's arguments may be macro parameters (each used where its type is
+  known), numbers, string literals and string constants (passed as `.data`),
+  `NULL` (`zero(T)`), other translated constants, and casts or `sizeof` of C
+  types. Such a macro that cannot be translated (it calls a variadic
+  function, passes an expression, or leaves a parameter without a type) is
+  listed in the trailing comment; other function-like macros are not
+  translated.
 - **Function pointers and globals.** A function pointer becomes an extern func
   type (§6.13), or `*void` when variadic or not expressible. A global variable
   becomes an `export extern` variable (§11.6), used from other packages under
-  its C name (`cstdio.stdout`); thread-local globals are not translated. An
-  array C gives no size (`extern int table[];`) becomes `buffer<T, 1>`, with a
-  comment: index it past 0 (raw buffers are not bounds-checked), or view it
-  as `(&extern.table) -> buffer<T>`.
+  its C name (`cstdio.stdout`), and a thread-local one an `export extern
+  thread_local` variable. A macro that stands for a variable, either
+  dereferencing a call of a translated pointer-returning function without
+  arguments (glibc's `#define errno (*__errno_location ())`) or naming a
+  translated variable (macOS's `#define stdin __stdinp`), becomes an accessor
+  returning a pointer to it, named after the macro with a `_ptr` suffix:
+  `func Errno_ptr() *i32 { return extern.__errno_location(); }`.
+  An array C gives no size (`extern int table[];`) becomes `buffer<T, 1>`,
+  with a comment: index it past 0 (raw buffers are not bounds-checked),
+  or view it as `(&extern.table) -> buffer<T>`.
 - **Functions.** Each linkable function becomes an `export extern`
   declaration (§11.6), called from other packages under its C name
-  (`zlib.deflate(...)`); no wrappers are generated. Types and constants are
+  (`zlib.deflate(...)`); no wrappers are generated. A function or global
+  that C binds to another symbol with an asm label (glibc's `scanf` is
+  `__isoc99_scanf`) keeps it as `asm("...")`. A `va_list` becomes the type
+  Clang gives it on the target, which Ocean code receives from C and passes
+  on (to `vsnprintf`, say) but cannot create: `buffer<u64, 3>` on x86-64
+  (except Windows), where a `va_list` parameter is a `*void`; a 32-byte
+  struct passed by value on AArch64 Linux; and `*void` elsewhere. Types and constants are
   capitalized to export them (`z_stream` becomes `Z_stream`), choosing names
   that do not collide with the exported C function and variable names.
   Typedef names are chosen before struct, union, and enum tags; a tag whose
@@ -2461,10 +2574,24 @@ files Clang evaluates, so no C is parsed by hand.
   instead (`struct _Foo` beside `typedef int Foo;` gives `struct S_Foo`).
   `--raw` keeps C names for types and constants and declares functions and
   globals with plain `extern` (not exported). Functions and globals named by
-  an Ocean keyword or a predeclared type name (`u64`, `string`, ...), static or inline functions, functions taking a
-  `va_list`, and declarations using `long double` (where it is not `double`),
-  `__int128`, complex, or vector types are listed in a trailing comment
-  instead.
+  an Ocean keyword or a predeclared type name (`u64`, `string`, ...), and
+  declarations using `long double` (where it is not `double`), complex, or
+  vector types are listed in a trailing comment instead.
+- **Static and inline functions** defined in a header have no symbol to
+  bind, so cgen compiles each for the target: a C wrapper taking every
+  argument and the result through one array of pointers is compiled by
+  Clang at `-O2` (with the function inlined into it), and its instructions,
+  with the constants, strings and static data they use (each local symbol
+  renamed for the function), become an `asm` block (§10.13) inside an
+  exported Ocean function of the C function's name that calls them as a
+  local subroutine: `static inline double scale(double x)` becomes
+  `func Scale(x f64) f64` in `target x86_64/linux { ... }` and the like. The
+  block passes only the argument array, saves the registers Ocean's `asm`
+  blocks keep (AArch64 `x9`–`x15`, RISC-V `t3`–`t6`), and aligns the stack
+  (with Win64's shadow space). Variadic ones, and all of them on
+  WebAssembly, are listed in the trailing comment. A function-local
+  `static` keeps one instance per Ocean program. `__int128` becomes `varint(128)` (`varuint(128)` unsigned),
+  `_Float16` and `__fp16` become `f16`, and `__bf16` becomes `bf16`.
 - **Targets.** Output is for the build target unless `--targets` lists
   targets (`x86_64-linux,aarch64-macos`, `native`, `all`, or `installed`,
   every target whose C headers are available): declarations that

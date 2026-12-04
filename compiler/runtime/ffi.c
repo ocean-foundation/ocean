@@ -6,11 +6,18 @@
 #include <ffi.h>
 
 typedef struct OcType OcType;
-struct OcType { int64_t kind, size, align, bits, flags; const OcType *elem, *key; const char *name; };
+typedef struct { const char *name; const OcType *type; int64_t offset, bitOffset, bits, valueParam, unitSize; } OcField;
+struct OcType {
+    int64_t kind, size, align, bits, flags;
+    const OcType *elem, *key;
+    const char *name;
+    int64_t nfields; const OcField *fields;
+};
 typedef struct { const OcType *t; void *data; } OcAny;
 typedef struct OcArr { int64_t len, cap; char *data; } OcArr;
 enum { K_INT = 1, K_FLOAT, K_BOOL, K_STRING, K_PTR, K_DYN, K_ARRAY, K_BUFFER, K_MAP, K_STRUCT, K_ENUM, K_IFACE, K_FUNC, K_BUFLIST };
-/* slot kinds: 1 i32, 2 i64, 3 double, 4 float, 5 pointer, 6 i8, 7 i16, 0 void */
+enum { F_SIGNED = 1, F_UNION = 32, F_CFUNC = 64 };
+/* slot kinds: 1 i32, 2 i64, 3 double, 4 float, 5 pointer, 6 i8, 7 i16, 8 struct (by address), 0 void */
 static ffi_type *slot_type(int64_t k) {
     switch (k) {
     case 1: return &ffi_type_sint32;
@@ -24,6 +31,8 @@ static ffi_type *slot_type(int64_t k) {
     return &ffi_type_void;
 }
 extern void *oc_str_cdata(OcArr *a);
+extern OcArr *oc_str_c(const char *s);
+extern void oc_panic(OcArr *msg, int64_t site);
 static void *ffi_calloc(size_t count, size_t sz) {
     size_t tot;
     if (__builtin_mul_overflow(count, sz, &tot)) __builtin_trap();
@@ -31,6 +40,95 @@ static void *ffi_calloc(size_t count, size_t sz) {
     if (!p) __builtin_trap();
     return p;
 }
+
+/* ---- struct types ----
+ * A struct passes as libffi passes a C struct of the same members. libffi
+ * lays members out naturally, so a struct whose fields are elsewhere (pack,
+ * align(n), blank padding off the natural offsets) cannot pass this way. */
+typedef struct { void **items; size_t n, cap; } Pool;
+static void *pool_alloc(Pool *p, size_t count, size_t sz) {
+    if (p->n == p->cap) {
+        size_t cap = p->cap ? p->cap * 2 : 8;
+        void **items = realloc(p->items, cap * sizeof(void *));
+        if (!items) __builtin_trap();
+        p->items = items; p->cap = cap;
+    }
+    void *m = ffi_calloc(count, sz);
+    p->items[p->n++] = m;
+    return m;
+}
+static void pool_free(Pool *p) {
+    for (size_t i = 0; i < p->n; i++) free(p->items[i]);
+    free(p->items);
+}
+static _Noreturn void bad_struct(Pool *p, const char *why) {
+    pool_free(p);
+    oc_panic(oc_str_c(why), 0);
+    __builtin_trap();
+}
+static ffi_type *member_type(const OcType *t, Pool *pool, int depth);
+/* add appends t's members (an array's elements one by one) at their natural
+ * offsets, checking them against the descriptor's offset. */
+static void add_member(const OcType *t, int64_t offset, ffi_type ***elems, size_t *n, size_t *cap, int64_t *off, int64_t *align, Pool *pool, int depth) {
+    if (t->kind == K_BUFFER && t->bits > 0) {
+        for (int64_t i = 0; i < t->bits; i++) add_member(t->elem, offset + i * t->elem->size, elems, n, cap, off, align, pool, depth + 1);
+        return;
+    }
+    ffi_type *m = member_type(t, pool, depth + 1);
+    int64_t a = t->align > 0 ? t->align : 1;
+    int64_t at = (*off + a - 1) / a * a;
+    if (at != offset) bad_struct(pool, "a struct with packed, aligned or padded fields cannot be passed through a run-time variadic expansion; pass a pointer");
+    *off = at + t->size;
+    if (a > *align) *align = a;
+    if (*n + 1 >= *cap) {
+        size_t nc = *cap * 2;
+        ffi_type **grown = pool_alloc(pool, nc, sizeof(ffi_type *));
+        memcpy(grown, *elems, *n * sizeof(ffi_type *));
+        *elems = grown; *cap = nc;
+    }
+    (*elems)[(*n)++] = m;
+}
+static ffi_type *struct_type(const OcType *t, Pool *pool, int depth) {
+    if (depth > 64) bad_struct(pool, "a struct nests too deeply to be passed through a run-time variadic expansion");
+    if (t->flags & F_UNION) bad_struct(pool, "a union cannot be passed through a run-time variadic expansion; pass a pointer");
+    if (t->nfields == 0) bad_struct(pool, "an empty struct cannot be passed through a run-time variadic expansion");
+    size_t cap = 8, n = 0;
+    ffi_type **elems = pool_alloc(pool, cap, sizeof(ffi_type *));
+    int64_t off = 0, align = 1;
+    for (int64_t i = 0; i < t->nfields; i++) {
+        const OcField *f = &t->fields[i];
+        if (f->bits || f->valueParam) bad_struct(pool, "a struct with bitfields or value parameters cannot be passed as a C variadic argument; pass a pointer");
+        add_member(f->type, f->offset, &elems, &n, &cap, &off, &align, pool, depth);
+    }
+    if ((off + align - 1) / align * align != t->size) bad_struct(pool, "a struct with packed, aligned or padded fields cannot be passed through a run-time variadic expansion; pass a pointer");
+    elems[n] = NULL;
+    ffi_type *st = pool_alloc(pool, 1, sizeof(ffi_type));
+    st->type = FFI_TYPE_STRUCT;
+    st->elements = elems;
+    return st;
+}
+static ffi_type *member_type(const OcType *t, Pool *pool, int depth) {
+    switch (t->kind) {
+    case K_INT:
+        switch (t->bits) {
+        case 8: return (t->flags & F_SIGNED) ? &ffi_type_sint8 : &ffi_type_uint8;
+        case 16: return (t->flags & F_SIGNED) ? &ffi_type_sint16 : &ffi_type_uint16;
+        case 32: return (t->flags & F_SIGNED) ? &ffi_type_sint32 : &ffi_type_uint32;
+        case 64: return (t->flags & F_SIGNED) ? &ffi_type_sint64 : &ffi_type_uint64;
+        }
+        break;
+    case K_BOOL: return &ffi_type_uint8;
+    case K_FLOAT:
+        if (t->bits == 16) bad_struct(pool, "a struct with f16 or bf16 fields cannot be passed through a run-time variadic expansion (libffi has no 16-bit floats)");
+        return t->bits == 32 ? &ffi_type_float : &ffi_type_double;
+    case K_PTR: return &ffi_type_pointer;
+    case K_BUFFER: if (t->bits <= 0) return &ffi_type_pointer; break;
+    case K_FUNC: if (t->flags & F_CFUNC) return &ffi_type_pointer; break;
+    case K_STRUCT: return struct_type(t, pool, depth);
+    }
+    bad_struct(pool, "a struct field has no C equivalent, so the struct cannot be passed as a C variadic argument; pass a pointer");
+}
+
 static void store_slot(int64_t kind, uint64_t raw, uint64_t *dst) {
     *dst = 0;
     if (kind == 4) {
@@ -47,7 +145,7 @@ static void store_slot(int64_t kind, uint64_t raw, uint64_t *dst) {
     } else if (kind == 7) {
         int16_t iv = (int16_t)raw;
         memcpy(dst, &iv, sizeof(iv));
-    } else if (kind == 5) {
+    } else if (kind == 5 || kind == 8) {
         void *p = (void *)(uintptr_t)raw;
         memcpy(dst, &p, sizeof(p));
     } else {
@@ -65,6 +163,12 @@ static void promote(const OcAny *a, int64_t *kind, uint64_t *value) {
         return;
     }
     if (!a->data) { *kind = 5; return; }
+    if (t->kind == K_STRUCT) {
+        /* passed as the C struct it boxes (§11.6) */
+        *kind = 8;
+        store_slot(8, (uint64_t)(uintptr_t)a->data, value);
+        return;
+    }
     if (t->kind == K_INT || t->kind == K_BOOL) {
         int64_t bits = t->kind == K_BOOL ? 1 : t->bits;
         uint64_t raw = 0;
@@ -78,6 +182,7 @@ static void promote(const OcAny *a, int64_t *kind, uint64_t *value) {
         return;
     }
     if (t->kind == K_FLOAT) {
+        if (t->bits == 16) { oc_panic(oc_str_c("an f16 or bf16 value cannot be passed through a run-time variadic expansion (libffi has no 16-bit floats)"), 0); __builtin_trap(); }
         double d = t->bits == 32 ? *(const float *)a->data : *(const double *)a->data;
         memcpy(value, &d, 8); *kind = 3; return;
     }
@@ -95,8 +200,11 @@ static void promote(const OcAny *a, int64_t *kind, uint64_t *value) {
     }
 }
 /* fn: target; ret: slot kind of the result; n fixed+explicit slots in kinds/values,
- * nfixed of them declared; extras: dynamic array of OcAny appended. */
-uint64_t oc_cvar_call(void *fn, int64_t ret, int64_t nfixed, int64_t n, const int64_t *kinds, const uint64_t *values, OcArr *extras) {
+ * nfixed of them declared; extras: dynamic array of OcAny appended. A struct
+ * slot (kind 8) holds the struct's address and descs[i] its type; a struct
+ * result (ret 8) of type rdesc is stored at rslot. */
+uint64_t oc_cvar_call(void *fn, int64_t ret, int64_t nfixed, int64_t n, const int64_t *kinds, const uint64_t *values, OcArr *extras,
+                      const OcType *const *descs, const OcType *rdesc, void *rslot) {
     if (n < 0 || nfixed < 0) __builtin_trap();
     int64_t nextra = extras ? extras->len : 0;
     if (nextra < 0) __builtin_trap();
@@ -107,13 +215,31 @@ uint64_t oc_cvar_call(void *fn, int64_t ret, int64_t nfixed, int64_t n, const in
     void **args = ffi_calloc(cap, sizeof(*args));
     uint64_t *store = ffi_calloc(cap, sizeof(*store));
     int64_t *k = ffi_calloc(cap, sizeof(*k));
+    Pool pool = {0};
     for (int64_t i = 0; i < n; i++) { k[i] = kinds[i]; store_slot(k[i], values[i], &store[i]); }
     for (int64_t i = 0; i < nextra; i++) promote(&((OcAny *)extras->data)[i], &k[n + i], &store[n + i]);
-    for (int64_t i = 0; i < total; i++) { types[i] = slot_type(k[i]); args[i] = &store[i]; }
+    for (int64_t i = 0; i < total; i++) {
+        if (k[i] == 8) {
+            const OcType *st = i < n ? descs[i] : ((OcAny *)extras->data)[i - n].t;
+            types[i] = struct_type(st, &pool, 0);
+            args[i] = (void *)(uintptr_t)store[i];   /* the struct's own storage */
+        } else {
+            types[i] = slot_type(k[i]);
+            args[i] = &store[i];
+        }
+    }
+    ffi_type *rtype = ret == 8 ? struct_type(rdesc, &pool, 0) : slot_type(ret);
     ffi_cif cif;
-    if (ffi_prep_cif_var(&cif, FFI_DEFAULT_ABI, (unsigned)nfixed, (unsigned)total, slot_type(ret), types) != FFI_OK) abort();
+    if (ffi_prep_cif_var(&cif, FFI_DEFAULT_ABI, (unsigned)nfixed, (unsigned)total, rtype, types) != FFI_OK) abort();
     uint64_t out = 0;
-    if (ret == 3) {
+    if (ret == 8) {
+        /* libffi may store whole registers: give it room, then copy the struct */
+        size_t room = rtype->size < 32 ? 32 : rtype->size;
+        void *tmp = ffi_calloc(1, room);
+        ffi_call(&cif, FFI_FN(fn), tmp, args);
+        memcpy(rslot, tmp, (size_t)rdesc->size);
+        free(tmp);
+    } else if (ret == 3) {
         double dres = 0.0;
         ffi_call(&cif, FFI_FN(fn), &dres, args);
         memcpy(&out, &dres, 8);
@@ -135,6 +261,7 @@ uint64_t oc_cvar_call(void *fn, int64_t ret, int64_t nfixed, int64_t n, const in
         else if (ret == 1) out = (uint64_t)(int64_t)(int32_t)ares;
         else out = (uint64_t)ares;
     }
+    pool_free(&pool);
     free(types); free(args); free(store); free(k);
     return out;
 }

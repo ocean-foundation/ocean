@@ -21,6 +21,7 @@ struct Rec {
     needed bool;        // referenced by the current generation pass
     full bool;          // its fields are needed (by value, or declared in an own header)
     offs map[string]int;   // probed C offset of each named, non-bitfield field
+    bitOffs []int;      // a record with bitfields: each FieldDecl's C offset in bits (Clang's layout dump)
     member bool;        // an unnamed record declared in a field: emitted inline as struct { ... }
     cexpr string;       // a member record's C type, through its parent (__typeof__(((P *)0)->field)), for probes
     qual string;        // an anonymous member's C type, "S::(anonymous at file:line:col)"
@@ -82,6 +83,11 @@ struct Gen {
     file string;                // current file while replaying Clang's locations
     ownFiles map[string]bool;
     innerFiles map[string]bool;  // own through a header that includes them (bits/, forwarders)
+    labels map[string]string;  // asm label (assembler symbol) of each function or variable that has one
+    fmacros []*FMacro;          // function-like macros of own headers
+    fsigs map[string]*FSig;     // translated functions, for macros that alias them
+    vtypes map[string]string;   // translated (non-thread-local) variables' Ocean types, for macro accessors
+    inlines []*Inline;          // own static (inline) functions with bodies, compiled per target
     base []string;              // the Clang command for this target
     shared *Naming;             // names chosen for every target, or nil
 }
@@ -125,6 +131,9 @@ func newGen(target util.Target, raw bool) *Gen {
     g.target = target;
     g.raw = raw;
     g.ptrSize = target.Wasm() ? 4 : 8;
+    g.labels = make(map[string]string);
+    g.fsigs = make(map[string]*FSig);
+    g.vtypes = make(map[string]string);
     return g;
 }
 
@@ -198,6 +207,8 @@ func (g *Gen) collectDecl(d *J, own bool) {
         return;
     }
     if (!own) return;
+    if (kind == "FunctionDecl" || kind == "VarDecl") g.noteLabel(d);
+    if (kind == "FunctionDecl" && hasBody(d) && (d.flag("inline") || d.str("storageClass") == "static")) g.noteInline(d);
     if (kind == "FunctionDecl") g.funcs.append(d);
     else if (kind == "VarDecl") g.vars.append(d);
 }
@@ -243,7 +254,7 @@ func (g *Gen) sanitize(name string) string {
 // builtinTypeName reports predeclared Ocean type names, which a generated
 // package-level name must not take (it would hide the type in the package).
 func builtinTypeName(n string) bool {
-    for (_, b := range []string{"string", "bool", "int", "uint", "float", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "void", "buffer", "array"}) {
+    for (_, b := range []string{"string", "bool", "int", "uint", "float", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f16", "bf16", "f32", "f64", "void", "buffer", "array"}) {
         if (n == b) return true;
     }
     return false;
@@ -327,8 +338,27 @@ func (g *Gen) builtin(name string) (string, string) {
         if (g.target.system == "windows" || (g.target.system == "macos" && g.target.arch == "aarch64")) return "f64", "";
         return "", "long double has no Ocean type";
     case "void": return "void", "";
+    case "va_list": return g.vaList(), "";
+    case "int128": return "varint(128)", "";
+    case "uint128": return "varuint(128)", "";
+    case "_Float16", "__fp16":
+        if (g.target.Wasm()) return "", "_Float16 is not supported on WebAssembly";
+        return "f16", "";
+    case "__bf16":
+        if (g.target.Wasm()) return "", "__bf16 is not supported on WebAssembly";
+        return "bf16", "";
     }
     return "", "C type " + name + " has no Ocean type";
+}
+
+// vaList is the target's C va_list (__builtin_va_list), which Ocean only
+// receives from C and passes on (to vprintf, say). Clang makes it an array
+// of one 24-byte struct on x86-64 (a pointer as a parameter), a 32-byte
+// struct passed by value on AArch64 Linux, and a pointer elsewhere.
+func (g *Gen) vaList() string {
+    if (g.target.arch == "x86_64" && g.target.system != "windows") return "buffer<u64, 3>";
+    if (g.target.arch == "aarch64" && g.target.system == "linux") return "struct { stack *void; gr_top *void; vr_top *void; gr_offs i32; vr_offs i32; }";
+    return "*void";
 }
 
 // resolve follows typedef names that are not emitted as aliases.
@@ -390,6 +420,8 @@ func (g *Gen) oType(t *CT, hint string, byValue bool) (string, string) {
         if (e.kind == 'b' && (e.name == "char" || e.name == "schar")) return "buffer<i8>", "";
         if (e.kind == 'b' && e.name == "uchar") return "buffer<u8>", "";
         if (e.kind == 'b' && e.name == "void") return "*void", "";
+        // a va_list parameter on x86-64, decayed from struct __va_list_tag[1]
+        if (e.kind == 's' && e.name == "__va_list_tag") return "*void", "";
         if (e.kind == 'f') return g.funcPointer(e), "";
         inner, why := g.oType(e, hint, false);
         if (why != "" || inner == "void") return "*void", "";
@@ -532,6 +564,12 @@ func (g *Gen) sizeAlign(t *CT, hint string, depth int) (int, int, bool) {
         case "long", "ulong": return g.long32() ? 4 : 8, g.long32() ? 4 : 8, true;
         case "llong", "ullong", "double": return 8, 8, true;
         case "ldouble": return 8, 8, true;
+        case "int128", "uint128": return 16, 16, true;
+        case "_Float16", "__fp16", "__bf16": return 2, 2, true;
+        case "va_list":
+            if (g.target.arch == "x86_64" && g.target.system != "windows") return 24, 8, true;
+            if (g.target.arch == "aarch64" && g.target.system == "linux") return 32, 8, true;
+            return g.ptrSize, g.ptrSize, true;
         }
         return 0, 0, false;
     case 'p': return g.ptrSize, g.ptrSize, true;
@@ -618,16 +656,16 @@ func storageAlign(size int, align int) int {
 }
 
 // abiSafe reports whether a record emitted with real fields passes by value
-// exactly as C passes it. Unions qualify: Ocean unions lower like C's. A
-// record needing padding fields or with a larger C alignment does not (C
-// classifies its padding bytes differently).
+// exactly as C passes it. Unions qualify: Ocean unions lower like C's, and
+// so do pack, align(n) and blank padding fields, which reproduce C's packed
+// and aligned layouts (the calling convention treats blank fields as
+// padding). Records stored as opaque bytes, or whose C alignment Ocean
+// cannot give them (above 16), do not.
 func (g *Gen) abiSafe(r *Rec, depth int) bool {
     if (none(r.node) || depth > 64) return false;
     if (r.probed) {
-        s, a, ok := g.naturalSizeAlign(r);
-        if (!ok || s != r.size || a != r.align) return false;
         p := g.plan(r, depth);
-        if (p.why != "" || p.padded || p.modified || p.align != r.align) return false;
+        if (p.why != "" || p.align != r.align) return false;
     }
     pending := "";
     for (_, f := range r.node.inner()) {
@@ -641,14 +679,6 @@ func (g *Gen) abiSafe(r *Rec, depth int) bool {
         if (!noneRec(rr) && !g.abiSafe(rr, depth + 1)) return false;
     }
     return true;
-}
-
-func (g *Gen) naturalSizeAlign(r *Rec) (int, int, bool) {
-    was := r.probed;
-    r.probed = false;
-    s, a, ok := g.recSizeAlign(r, 0);
-    r.probed = was;
-    return s, a, ok;
 }
 
 // recordOf returns the record a (possibly typedef'd) C type names, or nil.
@@ -673,6 +703,7 @@ func (g *Gen) oceanAlign(t *CT, hint string, depth int) int {
     if (!noneRec(r) && depth < 64) return g.plan(r, depth + 1).align;
     _, a, ok := g.sizeAlign(t, hint, depth + 1);
     if (!ok || a < 1) return 1;
+    if (t.kind == 'b' && (t.name == "int128" || t.name == "uint128")) return 16;   // varint(128) is 16-aligned, as C's __int128
     return a > 8 ? 8 : a;
 }
 
@@ -687,17 +718,29 @@ func (g *Gen) plan(r *Rec, depth int) *Plan {
     p := new(Plan);
     p.align = 1;
     name := g.recName(r);
-    for (_, f := range r.node.inner()) { if (f.str("kind") == "FieldDecl" && f.flag("isBitfield")) p.why = "it has bitfields"; }
+    hasBits := false;
+    nfields := 0;
+    for (_, f := range r.node.inner()) { if (f.str("kind") == "FieldDecl") { nfields++; if (f.flag("isBitfield")) hasBits = true; } }
+    // bitfields are emitted when Clang's layout gives their bit offsets
+    // (and checked against them); unions of bitfields stay opaque
+    if (hasBits && (r.isUnion || !r.probed || len(r.bitOffs) != nfields)) p.why = "it has bitfields";
+    bs: BitState;
+    fieldIndex := -1;
     pending := "";
-    anon := 0; pads := 0;
+    anon := 0;
     cur := 0;
-    fieldNames := make(map[string]bool);
-    for (_, f := range r.node.inner()) { if (f.str("kind") == "FieldDecl") fieldNames[f.str("name")] = true; }
     for (_, f := range r.node.inner()) {
         if (p.why != "") break;
         k := f.str("kind");
         if (k == "RecordDecl" || k == "EnumDecl") { pending = f.str("id"); continue; }
         if (k != "FieldDecl") continue;
+        fieldIndex++;
+        if (f.flag("isBitfield")) {
+            why := g.planBitfield(p, f, r.bitOffs[fieldIndex], &bs, &cur);
+            if (why != "") { p.why = why; break; }
+            continue;
+        }
+        if (bs.active) { cur = bs.end(); bs.active = false; }
         ct := parseCType(f.qualType());
         if (ct.kind == 'a' && ct.n < 0) { p.lines.append("// flexible array member " + f.str("name") + " follows"); p.mods.append(""); p.nats.append(0); continue; }
         cname := f.str("name");
@@ -747,10 +790,9 @@ func (g *Gen) plan(r *Rec, depth int) *Plan {
                 if (e == 0) {
                     // no alignment up to 16 lands the field there: pad up to it
                     if (o % a != 0) { p.why = "field " + fname + " cannot be placed at its C offset"; break; }
-                    for (isSet(fieldNames, "_pad" + strconv.Itoa(pads))) pads++;
-                    p.lines.append("_pad" + strconv.Itoa(pads) + " buffer<u8, " + strconv.Itoa(o - cur) + ">;");
+                    p.lines.append("_ buffer<u8, " + strconv.Itoa(o - cur) + ">;");
                     p.mods.append(""); p.nats.append(0);
-                    pads++; p.padded = true;
+                    p.padded = true;
                     e = a;
                 }
                 cur = o + s;
@@ -761,11 +803,14 @@ func (g *Gen) plan(r *Rec, depth int) *Plan {
         p.lines.append(g.sanitize(fname) + " " + t + ";");
         p.mods.append(fieldMods(e, a)); p.nats.append(a);
     }
-    // a stricter C alignment (an aligned attribute on the record) goes on the first field
+    if (bs.active) { cur = bs.end(); bs.active = false; }
+    // a stricter C alignment (an aligned attribute on the record, or a
+    // bitfield's declared type) goes on the first field
     if (p.why == "" && r.probed && p.align < r.align && r.align <= 16) {
         for (i, fa := range p.nats) {
             if (fa == 0) continue;
-            p.mods[i] = fieldMods(r.align, fa);
+            // a packed bitfield unit takes exactly that alignment
+            p.mods[i] = fa < 0 ? "pack align(" + strconv.Itoa(r.align) + ") " : fieldMods(r.align, fa);
             break;
         }
         p.align = r.align;
@@ -776,8 +821,7 @@ func (g *Gen) plan(r *Rec, depth int) *Plan {
         else if (roundUp(cur, p.align) != r.size) {
             // trailing padding from aligned or packed attributes on the record
             n := r.isUnion ? r.size : r.size - cur;
-            for (isSet(fieldNames, "_pad" + strconv.Itoa(pads))) pads++;
-            p.lines.append("_pad" + strconv.Itoa(pads) + " buffer<u8, " + strconv.Itoa(n) + ">;");
+            p.lines.append("_ buffer<u8, " + strconv.Itoa(n) + ">;");
             p.mods.append(""); p.nats.append(0);
             p.padded = true;
         }
@@ -792,6 +836,65 @@ func (g *Gen) plan(r *Rec, depth int) *Plan {
     // modifiers prefix their field lines
     for (i, m := range p.mods) p.lines[i] = m + p.lines[i];
     return p;
+}
+
+// BitState follows the bitfield unit being emitted, as Ocean lays it out: a
+// packed unit at byte start holding bits bits (§6.7.1, §6.7.4).
+struct BitState { active bool; start int; bits int; }
+
+func (b *BitState) end() int { return b.start + (b.bits + 7) / 8; }
+
+// place adds a bitfield of w bits to the unit, as Ocean does: one that
+// would take the unit past 64 bits starts the next unit, right after it.
+// It returns the bitfield's offset in bits.
+func (b *BitState) place(w int) int {
+    if (b.bits + w > 64) { b.start = b.end(); b.bits = 0; }
+    at := b.start * 8 + b.bits;
+    b.bits += w;
+    return at;
+}
+
+// planBitfield emits C bitfield f, at bit offset at, as a packed Ocean
+// bitfield, with blank padding bitfields for the bits C skips, and checks
+// that Ocean puts it where C does. cur is the byte offset after the fields
+// before the unit.
+func (g *Gen) planBitfield(p *Plan, f *J, at int, bs *BitState, cur *int) string {
+    width := 0;
+    for (_, c := range f.inner()) { if (c.str("kind") == "ConstantExpr") { r := strconv.Atoi(c.str("value")); if (!r.hasError()) width = r.unwrap(); } }
+    name := f.str("name");
+    if (width == 0 || name == "") return "";   // unnamed: padding (filled below), or :0 (a boundary C already applied)
+    ct := parseCType(f.qualType());
+    t, w := g.oType(ct, "", true);
+    if (w != "") return "bitfield " + name + ": " + w;
+    if (!bs.active) {
+        // a unit starts where the fields before it end; C may start it later
+        if (at < *cur * 8) return "bitfield " + name + " overlaps the previous field";
+        if (at - *cur * 8 + width > 64) {
+            gap := at / 8 - *cur;
+            p.lines.append("_ buffer<u8, " + strconv.Itoa(gap) + ">;"); p.mods.append(""); p.nats.append(0);
+            p.padded = true;
+            *cur = at / 8;
+        }
+        bs.active = true; bs.start = *cur; bs.bits = 0;
+    }
+    gap := at - (bs.start * 8 + bs.bits);
+    if (gap < 0) return "bitfield " + name + " overlaps the previous bitfield";
+    if (gap > 0) {
+        bs.place(gap);
+        p.lines.append("_ " + padBitsType(gap) + " : " + strconv.Itoa(gap) + ";"); p.mods.append("pack "); p.nats.append(-1);
+    }
+    if (bs.place(width) != at) return "bitfield " + name + " cannot be placed at its C bit offset";
+    p.lines.append(g.sanitize(name) + " " + t + " : " + strconv.Itoa(width) + ";"); p.mods.append("pack "); p.nats.append(-1);
+    p.modified = true;
+    return "";
+}
+
+// padBitsType is the smallest unsigned type of at least n bits.
+func padBitsType(n int) string {
+    if (n <= 8) return "u8";
+    if (n <= 16) return "u16";
+    if (n <= 32) return "u32";
+    return "u64";
 }
 
 // memberTypeExpr spells the record type inside a field's C type through the
@@ -959,7 +1062,9 @@ func (g *Gen) generate() {
         if (ok && (e.tag != "" || e.alias != "")) ty = g.enumName(e);
         g.emit("c:" + c.name, 2, 0, g.nameFor("v:" + c.name, c.name) + ": const " + ty + " = " + c.value + ";");
     }
+    accessors := make([]*Macro);
     for (_, m := range g.macros) {
+        if (!m.ok && accessorBody(m.body) != "") { accessors.append(m); continue; }
         if (!m.ok) {
             // a constant whose value cgen cannot copy (other macros are not constants)
             what := "macro " + m.name;
@@ -987,6 +1092,8 @@ func (g *Gen) generate() {
     // (prototype, parameter names, array size), in first-declaration order
     for (_, f := range lastDecls(g.funcs)) g.function(f);
     for (_, v := range lastDecls(g.vars)) g.variable(v);
+    for (_, m := range g.fmacros) g.macroAlias(m);
+    for (_, m := range accessors) g.macroAccessor(m);
 
     // record bodies, last: generating one can require others by value
     done := make(map[string]bool);
@@ -1072,6 +1179,44 @@ func macroType(g *Gen, kind int) string {
     return "";
 }
 
+// noteInline records a static or inline function defined in an own header,
+// which cgen compiles per target (inline.oc).
+func (g *Gen) noteInline(d *J) {
+    name := d.str("name");
+    for (_, f := range g.inlines) { if (f.name == name) return; }
+    f := new(Inline);
+    f.name = name; f.node = d;
+    for (_, p := range d.inner()) { if (p.str("kind") == "ParmVarDecl") f.params.append(p.qualType()); }
+    g.inlines.append(f);
+}
+
+// inlineNamed returns the recorded static or inline function name, or nil.
+func (g *Gen) inlineNamed(name string) *Inline {
+    for (_, f := range g.inlines) { if (f.name == name) return f; }
+    return zero(*Inline);
+}
+
+// noteLabel records a declaration's asm label (glibc binds scanf to
+// __isoc99_scanf, macOS fopen to _fopen$UNIX2003): Clang reports the
+// assembler symbol as the mangled name, after a \x01 byte on targets with a
+// C symbol prefix. Any redeclaration may carry the label.
+func (g *Gen) noteLabel(d *J) {
+    labeled := false;
+    for (_, a := range d.inner()) { if (a.str("kind") == "AsmLabelAttr") labeled = true; }
+    if (!labeled) return;
+    m := d.str("mangledName");
+    if (len(m) > 0 && m[0] == 1) m = m[1:];
+    if (m == "") return;
+    g.labels[d.str("name")] = m;
+}
+
+// labelSuffix is the asm("...") suffix binding name's C symbol, or "".
+func (g *Gen) labelSuffix(name string) string {
+    l, ok := g.labels[name];
+    if (!ok) return "";
+    return " asm(\"" + l + "\")";
+}
+
 // lastDecls keeps the last declaration of each name, in first-seen order.
 func lastDecls(ds []*J) []*J {
     at := make(map[string]int);
@@ -1094,9 +1239,12 @@ func (g *Gen) function(f *J) {
     what := "function " + name;
     if (scanner.IsKeyword(name)) { g.skip(what, "its name is an Ocean keyword"); return; }
     if (builtinTypeName(name)) { g.skip(what, "its name is an Ocean type name"); return; }
+    if (hasBody(f) && (f.flag("inline") || f.str("storageClass") == "static")) {
+        inl := g.inlineNamed(name);
+        if ((inl -> int) != 0) { g.inlineFunction(inl); return; }
+    }
     if (f.str("storageClass") == "static") { g.skip(what, "static (not linkable)"); return; }
     if (f.flag("inline") && hasBody(f)) { g.skip(what, "inline function"); return; }
-    if (strings.Contains(f.qualType(), "va_list") || strings.Contains(f.qualType(), "__va_list_tag")) { g.skip(what, "takes a va_list"); return; }
     ft := parseCType(f.qualType());
     // declared through a function typedef (fn_t f;): use the desugared type
     if (ft.kind != 'f') ft = parseCType(f.get("type").str("desugaredQualType"));
@@ -1110,25 +1258,26 @@ func (g *Gen) function(f *J) {
     for (i, pt := range ft.params) {
         t, w := g.cValue(pt, false);
         if (w != "") { g.skip(what, "parameter " + strconv.Itoa(i + 1) + ": " + w); return; }
-        if (ft.variadic && g.structLike(pt)) { g.skip(what, "struct parameter of a variadic function"); return; }
         types.append(t);
         pn := i < len(params) ? params[i].str("name") : "";
         if (pn == "" || scanner.IsKeyword(pn) || pn == "_" || builtinName(pn)) pn = "a" + strconv.Itoa(i);
         names.append(pn);
     }
     if (ft.variadic && len(types) == 0) { g.skip(what, "variadic without a fixed parameter"); return; }
-    if (ft.variadic && g.structLike(ft.elem)) { g.skip(what, "struct result of a variadic function"); return; }
     b: util.Buf;
     b.Add(g.externKw()).Add(ret).Add(" ").Add(name).Add("(");
     for (i, t := range types) { if (i > 0) b.Add(", "); b.Add(t).Add(" ").Add(names[i]); }
     if (ft.variadic) b.Add(", ...");
-    b.Add(");");
+    b.Add(")").Add(g.labelSuffix(name)).Add(";");
     g.emit("f:" + name, 3, 0, b.String());
+    sig := new(FSig);
+    sig.callee = "extern." + name; sig.params = types; sig.ret = ret; sig.variadic = ft.variadic;
+    g.fsigs[name] = sig;
 }
 
 // builtinName reports predeclared Ocean names a parameter must not shadow.
 func builtinName(n string) bool {
-    for (_, b := range []string{"string", "bool", "int", "uint", "float", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64",
+    for (_, b := range []string{"string", "bool", "int", "uint", "float", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f16", "bf16", "f32", "f64",
         "void", "buffer", "array", "map", "len", "new", "make", "zero", "sizeof", "true", "false", "free", "delete", "recover", "Result", "Optional"}) {
         if (n == b) return true;
     }
@@ -1148,7 +1297,7 @@ func (g *Gen) structLike(t *CT) bool { return !noneRec(g.recordOf(t, "")); }
 func (g *Gen) cValue(t *CT, result bool) (string, string) {
     if (t.kind == 'b' && t.name == "void") return result ? "void" : "", result ? "" : "void parameter";
     r := g.recordOf(t, "");
-    if (!noneRec(r) && !g.abiSafe(r, 0)) return "", "a record with bitfields or a non-natural (packed or aligned) layout by value";
+    if (!noneRec(r) && !g.abiSafe(r, 0)) return "", "a record whose C layout Ocean cannot reproduce (bitfields, or alignment above 16) by value";
     s, w := g.oType(t, "", true);
     if (w != "") return "", w;
     if (s == "void" && !result) return "", "void parameter";
@@ -1163,7 +1312,6 @@ func (g *Gen) variable(v *J) {
     if (scanner.IsKeyword(name)) { g.skip(what, "its name is an Ocean keyword"); return; }
     if (builtinTypeName(name)) { g.skip(what, "its name is an Ocean type name"); return; }
     if (v.str("storageClass") == "static") { g.skip(what, "static (not linkable)"); return; }
-    if (v.str("tls") != "") { g.skip(what, "thread-local"); return; }
     ct := parseCType(v.qualType());
     // C gives no size (extern int table[];): one element, indexed past it
     unsized := ct.kind == 'a' && ct.n < 0;
@@ -1176,5 +1324,8 @@ func (g *Gen) variable(v *J) {
     for (_, d := range g.out) { if (d.key == key) return; }
     note := "";
     if (unsized) note = "// C does not give " + name + "'s size: buffer<T, 1> stands for it; index past 0, or view it as (&extern." + name + ") -> buffer<T>\n";
-    g.emit(key, 3, 0, note + g.externKw() + t + " " + name + ";");
+    tls := v.str("tls") != "";
+    if (tls && g.target.Wasm()) { g.skip(what, "thread-local (WebAssembly modules cannot import thread-local globals)"); return; }
+    if (!tls) g.vtypes[name] = t;
+    g.emit(key, 3, 0, note + g.externKw() + (tls ? "thread_local " : "") + t + " " + name + g.labelSuffix(name) + ";");
 }

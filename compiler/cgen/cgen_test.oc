@@ -41,7 +41,8 @@ func TestParseLayouts(t *testing.T) {
         "*** Dumping AST Record Layout\nType: struct S\n\nLayout: <ASTRecordLayout\n  Size:96\n  Alignment:32\n  FieldOffsets: [0, 32]>\n");
     a, ok := l["(anonymous at /x/a.h:1:20)"];
     if (!ok || a.size != 64 || a.align != 32 || len(a.offsets) != 2 || a.offsets[1] != 32) t.Error("anonymous layout not read");
-    if (len(l) != 1) t.Error("a named record was keyed: ", len(l));
+    s, sok := l["struct S"];
+    if (len(l) != 2 || !sok || s.size != 96) t.Error("a named record was not keyed by its type");
     if (anonKey("struct (unnamed struct at a.h:1:9)::(anonymous at a.h:2:5)") != "(anonymous at a.h:2:5)" || anonKey("struct S") != "") t.Error("anonKey");
 }
 
@@ -121,7 +122,7 @@ func TestGenerate(t *testing.T) {
         "package demo;",
         "struct Demo_vec {\n    x f32;\n    y f32;\n}",
         "struct Demo_node {\n    id i32;\n    next *Demo_node;\n    pos Demo_vec;\n    tag buffer<u8, 4>;\n}",
-        "// struct demo_bits is opaque: it has bitfields\nstruct Demo_bits { _opaque buffer<u32, 1>; }",
+        "struct Demo_bits {\n    pack align(4) a u32 : 3;\n    pack b u32 : 5;\n}",
         "union Demo_val {\n    i i32;\n    d f64;\n}",
         "struct Demo_tagged {\n    kind i32;\n    val union {\n        f f32;\n        v Demo_vec;\n    };\n}",
         "export extern Demo_val demo_twice(Demo_val v);",
@@ -133,13 +134,13 @@ func TestGenerate(t *testing.T) {
         "export extern Demo_vec demo_add(Demo_vec a, Demo_vec b);",
         "export extern i32 demo_log(buffer<i8> fmt, ...);",
         "export extern Demo_handle demo_open(Demo_kind kind);",
-        "function demo_bits_set: parameter 1: a record with bitfields or a non-natural (packed or aligned) layout by value",
-        "function demo_inline: static (not linkable)",
+        "function demo_bits_set: parameter 1: a record whose C layout Ocean cannot reproduce (bitfields, or alignment above 16) by value",
+        "func Demo_inline() i32 {",
         "type Demo_cmp = extern func(*void, *void) i32;",
         "export extern void demo_sort(*void base, i32 n, Demo_cmp cmp, extern func(i32) void done, *void vfmt);",
         "export extern i32 demo_count;",
         "export extern Demo_vec demo_origin;",
-        "variable demo_tls: thread-local",
+        "export extern thread_local i32 demo_tls;",
         "export extern u64 demo_len(buffer<i8> s);",
         "struct Demo_flex {\n    n i32;\n    // flexible array member data follows\n}",
         "function u64: its name is an Ocean type name",
@@ -167,7 +168,7 @@ func TestGenerate(t *testing.T) {
         "struct Demo_pk {\n    a i8;\n    pack b i32;\n    c i32;\n}",
         "struct Demo_a16 {\n    align(16) x buffer<i8, 16>;\n}", "struct Demo_in {\n    n i32;\n    a Demo_a16;\n}",
         "struct Demo_pn {\n    a i8;\n    b i8;\n    pack c i16;\n}",
-        "function demo_by_value: parameter 1: a record with bitfields or a non-natural (packed or aligned) layout by value",
+        "export extern void demo_by_value(Demo_al v);",
         "struct _Demo_om { _opaque u8; }", "type Demo_om = *_Demo_om;", "export extern Demo_om demo_om_open(",
         "struct _Demo_joy {\n    x i32;\n}", "type Demo_joy = _Demo_joy;",
         "type _Demo_mode = u32;", "type Demo_mode = _Demo_mode;", "DEMO_M0: const _Demo_mode = 0;",
@@ -178,7 +179,7 @@ func TestGenerate(t *testing.T) {
         if (!strings.Contains(text, want)) t.Error("missing:\n", want, "\n--- output:\n", text);
     }
     if (strings.Contains(text, "DEMO_MAX")) t.Error("function-like macro translated");
-    if (strings.Contains(text, "func ")) t.Error("wrappers generated");
+    if (strings.Count(text, "\nfunc ") != 1) t.Error("wrappers generated beyond the static inline function");
     if (strings.Count(text, "DEMO_SELF:") != 1) t.Error("enum constant re-#defined as itself emitted twice");
     if (strings.Contains(text, "DEMO_HUGE: const")) t.Error("out-of-range float macro translated");
     for (_, want := range []string{"macro DEMO_LD: a long double constant", "macro DEMO_HUGE: a float constant", "macro DEMO_HEXF: a float constant", "macro DEMO_TWICE: a float constant", "macro DEMO_FULL: a string constant"}) {
@@ -308,4 +309,215 @@ func TestIncludedBitsHeaders(t *testing.T) {
         if (strings.Contains(text, bad)) t.Error("declared ", bad, "\n--- output:\n", text);
     }
     util.RemoveAll(dir);
+}
+
+func TestAsmLabels(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-label-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/lab.h",
+        "int lab_plain(int x);\nint lab_fn(int x) __asm__(\"lab_real\");\nint lab_late(int x);\nint lab_late(int x) __asm__(\"lab_late2\");\n" +
+        "extern int lab_var __asm__(\"lab_vreal\");\n");
+    out := dir + "/lab.oc";
+    if (Main([]string{"-o", out, dir + "/lab.h"}, clangHost, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{
+        "export extern i32 lab_plain(i32 x);",
+        "export extern i32 lab_fn(i32 x) asm(\"lab_real\");",
+        "export extern i32 lab_late(i32 x) asm(\"lab_late2\");",
+        "export extern i32 lab_var asm(\"lab_vreal\");"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+}
+
+func TestPackedRecordsByValue(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-packed-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/pk.h",
+        "struct pk_two { char a; __attribute__((packed)) int b; };\nvoid pk_take(struct pk_two v);\nstruct pk_two pk_make(void);\n" +
+        "struct pk_wide { char a; _Alignas(32) int b; };\nvoid pk_wide_take(struct pk_wide v);\n");
+    out := dir + "/pk.oc";
+    if (Main([]string{"-o", out, dir + "/pk.h"}, clangHost, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{
+        "struct Pk_two {\n    a i8;\n    pack b i32;\n}",
+        "export extern void pk_take(Pk_two v);",
+        "export extern Pk_two pk_make();",
+        "_ buffer<u8, 31>;",
+        // Ocean cannot align it to 32, so it cannot pass it as C does
+        "function pk_wide_take: parameter 1: a record whose C layout Ocean cannot reproduce"} ) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+}
+
+func TestAliasMacros(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-alias-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/al.h",
+        "#define AL_VERSION \"1.2\"\n#define AL_LEVEL 6\n" +
+        "typedef struct { int x; } al_stream;\n" +
+        "int al_init_(al_stream *s, int level, const char *ver, int size);\n" +
+        "#define al_init(s, level) al_init_((s), (level), AL_VERSION, (int)sizeof(al_stream))\n" +
+        "#define al_init_default(s) al_init_(s, AL_LEVEL, \"x\", 0)\n" +
+        "int al_plus(int a, int b);\n" +
+        "#define al_plus1(x) al_plus(x, 1)\n#define al_oct(x) (al_plus(0755, (x)))\n#define al_twice(x) al_plus(x, x)\n" +
+        "#define al_neg(x) al_plus(x, -2L)\n#define al_wide(x) al_plus((int)(x), 3)\n" +
+        "void al_take(void *p);\n#define al_clear() al_take(NULL)\n" +
+        "#define al_unused(x, y) al_plus(x, 2)\n#define al_expr(x) al_plus(x + 1, 2)\n#define al_math(x) ((x) * 2)\n" +
+        "int al_log(const char *fmt, ...);\n#define al_say(s) al_log(s)\n#define al_gone(x) al_plus(x, 9)\n#undef al_gone\n");
+    out := dir + "/al.oc";
+    if (Main([]string{"-o", out, dir + "/al.h"}, clangHost, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{
+        "func Al_init(s *Al_stream, level i32) i32 { return extern.al_init_(s, level, AL_VERSION.data, sizeof(Al_stream) -> i32); }",
+        "func Al_init_default(s *Al_stream) i32 { return extern.al_init_(s, AL_LEVEL, \"x\".data, 0); }",
+        "func Al_plus1(x i32) i32 { return extern.al_plus(x, 1); }",
+        "func Al_oct(x i32) i32 { return extern.al_plus(0o755, x); }",
+        "func Al_twice(x i32) i32 { return extern.al_plus(x, x); }",
+        "func Al_neg(x i32) i32 { return extern.al_plus(x, -2); }",
+        "func Al_clear() { extern.al_take(zero(*void)); }",
+        "macro al_unused: parameter y is not passed straight to al_plus, so it has no type",
+        "macro al_expr: argument 1 (x + 1): not a parameter",
+        "func Al_wide(x i32) i32 { return extern.al_plus(x, 3); }",
+        "macro al_say: it calls variadic function al_log"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+    for (_, bad := range []string{"Al_math", "Al_gone"}) {
+        if (strings.Contains(text, bad)) t.Error("translated or listed: " + bad + "\n" + text);
+    }
+}
+
+func TestVaList(t *testing.T) {
+    // each target's va_list, as Clang defines __builtin_va_list
+    want := map[string]string{
+        "x86_64-linux": "buffer<u64, 3>", "x86_64-macos": "buffer<u64, 3>", "x86_64-windows": "*void",
+        "aarch64-linux": "struct { stack *void; gr_top *void; vr_top *void; gr_offs i32; vr_offs i32; }",
+        "aarch64-macos": "*void", "aarch64-windows": "*void", "riscv64-linux": "*void", "wasm-js": "*void"};
+    for (_, tg := range util.KnownTargets()) {
+        w, ok := want[tg.Name()];
+        if (!ok) continue;
+        if (got := newGen(tg, false).vaList(); got != w) t.Error(tg.Name() + ": va_list is " + got + ", want " + w);
+    }
+    dir, dok := util.MakeTempDir("ocean-cgen-va-");
+    if (!dok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/va.h",
+        "#include <stdarg.h>\nint va_vlog(const char *fmt, va_list ap);\n" +
+        "typedef void (*va_cb)(void *ud, const char *fmt, va_list ap);\nstruct va_saved { int n; va_list ap; };\n");
+    out := dir + "/va.oc";
+    if (Main([]string{"-o", out, dir + "/va.h"}, clangHost, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    host := newGen(util.HostTarget(), false);
+    vp := host.vaList() == "buffer<u64, 3>" ? "*void" : "Va_list";   // an x86-64 va_list parameter is a pointer
+    for (_, s := range []string{
+        "export extern i32 va_vlog(buffer<i8> fmt, " + vp + " ap);",
+        "type Va_cb = extern func(*void, buffer<i8>, " + vp + ") void;",
+        "struct Va_saved {\n    n i32;\n    ap "} ) {
+        if (!strings.Contains(text, s)) t.Error("missing: " + s + "\n" + text);
+    }
+    if (strings.Contains(text, "va_list")) t.Error("a va_list was not translated\n" + text);
+}
+
+func TestWideAndHalfTypes(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-wide-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/w.h",
+        "__int128 w_mul(__int128 a, unsigned __int128 b);\n_Float16 w_half(_Float16 x);\n__bf16 w_brain(__bf16 x);\n" +
+        "struct w_rec { _Float16 h; __bf16 b; __int128 n; };\n");
+    out := dir + "/w.oc";
+    if (Main([]string{"-o", out, dir + "/w.h"}, clangHost, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{
+        "export extern varint(128) w_mul(varint(128) a, varuint(128) b);",
+        "export extern f16 w_half(f16 x);",
+        "export extern bf16 w_brain(bf16 x);",
+        "struct W_rec {\n    h f16;\n    b bf16;\n    n varint(128);\n}"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+}
+
+func TestThreadLocalsAndVariableMacros(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-tls-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/v.h",
+        "extern _Thread_local int v_count;\nextern int v_plain;\nint *v_where(void);\nint v_two(int x);\n" +
+        "#define v_err (*v_where())\n#define v_alias v_plain\n#define v_self v_self\n#define v_bad (*v_two())\n#define v_tls v_count\n");
+    out := dir + "/v.oc";
+    if (Main([]string{"-o", out, dir + "/v.h"}, clangHost, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{
+        "export extern thread_local i32 v_count;",
+        "func V_err_ptr() *i32 { return extern.v_where(); }",
+        "func V_alias_ptr() *i32 { return &extern.v_plain; }",
+        "macro v_bad: it dereferences v_two, which does not return a pointer without arguments",
+        "macro v_tls: it names v_count, which is not a translated variable"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+    if (strings.Contains(text, "V_self")) t.Error("a self-referential macro was translated\n" + text);
+}
+
+func TestBitfieldRecords(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-bits-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/b.h",
+        "struct b_flags { unsigned a:3, b:5; unsigned char c; };\nstruct b_jump { int a:30; int b:4; };\n" +
+        "struct b_zero { int a:3; int :0; int b:2; };\nstruct b_wide { unsigned long long a:40, b:40; };\n" +
+        "union b_u { int x:3; int y; };\n");
+    out := dir + "/b.oc";
+    if (Main([]string{"-o", out, dir + "/b.h"}, clangHost, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{
+        "struct B_flags {\n    pack align(4) a u32 : 3;\n    pack b u32 : 5;\n    c u8;\n}",
+        "struct B_jump {\n    pack align(4) a i32 : 30;\n    pack _ u8 : 2;\n    pack b i32 : 4;\n}",
+        "struct B_zero {\n    pack align(4) a i32 : 3;\n    pack _ u32 : 29;\n    pack b i32 : 2;\n}",
+        "struct B_wide {\n    pack align(8) a u64 : 40;\n    pack _ u32 : 24;\n    pack b u64 : 40;\n}",
+        // Ocean unions cannot hold bitfields
+        "// union b_u is opaque: it has bitfields"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+}
+
+func TestStaticInlineFunctions(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-inline-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/in.h",
+        "struct in_v { float x, y; };\n" +
+        "static inline double in_scale(double x) { return x * 3.14159; }\n" +
+        "static inline int in_counter(void) { static int n; return ++n; }\n" +
+        "static inline struct in_v in_add(struct in_v a, struct in_v b) { struct in_v r = { a.x + b.x, a.y + b.y }; return r; }\n" +
+        "static int in_helper(int x) { return x * 7 + 1; }\n" +
+        "static inline int in_sum(int n, ...) { return n; }\n");
+    out := dir + "/in.oc";
+    if (Main([]string{"-o", out, dir + "/in.h"}, clangHost, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    host := util.HostTarget();
+    for (_, want := range []string{
+        "func In_scale(x f64) f64 {",
+        "    v0 := x;\n    r: f64 = zero(f64);\n    args: buffer<*void, 2>;\n    args[0] = (&v0) -> (*void);\n    args[1] = (&r) -> (*void);\n    p: *void = (&args) -> (*void);\n    asm " + host.arch + " {",
+        "func In_counter() i32 {",
+        "func In_add(a In_v, b In_v) In_v {",
+        "func In_helper(x i32) i32 {",
+        "function in_sum: variadic static inline function"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+    if (host.arch == "x86_64" && host.system == "linux") {
+        for (_, want := range []string{"mov rdi, ${p}", "call .Locw_in_scale_body", ".pushsection .rodata.cst8", ".popsection", ".local .Locw_in_counter_", ".comm .Locw_in_counter_"}) {
+            if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+        }
+    }
+    // WebAssembly cannot run the assembly
+    for (_, tg := range util.KnownTargets()) {
+        if (!tg.Wasm()) continue;
+        g := newGen(tg, false);
+        f := new(Inline); f.name = "w";
+        g.inlines.append(f);
+        probeInlines(g, zero(*Options), dir, make([]string));
+        if (!strings.Contains(f.why, "WebAssembly")) t.Error("a static inline function was not skipped on WebAssembly: " + f.why);
+    }
 }

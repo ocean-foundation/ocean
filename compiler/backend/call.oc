@@ -341,6 +341,7 @@ func genCFuncCall(g *Gen, n *ast.Node, t *ast.Type) V {
 func cCallArgs(g *Gen, n *ast.Node, ft *ast.Type, sig *CSig) (string, []string) {
     args := "";
     scratch := make([]string);
+    gpr := sig.gpr; fpr := sig.fpr;
     for (i, a := range n.list) {
         if (n.flag && i == len(n.list) - 1 && ft.variadic) { fail(g, a, "expanding arrays into C variadic calls is not supported"); break; }
         v: V;
@@ -360,9 +361,8 @@ func cCallArgs(g *Gen, n *ast.Node, ft *ast.Type, sig *CSig) (string, []string) 
             continue;
         }
         v = genExpr(g, a);
-        v = promoteVariadic(g, v);
         if (args != "") args += ", ";
-        args += cVarArg(v);
+        args += cExtraArg(g, v, &gpr, &fpr);
     }
     return args, scratch;
 }
@@ -383,6 +383,7 @@ func slotKind(t *ast.Type) int {
     if (u.kind == ast.TK.Float) return u.bits == 32 ? 4 : 3;
     if (u.kind == ast.TK.Int) { if (u.bits <= 8) return 6; if (u.bits <= 16) return 7; if (u.bits <= 32) return 1; return 2; }
     if (u.kind == ast.TK.Bool) return 6;
+    if (u.kind == ast.TK.Struct) return 8;   // by address, typed by its descriptor
     return 5;
 }
 
@@ -485,19 +486,29 @@ func ffiCall(g *Gen, s *ast.Symbol, vals []V, t *ast.Type) V {
     g.usesFFI = true;
     ft := s.ty;
     nfixed := len(ft.params);
+    for (_, p := range ft.params + ft.results) {
+        if (is16(p)) { fail(g, s.node, "an f16 or bf16 parameter or result cannot be passed through libffi (no 16-bit floats there); call " + s.name + " without expanding arguments at run time"); break; }
+    }
     kinds := allocaBytes(g, 8 * (nfixed + 1), 8);
     slots := allocaBytes(g, 8 * (nfixed + 1), 8);
+    descs := allocaBytes(g, 8 * (nfixed + 1), 8);
     for (i := 0; i < nfixed; i++) {
-        emit(g, "store i64 " + itoa(slotKind(ft.params[i])) + ", ptr " + gep(g, kinds, i * 8));
+        k := slotKind(ft.params[i]);
+        emit(g, "store i64 " + itoa(k) + ", ptr " + gep(g, kinds, i * 8));
         emit(g, "store i64 " + slotBits(g, vals[i]) + ", ptr " + gep(g, slots, i * 8));
+        emit(g, "store ptr " + (k == 8 ? desc(g, ft.params[i]) : "null") + ", ptr " + gep(g, descs, i * 8));
     }
     rk := len(ft.results) == 0 ? 0 : slotKind(ft.results[0]);
-    declare(g, "@oc_cvar_call", "declare i64 @oc_cvar_call(ptr, i64, i64, i64, ptr, ptr, ptr)");
+    rdesc := "null"; rslot := "null";
+    if (rk == 8) { rdesc = desc(g, ft.results[0]); rslot = alloca(g, ft.results[0]); }
+    declare(g, "@oc_cvar_call", "declare i64 @oc_cvar_call(ptr, i64, i64, i64, ptr, ptr, ptr, ptr, ptr, ptr)");
     r := tmp(g);
-    emit(g, r + " = call i64 @oc_cvar_call(ptr @\"" + s.name + "\", i64 " + itoa(rk) + ", i64 " + itoa(nfixed) + ", i64 " + itoa(nfixed) + ", ptr " + kinds + ", ptr " + slots + ", ptr " + vals[nfixed].r + ")");
+    emit(g, r + " = call i64 @oc_cvar_call(ptr " + cSymRef(s) + ", i64 " + itoa(rk) + ", i64 " + itoa(nfixed) + ", i64 " + itoa(nfixed) + ", ptr " + kinds + ", ptr " + slots + ", ptr " + vals[nfixed].r +
+        ", ptr " + descs + ", ptr " + rdesc + ", ptr " + rslot + ")");
     res: V; res.t = t;
     if (len(ft.results) == 0) return res;
     rt := ft.results[0];
+    if (rk == 8) return freshV(g, rslot, rt);
     u := under(rt);
     if (u.kind == ast.TK.Int) return mkV(intConv(g, r, check.TInt(), u), rt);
     if (u.kind == ast.TK.Float) {
@@ -530,11 +541,11 @@ func genFFICall(g *Gen, n *ast.Node, t *ast.Type) V {
 }
 
 func declareExtern(g *Gen, s *ast.Symbol) {
-    _, defined := g.cexports[s.name];
-    if (defined) return; // defined in this module by an extern func
+    _, defined := g.cexports[check.CSymbolKey(s)];
+    if (defined && s.cname == "") return; // defined in this module by an extern func, under this IR name
     if (len(s.name) >= 5 && s.name[0:5] == "curl_") g.usesCurl = true;
     sig := cSigOf(g, s.ty);
-    declare(g, "@\"" + s.name + "\"", "declare " + cRetText(sig) + " @\"" + s.name + "\"(" + cDeclParams(sig, true) + ")");
+    declare(g, cSymRef(s), "declare " + cRetText(sig) + " " + cSymRef(s) + "(" + cDeclParams(sig, true) + ")");
 }
 
 func promoteVariadic(g *Gen, v V) V {

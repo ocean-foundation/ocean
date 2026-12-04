@@ -444,15 +444,33 @@ static uint64_t load_u(const void *p, int64_t size) {
     memcpy(&v, p, (size_t)(size > 8 ? 8 : size));
     return v;
 }
-static double load_float(const OcType *t, const void *p) {
+
+/* oc_load_float reads a float of any width as a double: f16 (IEEE half) and
+ * bf16 (descriptor flag 128) are decoded from their bits, which every value
+ * of either survives exactly. */
+static double oc_load_float(const OcType *t, const void *p) {
     if (t->bits == 32) { float f; memcpy(&f, p, sizeof f); return f; }
-    double d; memcpy(&d, p, sizeof d); return d;
+    if (t->bits != 16) { double d; memcpy(&d, p, sizeof d); return d; }
+    uint16_t h; memcpy(&h, p, 2);
+    if (t->flags & 128) { uint32_t w = (uint32_t)h << 16; float f; memcpy(&f, &w, 4); return f; }
+    /* rebuild the same value as float bits */
+    uint32_t sign = (uint32_t)(h & 0x8000) << 16, e = (h >> 10) & 31, m = h & 1023, w;
+    if (e == 31) w = sign | 0x7f800000u | (m << 13);
+    else if (e != 0) w = sign | ((e + 112) << 23) | (m << 13);
+    else if (m == 0) w = sign;
+    else {
+        uint32_t fe = 113;   /* a subnormal half: normalize it */
+        while (!(m & 1024)) { m <<= 1; fe--; }
+        w = sign | (fe << 23) | ((m & 1023) << 13);
+    }
+    float f; memcpy(&f, &w, 4);
+    return f;
 }
 
 /* Numeric view of a boxed number for exact cross-type comparison. */
 typedef struct { int kind; /* 0 int, 1 float */ int neg; uint64_t mag[4]; int wide; double f; long double ld; } Num;
 static int num_of(const OcType *t, const void *p, int64_t *ival, uint64_t *uval, double *fval, int *isunsigned) {
-    if (t->kind == K_FLOAT) { *fval = load_float(t, p); return 2; }
+    if (t->kind == K_FLOAT) { *fval = oc_load_float(t, p); return 2; }
     if (t->kind == K_BOOL) return 0;
     if (t->kind != K_INT) return 0;
     if (t->bits > 64) return 3;
@@ -690,7 +708,7 @@ int64_t oc_equal(const void *a, const void *b, const OcType *t) {
         if (t->bits < 64) { uint64_t m = ((uint64_t)1 << t->bits) - 1; x &= m; y &= m; }
         return x == y;
     }
-    case K_FLOAT: return load_float(t, a) == load_float(t, b);
+    case K_FLOAT: return oc_load_float(t, a) == oc_load_float(t, b);
     case K_BOOL: return (*(const unsigned char *)a & 1) == (*(const unsigned char *)b & 1);
     case K_STRING: return oc_str_eq(*(OcArr *const *)a, *(OcArr *const *)b);
     case K_PTR: return load_u(a, t->size) == load_u(b, t->size);
@@ -1695,17 +1713,14 @@ int oc_start(void) {
     return (int)status;
 }
 #else
-/* oc_library_start is a library's load-time constructor: it gives os.Args
- * the host program's command line, then initializes the package globals.
- * glibc passes (argc, argv, envp) to constructors; other platforms have
- * their own way to reach the command line, and Wasm has none. */
+/* glibc passes argc and argv to constructors. For early calls and other
+ * platforms, obtain the host arguments before initializing globals. */
 #if defined(__APPLE__)
 #include <crt_externs.h>
-#elif defined(__linux__) && !defined(__GLIBC__)
+#elif defined(__linux__)
 #include <errno.h>
 #include <fcntl.h>
-/* oc_proc_args reads /proc/self/cmdline when the C library does not pass
- * argv to constructors (musl). */
+/* oc_proc_args reads /proc/self/cmdline when argv is unavailable. */
 static void oc_proc_args(void) {
     int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
@@ -1729,8 +1744,7 @@ static void oc_proc_args(void) {
     free(buf);
 }
 #endif
-void oc_library_start(int argc, char **argv, char **envp) {
-    (void)envp;
+static void oc_library_args(int argc, char **argv) {
 #if defined(__APPLE__)
     (void)argc; (void)argv;
     oc_pass_args(*_NSGetArgc(), *_NSGetArgv());
@@ -1739,12 +1753,49 @@ void oc_library_start(int argc, char **argv, char **envp) {
     oc_pass_args(__argc, __argv);
 #elif defined(__linux__) && defined(__GLIBC__)
     if (argc > 0 && argv) oc_pass_args(argc, argv);
+    else oc_proc_args();
 #elif defined(__linux__)
     (void)argc; (void)argv;
     oc_proc_args();
 #else
     (void)argc; (void)argv;
 #endif
-    oc_init_globals();
 }
+
+/* Library initialization (SPEC §11.9). A library runs package initialization
+ * once: from its load-time constructor, or from the first extern func C calls
+ * before that constructor ran (a C constructor that runs first). Every extern
+ * func checks oc_lib_state (2 once initialized) with an acquire load first;
+ * oc_lib_ensure runs init exactly once and makes other threads wait for it,
+ * while the initializing thread itself may call extern funcs during init. */
+int32_t oc_lib_state; /* 0 not started, 1 running, 2 done */
+static __thread int oc_lib_initializing;
+static void oc_lib_ensure_args(void (*init)(void), int argc, char **argv) {
+    if (__atomic_load_n(&oc_lib_state, __ATOMIC_ACQUIRE) == 2 || oc_lib_initializing) return;
+    int32_t expected = 0;
+    if (__atomic_compare_exchange_n(&oc_lib_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        oc_lib_initializing = 1;
+        oc_library_args(argc, argv);
+        init();
+        oc_lib_initializing = 0;
+        __atomic_store_n(&oc_lib_state, 2, __ATOMIC_RELEASE);
+        return;
+    }
+    while (__atomic_load_n(&oc_lib_state, __ATOMIC_ACQUIRE) != 2) { }
+}
+
+void oc_lib_ensure(void (*init)(void)) {
+    oc_lib_ensure_args(init, 0, NULL);
+}
+
+#if defined(__wasm__)
+void oc_library_start(void) {
+    oc_lib_ensure(oc_init_globals);
+}
+#else
+void oc_library_start(int argc, char **argv, char **envp) {
+    (void)envp;
+    oc_lib_ensure_args(oc_init_globals, argc, argv);
+}
+#endif
 #endif

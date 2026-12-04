@@ -1,6 +1,7 @@
 package check;
 import "github.com/ocean-foundation/ocean/compiler/ast";
 import "github.com/ocean-foundation/ocean/compiler/scanner";
+import "github.com/ocean-foundation/ocean/compiler/util";
 
 struct savedCtx { pkg *ast.Package; src *ast.Source; scope *ast.Scope; fn *FuncCtx; }
 
@@ -104,7 +105,7 @@ func resolveStruct(c *Checker, s *ast.Symbol) {
     for (_, vp := range n.list2) c.lenHidden.append(vp.name);
     for (_, fd := range n.list) {
         for (_, prev := range s.fields) {
-            if (prev.name == fd.name) { err(c, fd, prev.valueParam ? "Struct field duplicates a value parameter" : "duplicate declaration: " + fd.name); }
+            if (prev.name == fd.name && fd.name != "_") { err(c, fd, prev.valueParam ? "Struct field duplicates a value parameter" : "duplicate declaration: " + fd.name); }
         }
         f := new(ast.FieldInfo);
         f.name = fd.name; f.node = fd; f.bits = fd.ival;
@@ -118,6 +119,7 @@ func resolveStruct(c *Checker, s *ast.Symbol) {
             f.ty = tInvalid;
         }
         fieldPacking(c, fd, f, n.flag2);
+        if (f.name == "_") checkBlankField(c, fd, f);
         s.fields.append(f);
     }
     c.lenHidden = savedHidden;
@@ -161,7 +163,6 @@ func fieldPacking(c *Checker, fd *ast.Node, f *ast.FieldInfo, packed bool) {
         f.align = v;
     }
     if (!f.pack && f.align == 0) return;
-    if (f.bits > 0) { err(c, fd, "bitfields cannot be packed or aligned"); return; }
     if (f.pack) {
         if (HasParams(f.ty)) { err(c, fd, "packed field " + f.name + " cannot have a type parameter type"); return; }
         why := plainProblem(c, f.ty, 0);
@@ -379,11 +380,6 @@ func resolveExtern1(c *Checker, s *ast.Symbol) {
         checkExternType(c, n, t, true);
         if (t.kind != ast.TK.Void) rs.append(t);
     }
-    if (n.flag) {
-        // libffi and the Windows ARM64 variadic convention are scalar-only here
-        for (_, t := range ps) { if (Underlying(t).kind == ast.TK.Struct) { err(c, n, "variadic extern functions cannot pass or return structs by value; pass a pointer"); break; } }
-        for (_, t := range rs) { if (Underlying(t).kind == ast.TK.Struct) { err(c, n, "variadic extern functions cannot pass or return structs by value; pass a pointer"); break; } }
-    }
     s.ty = FuncOf(ps, rs, n.flag);
 }
 
@@ -458,6 +454,19 @@ func mirrorArgs(c *Checker, a *ast.Type, b *ast.Type, seen *map[string]bool) boo
     return true;
 }
 
+// CSymbolKey is the object-file symbol an extern declaration or extern func
+// binds: its asm("...") label exactly, or its name with the target's C
+// symbol prefix (an underscore on macOS), so that `extern T f();` and
+// `extern T g() asm("_f");` name one symbol there.
+func CSymbolKey(s *ast.Symbol) string {
+    if (s.cname != "") return s.cname;
+    if (util.BuildTarget().system == "macos") return "_" + s.name;
+    return s.name;
+}
+
+// CSymbolName spells the C symbol of a declaration for diagnostics.
+func CSymbolName(name string, cname string) string { return cname != "" ? "asm(\"" + cname + "\")" : name; }
+
 func cPointer(t *ast.Type) bool {
     u := Underlying(t);
     return u.kind == ast.TK.Ptr || (u.kind == ast.TK.Buffer && u.len == -2) || IsCFunc(t);
@@ -470,7 +479,7 @@ func checkExternFuncs(c *Checker, all []*ast.Package) {
     stdC := make(map[string]string);
     for (_, p := range all) {
         if (!p.std) continue;
-        for (name, _ := range p.externs) stdC[name] = p.path;
+        for (_, ex := range p.externs) stdC[CSymbolKey(ex)] = p.path;
     }
     for (_, p := range all) {
         c.pkg = p;
@@ -482,28 +491,33 @@ func checkExternFuncs(c *Checker, all []*ast.Package) {
             if (isTestFuncShape(s)) { err(c, n, "extern func " + s.name + " cannot be a test function; use func " + s.name + "(t *testing.T) for tests"); continue; }
             why := reservedCName(s.name, runtime);
             if (why != "") { err(c, n, "extern func name " + s.name + " " + why); continue; }
-            stdPkg, inStd := stdC[s.name];
+            stdPkg, inStd := stdC[CSymbolKey(s)];
             if (inStd && !p.std) { err(c, n, "extern func name " + s.name + " clashes with the C function " + s.name + " used by standard package " + stdPkg); continue; }
-            prev, dup := defined[s.name];
+            prev, dup := defined[CSymbolKey(s)];
             if (dup) {
                 err(c, n, "extern func " + s.name + " is already defined at " + prev.src.path + ":" + itoa(prev.node.nameLine));
                 continue;
             }
-            defined[s.name] = s;
+            defined[CSymbolKey(s)] = s;
         }
     }
-    // one C symbol: every package's declaration of a name must agree (const
-    // is each package's own view, so it may differ)
+    // one C symbol: every declaration that binds it, in any package and under
+    // any Ocean name (asm("...")), must agree (const is each package's own
+    // view, so it may differ)
     first := make(map[string]*ast.Symbol);
     for (_, p := range all) {
         c.pkg = p;
         for (_, ex := range sortedExterns(p)) {
             c.src = ex.src;
-            prev, had := first[ex.name];
-            if (!had) { first[ex.name] = ex; continue; }
-            if (prev.pkg == p || nilT(prev.ty) || nilT(ex.ty) || prev.ty.kind == ast.TK.Invalid || ex.ty.kind == ast.TK.Invalid) continue;
-            if (isExternVar(prev) != isExternVar(ex) || !cAgree(c, prev.ty, ex.ty, 0)) {
-                err(c, ex.node, "conflicting extern declarations: " + ex.name + " is declared differently in package " + prev.pkg.path + " (" + prev.node.Pos() + ")");
+            key := CSymbolKey(ex);
+            prev, had := first[key];
+            if (!had) { first[key] = ex; continue; }
+            if (nilT(prev.ty) || nilT(ex.ty) || prev.ty.kind == ast.TK.Invalid || ex.ty.kind == ast.TK.Invalid) continue;
+            if (isExternVar(prev) != isExternVar(ex) || prev.tls != ex.tls || !cAgree(c, prev.ty, ex.ty, 0)) {
+                where := prev.pkg == p ? "" : " in package " + prev.pkg.path;
+                what := ex.name;
+                if (prev.name != ex.name || ex.cname != "" || prev.cname != "") what = ex.name + " (C symbol " + CSymbolName(ex.name, ex.cname) + ")";
+                err(c, ex.node, "conflicting extern declarations: " + what + " is declared differently" + where + " (" + prev.node.Pos() + ")");
             }
         }
     }
@@ -512,7 +526,7 @@ func checkExternFuncs(c *Checker, all []*ast.Package) {
         c.pkg = p;
         for (_, ex := range sortedExterns(p)) {
             c.src = ex.src;
-            s, ok := defined[ex.name];
+            s, ok := defined[CSymbolKey(ex)];
             if (!ok || nilT(s.ty) || nilT(ex.ty)) continue;
             if (ex.ty.variadic || !Identical(s.ty, ex.ty)) err(c, ex.node, "extern declaration of " + ex.name + " does not match its extern func definition");
         }
@@ -554,7 +568,7 @@ func checkExternFuncType(c *Checker, n *ast.Node, t *ast.Type) {
     switch (u.kind) {
     case ast.TK.Invalid, ast.TK.Bool, ast.TK.Float, ast.TK.Ptr: return;
     case ast.TK.Int:
-        if (u.bits == 8 || u.bits == 16 || u.bits == 32 || u.bits == 64) return;
+        if (CIntWidth(u.bits)) return;
         err(c, n, "C has no " + itoa(u.bits) + "-bit integer type: declare a C-sized integer and cast with ->");
         return;
     case ast.TK.Buffer:
@@ -577,13 +591,17 @@ func cFuncType(c *Checker, n *ast.Node, ft *ast.Type) *ast.Type {
     return CFuncOf(ft);
 }
 
+// CIntWidth reports a width C has an integer type of: 8, 16, 32, 64, and
+// 128 (__int128, as varint(128) and varuint(128)).
+func CIntWidth(bits int) bool { return bits == 8 || bits == 16 || bits == 32 || bits == 64 || bits == 128; }
+
 // checkExternVar checks the type of an extern variable (a C global).
 func checkExternVar(c *Checker, n *ast.Node, t *ast.Type) {
     u := Underlying(t);
     switch (u.kind) {
     case ast.TK.Invalid, ast.TK.Bool, ast.TK.Float, ast.TK.Ptr: return;
     case ast.TK.Int:
-        if (u.bits == 8 || u.bits == 16 || u.bits == 32 || u.bits == 64) return;
+        if (CIntWidth(u.bits)) return;
     case ast.TK.Buffer:
         if (!nilT(u.elem) && u.len == -2) return; // a C pointer variable
         if (!nilT(u.elem) && u.len > 0) {           // a C array variable
@@ -600,7 +618,7 @@ func checkExternVar(c *Checker, n *ast.Node, t *ast.Type) {
 
 func checkExternType(c *Checker, n *ast.Node, t *ast.Type, result bool) {
     u := Underlying(t);
-    if (u.kind == ast.TK.Int && u.varw && u.bits != 8 && u.bits != 16 && u.bits != 32 && u.bits != 64) {
+    if (u.kind == ast.TK.Int && u.varw && !CIntWidth(u.bits)) {
         err(c, n, "C has no " + itoa(u.bits) + "-bit integer type: declare a C-sized integer and cast with ->");
     }
     checkCStruct(c, n, t);
@@ -889,34 +907,110 @@ func resolveTypeOrFamily(c *Checker, n *ast.Node) *ast.Type {
     return tInvalid;
 }
 
+// checkBlankField checks a blank field `_ T;`: padding that has storage but
+// no name. Nothing reads, writes, compares, hashes or prints it, so it must
+// be plain data (§6.7), which needs no copying or release either. A blank
+// bitfield is padding bits within its unit.
+func checkBlankField(c *Checker, fd *ast.Node, f *ast.FieldInfo) {
+    if (f.bits > 0) return;   // padding bits in a bitfield unit
+    why := plainProblem(c, f.ty, 0);
+    if (why != "") err(c, fd, "blank field " + why);
+}
+
+// IsBlankField reports a blank (padding) field.
+func IsBlankField(f *ast.FieldInfo) bool { return f.name == "_" && !f.valueParam; }
+
 // anonStruct resolves an anonymous struct { ... } or union { ... } type.
 // Anonymous types are structural: every one with the same kind, field names,
 // field types and bitfield widths in the same order (in any package) is the
 // same type, represented by one synthetic struct symbol.
+//
+// One whose fields mention type parameters of an enclosing generic is an
+// implicit generic over those parameters, instantiated with them; once
+// substitution makes them concrete, Subst rebuilds it as the concrete
+// anonymous type of its fields (concreteAnon), so struct { v T; } with T =
+// int is struct { v int; }.
 func anonStruct(c *Checker, n *ast.Node) *ast.Type {
     s := newSym(c, ast.SK.Struct, n.flag ? "union" : "struct", n);
     s.anon = true;
     s.state = 1;
     resolveStruct(c, s);
     s.state = 2;
-    key := n.flag ? "u{" : "s{";
+    params := make([]*ast.Symbol);
     for (_, f := range s.fields) {
-        if (HasParams(f.ty)) { err(c, f.node, "anonymous struct and union fields cannot use type parameters; declare a named generic struct"); return tInvalid; }
         for (at := f.ty; at.kind == ast.TK.Array; at = at.elem) {
             if (at.len < 0) { err(c, f.node, "anonymous struct and union fields need constant array lengths"); return tInvalid; }
         }
         if (f.ty.kind == ast.TK.Invalid) return tInvalid;
-        key += f.name + ":" + TypeKey(f.ty) + ":" + itoa(f.bits) + ":" + (f.pack ? "p" : "") + itoa(f.align) + ";";
+        collectParams(f.ty, &params, 0);
     }
-    key += "}";
-    if (s.packed) key = "pack " + key;
+    key := anonShapeKey(s.isUnion, s.packed, s.fields);
     cached, ok := c.anonTypes[key];
     if (ok) { n.sym = cached.sym; return cached; }
     s.name = anonName(s);
-    c.anonTypes[key] = s.ty;
     n.sym = s;
+    if (len(params) > 0) {
+        for (_, p := range params) { if (nilT(p.ty)) p.ty = ParamType(p); }
+        s.typeParams = params;
+        s.self = zero(*ast.Type);
+        s.ty = selfType(c, s);
+        c.anonTypes[key] = s.ty;
+        return s.ty;
+    }
+    c.anonTypes[key] = s.ty;
     c.CheckLayoutSize(n, s.ty);
     checkInstanceBitfields(c, n, s.ty);
+    return s.ty;
+}
+
+// anonShapeKey is the structural identity of an anonymous struct or union.
+func anonShapeKey(isUnion bool, packed bool, fields []*ast.FieldInfo) string {
+    key := isUnion ? "u{" : "s{";
+    for (_, f := range fields) key += f.name + ":" + TypeKey(f.ty) + ":" + itoa(f.bits) + ":" + (f.pack ? "p" : "") + itoa(f.align) + ";";
+    key += "}";
+    if (packed) key = "pack " + key;
+    return key;
+}
+
+// collectParams appends the type parameters t mentions, once each.
+func collectParams(t *ast.Type, out *[]*ast.Symbol, depth int) {
+    if (nilT(t) || depth > 64) return;
+    switch (t.kind) {
+    case ast.TK.Param:
+        for (_, p := range *out) { if (p == t.sym) return; }
+        out.append(t.sym);
+    case ast.TK.Ptr, ast.TK.Dyn, ast.TK.Array, ast.TK.Buffer: collectParams(t.elem, out, depth + 1);
+    case ast.TK.Map: collectParams(t.key, out, depth + 1); collectParams(t.elem, out, depth + 1);
+    case ast.TK.Func, ast.TK.Tuple:
+        for (_, p := range t.params) collectParams(p, out, depth + 1);
+        for (_, r := range t.results) collectParams(r, out, depth + 1);
+    case ast.TK.Struct, ast.TK.Enum, ast.TK.Interface:
+        for (_, a := range t.args) collectParams(a, out, depth + 1);
+    case ast.TK.Union:
+        for (_, a := range t.terms) collectParams(a, out, depth + 1);
+    }
+}
+
+// concreteAnon is the concrete anonymous type of an implicit generic one
+// instantiated with concrete arguments: the anonymous type of its fields
+// after substitution, so it is identical to one written with those types.
+func concreteAnon(c *Checker, t *ast.Type) *ast.Type {
+    g := t.sym;
+    env := makeEnv(g.typeParams, t.args);
+    fields := make([]*ast.FieldInfo);
+    for (_, f := range g.fields) {
+        nf := new(ast.FieldInfo);
+        nf.name = f.name; nf.ty = Subst(f.ty, env); nf.bits = f.bits; nf.pack = f.pack; nf.align = f.align; nf.node = f.node;
+        fields.append(nf);
+    }
+    key := anonShapeKey(g.isUnion, g.packed, fields);
+    cached, ok := c.anonTypes[key];
+    if (ok) return cached;
+    s := newSym(c, ast.SK.Struct, g.isUnion ? "union" : "struct", g.node);
+    s.anon = true; s.isUnion = g.isUnion; s.packed = g.packed; s.fields = fields; s.state = 2;
+    s.name = anonName(s);
+    s.ty = selfType(c, s);
+    c.anonTypes[key] = s.ty;
     return s.ty;
 }
 
@@ -1029,8 +1123,73 @@ func constLength(c *Checker, n *ast.Node, depth int) (int, bool) {
         s := ps.importPkg.scope.LookupLocal(n.name);
         if (nilS(s) || !s.exported) return 0, false;
         return constGlobalValue(c, s, depth);
+    case ast.NK.Sizeof:
+        return sizeofLength(c, n);
     }
     return 0, false;
+}
+
+// sizeofLength evaluates sizeof(T) or sizeof(expr) as a constant length: the
+// storage size of a type with a fixed layout and no type parameters. A type
+// still being laid out (struct S { b buffer<u8, sizeof(S)>; }) has no size
+// yet, so its sizeof is a cycle.
+func sizeofLength(c *Checker, n *ast.Node) (int, bool) {
+    t := n.tyAlt;
+    if (nilT(t)) {
+        if (!nilT(n.ty)) return 0, false;   // checked before, and not constant
+        // resolve the operand's type (which lays nothing out) and look for a
+        // type it embeds that is still being resolved, before any layout
+        cyc := sizeofCycle(c, n.a, 0);
+        if (!cyc) {
+            t0, isType := typeOfExpr(c, n.a);
+            if (isType && embedsResolving(c, t0, 0)) cyc = true;
+        }
+        if (cyc) {
+            err(c, n, "sizeof depends on the size of a type that is still being laid out (a type cannot contain its own size)");
+            n.ty = tInvalid;
+            return 0, false;
+        }
+        if (!checkConstLen(c, n)) return 0, false;
+        t = n.tyAlt;
+    }
+    if (nilT(t) || t.kind == ast.TK.Invalid || HasParams(t) || hasRuntimeLength(t) || c.hasLayoutOverflow(t)) return 0, false;
+    return c.SizeOf(t), true;
+}
+
+// embedsResolving reports a type that holds by value (as a field, at any
+// depth, or as sized buffer or fixed array elements) a struct or defined type
+// whose declaration is being resolved, so its size is not known yet.
+func embedsResolving(c *Checker, t *ast.Type, depth int) bool {
+    if (nilT(t) || depth > 64) return false;
+    if (!nilS(t.sym) && (t.kind == ast.TK.Named || t.kind == ast.TK.Struct || t.kind == ast.TK.Enum) && t.sym.state == 1) return true;
+    u := Underlying(t);
+    switch (u.kind) {
+    case ast.TK.Struct:
+        if (!nilS(u.sym) && u.sym.state == 1) return true;
+        for (_, f := range c.FieldsOf(u)) { if (embedsResolving(c, f.ty, depth + 1)) return true; }
+    case ast.TK.Buffer, ast.TK.Array:
+        if ((u.kind == ast.TK.Buffer && u.len > 0) || (u.kind == ast.TK.Array && u.len >= 0)) return embedsResolving(c, u.elem, depth + 1);
+    }
+    return false;
+}
+
+// sizeofCycle reports a sizeof operand that names (directly, or as the
+// element of a sized buffer or fixed array, or a field of an anonymous
+// struct) a type whose declaration is being resolved.
+func sizeofCycle(c *Checker, n *ast.Node, depth int) bool {
+    if (nilN(n) || depth > 32) return false;
+    switch (n.kind) {
+    case ast.NK.Ident:
+        s := lookup(c, n.name);
+        if (nilS(s)) return false;
+        if (s.kind == ast.SK.Var && !nilN(s.decl)) return sizeofCycle(c, s.decl.a, depth + 1);   // sizeof(global) of a declared type
+        return (s.kind == ast.SK.Struct || s.kind == ast.SK.Enum || s.kind == ast.SK.TypeDef || s.kind == ast.SK.Alias) && s.state == 1;
+    case ast.NK.Inst: return sizeofCycle(c, n.a, depth + 1);
+    case ast.NK.TArray, ast.NK.TBuffer: return sizeofCycle(c, n.a, depth + 1);
+    case ast.NK.TStruct:
+        for (_, f := range n.list) { if (sizeofCycle(c, f.a, depth + 1)) return true; }
+    }
+    return false;
 }
 
 // wrapLen gives a constant's value at its checked integer type (an operation
