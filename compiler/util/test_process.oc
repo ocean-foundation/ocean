@@ -1,0 +1,211 @@
+package util;
+
+// The compiler must work with older bootstrap runtimes, so call Win32 through
+// the same target-specific assembly boundary as the other native utilities.
+// The call record holds two names, ten arguments, and the return value.
+func winTestCall(name string, args []int) int {
+    library := CStr("kernel32.dll");
+    symbol := CStr(name);
+    call: buffer<int, 13>;
+    for (i := 0; i < 13; i++) call[i] = 0;
+    call[0] = library.data -> int;
+    call[1] = symbol.data -> int;
+    for (i, arg := range args) call[i + 2] = arg;
+    record := call -> int;
+    asm x86_64/windows {
+        mov r12, ${record}
+        sub rsp, 80
+        mov rcx, [r12]
+        call GetModuleHandleA
+        test rax, rax
+        jz 1f
+        mov rcx, rax
+        mov rdx, [r12 + 8]
+        call GetProcAddress
+        test rax, rax
+        jz 1f
+        mov rcx, [r12 + 16]
+        mov rdx, [r12 + 24]
+        mov r8, [r12 + 32]
+        mov r9, [r12 + 40]
+        mov r10, [r12 + 48]
+        mov [rsp + 32], r10
+        mov r10, [r12 + 56]
+        mov [rsp + 40], r10
+        mov r10, [r12 + 64]
+        mov [rsp + 48], r10
+        mov r10, [r12 + 72]
+        mov [rsp + 56], r10
+        mov r10, [r12 + 80]
+        mov [rsp + 64], r10
+        mov r10, [r12 + 88]
+        mov [rsp + 72], r10
+        call rax
+        mov [r12 + 96], rax
+    1:
+        add rsp, 80
+    }
+    asm aarch64/windows {
+        ldr x19, ${record}
+        sub sp, sp, #80
+        stp x9, x10, [sp, #16]
+        stp x11, x12, [sp, #32]
+        stp x13, x14, [sp, #48]
+        str x15, [sp, #64]
+        ldr x0, [x19]
+        bl GetModuleHandleA
+        cbz x0, 1f
+        ldr x1, [x19, #8]
+        bl GetProcAddress
+        cbz x0, 1f
+        mov x16, x0
+        ldp x0, x1, [x19, #16]
+        ldp x2, x3, [x19, #32]
+        ldp x4, x5, [x19, #48]
+        ldp x6, x7, [x19, #64]
+        ldp x8, x17, [x19, #80]
+        stp x8, x17, [sp]
+        blr x16
+        str x0, [x19, #96]
+    1:
+        ldp x9, x10, [sp, #16]
+        ldp x11, x12, [sp, #32]
+        ldp x13, x14, [sp, #48]
+        ldr x15, [sp, #64]
+        add sp, sp, #80
+    }
+    return call[12];
+}
+
+struct TestChild { pid int; job int; }
+
+// SpawnTestProcess gives the caller ownership of a Windows job before the
+// process can run. On POSIX it uses the existing process group and start gate.
+func SpawnTestProcess(argv array<string>, maps []int, devNullStdin bool, gate int) TestChild {
+    if (Windows()) return windowsTestProcess(argv, maps, devNullStdin);
+    pid := gate >= 0 ? SpawnMappedGated(argv, maps, devNullStdin, gate) : SpawnMapped(argv, maps, devNullStdin, true);
+    return TestChild{pid: pid};
+}
+
+func StopTestProcess(p *TestChild, signal int) {
+    if (p.job != 0) {
+        if ((winTestCall("TerminateJobObject", []int{p.job, 128 + signal}) -> i32) == 0) CloseTestJob(p);
+    } else if (!Windows()) KillGroup(p.pid, signal);
+}
+
+// CloseTestJob also stops descendants that outlive a successful test process.
+func CloseTestJob(p *TestChild) {
+    if (p.job == 0) return;
+    winTestCall("CloseHandle", []int{p.job});
+    p.job = 0;
+}
+
+func winTestWide(text string) []i16 {
+    utf8 := CStr(text);
+    address := utf8.data -> int;
+    count := winTestCall("MultiByteToWideChar", []int{65001, 8, address, -1, 0, 0}) -> i32;
+    if (count <= 0) return make([]i16);
+    wide := [count]i16;
+    converted := winTestCall("MultiByteToWideChar", []int{65001, 8, address, -1, wide.data->int, count->int}) -> i32;
+    if (converted != count) return make([]i16);
+    return wide;
+}
+
+// STARTUPINFOEXW and PROCESS_INFORMATION on the supported 64-bit hosts.
+struct WinTestStartup {
+    size u32;
+    reserved int; desktop int; title int;
+    x u32; y u32; width u32; height u32; columns u32; rows u32;
+    fill u32; flags u32;
+    show u16; descriptorBytes u16;
+    descriptors int;
+    stdinHandle int; stdoutHandle int; stderrHandle int;
+    attributes int;
+}
+struct WinTestCreated { process int; thread int; pid u32; tid u32; }
+
+func windowsTestProcess(argv array<string>, maps []int, devNullStdin bool) TestChild {
+    failed := TestChild{pid: -1};
+    if (len(argv) == 0) return failed;
+    input := -1;
+    if (devNullStdin) {
+        name := CStr("NUL");
+        input = native_open(name.data->int, ReadFlags(), 0);
+        if (input < 0) return failed;
+    }
+    defer func() { if (input >= 0) CloseFd(input); }();
+
+    // The UCRT descriptor block starts with a count, then descriptor flags,
+    // then an unaligned array of native HANDLEs. Test channels are binary.
+    sources: [200]int;
+    for (i := 0; i < len(sources); i++) sources[i] = -1;
+    for (i := 0; i + 1 < len(maps); i += 2) {
+        if (maps[i + 1] < 0 || maps[i + 1] >= len(sources)) return failed;
+        sources[maps[i + 1]] = maps[i];
+    }
+    if (input >= 0) sources[0] = input;
+    descriptorCount := len(sources);
+    descriptors: [1804]i8;
+    *(descriptors.data -> (*i32)) = descriptorCount -> i32;
+    childHandles: [200]int;
+    allowed := make([]int);
+    defer func() {
+        for (_, handle := range allowed) winTestCall("CloseHandle", []int{handle});
+    }();
+    for (i, fd := range sources) {
+        handle := -1;
+        original := -1;
+        if (fd >= 0) original = WinHandle(fd);
+        else if (i < 3) original = winTestCall("GetStdHandle", []int{-10 - i});
+        if (original > 0) {
+            // -1 is the GetCurrentProcess pseudo-handle.
+            if ((winTestCall("DuplicateHandle", []int{-1, original, -1, (&handle)->int, 0, 1, 2}) -> i32) == 0) return failed;
+            allowed.append(handle);
+            kind := winTestCall("GetFileType", []int{handle}) -> i32;
+            descriptors[4 + i] = (1 | (kind == 3 ? 8 : (kind == 2 ? 64 : 0))) -> i8;
+        } else if (fd >= 0) return failed;
+        childHandles[i] = handle;
+        for (byte := 0; byte < 8; byte++) descriptors[4 + descriptorCount + i * 8 + byte] = ((handle->uint) >> (byte * 8)) -> i8;
+    }
+
+    job := winTestCall("CreateJobObjectW", []int{0, 0});
+    if (job == 0) return failed;
+    keepJob := false;
+    defer func() { if (!keepJob) winTestCall("CloseHandle", []int{job}); }();
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION, BasicLimitInformation.LimitFlags.
+    limits: [18]int;
+    * ((limits.data->int + 16) -> (*u32)) = 8192->u32; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if ((winTestCall("SetInformationJobObject", []int{job, 9, limits.data->int, len(limits) * 8}) -> i32) == 0) return failed;
+
+    attrsSize := 0;
+    winTestCall("InitializeProcThreadAttributeList", []int{0, 2, 0, (&attrsSize)->int});
+    if (attrsSize <= 0) return failed;
+    // Use pointer-aligned storage for the opaque attribute list.
+    attrs := [(attrsSize + 7) / 8]int;
+    attrAddress := attrs.data -> int;
+    if ((winTestCall("InitializeProcThreadAttributeList", []int{attrAddress, 2, 0, (&attrsSize)->int}) -> i32) == 0) return failed;
+    defer winTestCall("DeleteProcThreadAttributeList", []int{attrAddress});
+    if ((winTestCall("UpdateProcThreadAttribute", []int{attrAddress, 0, 0x2000d, (&job)->int, 8, 0, 0}) -> i32) == 0) return failed;
+    if ((winTestCall("UpdateProcThreadAttribute", []int{attrAddress, 0, 0x20002, allowed.data->int, len(allowed) * 8, 0, 0}) -> i32) == 0) return failed;
+
+    command: Buf;
+    for (i, arg := range argv) {
+        if (i > 0) command.Add(" ");
+        command.Add(windowsArg(arg));
+    }
+    application := winTestWide(argv[0]);
+    line := winTestWide(command.String());
+    if (len(application) == 0 || len(line) == 0) return failed;
+    startup: WinTestStartup;
+    startup.size = sizeof(WinTestStartup) -> u32;
+    startup.flags = 256->u32; // STARTF_USESTDHANDLES
+    startup.descriptorBytes = (4 + descriptorCount * 9) -> u16;
+    startup.descriptors = descriptors.data -> int;
+    startup.stdinHandle = childHandles[0]; startup.stdoutHandle = childHandles[1]; startup.stderrHandle = childHandles[2];
+    startup.attributes = attrAddress;
+    created: WinTestCreated;
+    if ((winTestCall("CreateProcessW", []int{application.data->int, line.data->int, 0, 0, 1, 0x80000, 0, 0, (&startup)->int, (&created)->int}) -> i32) == 0) return failed;
+    winTestCall("CloseHandle", []int{created.thread});
+    keepJob = true;
+    return TestChild{pid: created.process, job: job};
+}
