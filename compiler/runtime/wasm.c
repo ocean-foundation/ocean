@@ -300,13 +300,13 @@ static void put_repeat(char *out, size_t size, size_t *len, char c, int count) {
 static void put_str(char *out, size_t size, size_t *len, const char *s, int n) {
     for (int i = 0; i < n; i++) put_char(out, size, len, s[i]);
 }
-static void emit_padded_num(char *out, size_t size, size_t *len,
+static int emit_padded_num(char *out, size_t size, size_t *len,
                             char sign, const char *alt, int alt_len,
                             int prec_zeros, const char *body, int body_len,
                             int width, int flags, int zero_pad) {
     int prefix_len = (sign ? 1 : 0) + alt_len;
     int64_t total = (int64_t)prefix_len + prec_zeros + body_len;
-    if (total > INT32_MAX) { *len = (size_t)INT32_MAX + 1; return; }
+    if (total > INT32_MAX) return -1;
     int total_len = (int)total;
     int pad = width > total_len ? width - total_len : 0;
     if (!(flags & FL_LEFT) && !zero_pad) put_repeat(out, size, len, ' ', pad);
@@ -316,6 +316,7 @@ static void emit_padded_num(char *out, size_t size, size_t *len,
     put_repeat(out, size, len, '0', prec_zeros);
     put_str(out, size, len, body, body_len);
     if (flags & FL_LEFT) put_repeat(out, size, len, ' ', pad);
+    return 0;
 }
 static int extract_double_digits(uint64_t m, int shift, char *sig, int *out_exp10) {
     while (shift < 0 && !(m & 1)) { m >>= 1; shift++; }
@@ -437,7 +438,7 @@ static int round_digits(char *sig, int nsig, int *exp10, int keep) {
     while (nsig > 0 && sig[nsig - 1] == '0') nsig--;
     return nsig;
 }
-static void format_float(char *out, size_t size, size_t *len,
+static int format_float(char *out, size_t size, size_t *len,
                          double val, char spec, int width, int precision, int flags) {
     uint64_t bits;
     memcpy(&bits, &val, 8);
@@ -449,8 +450,7 @@ static void format_float(char *out, size_t size, size_t *len,
 
     if (exp == 0x7ff) {
         const char *word = frac ? (upper ? "NAN" : "nan") : (upper ? "INF" : "inf");
-        emit_padded_num(out, size, len, sign, "", 0, 0, word, 3, width, flags, 0);
-        return;
+        return emit_padded_num(out, size, len, sign, "", 0, 0, word, 3, width, flags, 0);
     }
 
     int prec = precision < 0 ? 6 : precision;
@@ -495,7 +495,7 @@ static void format_float(char *out, size_t size, size_t *len,
         }
     }
 
-    if (frac_digits > INT32_MAX) { *len = (size_t)INT32_MAX + 1; return; }
+    if (frac_digits > INT32_MAX) return -1;
     int frac_prec = (int)frac_digits;
     int eff_exp = nsig > 0 ? exp10 : 0;
     int zero_pad = (flags & FL_ZERO) && !(flags & FL_LEFT);
@@ -507,7 +507,7 @@ static void format_float(char *out, size_t size, size_t *len,
         do { edigits[ek++] = (char)('0' + (ae % 10)); ae /= 10; } while (ae);
         if (ek < 2) edigits[ek++] = '0';
         int64_t total = 1 + dot + frac_digits + 2 + ek + (sign != 0);
-        if (total > INT32_MAX) { *len = (size_t)INT32_MAX + 1; return; }
+        if (total > INT32_MAX) return -1;
         int total_len = (int)total;
         int pad = width > total_len ? width - total_len : 0;
         if (!(flags & FL_LEFT) && !zero_pad) put_repeat(out, size, len, ' ', pad);
@@ -525,7 +525,7 @@ static void format_float(char *out, size_t size, size_t *len,
     } else {
         int int_len = (nsig > 0 && eff_exp >= 0) ? (eff_exp + 1) : 1;
         int64_t total = int_len + dot + frac_digits + (sign != 0);
-        if (total > INT32_MAX) { *len = (size_t)INT32_MAX + 1; return; }
+        if (total > INT32_MAX) return -1;
         int total_len = (int)total;
         int pad = width > total_len ? width - total_len : 0;
         if (!(flags & FL_LEFT) && !zero_pad) put_repeat(out, size, len, ' ', pad);
@@ -557,10 +557,11 @@ static void format_float(char *out, size_t size, size_t *len,
         }
         if (flags & FL_LEFT) put_repeat(out, size, len, ' ', pad);
     }
+    return 0;
 }
 int vsnprintf(char *out, size_t size, const char *f, va_list args) {
     size_t len = 0;
-    for (; *f; f++) {
+    for (; *f && len <= (size_t)INT32_MAX; f++) {
         if (*f != '%') { put_char(out, size, &len, *f); continue; }
         f++;
         int flags = 0;
@@ -577,7 +578,7 @@ int vsnprintf(char *out, size_t size, const char *f, va_list args) {
             int w = va_arg(args, int);
             if (w < 0) {
                 flags |= FL_LEFT;
-                if (w == INT32_MIN) { len = (size_t)INT32_MAX + 1; break; }
+                if (w == INT32_MIN) goto overflow;
                 width = -w;
             } else {
                 width = w;
@@ -586,14 +587,10 @@ int vsnprintf(char *out, size_t size, const char *f, va_list args) {
         } else {
             while (*f >= '0' && *f <= '9') {
                 int digit = *f++ - '0';
-                if (width > (INT32_MAX - digit) / 10) {
-                    len = (size_t)INT32_MAX + 1;
-                    break;
-                }
+                if (width > (INT32_MAX - digit) / 10) goto overflow;
                 width = width * 10 + digit;
             }
         }
-        if (len > (size_t)INT32_MAX) break;
         int precision = -1;
         if (*f == '.') {
             f++;
@@ -624,7 +621,7 @@ int vsnprintf(char *out, size_t size, const char *f, va_list args) {
             size_t scanned = 0;
             size_t limit = precision < 0 ? (size_t)INT32_MAX + 1 : (size_t)precision;
             while (scanned < limit && s[scanned]) scanned++;
-            if (scanned > (size_t)INT32_MAX) { len = (size_t)INT32_MAX + 1; break; }
+            if (scanned > (size_t)INT32_MAX) goto overflow;
             int slen = (int)scanned;
             int pad = width > slen ? width - slen : 0;
             if (!(flags & FL_LEFT)) put_repeat(out, size, &len, ' ', pad);
@@ -642,7 +639,7 @@ int vsnprintf(char *out, size_t size, const char *f, va_list args) {
         }
         if (spec == 'f' || spec == 'F' || spec == 'e' || spec == 'E' || spec == 'g' || spec == 'G') {
             double val = va_arg(args, double);
-            format_float(out, size, &len, val, spec, width, precision, flags);
+            if (format_float(out, size, &len, val, spec, width, precision, flags) < 0) goto overflow;
             continue;
         }
         if (spec == 'd' || spec == 'i' || spec == 'u' || spec == 'x' || spec == 'X' || spec == 'o' || spec == 'p') {
@@ -700,14 +697,18 @@ int vsnprintf(char *out, size_t size, const char *f, va_list args) {
                 prec_zeros = 1;
             }
             int zero_pad = (flags & FL_ZERO) && !(flags & FL_LEFT) && precision < 0;
-            emit_padded_num(out, size, &len, sign, alt, alt_len, prec_zeros, digits, k, width, flags, zero_pad);
+            if (emit_padded_num(out, size, &len, sign, alt, alt_len, prec_zeros, digits, k, width, flags, zero_pad) < 0) goto overflow;
             continue;
         }
         put_char(out, size, &len, '%');
         put_char(out, size, &len, spec);
     }
+    if (len > (size_t)INT32_MAX) goto overflow;
     if (size) out[len < size ? len : size - 1] = 0;
-    return len > (size_t)INT32_MAX ? -1 : (int)len;
+    return (int)len;
+overflow:
+    if (size) out[len < size ? len : size - 1] = 0;
+    return -1;
 }
 int snprintf(char *out, size_t size, const char *format, ...) {
     va_list args; va_start(args, format);
