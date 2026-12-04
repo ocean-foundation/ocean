@@ -2561,7 +2561,11 @@ files Clang evaluates, so no C is parsed by hand.
   declaration (§11.6), called from other packages under its C name
   (`zlib.deflate(...)`); no wrappers are generated. A function or global
   that C binds to another symbol with an asm label (glibc's `scanf` is
-  `__isoc99_scanf`) keeps it as `asm("...")`. A `va_list` becomes the type
+  `__isoc99_scanf`) keeps it as `asm("...")`. One whose C name is an Ocean
+  keyword or type name (`match`, `string`, `u64`) is declared under that name
+  with `_` appended (more until it is free: `match__` when C also has
+  `match_`), with an `asm("...")` label naming its C symbol (`asm("_match")`
+  on macOS). A `va_list` becomes the type
   Clang gives it on the target, which Ocean code receives from C and passes
   on (to `vsnprintf`, say) but cannot create: `buffer<u64, 3>` on x86-64
   (except Windows), where a `va_list` parameter is a `*void`; a 32-byte
