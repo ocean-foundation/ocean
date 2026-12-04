@@ -2424,14 +2424,17 @@ through the C ABI.
   the definition and must have an identical, non-variadic signature; this is
   how another package can call it through the C symbol.
 - A library that defines any `extern func` runs package initialization
-  (§13.1 steps 1–3) from a load-time constructor (default priority), so it has
-  completed before the host program's `main` starts, or before `dlopen`
-  returns for a shared object. The only guarantee is that ordering: an
-  `extern func` has no initialization check of its own, and C code that calls
-  one from its own load-time constructors may run first and observe package
-  globals that still hold their zero values. Call into an Ocean library from
-  `main` or later. A panic that reaches the outermost Ocean frame of a C call
-  terminates the process as in `main`.
+  (§13.1 steps 1–3) exactly once: from a load-time constructor (default
+  priority), so it has completed before the host program's `main` starts or
+  before `dlopen` returns for a shared object, or earlier from the first
+  `extern func` that C calls before that constructor ran (from C's own
+  load-time constructors). Each `extern func` of a library checks first
+  whether initialization has finished (one atomic load); other threads that
+  call in while it runs wait for it, and package initialization itself may
+  call into the library's `extern func`s (they see the globals initialized so
+  far). Executables are unaffected: `main` runs after initialization. A panic
+  that reaches the outermost Ocean frame of a C call terminates the process
+  as in `main`.
 - On WebAssembly each `extern func` is also exported from the module under its
   name.
 
