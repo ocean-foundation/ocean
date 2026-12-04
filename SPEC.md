@@ -2552,8 +2552,15 @@ Ocean `main`:
   main thread ends the whole process (status 0); the C caller does not resume.
 - The threads runtime treats the thread that runs the load-time constructor
   (normally the C program's main thread) as the main thread.
-- Only one Ocean library can be linked into a C program: each library contains
-  its own copy of the Ocean runtime, whose symbols clash at link time.
+- Each library carries a private copy of the Ocean runtime: its object's only
+  global symbols are its `extern func`s, so several Ocean libraries link into
+  one C program, each with its own heap, globals and threads runtime (values
+  pass between them only through C). The compiler merges the program and the
+  runtime as LLVM bitcode with `llvm-link` and keeps only the extern funcs
+  public with `opt` (the tools beside Clang, or on `PATH`); without them, an
+  ELF library has its other symbols made local with `llvm-objcopy` (or
+  `objcopy`), and other targets build as before, with a note that the library
+  cannot share a C program with another Ocean library.
 - An `extern func` in a dynamically linked *executable* is in its dynamic
   symbol table, so shared objects loaded at run time (and `dlsym`) find it.
   Other symbols of the executable are not exported.

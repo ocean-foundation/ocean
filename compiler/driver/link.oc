@@ -278,7 +278,9 @@ func compileUncached(p *Program, ir string, output string, staticLink bool) bool
         args.append(wasmCompileFlags(dir)...);
         if (!p.isLibrary) args.append("-nostdlib", "-Wl,--no-entry", "-Wl,--export=main", "-Wl,--allow-undefined", "-Wl,--gc-sections");
     }
-    if (p.isLibrary) {
+    if (p.isLibrary && privateLibrary(p, dir, irPath, rts, staged, target)) {
+        // one object whose only global symbols are the extern funcs
+    } else if (p.isLibrary) {
         objs := make([]string);
         all := make([]string);
         all.append(irPath);
@@ -303,6 +305,9 @@ func compileUncached(p *Program, ir string, output string, staticLink bool) bool
         largs := objectLinkArgs(staged);
         largs.append(objs...);
         if (!clangRun(p, largs)) { util.RemoveAll(dir); util.Remove(staged); return false; }
+        // without llvm-link and opt, an ELF object can still have its other symbols made local
+        if (!localizeELF(p, staged, target))
+            util.Stderr("note: " + output + " keeps the Ocean runtime's symbols global (llvm-link and opt were not found), so it cannot share a C program with another Ocean library\n");
     } else {
         args.append("-x", "ir", irPath, "-x", "c");
         args.append(rts...);
@@ -458,6 +463,96 @@ func labelChar(ch i8) bool { return unicode.IsLetter(ch) || unicode.IsDigit(ch) 
 // wasmCompileFlags selects the freestanding runtime headers in dir.
 func wasmCompileFlags(dir string) []string {
     return []string{"-I" + dir, "-D__thread=", "-ffunction-sections", "-fdata-sections"};
+}
+
+// libraryExports lists the C symbols a library defines for C: its extern funcs.
+func libraryExports(p *Program) []string {
+    out := make([]string);
+    for (_, pkg := range p.order) {
+        for (_, s := range pkg.syms) { if (s.kind == ast.SK.Func && s.cexport) out.append(s.name); }
+    }
+    return out;
+}
+
+// llvmTool finds an LLVM tool matching the Clang in use: the managed
+// toolchain's, the one beside Clang, or one on PATH; "" if none runs.
+func llvmTool(target util.Target, name string) string {
+    root := managedTargetRoot(target);
+    if (root != "") { t := targetTool(root, name); if (t != name) return t; }
+    clang := clangTargetArgs(target)[0];
+    st, out := util.RunCapture([]string{clang, "-print-prog-name=" + name}.array());
+    path := strings.TrimSpace(out);
+    if (!st.Failed && st.Code == 0 && strings.IndexByte(path, '/') >= 0 && util.IsExecutable(path)) return path;
+    st2, _ := util.RunCapture([]string{name, "--version"}.array());
+    if (!st2.Failed && st2.Code == 0) return name;
+    return "";
+}
+
+// privateLibrary builds a library as one object in which every symbol but
+// its extern funcs is local: the program and the runtime are merged as LLVM
+// bitcode and internalized, so each Ocean library carries a private runtime
+// and several link into one C program (SPEC §11.9). It reports false, having
+// built nothing, when llvm-link or opt is missing or a step fails.
+func privateLibrary(p *Program, dir string, ir string, rts []string, staged string, target util.Target) bool {
+    link := llvmTool(target, "llvm-link");
+    opt := llvmTool(target, "opt");
+    if (link == "" || opt == "") return false;
+    parts := make([]string);
+    all := make([]string);
+    all.append(ir);
+    all.append(rts...);
+    for (i, f := range all) {
+        bc := dir + "/priv" + strconv.Itoa(i) + ".bc";
+        cargs := clangArgs([]string{optLevel(), "-w", "-Wno-override-module", "-DOC_LIBRARY", "-c", "-emit-llvm"});
+        if (targetWasm()) cargs.append(wasmCompileFlags(dir)...);
+        if (strings.HasSuffix(f, ".ll")) cargs.append("-x", "ir"); else cargs.append("-x", "c");
+        cargs.append(f, "-o", bc);
+        if (!clangQuiet(cargs)) return false;
+        parts.append(bc);
+    }
+    merged := dir + "/merged.bc";
+    largs := []string{link, "-o", merged};
+    largs.append(parts...);
+    if (st, _ := util.RunCapture(largs.array()); st.Failed || st.Code != 0) return false;
+    private := dir + "/private.bc";
+    oargs := []string{opt, "-passes=internalize,globaldce", "-o", private, merged};
+    exports := libraryExports(p);
+    if (len(exports) > 0) oargs.append("-internalize-public-api-list=" + strings.Join(exports, ","));
+    if (st, _ := util.RunCapture(oargs.array()); st.Failed || st.Code != 0) return false;
+    // COFF and cross Mach-O libraries are indexed archives (of this one
+    // object); others are the object itself, written in place (the temporary
+    // directory may be on another file system)
+    archive := archivesLibraries(target);
+    obj := archive ? dir + "/library.o" : staged;
+    cargs := clangArgs([]string{optLevel(), "-w", "-ffunction-sections", "-fdata-sections", "-c", "-x", "ir", private, "-o", obj});
+    if (targetWasm()) cargs.append(wasmCompileFlags(dir)...);
+    if (!clangQuiet(cargs)) return false;
+    if (!archive) return true;
+    if (!util.WriteFileAtomic(staged, "!<arch>\n", 420)) return false;
+    st, _ := util.RunCapture([]string{targetTool(managedTargetRoot(target), "llvm-ar"), "rcs", staged, obj}.array());
+    return !st.Failed && st.Code == 0;
+}
+
+// clangQuiet runs a Clang command, reporting only success.
+func clangQuiet(args []string) bool {
+    st, _ := util.RunCapture(args.array());
+    return !st.Failed && st.Code == 0;
+}
+
+// localizeELF makes every defined symbol of an ELF library object local except
+// its extern funcs (llvm-objcopy, or binutils objcopy for the host), reporting
+// whether it did.
+func localizeELF(p *Program, path string, target util.Target) bool {
+    if (target.system != "linux") return false;
+    tool := llvmTool(target, "llvm-objcopy");
+    if (tool == "" && target.IsHost()) tool = "objcopy";
+    if (tool == "") return false;
+    args := []string{tool};
+    for (_, e := range libraryExports(p)) args.append("--keep-global-symbol=" + e);
+    if (len(args) == 1) args.append("--localize-symbol=*");
+    args.append(path);
+    st, _ := util.RunCapture(args.array());
+    return !st.Failed && st.Code == 0;
 }
 
 // COFF libraries, and Mach-O libraries linked by ld64.lld (which has no -r),
