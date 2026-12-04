@@ -1025,8 +1025,9 @@ or `align`.
 
   Reading, writing, compound assignment, and `++`/`--` work directly. A
   pointer to the whole struct is fine.
-- Structs with packed or aligned fields cannot be passed or returned by value
-  through `extern` functions; pass a pointer.
+- Structs with packed or aligned fields can be passed and returned by value
+  through `extern` functions like C structs with the same `packed` and
+  `aligned` attributes (§11.6).
 - Packed and aligned anonymous types differ from unmodified ones:
   `pack struct { a u8; b i32; }` is not `struct { a u8; b i32; }`.
 
@@ -2156,7 +2157,14 @@ AsmLabel    = 'asm' '(' string ')' .
   - a sized buffer `buffer<T, N>` of such elements (a C array `T[N]`); or
   - a C-compatible struct or union (§6.7.2).
 
-  Its Ocean layout is then exactly C's natural layout. Bitfields, fixed arrays
+  Its Ocean layout is then exactly C's layout of the same fields: natural, or
+  with `pack` and `align(n)` (§6.7.4) where C has `packed` and `aligned`
+  attributes. Blank fields (§6.7) are padding, as unnamed bytes are in C, so
+  `struct { a u8; _ buffer<u8, 3>; b i32; }` passes as C's
+  `struct { char a; int b; }` does; where a target's convention depends on
+  alignment, Ocean follows Clang (on x86-64 a field below its natural
+  alignment passes the struct in memory; on AArch64 and RISC-V a 16-aligned
+  struct of at most 16 bytes uses an aligned register pair). Bitfields, fixed arrays
   `[N]T` (which are not laid out like C arrays; use `buffer<T, N>`), strings,
   dynamic arrays, maps, interfaces, function values, enums, and empty structs
   are rejected, naming the offending field. Structs with value parameters
@@ -2433,15 +2441,17 @@ files Clang evaluates, so no C is parsed by hand.
   offsets Clang gives them: where `packed` and `aligned` attributes (or
   `#pragma pack`) move a field, it gets `pack` or `align(n)` (§6.7.4); a
   record C aligns more strictly than its fields gets `align(n)` on its first
-  field; and `_padN` byte fields fill any other gap and reach the C size. A
+  field; and blank `_ buffer<u8, N>` fields (§6.7) fill any other gap and
+  reach the C size. A
   record C aligns to more than 16 bytes carries a comment saying so (an Ocean
   variable of it may be less aligned than C expects). C11 anonymous members
   are laid out the same way from Clang's layout of the member itself.
   Records with bitfields become structs with the C size and an `_opaque`
   storage field (aligned with `align(n)` up to 16); an anonymous member with
-  bitfields gets a named opaque type (`Outer_anon1`). Functions passing records with bitfields,
-  padding, `pack`/`align(n)` fields, or opaque storage by value are not
-  translated.
+  bitfields gets a named opaque type (`Outer_anon1`). Records with `pack`,
+  `align(n)` and blank fields pass by value as C passes them, so functions
+  taking or returning them are translated; functions passing records with
+  bitfields, opaque storage, or a C alignment above 16 by value are not.
 - **Constants.** Enum constants and object-like macros whose value is an
   integer, float, or string constant become immutable package variables of
   the C type (`Z_OK: const i32 = 0;`, §6.16). An enum type becomes an alias

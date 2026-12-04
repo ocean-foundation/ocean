@@ -22,6 +22,11 @@ import "github.com/ocean-foundation/ocean/compiler/util";
 //   wasm32       a struct with a single scalar: that scalar; otherwise byval
 //                memory, results through sret.
 //
+// Packed and aligned layouts follow Clang too: on x86-64 a scalar below its
+// natural alignment makes the struct MEMORY and an eightbyte holding only
+// padding is dropped; on AArch64 and RISC-V a 16-aligned struct of at most 16
+// bytes is one i128 (an aligned register pair). Blank fields are padding.
+//
 // Scalars keep their own type with C's extension attributes. The checker only
 // admits structs whose Ocean layout is C's (check/cabi.oc), so a struct value
 // is moved bytewise between its Ocean storage and the C pieces.
@@ -80,6 +85,7 @@ func cLeaves(g *Gen, t *ast.Type, base int, out *[]CLeaf) {
             // largest first (so an eightbyte starts with its widest scalar), and keep one
             // of each identical scalar, as a homogeneous aggregate counts them
             for (_, f := range fields) {
+                if (check.IsBlankField(f)) continue;
                 mine := make([]CLeaf);
                 cLeaves(g, f.ty, base, &mine);
                 for (_, l := range mine) cMergeLeaf(out, l);
@@ -87,7 +93,7 @@ func cLeaves(g *Gen, t *ast.Type, base int, out *[]CLeaf) {
             return;
         }
         places := g.c.StructLayoutOf(u).places;
-        for (i, f := range fields) cLeaves(g, f.ty, base + places[i].offset, out);
+        for (i, f := range fields) { if (!check.IsBlankField(f)) cLeaves(g, f.ty, base + places[i].offset, out); }
         return;
     case ast.TK.Buffer:
         if (u.len > 0) {
@@ -144,6 +150,11 @@ func cJoin(a *CArg) {
     for (i, p := range a.pieces) { if (i > 0) s += ", "; s += p; }
     a.ty = s + " }";
 }
+// cPairTy is the type of a 9 to 16 byte struct passed in two integer
+// registers: i128 when it is 16-aligned (an even-numbered register pair on
+// AArch64 and RISC-V), as Clang lowers it, else [2 x i64].
+func cPairTy(a *CArg) string { return a.align >= 16 ? "i128" : "[2 x i64]"; }
+
 func cWhole(a *CArg, ty string) { a.kind = 1; a.ty = ty; a.pieces = make([]string); a.offs = make([]int); cPiece(a, ty, 0); }
 
 // cSigOf lowers a concrete extern function type for the build target.
@@ -203,7 +214,7 @@ func cStructParam(g *Gen, abi string, t *ast.Type, gpr *int, fpr *int) *CArg {
         if (aapcsHFA(a, leaves)) {
             // AAPCS64 gives an HFA on the stack 8-byte alignment; Darwin and Windows pack it
             if (util.BuildTarget().system == "linux") a.attr = " alignstack(8)";
-        } else if (a.size <= 16) cWhole(a, a.size <= 8 ? "i64" : "[2 x i64]");
+        } else if (a.size <= 16) cWhole(a, a.size <= 8 ? "i64" : cPairTy(a));
     case "riscv":
         if (!cUnionIn(g, t, false) && riscvFP(a, leaves)) {
             nf := 0; ni := 0;
@@ -212,7 +223,7 @@ func cStructParam(g *Gen, abi string, t *ast.Type, gpr *int, fpr *int) *CArg {
             a.pieces = make([]string); a.offs = make([]int);
         }
         if (a.size <= 16) {
-            cWhole(a, a.size <= 8 ? "i" + itoa(a.size * 8) : "[2 x i64]");
+            cWhole(a, a.size <= 8 ? "i" + itoa(a.size * 8) : cPairTy(a));
             n := a.size <= 8 ? 1 : 2;
             *gpr = *gpr >= n ? *gpr - n : 0;
         } else if (*gpr > 0) *gpr = *gpr - 1;
@@ -233,10 +244,10 @@ func cStructResult(g *Gen, abi string, t *ast.Type) *CArg {
     case "win64":
         if (a.size == 1 || a.size == 2 || a.size == 4 || a.size == 8) cWhole(a, "i" + itoa(a.size * 8));
     case "aapcs":
-        if (!aapcsHFA(a, leaves) && a.size <= 16) cWhole(a, a.size <= 8 ? "i" + itoa(a.size * 8) : "[2 x i64]");
+        if (!aapcsHFA(a, leaves) && a.size <= 16) cWhole(a, a.size <= 8 ? "i" + itoa(a.size * 8) : cPairTy(a));
     case "riscv":
         if (!cUnionIn(g, t, false) && riscvFP(a, leaves)) { a.kind = 1; cJoin(a); }
-        else if (a.size <= 16) cWhole(a, a.size <= 8 ? "i" + itoa(a.size * 8) : "[2 x i64]");
+        else if (a.size <= 16) cWhole(a, a.size <= 8 ? "i" + itoa(a.size * 8) : cPairTy(a));
     case "wasm":
         if (len(leaves) == 1 && leaves[0].size == a.size && !cUnionIn(g, t, true)) cWhole(a, cLeafTy(leaves[0]));
     }
@@ -249,6 +260,8 @@ func cStructResult(g *Gen, abi string, t *ast.Type) *CArg {
 // otherwise an integer covering the bytes the struct has there.
 func sysvPieces(a *CArg, leaves []CLeaf) bool {
     if (a.size > 16) return false;
+    // a scalar below its natural alignment (packed) makes the struct MEMORY
+    for (_, l := range leaves) { if (l.off % l.size != 0) return false; }
     n := (a.size + 7) / 8;
     cls := make([]int);
     for (i := 0; i < n; i++) cls.append(0);
@@ -259,6 +272,8 @@ func sysvPieces(a *CArg, leaves []CLeaf) bool {
     }
     a.pieces = make([]string); a.offs = make([]int);
     for (i := 0; i < n; i++) {
+        // an eightbyte holding only padding (NO_CLASS) is not passed
+        if (cls[i] == 0 && len(leaves) > 0) continue;
         o := i * 8;
         end := a.size < o + 8 ? a.size : o + 8;
         first := -1;
@@ -278,7 +293,7 @@ func sysvPieces(a *CArg, leaves []CLeaf) bool {
         }
         cPiece(a, ty, o);
     }
-    if (n == 2) {
+    if (len(a.pieces) == 2) {
         // a small first piece would move the second one off byte 8 in {lo, hi}
         lo := a.pieces[0];
         if (cTySize(lo) < 8 && cTyAlign(a.pieces[1]) < 8 && alignUp(cTySize(lo), cTyAlign(a.pieces[1])) != 8) a.pieces[0] = lo == "float" ? "double" : "i64";
@@ -322,7 +337,8 @@ func aapcsHFA(a *CArg, leaves []CLeaf) bool {
 // scalars of which at least one is a float and the other a float or an
 // integer (a pointer makes the struct ineligible, as in Clang).
 func riscvFP(a *CArg, leaves []CLeaf) bool {
-    if (a.size > 16 || len(leaves) == 0 || len(leaves) > 2) return false;
+    // any size: two scalars may be far apart (align(n)), as in Clang
+    if (len(leaves) == 0 || len(leaves) > 2) return false;
     if (len(leaves) == 1 && !leaves[0].float) return false;
     if (len(leaves) == 2 && !leaves[0].float && !leaves[1].float) return false;
     for (_, l := range leaves) { if (l.ty == "ptr") return false; }
@@ -335,20 +351,33 @@ func riscvFP(a *CArg, leaves []CLeaf) bool {
 // a bool is i1 there (held as a byte in memory, see cLoadPiece).
 func cLeafTy(l CLeaf) string { return l.boolean ? "i1" : l.ty; }
 
-// cLoadPiece loads a piece of type ty from p; an i1 piece is a bool byte.
-func cLoadPiece(g *Gen, ty string, p string) string {
+// cLoadPiece loads a piece of type ty from offset off of buf (aligned to at
+// least 8); an i1 piece is a bool byte. A piece below its natural alignment
+// (a packed field passed in a register) is loaded with the alignment it has.
+func cLoadPiece(g *Gen, ty string, buf string, off int) string {
+    p := gep(g, buf, off);
     r := tmp(g);
-    if (ty != "i1") { emit(g, r + " = load " + ty + ", ptr " + p); return r; }
+    if (ty != "i1") { emit(g, r + " = load " + ty + ", ptr " + p + cPieceAlign(ty, off)); return r; }
     emit(g, r + " = load i8, ptr " + p);
     b := tmp(g); emit(g, b + " = trunc i8 " + r + " to i1");
     return b;
 }
 
-// cStorePiece stores piece value v of type ty at p.
-func cStorePiece(g *Gen, ty string, v string, p string) {
-    if (ty != "i1") { emit(g, "store " + ty + " " + v + ", ptr " + p); return; }
+// cStorePiece stores piece value v of type ty at offset off of buf.
+func cStorePiece(g *Gen, ty string, v string, buf string, off int) {
+    p := gep(g, buf, off);
+    if (ty != "i1") { emit(g, "store " + ty + " " + v + ", ptr " + p + cPieceAlign(ty, off)); return; }
     b := tmp(g); emit(g, b + " = zext i1 " + v + " to i8");
     emit(g, "store i8 " + b + ", ptr " + p);
+}
+
+// cPieceAlign is ", align n" for a piece at an offset below its natural
+// alignment: the largest power of two dividing the offset.
+func cPieceAlign(ty string, off int) string {
+    if (ty[0] == '[' || ty[0] == '{' || off % cTyAlign(ty) == 0) return "";
+    al := 1;
+    for (off % (al * 2) == 0) al = al * 2;
+    return ", align " + itoa(al);
 }
 
 // ---- IR text ----
@@ -428,10 +457,10 @@ func cArgText(g *Gen, a *CArg, v V) string {
     }
     buf := cBuf(g, a);
     memcpy(g, buf, v.r, a.size);
-    if (!a.flat) return a.ty + a.attr + " " + cLoadPiece(g, a.ty, buf);
+    if (!a.flat) return a.ty + a.attr + " " + cLoadPiece(g, a.ty, buf, a.offs[0]);
     s := "";
     for (i, p := range a.pieces) {
-        r := cLoadPiece(g, p, gep(g, buf, a.offs[i]));
+        r := cLoadPiece(g, p, buf, a.offs[i]);
         if (s != "") s += ", ";
         s += p + " " + r;
     }
@@ -440,19 +469,19 @@ func cArgText(g *Gen, a *CArg, v V) string {
 
 // cStoreValue stores a direct value r of a into struct storage at buf.
 func cStoreValue(g *Gen, a *CArg, r string, buf string) {
-    if (len(a.pieces) == 1 || a.ty[0] == '[') { cStorePiece(g, a.ty, r, buf); return; }
+    if (len(a.pieces) == 1 || a.ty[0] == '[') { cStorePiece(g, a.ty, r, buf, a.offs[0]); return; }
     for (i, p := range a.pieces) {
         x := tmp(g); emit(g, x + " = extractvalue " + a.ty + " " + r + ", " + itoa(i));
-        cStorePiece(g, p, x, gep(g, buf, a.offs[i]));
+        cStorePiece(g, p, x, buf, a.offs[i]);
     }
 }
 
 // cLoadValue loads the direct value of a from struct storage at buf.
 func cLoadValue(g *Gen, a *CArg, buf string) string {
-    if (len(a.pieces) == 1 || a.ty[0] == '[') return cLoadPiece(g, a.ty, buf);
+    if (len(a.pieces) == 1 || a.ty[0] == '[') return cLoadPiece(g, a.ty, buf, a.offs[0]);
     cur := "undef";
     for (i, p := range a.pieces) {
-        x := cLoadPiece(g, p, gep(g, buf, a.offs[i]));
+        x := cLoadPiece(g, p, buf, a.offs[i]);
         n := tmp(g); emit(g, n + " = insertvalue " + a.ty + " " + cur + ", " + p + " " + x + ", " + itoa(i));
         cur = n;
     }
@@ -521,11 +550,11 @@ func cParamArg(g *Gen, sig *CSig, i int) string {
     name := "%p" + itoa(i);
     if (a.kind != 1) return name;
     buf := cBuf(g, a);
-    if (!a.flat) cStorePiece(g, a.ty, name, buf);
+    if (!a.flat) cStorePiece(g, a.ty, name, buf, a.offs[0]);
     else {
         for (k, p := range a.pieces) {
             arg := len(a.pieces) > 1 ? name + "." + itoa(k) : name;
-            cStorePiece(g, p, arg, gep(g, buf, a.offs[k]));
+            cStorePiece(g, p, arg, buf, a.offs[k]);
         }
     }
     return buf;
