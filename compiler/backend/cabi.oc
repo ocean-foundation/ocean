@@ -45,8 +45,9 @@ struct CArg {
     align int;
 }
 
-// CSig is the C lowering of an extern function type.
-struct CSig { params []*CArg; ret *CArg; sret bool; variadic bool; }
+// CSig is the C lowering of an extern function type. gpr and fpr are the
+// argument registers the fixed parameters leave for variadic arguments.
+struct CSig { params []*CArg; ret *CArg; sret bool; variadic bool; gpr int; fpr int; }
 
 // CLeaf is a scalar inside a struct, flattened through nested structs and buffers.
 struct CLeaf { off int; size int; float bool; boolean bool; ty string; }
@@ -185,9 +186,46 @@ func cSigOf(g *Gen, ft *ast.Type) *CSig {
             sig.params.append(a);
             continue;
         }
-        sig.params.append(cStructParam(g, abi, p, &gpr, &fpr));
+        // Windows on ARM64 passes every struct of a variadic function as integers
+        if (ft.variadic && cWinArm64()) sig.params.append(cIntStruct(g, abi, p));
+        else sig.params.append(cStructParam(g, abi, p, &gpr, &fpr));
     }
+    sig.gpr = gpr; sig.fpr = fpr;
     return sig;
+}
+
+func cWinArm64() bool { return cABI() == "aapcs" && util.BuildTarget().system == "windows"; }
+
+// cIntStruct passes a struct by the integer convention, as RISC-V passes a
+// variadic argument and Windows on ARM64 any struct of a variadic function:
+// in one or two integer registers (an aligned pair when 16-aligned) up to 16
+// bytes, else through a pointer to a caller copy.
+func cIntStruct(g *Gen, abi string, t *ast.Type) *CArg {
+    a := newCStruct(g, t);
+    if (a.size <= 8) cWhole(a, abi == "riscv" ? "i" + itoa(a.size * 8) : "i64");
+    else if (a.size <= 16) cWhole(a, cPairTy(a));
+    return a;
+}
+
+// cVarStruct lowers a struct passed as a C variadic argument, given the
+// registers earlier arguments left (x86-64 classifies it against them).
+func cVarStruct(g *Gen, t *ast.Type, gpr *int, fpr *int) *CArg {
+    abi := cABI();
+    if (abi == "riscv" || cWinArm64()) return cIntStruct(g, abi, t);
+    return cStructParam(g, abi, t, gpr, fpr);
+}
+
+// cExtraArg passes variadic argument v after the fixed ones: a struct as C
+// passes it there, any other value promoted. gpr and fpr track the argument
+// registers left.
+func cExtraArg(g *Gen, v V, gpr *int, fpr *int) string {
+    if (isCStruct(v.t)) return cArgText(g, cVarStruct(g, v.t, gpr, fpr), v);
+    v = promoteVariadic(g, v);
+    if (cABI() == "sysv") {
+        if (under(v.t).kind == ast.TK.Float) { if (*fpr > 0) *fpr = *fpr - 1; }
+        else if (*gpr > 0) *gpr = *gpr - 1;
+    }
+    return cVarArg(v);
 }
 
 func cScalar(t *ast.Type) *CArg {
@@ -207,6 +245,10 @@ func cStructParam(g *Gen, abi string, t *ast.Type, gpr *int, fpr *int) *CArg {
             for (_, p := range a.pieces) { if (cIsFP(p)) ns++; else ni++; }
             if (*gpr >= ni && *fpr >= ns) { *gpr -= ni; *fpr -= ns; a.kind = 1; a.flat = true; cJoin(a); return a; }
         }
+        // with no integer register left, Clang passes a struct of at most 8
+        // bytes (8-aligned or less) as an integer, which goes on the stack
+        // exactly as byval memory would
+        if (*gpr == 0 && a.size <= 8 && a.align <= 8) { cWhole(a, "i" + itoa(a.size * 8)); return a; }
         a.byval = true;
     case "win64":
         if (a.size == 1 || a.size == 2 || a.size == 4 || a.size == 8) cWhole(a, "i" + itoa(a.size * 8));

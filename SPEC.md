@@ -2173,20 +2173,26 @@ AsmLabel    = 'asm' '(' string ')' .
   copied bytewise into and out of the call. Generic struct instances qualify
   when their fields do.
 - Enums cannot be passed or returned by value; pass a pointer.
-- A variadic extern (`, ...`) cannot have struct parameters or a struct result,
-  and a struct cannot be a C variadic argument.
+- A variadic extern (`, ...`) may have struct parameters and a struct result,
+  and a C-compatible struct may be a C variadic argument, passed as C passes
+  one there (on RISC-V variadic structs use integer registers, and on Windows
+  on ARM64 every struct of a variadic function does).
 - `string.data` / `array.data` may be passed as a buffer argument. For strings,
   the callee receives an isolated temporary copy, valid only during the call
   (a deferred call copies the string when the `defer` runs), so a const
   string's `.data` may be passed too.
 - **C variadics** (`, ...`): require at least one fixed parameter. Extra
-  arguments must be scalars, pointers, buffers, strings, interfaces (`any`), or
-  type-list unions, and follow C's default argument
+  arguments must be scalars, pointers, buffers, strings, C-compatible structs,
+  interfaces (`any`), or type-list unions, and follow C's default argument
   promotions: `bool` and integers narrower than 32 bits become `i32`, with
   `varint(n)` sign-extended and `varuint(n)` zero-extended; other parameterized
   widths up to 64 bits widen to the next of 32 or 64 bits (so `varint(40)` is
   passed as a 64-bit integer, read with `%lld`); and `f32` becomes `double`. A final array spread
-  (including `...any` packs) passes its elements.
+  (including `...any` packs) passes its elements. A struct among elements
+  expanded at run time passes as C passes a struct of the same members laid
+  out naturally; one with bitfields, value parameters, fields with no C
+  equivalent, union members, or fields off their natural offsets (`pack`,
+  `align(n)`, blank padding elsewhere) panics at the call.
 
 ### 11.7 Entry point
 
