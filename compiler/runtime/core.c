@@ -1193,7 +1193,7 @@ void oc_hom_range(OcArr *a, int64_t start, int64_t count) {
     const OcType *ref = NULL;
     for (int64_t i = start; i < end && !ref; i++) ref = e[i].t;
     if (!ref) return;
-    for (int64_t i = 0; i < start; i++) {
+    for (int64_t i = start; i-- > 0;) {
         if (e[i].t && e[i].t != ref) __builtin_trap();
         if (e[i].t) break;
     }

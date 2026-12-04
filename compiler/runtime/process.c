@@ -143,7 +143,14 @@ char *ocean_process_lookpath(const char *name) {
     int explicit = strchr(name, '/') || strchr(name, '\\') || strchr(name, ':');
     if (explicit) {
         for (wchar_t *q = input; *q; q++) if (*q == L'/') *q = L'\\';
-        DWORD n = SearchPathW(NULL, input, L".exe", 32768, found, NULL);
+        DWORD n = GetFullPathNameW(input, 32768, found, NULL);
+        if (n && n < 32768) {
+            const wchar_t *base = wcsrchr(found, L'\\');
+            if (!wcschr(base ? base + 1 : found, L'.')) {
+                if (n + 4 >= 32768) n = 0;
+                else { memcpy(found + n, L".exe", 5 * sizeof(wchar_t)); n += 4; }
+            }
+        }
         DWORD attr = n && n < 32768 ? GetFileAttributesW(found) : INVALID_FILE_ATTRIBUTES;
         free(input);
         if (!n || n >= 32768 || attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) {

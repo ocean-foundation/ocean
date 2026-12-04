@@ -348,7 +348,7 @@ static int is_current_os_thread(const Thread *t) {
 }
 static void shutdown_threads(void) {
     lock(&registry);
-    if (self != &main_thread && !main_thread.done) {
+    if (self && self != &main_thread) {
         // Worker-initiated exit: preserve caller exit status without freeing shared storage.
         unlock(&registry); return;
     }
