@@ -335,6 +335,26 @@ static int64_t block_count(const void *block, const OcType *elem) {
 static void read_bits(const void *base, const OcField *f, void *out, const OcType *t);
 OcArr *oc_arr_new(int64_t len, int64_t es, int64_t site);
 
+/* A packed field may hold a value below its type's alignment (SPEC §6.7.4).
+ * The runtime reaches such a value through an aligned copy, so everything it
+ * reads or writes inside the value is aligned: aligned_in gives the value's
+ * address, or a copy's when it is misaligned, and aligned_out writes a copy
+ * back (when the operation changed it) and releases it. */
+typedef struct { void *p; _Alignas(16) char stack[64]; } OcAligned;
+static int below_align(const void *p, const OcType *t) { return t->align > 1 && ((uintptr_t)p & (uintptr_t)(t->align - 1)) != 0; }
+static void *aligned_in(OcAligned *al, const void *p, const OcType *t) {
+    al->p = NULL;
+    if (!below_align(p, t)) return (void *)p;
+    al->p = t->size <= 64 && t->align <= 16 ? al->stack : oc_alloc_size((size_t)t->size);
+    memcpy(al->p, p, (size_t)t->size);
+    return al->p;
+}
+static void aligned_out(OcAligned *al, void *p, const OcType *t, int write) {
+    if (!al->p) return;
+    if (write) memcpy(p, al->p, (size_t)t->size);
+    if (al->p != al->stack) oc_free(al->p);
+}
+
 /* Deep-copy owned contents of the value at dst (already shallow-copied from src). */
 void oc_copy(void *dst, const void *src, const OcType *t) {
     if (dst != src) memmove(dst, src, (size_t)t->size);
@@ -366,7 +386,11 @@ void oc_copy(void *dst, const void *src, const OcType *t) {
     case K_STRUCT:
         for (int64_t i = 0; i < t->nfields; i++) {
             const OcField *f = &t->fields[i];
-            if (!f->bits && owned(f->type)) oc_copy((char *)dst + f->offset, (char *)dst + f->offset, f->type);
+            if (!f->bits && owned(f->type)) {
+                OcAligned al; char *q = aligned_in(&al, (char *)dst + f->offset, f->type);
+                oc_copy(q, q, f->type);
+                aligned_out(&al, (char *)dst + f->offset, f->type, 1);
+            }
         }
         break;
     case K_ENUM: {
@@ -376,7 +400,7 @@ void oc_copy(void *dst, const void *src, const OcType *t) {
         for (int64_t i = 0; i < v->nfields; i++) {
             const OcField *f = &v->fields[i];
             char *p = (char *)dst + t->payloadOffset + f->offset;
-            if (owned(f->type)) oc_copy(p, p, f->type);
+            if (owned(f->type)) { OcAligned al; char *q = aligned_in(&al, p, f->type); oc_copy(q, q, f->type); aligned_out(&al, p, f->type, 1); }
         }
         break;
     }
@@ -398,7 +422,12 @@ static void fix_headers(char *p, const OcType *t) {
             for (int64_t i = 0; i < t->bits; i++) fix_headers(p + i * t->elem->size, t->elem);
         break;
     case K_STRUCT:
-        for (int64_t i = 0; i < t->nfields; i++) if (!t->fields[i].bits) fix_headers(p + t->fields[i].offset, t->fields[i].type);
+        for (int64_t i = 0; i < t->nfields; i++) {
+            if (t->fields[i].bits) continue;
+            OcAligned al; char *q = aligned_in(&al, p + t->fields[i].offset, t->fields[i].type);
+            fix_headers(q, t->fields[i].type);
+            aligned_out(&al, p + t->fields[i].offset, t->fields[i].type, 1);
+        }
         break;
     case K_ENUM:
         if (t->nvariants > 0) for (int64_t i = 0; i < t->variants[0].nfields; i++) fix_headers(p + t->payloadOffset + t->variants[0].fields[i].offset, t->variants[0].fields[i].type);
@@ -836,7 +865,11 @@ uint64_t oc_hash(const void *p, const OcType *t) {
                 uint64_t fh = oc_hash(tmp, f->type);
                 if (tmp != stack_tmp) oc_free(tmp);
                 h = mix(h * 31 + fh);
-            } else h = mix(h * 31 + oc_hash((const char *)p + f->offset, f->type));
+            } else {
+                OcAligned al; void *q = aligned_in(&al, (const char *)p + f->offset, f->type);
+                h = mix(h * 31 + oc_hash(q, f->type));
+                aligned_out(&al, NULL, f->type, 0);
+            }
         }
         return h;
     }
@@ -844,7 +877,11 @@ uint64_t oc_hash(const void *p, const OcType *t) {
         int64_t tag = *(const int64_t *)p; uint64_t h = mix((uint64_t)tag + 19);
         if (tag >= 0 && tag < t->nvariants) {
             const OcVariant *v = &t->variants[tag];
-            for (int64_t i = 0; i < v->nfields; i++) h = mix(h * 31 + oc_hash((const char *)p + t->payloadOffset + v->fields[i].offset, v->fields[i].type));
+            for (int64_t i = 0; i < v->nfields; i++) {
+                OcAligned al; void *q = aligned_in(&al, (const char *)p + t->payloadOffset + v->fields[i].offset, v->fields[i].type);
+                h = mix(h * 31 + oc_hash(q, v->fields[i].type));
+                aligned_out(&al, NULL, v->fields[i].type, 0);
+            }
         }
         return h;
     }
@@ -914,7 +951,13 @@ int64_t oc_equal(const void *a, const void *b, const OcType *t) {
                 if (x != sx) oc_free(x);
                 if (y != sy) oc_free(y);
                 if (!eq) return 0;
-            } else if (!oc_equal((const char *)a + f->offset, (const char *)b + f->offset, f->type)) return 0;
+            } else {
+                OcAligned la, lb;
+                void *x = aligned_in(&la, (const char *)a + f->offset, f->type), *y = aligned_in(&lb, (const char *)b + f->offset, f->type);
+                int64_t eq = oc_equal(x, y, f->type);
+                aligned_out(&la, NULL, f->type, 0); aligned_out(&lb, NULL, f->type, 0);
+                if (!eq) return 0;
+            }
         }
         return 1;
     case K_ENUM: {
@@ -924,7 +967,11 @@ int64_t oc_equal(const void *a, const void *b, const OcType *t) {
         const OcVariant *v = &t->variants[ta];
         for (int64_t i = 0; i < v->nfields; i++) {
             const OcField *f = &v->fields[i];
-            if (!oc_equal((const char *)a + t->payloadOffset + f->offset, (const char *)b + t->payloadOffset + f->offset, f->type)) return 0;
+            OcAligned la, lb;
+            void *x = aligned_in(&la, (const char *)a + t->payloadOffset + f->offset, f->type), *y = aligned_in(&lb, (const char *)b + t->payloadOffset + f->offset, f->type);
+            int64_t eq = oc_equal(x, y, f->type);
+            aligned_out(&la, NULL, f->type, 0); aligned_out(&lb, NULL, f->type, 0);
+            if (!eq) return 0;
         }
         return 1;
     }
@@ -986,14 +1033,22 @@ void oc_destroy(void *slot, const OcType *t) {
     case K_STRUCT:
         for (int64_t i = 0; i < t->nfields; i++) {
             const OcField *f = &t->fields[i];
-            if (!f->bits) oc_destroy((char *)slot + f->offset, f->type);
+            if (f->bits) continue;
+            OcAligned al; char *q = aligned_in(&al, (char *)slot + f->offset, f->type);
+            oc_destroy(q, f->type);
+            aligned_out(&al, (char *)slot + f->offset, f->type, 1);
         }
         break;
     case K_ENUM: {
         int64_t tag = *(int64_t *)slot;
         if (tag < 0 || tag >= t->nvariants) break;
         const OcVariant *v = &t->variants[tag];
-        for (int64_t i = 0; i < v->nfields; i++) oc_destroy((char *)slot + t->payloadOffset + v->fields[i].offset, v->fields[i].type);
+        for (int64_t i = 0; i < v->nfields; i++) {
+            char *fp = (char *)slot + t->payloadOffset + v->fields[i].offset;
+            OcAligned al; char *q = aligned_in(&al, fp, v->fields[i].type);
+            oc_destroy(q, v->fields[i].type);
+            aligned_out(&al, fp, v->fields[i].type, 1);
+        }
         break;
     }
     case K_IFACE: { OcAny *x = slot; if (x->t) destroy_boxed(x->t, x->data); break; }
@@ -1534,7 +1589,11 @@ void *oc_reflect_fields(const OcType *t, const void *data) {
                 out[i].value.data = oc_box(f->type, tmp);
                 if (tmp != stack_tmp) oc_free(tmp);
             }
-            else if (f->type->kind == K_IFACE) oc_copy(&out[i].value, (const char *)data + f->offset, f->type);
+            else if (f->type->kind == K_IFACE) {
+                OcAligned al; void *q = aligned_in(&al, (const char *)data + f->offset, f->type);
+                oc_copy(&out[i].value, q, f->type);
+                aligned_out(&al, NULL, f->type, 0);
+            }
             else out[i].value.data = oc_box(f->type, (const char *)data + f->offset);
         }
         return (char *)out - 8;

@@ -44,6 +44,7 @@ struct Fn {
     terminated bool;
     locals map[int]string;     // symbol id -> storage pointer
     low map[string]bool;       // addresses below their type's alignment (packed fields)
+    backs []string;            // rtSlot write-backs pending: field address, aligned copy, size
     loops []*Loop;
     labels map[string]string;
     resultTypes []*ast.Type;
@@ -335,14 +336,18 @@ func gep(g *Gen, p string, off int) string {
     if (off == 0) return p;
     r := tmp(g);
     emit(g, r + " = getelementptr inbounds i8, ptr " + p + ", i64 " + itoa(off));
+    if (isLow(g, p)) g.fn.low[r] = true;   // inside a packed value
     return r;
 }
 func gepDyn(g *Gen, p string, idx string, scale int) string {
     r := tmp(g);
-    if (scale == 1) { emit(g, r + " = getelementptr inbounds i8, ptr " + p + ", i64 " + idx); return r; }
-    off := tmp(g);
-    emit(g, off + " = mul i64 " + idx + ", " + itoa(scale));
-    emit(g, r + " = getelementptr inbounds i8, ptr " + p + ", i64 " + off);
+    if (scale == 1) emit(g, r + " = getelementptr inbounds i8, ptr " + p + ", i64 " + idx);
+    else {
+        off := tmp(g);
+        emit(g, off + " = mul i64 " + idx + ", " + itoa(scale));
+        emit(g, r + " = getelementptr inbounds i8, ptr " + p + ", i64 " + off);
+    }
+    if (isLow(g, p)) g.fn.low[r] = true;
     return r;
 }
 
@@ -586,7 +591,7 @@ func ownedLocal(g *Gen, s *ast.Symbol, t *ast.Type) string {
 
 // storeReplace releases the value held at p, then moves v into it.
 func storeReplace(g *Gen, t *ast.Type, p string, v V) {
-    if (g.trackTemps && owned(g, t)) emit(g, "call void @oc_drop(ptr " + p + ", ptr " + desc(g, t) + ")");
+    if (g.trackTemps && owned(g, t)) emit(g, "call void @oc_drop(ptr " + rtView(g, p, t) + ", ptr " + desc(g, t) + ")");
     store(g, t, p, v);
 }
 // stored is the value of an assignment expression: it aliases the target.
@@ -594,7 +599,7 @@ func stored(v V) V { return mkV(v.r, v.t); }
 
 // spill materializes a scalar into memory and returns its address.
 func spill(g *Gen, v V) string {
-    if (isAgg(v.t)) return v.r;
+    if (isAgg(v.t)) return rtView(g, v.r, v.t);   // the runtime reads a packed value from an aligned copy
     p := alloca(g, v.t);
     storeRaw(g, v.t, p, v);
     return p;
@@ -603,7 +608,7 @@ func spill(g *Gen, v V) string {
 // zeroInto writes the zero value of t to p.
 func zeroInto(g *Gen, t *ast.Type, p string) {
     if (!isAgg(t)) { emit(g, "store " + ll(t) + " " + zeroLit(t) + ", ptr " + p + lowAlign(g, p)); return; }
-    if (needsInit(g, t)) { emit(g, "call void @oc_zero(ptr " + p + ", ptr " + desc(g, t) + ")"); return; }
+    if (needsInit(g, t)) { q := rtSlot(g, p, t); emit(g, "call void @oc_zero(ptr " + q + ", ptr " + desc(g, t) + ")"); rtFlush(g); return; }
     memset0(g, p, sizeOf(g, t));
 }
 func zeroV(g *Gen, t *ast.Type) V {
@@ -652,7 +657,7 @@ func copyV(g *Gen, v V) V {
         return freshV(g, r, t);
     }
     p := alloca(g, t);
-    emit(g, "call void @oc_copy(ptr " + p + ", ptr " + v.r + ", ptr " + desc(g, t) + ")");
+    emit(g, "call void @oc_copy(ptr " + p + ", ptr " + rtView(g, v.r, t) + ", ptr " + desc(g, t) + ")");
     return freshV(g, p, t);
 }
 
@@ -788,3 +793,24 @@ func tmpSlotCopy(g *Gen, t *ast.Type, p string) string {
 }
 
 func isLow(g *Gen, p string) bool { v, ok := g.fn.low[p]; return ok && v; }
+
+// The runtime never sees a value below its alignment (in a packed field):
+// rtView gives it an aligned copy of the value of type t at p (p itself when
+// aligned), and rtSlot one that rtFlush writes back after the runtime has
+// changed it.
+func rtView(g *Gen, p string, t *ast.Type) string {
+    if (!isLow(g, p)) return p;
+    n := sizeOf(g, t); al := alignOf(g, t);
+    q := allocaBytes(g, n < 1 ? 1 : n, al > 8 ? al : 8);
+    memcpy(g, q, p, n);
+    return q;
+}
+func rtSlot(g *Gen, p string, t *ast.Type) string {
+    q := rtView(g, p, t);
+    if (q != p) { g.fn.backs.append(p); g.fn.backs.append(q); g.fn.backs.append(itoa(sizeOf(g, t))); }
+    return q;
+}
+func rtFlush(g *Gen) {
+    for (i := 0; i + 2 < len(g.fn.backs); i += 3) emit(g, "call void @llvm.memcpy.p0.p0.i64(ptr " + g.fn.backs[i] + ", ptr " + g.fn.backs[i + 1] + ", i64 " + g.fn.backs[i + 2] + ", i1 false)");
+    g.fn.backs = make([]string);
+}
