@@ -472,8 +472,84 @@ static uint64_t load_u(const void *p, int64_t size) {
 /* oc_load_float reads a float of any width as a double: f16 (IEEE half) and
  * bf16 (descriptor flag 128) are decoded from their bits, which every value
  * of either survives exactly. */
+/* make_double rounds (m + sticky) * 2^e2 to the nearest double (ties to
+ * even), with subnormals and overflow, without libm. */
+static double make_double(int neg, int64_t e2, uint64_t m, int sticky) {
+    union { uint64_t u; double d; } r;
+    uint64_t sign = neg ? (uint64_t)1 << 63 : 0;
+    if (!m) { r.u = sign; return r.d; }
+    int lead = 63; while (!(m >> lead)) lead--;
+    int64_t top = e2 + lead;                       /* exponent of the leading bit */
+    int64_t lsb = (top > -1022 ? top : -1022) - 52; /* exponent of the last kept bit */
+    int64_t sh = lsb - e2;
+    uint64_t q;
+    if (sh <= 0) q = m << -sh;
+    else if (sh > 64) q = 0, sticky = 1;
+    else {
+        uint64_t half = (uint64_t)1 << (sh - 1);
+        uint64_t rest = sh == 64 ? m : m & (((uint64_t)1 << sh) - 1);
+        q = sh == 64 ? 0 : m >> sh;
+        if (rest > half || (rest == half && (sticky || (q & 1)))) q++;
+        else if (rest == half && !sticky && !(q & 1)) {}
+    }
+    if (q >> 53) { q >>= 1; lsb++; }
+    if (q && lsb + 52 > 1023) { r.u = sign | 0x7ff0000000000000ULL; return r.d; }
+    if (q >> 52) r.u = sign | ((uint64_t)(lsb + 52 + 1023) << 52) | (q & 0xfffffffffffffULL);
+    else r.u = sign | q;   /* subnormal */
+    return r.d;
+}
+
+/* wide_parts splits an f80 or f128 into its sign, biased exponent, and the
+ * top 64 bits of its significand (integer bit first), with a sticky flag for
+ * f128's lower bits; nan reports a NaN. */
+static void wide_parts(const OcType *t, const void *p, int *neg, int *exp, uint64_t *m, int *sticky, int *nan) {
+    unsigned char b[16]; memcpy(b, p, 16);
+    uint64_t lo, hi; memcpy(&lo, b, 8); memcpy(&hi, b + 8, 8);
+    if (t->bits == 80) {
+        uint16_t se = (uint16_t)hi;
+        *neg = se >> 15; *exp = se & 0x7fff; *m = lo; *sticky = 0;
+        *nan = *exp == 0x7fff && (lo & 0x7fffffffffffffffULL) != 0;
+        return;
+    }
+    *neg = (int)(hi >> 63); *exp = (int)((hi >> 48) & 0x7fff);
+    uint64_t fhi = hi & 0xffffffffffffULL;
+    *nan = *exp == 0x7fff && (fhi || lo);
+    *m = (*exp ? (uint64_t)1 << 63 : 0) | (fhi << 15) | (lo >> 49);
+    *sticky = (lo & (((uint64_t)1 << 49) - 1)) != 0;
+}
+
+static double wide_to_double(const OcType *t, const void *p) {
+    int neg, exp, sticky, nan; uint64_t m;
+    wide_parts(t, p, &neg, &exp, &m, &sticky, &nan);
+    union { uint64_t u; double d; } r;
+    if (exp == 0x7fff) { r.u = (neg ? (uint64_t)1 << 63 : 0) | 0x7ff0000000000000ULL | (nan ? 0x8000000000000ULL : 0); return r.d; }
+    /* both formats: bias 16383, and the 64 bits hold 2^63 at the integer bit */
+    int64_t e = exp ? exp - 16383 : 1 - 16383;
+    return make_double(neg, e - 63, m, sticky);
+}
+
+/* wide_equal_float compares two f80 or f128 values exactly: ±0 are equal, a
+ * NaN equals nothing, and f80's padding bytes are ignored. */
+static int wide_equal_float(const OcType *t, const void *a, const void *b) {
+    int na, ea, sa, xa, nb, eb, sb, xb; uint64_t ma, mb;
+    wide_parts(t, a, &na, &ea, &ma, &sa, &xa);
+    wide_parts(t, b, &nb, &eb, &mb, &sb, &xb);
+    if (xa || xb) return 0;
+    int za = ea == 0 && ma == 0 && !sa, zb = eb == 0 && mb == 0 && !sb;
+    if (t->bits == 128) {
+        uint64_t la, lb; memcpy(&la, a, 8); memcpy(&lb, b, 8);
+        za = za && la == 0; zb = zb && lb == 0;
+        if (za || zb) return za && zb;
+        uint64_t ha, hb; memcpy(&ha, (const char *)a + 8, 8); memcpy(&hb, (const char *)b + 8, 8);
+        return la == lb && ha == hb;
+    }
+    if (za || zb) return za && zb;
+    return na == nb && ea == eb && ma == mb;
+}
+
 static double oc_load_float(const OcType *t, const void *p) {
     if (t->bits == 32) { float f; memcpy(&f, p, sizeof f); return f; }
+    if (t->bits == 80 || t->bits == 128) return wide_to_double(t, p);
     if (t->bits != 16) { double d; memcpy(&d, p, sizeof d); return d; }
     uint16_t h; memcpy(&h, p, 2);
     if (t->flags & 128) { uint32_t w = (uint32_t)h << 16; float f; memcpy(&f, &w, 4); return f; }
@@ -572,7 +648,72 @@ static int wide_float_equal(const OcType *t, const void *v, double f) {
     if (mag != stack_mag) free(mag);
     return eq;
 }
+/* to_wide writes, exactly, the f80 or f128 (t) whose value is sign * m *
+ * 2^e2 (m != 0, at most 64 bits, and in range: every double, 64-bit integer
+ * and f80 value is exact in f128, and every double and integer in f80). */
+static void to_wide(const OcType *t, int neg, uint64_t m, int64_t e2, unsigned char out[16]) {
+    memset(out, 0, 16);
+    int lead = 63; while (!(m >> lead)) lead--;
+    uint64_t exp = (uint64_t)(e2 + lead + 16383);
+    uint64_t se = (neg ? 0x8000u : 0) | exp;
+    if (t->bits == 80) {
+        uint64_t mant = m << (63 - lead);
+        memcpy(out, &mant, 8); uint16_t h = (uint16_t)se; memcpy(out + 8, &h, 2);
+        return;
+    }
+    unsigned __int128 frac = (unsigned __int128)(m & ~((uint64_t)1 << lead)) << (112 - lead);
+    unsigned __int128 v = ((unsigned __int128)se << 112) | frac;
+    uint64_t lo = (uint64_t)v, hi = (uint64_t)(v >> 64);
+    memcpy(out, &lo, 8); memcpy(out + 8, &hi, 8);
+}
+
+/* wide_of_double writes double x exactly as the f80 or f128 type t. */
+static void wide_of_double(const OcType *t, double x, unsigned char out[16]) {
+    union { double d; uint64_t u; } c; c.d = x;
+    int neg = (int)(c.u >> 63), e = (int)((c.u >> 52) & 0x7ff); uint64_t f = c.u & 0xfffffffffffffULL;
+    if (e == 0x7ff || (e == 0 && f == 0)) {
+        /* infinity, NaN or zero: keep the class */
+        memset(out, 0, 16);
+        uint16_t se = (uint16_t)((neg ? 0x8000u : 0) | (e ? 0x7fff : 0));
+        if (t->bits == 80) { uint64_t mant = e ? 0x8000000000000000ULL | (f << 11) : 0; memcpy(out, &mant, 8); memcpy(out + 8, &se, 2); }
+        else { uint64_t hi = ((uint64_t)se << 48) | (f >> 4), lo = f << 60; memcpy(out, &lo, 8); memcpy(out + 8, &hi, 8); }
+        return;
+    }
+    if (e == 0) to_wide(t, neg, f, -1074, out);
+    else to_wide(t, neg, f | ((uint64_t)1 << 52), e - 1075, out);
+}
+
+/* wide_numeric_equal compares a wide float with another number exactly, by
+ * writing the other in the wide format (a wider integer goes through double). */
+static int wide_numeric_equal(const OcType *tw, const void *w, const OcType *to, const void *o) {
+    unsigned char tmp[16];
+    if (to->kind == K_FLOAT && (to->bits == 80 || to->bits == 128)) {
+        if (to->bits == tw->bits) return wide_equal_float(tw, w, o);
+        /* f80 against f128: write the f80 as an f128 */
+        const OcType *t80 = tw->bits == 80 ? tw : to, *t128 = tw->bits == 80 ? to : tw;
+        const void *p80 = tw->bits == 80 ? w : o, *p128 = tw->bits == 80 ? o : w;
+        int neg, exp, sticky, nan; uint64_t m;
+        wide_parts(t80, p80, &neg, &exp, &m, &sticky, &nan);
+        if (nan) return 0;
+        if (exp == 0x7fff || m == 0) wide_of_double(t128, wide_to_double(t80, p80), tmp);
+        else to_wide(t128, neg, m, (exp ? exp : 1) - 16383 - 63, tmp);
+        return wide_equal_float(t128, p128, tmp);
+    }
+    int64_t iv = 0; uint64_t uv = 0; double fv = 0; int us = 0;
+    int k = num_of(to, o, &iv, &uv, &fv, &us);
+    if (k == 1) {
+        uint64_t mag = us ? uv : (iv < 0 ? (uint64_t)0 - (uint64_t)iv : (uint64_t)iv);
+        if (!mag) { memset(tmp, 0, 16); return wide_equal_float(tw, w, tmp); }
+        to_wide(tw, !us && iv < 0, mag, 0, tmp);
+        return wide_equal_float(tw, w, tmp);
+    }
+    if (k == 2) { wide_of_double(tw, fv, tmp); return wide_equal_float(tw, w, tmp); }
+    return wide_to_double(tw, w) == fv;
+}
+
 static int numeric_equal(const OcType *ta, const void *a, const OcType *tb, const void *b) {
+    if (ta->kind == K_FLOAT && (ta->bits == 80 || ta->bits == 128)) return wide_numeric_equal(ta, a, tb, b);
+    if (tb->kind == K_FLOAT && (tb->bits == 80 || tb->bits == 128)) return wide_numeric_equal(tb, b, ta, a);
     int64_t ia = 0, ib = 0; uint64_t ua = 0, ub = 0; double fa = 0, fb = 0; int sa = 0, sb = 0;
     int ka = num_of(ta, a, &ia, &ua, &fa, &sa), kb = num_of(tb, b, &ib, &ub, &fb, &sb);
     if (ka == 3 || kb == 3) {
@@ -732,7 +873,9 @@ int64_t oc_equal(const void *a, const void *b, const OcType *t) {
         if (t->bits < 64) { uint64_t m = ((uint64_t)1 << t->bits) - 1; x &= m; y &= m; }
         return x == y;
     }
-    case K_FLOAT: return oc_load_float(t, a) == oc_load_float(t, b);
+    case K_FLOAT:
+        if (t->bits == 80 || t->bits == 128) return wide_equal_float(t, a, b);
+        return oc_load_float(t, a) == oc_load_float(t, b);
     case K_BOOL: return (*(const unsigned char *)a & 1) == (*(const unsigned char *)b & 1);
     case K_STRING: return oc_str_eq(*(OcArr *const *)a, *(OcArr *const *)b);
     case K_PTR: return load_u(a, t->size) == load_u(b, t->size);

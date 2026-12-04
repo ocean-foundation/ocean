@@ -143,7 +143,10 @@ exponent  = ( 'e' | 'E' ) [ '+' | '-' ] decimal_digits .   (* decimal only *)
   are not supported.
 - Float literals default to `float` (binary64). When a context expects
   `f32`, the literal is rounded directly to binary32 (§7.4); when it expects
-  `f16` or `bf16`, it is rounded to binary64 and then to the 16-bit format.
+  `f16` or `bf16`, it is rounded to binary64 and then to the 16-bit format;
+  when it expects `f80` or `f128`, it is rounded once, from its exact decimal
+  (or binary) value, to that format, so `x: f128 = 0.1` is the binary128
+  nearest to 0.1, not binary64's 0.1 widened.
 - A non-finite result at the selected precision is an error.
 
 ### 2.7 Character literals
@@ -650,7 +653,7 @@ _, y := f();
 | Signed integers | `i8`, `i16`, `i32`, `int` (= `i64`) |
 | Unsigned integers | `u8`, `u16`, `u32`, `uint` (= `u64`) |
 | Parameterized integers | `varint(n)` (signed), `varuint(n)` (unsigned), 1 ≤ n ≤ 8,388,608 |
-| Floating point | `f16`, `bf16`, `f32`, `float` (= `f64`) |
+| Floating point | `f16`, `bf16`, `f32`, `float` (= `f64`), `f80` (x86 only), `f128` |
 | Boolean | `bool` |
 | String | `string` |
 | No value | `void` (only as an extern result or `*void`) |
@@ -683,12 +686,24 @@ Structs cannot be indexed.
   `_Float16`); `bf16` bfloat16 (C's `__bf16`: binary32's sign and 8-bit
   exponent with a 7-bit fraction). `f16` and `bf16` occupy 2 bytes, aligned
   to 2.
+- `f128` is IEEE-754 binary128 (C's `_Float128`, and `long double` on AArch64
+  Linux, RISC-V and WebAssembly), on every target. `f80` is the x87 80-bit
+  extended format (C's `long double` on x86-64, MinGW included: a 64-bit
+  significand with an explicit integer bit and binary128's exponent range),
+  only on x86 targets: naming it elsewhere is a compile error. Both occupy 16
+  bytes, aligned to 16 (`f80` uses 10 of them). Their arithmetic is native
+  where the hardware has it (x87 for `f80`) and otherwise calls the C
+  toolchain's soft-float routines (compiler-rt or libgcc, such as `__addtf3`),
+  which a WebAssembly host must supply.
 - Arithmetic on `f16` and `bf16` is done in `f32` and each result is rounded
   back to the operand type (correctly rounded, as `f32` holds every exact
   sum, difference, product and quotient of 16-bit values before rounding);
   comparisons compare the exact values.
 - Mixing float types in an operation gives the wider type (`f16` with `f32`
-  is `f32`); `f16` with `bf16` gives `f32`, which holds both exactly.
+  is `f32`, `float` with `f80` is `f80`, `f80` with `f128` is `f128`); `f16`
+  with `bf16` gives `f32`, which holds both exactly. An untyped float literal
+  beside an `f80` or `f128` operand takes that type (keeping its precision),
+  while beside a narrower float it is a `float`.
 - Arithmetic on integers **wraps** modulo 2ⁿ of the operation's type.
 
 #### 6.2.1 Parameterized integers: `varint(n)` and `varuint(n)`
@@ -1404,8 +1419,9 @@ assignments, arguments, returns, composite elements, `+=` operands) if:
    `width(D) > width(A)` (e.g. `u8`→`i16`, `i8`→`i32`; not `int`→`i8`, not
    `u64`→`int`, not signed→unsigned), or
 3. both are float types and every value of `A` is a value of `D`: `f16` and
-   `bf16` to `f32` or `float`, and `f32` to `float` (`f16` and `bf16` do not
-   convert implicitly to each other), or
+   `bf16` to `f32`, `float`, `f80` and `f128`, `f32` to `float`, `f80` and
+   `f128`, `float` to `f80` and `f128`, and `f80` to `f128` (`f16` and `bf16`
+   do not convert implicitly to each other), or
 4. `D` is `any`, or `D` is an interface `A` satisfies, or `A` is itself an
    interface/`any` and `D` is an interface, or
 5. `A` is `null` and `D` (or its underlying type) is an interface, `any`,
@@ -2219,6 +2235,13 @@ AsmLabel    = 'asm' '(' string ')' .
   width is an error in the declaration itself ("C has no 6-bit integer
   type: …"), because C has no integer of that width.
   Declare a C-sized parameter and cast the value with `->`.
+- `f80` and `f128` are passed like C's `long double` on x86-64 and
+  `_Float128` (`__float128`): directly on x86-64 Linux and macOS, AArch64,
+  RISC-V and WebAssembly, and through a pointer to a copy (results through
+  sret) on Windows x86-64, as MinGW passes them; as variadic arguments they
+  are not promoted (`printf("%Lf", x)` takes an `f80` on x86-64). A struct
+  holding either cannot cross a C boundary by value (pass a pointer), and
+  neither can be passed in a call whose arguments are expanded at run time.
 - `f16` and `bf16` are passed like C's `_Float16` and `__bf16`, also as
   variadic arguments, where they are not promoted. libffi has no 16-bit
   floats, so they cannot be passed in calls whose arguments are expanded at
@@ -2571,8 +2594,9 @@ files Clang evaluates, so no C is parsed by hand.
   its NUL-terminated code units in the target's element type
   (`W: const buffer<i32, 2> = {120, 0};` for `wchar_t` on Linux; `u16` for
   `u"x"` and Windows `wchar_t`, `u32` for `U"x"`); copy it into a variable to
-  pass it to C. `long double` and
-  non-literal constants are listed in the trailing comment.
+  pass it to C. A `long double` constant becomes one of the target's long
+  double type (below); non-literal constants are listed in the trailing
+  comment.
 - **Function-like macros.** A macro whose body is one call of a translated
   function becomes an exported Ocean function that makes the call, its
   parameters taking the types of the parameters they are passed to:
@@ -2621,9 +2645,10 @@ files Clang evaluates, so no C is parsed by hand.
   instead (`struct _Foo` beside `typedef int Foo;` gives `struct S_Foo`).
   `--raw` keeps C names for types and constants and declares functions and
   globals with plain `extern` (not exported). Functions and globals named by
-  an Ocean keyword or a predeclared type name (`u64`, `string`, ...), and
-  declarations using `long double` (where it is not `double`), complex, or
-  vector types are listed in a trailing comment instead.
+  an Ocean keyword or a predeclared type name (`u64`, `string`, ...) are
+  declared under another name with an asm label (see Functions), and
+  declarations using complex or vector types are listed in a trailing comment
+  instead.
 - **Static and inline functions** defined in a header have no symbol to
   bind, so cgen compiles each for the target: a C wrapper taking every
   argument and the result through one array of pointers is compiled by
@@ -2639,6 +2664,12 @@ files Clang evaluates, so no C is parsed by hand.
   WebAssembly, are listed in the trailing comment. A function-local
   `static` keeps one instance per Ocean program. `__int128` becomes `varint(128)` (`varuint(128)` unsigned),
   `_Float16` and `__fp16` become `f16`, and `__bf16` becomes `bf16`.
+  `long double` becomes the target's: `f80` on x86-64 (MinGW included),
+  `f128` on AArch64 Linux, RISC-V and WebAssembly, and `f64` on Windows on
+  ARM64 and Apple ARM64; `_Float128` and `__float128` become `f128`. A
+  `long double` macro constant (`3.14L`) becomes a constant of that type,
+  copied at its precision, and a struct holding a `long double` wider than
+  `double` stays usable only through pointers.
 - **Targets.** Output is for the build target unless `--targets` lists
   targets (`x86_64-linux,aarch64-macos`, `native`, `all`, or `installed`,
   every target whose C headers are available): declarations that
