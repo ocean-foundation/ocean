@@ -113,6 +113,40 @@ func cLeaves(g *Gen, t *ast.Type, base int, out *[]CLeaf) {
     out.append(l);
 }
 
+// cIRLeaves appends the scalars of Clang's IR type for t at byte offset base:
+// like cLeaves, except that a union is its storage member alone (the member of
+// largest alignment, then largest size, as CGRecordLowering picks it), the
+// rest of the union being padding bytes. x86-64 picks each eightbyte's IR
+// type from these, while classifying it from every member (cLeaves).
+func cIRLeaves(g *Gen, t *ast.Type, base int, out *[]CLeaf) {
+    u := under(t);
+    switch (u.kind) {
+    case ast.TK.Struct:
+        fields := g.c.FieldsOf(u);
+        if (check.IsUnion(u)) {
+            st := -1;
+            for (i, f := range fields) {
+                if (check.IsBlankField(f)) continue;
+                if (st < 0) { st = i; continue; }
+                fa := alignOf(g, f.ty); sa := alignOf(g, fields[st].ty);
+                if (fa > sa || (fa == sa && sizeOf(g, f.ty) > sizeOf(g, fields[st].ty))) st = i;
+            }
+            if (st >= 0) cIRLeaves(g, fields[st].ty, base, out);
+            return;
+        }
+        places := g.c.StructLayoutOf(u).places;
+        for (i, f := range fields) { if (!check.IsBlankField(f)) cIRLeaves(g, f.ty, base + places[i].offset, out); }
+        return;
+    case ast.TK.Buffer:
+        if (u.len > 0) {
+            es := sizeOf(g, u.elem);
+            for (i := 0; i < u.len; i++) cIRLeaves(g, u.elem, base + i * es, out);
+            return;
+        }
+    }
+    cLeaves(g, t, base, out);
+}
+
 // cMergeLeaf inserts l into out (sorted by offset, then size descending), unless
 // an identical scalar is already there.
 func cMergeLeaf(out *[]CLeaf, l CLeaf) {
@@ -259,7 +293,7 @@ func cStructParam(g *Gen, abi string, t *ast.Type, gpr *int, fpr *int) *CArg {
     if (a.size <= 32) cLeaves(g, t, 0, &leaves);
     switch (abi) {
     case "sysv":
-        if (sysvPieces(a, leaves)) {
+        if (sysvPieces(g, t, a, leaves)) {
             ni := 0; ns := 0;
             for (_, p := range a.pieces) { if (cIsFP(p)) ns++; else ni++; }
             if (*gpr >= ni && *fpr >= ns) { *gpr -= ni; *fpr -= ns; a.kind = 1; a.flat = true; cJoin(a); return a; }
@@ -301,7 +335,7 @@ func cStructResult(g *Gen, abi string, t *ast.Type) *CArg {
     if (a.size <= 32) cLeaves(g, t, 0, &leaves);
     switch (abi) {
     case "sysv":
-        if (sysvPieces(a, leaves)) { a.kind = 1; cJoin(a); }
+        if (sysvPieces(g, t, a, leaves)) { a.kind = 1; cJoin(a); }
     case "win64":
         if (a.size == 1 || a.size == 2 || a.size == 4 || a.size == 8) cWhole(a, "i" + itoa(a.size * 8));
     case "aapcs":
@@ -318,9 +352,13 @@ func cStructResult(g *Gen, abi string, t *ast.Type) *CArg {
 // sysvPieces classifies each eightbyte of a struct of at most 16 bytes as SSE
 // (only floats) or INTEGER, and picks Clang's IR type for it: the scalar that
 // starts it when nothing else is in the eightbyte, <2 x float> for two floats,
-// otherwise an integer covering the bytes the struct has there.
-func sysvPieces(a *CArg, leaves []CLeaf) bool {
+// otherwise an integer covering the bytes the struct has there. The class
+// comes from every scalar (leaves); the type from Clang's IR type for t,
+// in which a union is only its storage member (cIRLeaves).
+func sysvPieces(g *Gen, t *ast.Type, a *CArg, leaves []CLeaf) bool {
     if (a.size > 16) return false;
+    ir := make([]CLeaf);
+    cIRLeaves(g, t, 0, &ir);
     // a scalar below its natural alignment (packed) makes the struct MEMORY
     for (_, l := range leaves) { if (l.off % l.size != 0) return false; }
     // a struct of one __int128 is that i128 (in two integer registers)
@@ -346,13 +384,13 @@ func sysvPieces(a *CArg, leaves []CLeaf) bool {
         o := i * 8;
         end := a.size < o + 8 ? a.size : o + 8;
         first := -1;
-        for (k, l := range leaves) { if (l.off == o) { first = k; break; } }
+        for (k, l := range ir) { if (l.off == o) { first = k; break; } }
         ty := "i" + itoa((end - o) * 8);
-        if (first >= 0) {
-            l := leaves[first];
+        if (cls[i] == 2) ty = sseTypeAt(ir, o, a.size);
+        else if (first >= 0) {
+            l := ir[first];
             alone := !cUserData(leaves, o + l.size, o + 8);
-            if (cls[i] == 2) ty = sseTypeAt(leaves, o, a.size);
-            else if (!l.float) {
+            if (!l.float) {
                 if (l.ty == "ptr" || l.ty == "i64") ty = l.ty;
                 else if (alone) ty = l.ty;
             }
