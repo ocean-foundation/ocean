@@ -2482,7 +2482,11 @@ files Clang evaluates, so no C is parsed by hand.
   declaration (§11.6), called from other packages under its C name
   (`zlib.deflate(...)`); no wrappers are generated. A function or global
   that C binds to another symbol with an asm label (glibc's `scanf` is
-  `__isoc99_scanf`) keeps it as `asm("...")`. Types and constants are
+  `__isoc99_scanf`) keeps it as `asm("...")`. A `va_list` becomes the type
+  Clang gives it on the target, which Ocean code receives from C and passes
+  on (to `vsnprintf`, say) but cannot create: `buffer<u64, 3>` on x86-64
+  (except Windows), where a `va_list` parameter is a `*void`; a 32-byte
+  struct passed by value on AArch64 Linux; and `*void` elsewhere. Types and constants are
   capitalized to export them (`z_stream` becomes `Z_stream`), choosing names
   that do not collide with the exported C function and variable names.
   Typedef names are chosen before struct, union, and enum tags; a tag whose
