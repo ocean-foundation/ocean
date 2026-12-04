@@ -227,7 +227,7 @@ spellings are semantically invalid; see §6.)
 
 ```
 Type        = '*' Type                          (* pointer *)
-            | 'const' Type                      (* immutable global or extern variable only, §6.16 *)
+            | 'const' Type                      (* immutable global or extern variable, §6.16; pointee of *const T, buffer<const T>, §6.4 *)
             | '[' ']' Type                      (* dynamic array *)
             | '[' Dimension ']' Type            (* array of Dimension elements *)
             | '[' '...' ']' Type                (* array sized by its literal; literals only *)
@@ -776,7 +776,38 @@ of `i8` (§6.6) whose capacity always equals its length.
 - Pointers to `string` and pointers or buffers to mutable values (e.g. `*[]i8`,
   `buffer<i8>`) are not inter-convertible even with a cast.
 - Member access through a pointer auto-dereferences: `p.field`, `p.method()`.
-- There are no pointers to immutable (`const`) storage (§6.16).
+
+**Read-only pointers.** `*const T` points to a `T` that cannot be changed
+through it, and `buffer<const T>` is an unsized buffer of such elements; they
+are C's `const T *`. The pointee is read-only through them, not immutable:
+other paths may still change it, and reads see the current value.
+
+- Through a `*const T` or `buffer<const T>`, nothing can be assigned,
+  incremented, copied into (`.data = {...}`), appended to, or freed, and
+  pointer-receiver methods cannot be called: `p.x = 1`, `*p = v`, `b[i] = v`,
+  `p.arr[0] = 1`, `p.bump()` and `free(p)` are compile errors. Reading,
+  dereferencing to a copy (`v := *p;` is a mutable `T`), value-receiver
+  methods, slicing, and pointer arithmetic (which keeps the type) are allowed.
+- What the pointee holds by value is read-only too (`&p.x` is a `*const int`),
+  but const is shallow (§6.16): a pointer field `p.q` is an ordinary `*U`.
+  Member access follows the last pointer of a chain, so given `pp **const S`,
+  `pp.x` is read-only, and given `pp *const *S` it is not (only `*pp` is).
+- `*T` converts implicitly to `*const T`, `buffer<T>` (or a sized buffer) to
+  `buffer<const T>`, and any pointer or unsized buffer to `*const void`; a
+  read-only pointer converts to `*void` or `*T` only with an explicit cast
+  (`p -> (*T)`), which drops const. As with `*void`, this applies to one level
+  of indirection only (`**T` ↛ `**const T`). Pointers that differ only in const
+  compare with `==`/`!=`.
+- `*const T` is a distinct type: boxed in `any`, it asserts as `*const T`, not
+  `*T`. It has only `T`'s value methods, so it implements an interface only
+  through those.
+- A sized buffer is storage, not a view: `buffer<const T, N>` is an error
+  (declare the variable const instead), and `const` appears only right after
+  `*` or as `buffer<const T>`'s element (`[]const T` and `const const T` are
+  errors).
+- The address of immutable storage (§6.16) is read-only: `&Limit` is a
+  `*const T`, and `Limit.data` of a const array, dynamic array, or string is a
+  `buffer<const T>`.
 
 ### 6.5 Fixed arrays: `[N]T`, `[n]T`, `array<T>`
 
@@ -1323,10 +1354,11 @@ TypeParamGroup = identifier { ',' identifier } [ Constraint ] .
 `const T` as the type of a global variable (`Limit: const int = 10;`) makes
 the variable immutable. It is only allowed there and in `extern` variables
 (§11.6); a local variable, parameter, struct field, element, map, result,
-type argument, pointee, or cast type cannot be `const T` (parameters and
-locals are copies, so const would protect nothing the caller can see). A
+type argument, or cast type cannot be `const T` (parameters and locals are
+copies, so const would protect nothing the caller can see); as a pointee it
+makes a read-only pointer, `*const T` or `buffer<const T>` (§6.4). A
 const variable requires an initializer. `p: const *T` is an immutable pointer
-variable; what it points to is not const.
+variable; what it points to is not const (that is `*const T`, §6.4).
 
 Immutable storage is a const variable and any part of it held by
 value: a struct field, an element of an array, dynamic array, sized buffer, or
@@ -1336,16 +1368,15 @@ incremented, appended to, removed from, deleted from (`delete`), released
 borrowed by a pointer-receiver method (`s.bump()` with `func (p *P) bump()`).
 Value-receiver methods and reading are allowed.
 
-There are **no pointers to immutable storage**: taking its address (`&Limit`,
-`&s.arr[1]`, `&extern.name` of a const extern variable) is a compile error.
+Pointers to immutable storage are read-only (§6.4): its address (`&Limit`,
+`&s.arr[1]`, `&extern.name` of a const extern variable) is a `*const T`, and
+`xs.data` of a const array, string, or dynamic array is a `buffer<const T>`,
+except that a const string's `.data` passed directly as an argument of an
+extern call is a `buffer<i8>`, since the call receives an isolated copy
+(§11.6). A const sized buffer converts, implicitly or with `->`, only to a
+`buffer<const T>` or `*const T`, not to a mutable buffer or pointer.
 Const does not reach through pointers: given `s: const S` with a field
-`q *int`, `*s.q = 1` is allowed. An unsized `buffer<T>` is a pointer, so
-`xs.data` of a const array, string, or dynamic array may only be indexed to
-read an element (`xs.data[i]`); any other use of it is a compile error,
-except that a const string's `.data` may be passed directly as an argument
-of an extern call, which receives an isolated copy (§11.6). For
-the same reason a const sized buffer cannot be converted, implicitly or with
-`->`, to an unsized buffer or a pointer.
+`q *int`, `*s.q = 1` is allowed.
 
 Reading a const variable gives an ordinary value: `n := Limit;` declares a
 mutable `int`, since assignment copies (§12).
@@ -2176,7 +2207,9 @@ AsmLabel    = 'asm' '(' string ')' .
 - They must be called as `extern.name(args)`; a bare `name(...)` is an error.
   The same applies to `extern func` definitions (§11.9).
 - Types must match the C ABI by hand (C `int` is `i32`; Ocean `int` is 64-bit).
-  Use `buffer<i8>` for `char *`, `*void` for `void *`.
+  Use `buffer<i8>` for `char *`, `*void` for `void *`, and their read-only
+  forms (`buffer<const i8>`, `*const void`, `*const T`) for `const char *`,
+  `const void *` and `const T *` (§6.4).
 - An extern parameter or result may be `varint(n)` or `varuint(n)` (directly or
   through a defined type or alias) only when `n` is 8, 16, 32, 64, or 128; the
   first four are passed exactly like `i8`…`int` and `u8`…`uint`, including in
@@ -2493,14 +2526,18 @@ files Clang evaluates, so no C is parsed by hand.
   translated as needed: structs used only through pointers become opaque
   handles, and other typedefs resolve to their underlying types.
 - **Types.** C integer and float types map by size on each target (`long` is
-  `i32` on Windows and Wasm); `char *` becomes `buffer<i8>`; `void *` and
-  function pointers extern func types; arrays `buffer<T, N>`; typedefs become aliases
+  `i32` on Windows and Wasm); `char *` becomes `buffer<i8>`, `void *`
+  `*void`, and a pointer to a const type (`const char *`, `const void *`,
+  `const T *`, or through a typedef of a const type) the read-only
+  `buffer<const i8>`, `*const void`, or `*const T` (§6.4), while a const
+  pointer (`char *const`) does not make its pointee const; a const global
+  (`extern const int x;`) becomes `export extern const`; function pointers
+  become extern func types; arrays `buffer<T, N>`; typedefs become aliases
   (`type T = U;`). Structs and unions with natural layout get their fields: a C
   union becomes an Ocean union (§6.7.2), and an unnamed union or struct
   declared in a field becomes an anonymous `union { ... }` or `struct { ... }`
   type (§6.7.3) in place (a C11 anonymous member is named `anon1`, `anon2`,
-  ...); one that must be opaque, or that C aligns more strictly than 16
-  bytes, gets a named type `Outer_member` instead. Fields are placed at the
+  ...); one that must be opaque gets a named type `Outer_member` instead. Fields are placed at the
   offsets Clang gives them: where `packed` and `aligned` attributes (or
   `#pragma pack`) move a field, it gets `pack` or `align(n)` (§6.7.4); a
   record C aligns more strictly than its fields gets `align(n)` on its first

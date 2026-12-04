@@ -324,7 +324,7 @@ func memberExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
             n.sem = n.name == "length" ? ast.Sem.ArrayLength : (n.name == "capacity" ? ast.Sem.ArrayCapacity : ast.Sem.ArraySize);
             return tInt;
         }
-        if (n.name == "data") { n.sem = ast.Sem.ArrayData; constData(c, n, b.kind == ast.TK.String); return BufferOf(b.kind == ast.TK.String ? tI8 : b.elem, -2); }
+        if (n.name == "data") { n.sem = ast.Sem.ArrayData; return dataType(c, n, b.kind == ast.TK.String, b.kind == ast.TK.String ? tI8 : b.elem); }
         if (n.name == "append" || n.name == "prepend" || n.name == "add" || n.name == "remove" || n.name == "pop" || n.name == "array") {
             n.sem = ast.Sem.Method; n.text = n.name; return tVoid;
         }
@@ -336,7 +336,7 @@ func memberExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     if (b.kind == ast.TK.Dyn || b.kind == ast.TK.String) { err(c, n, "array only has size and data fields: " + n.name); return tInvalid; }
     if (b.kind == ast.TK.Array) {
         if (n.name == "size") { n.sem = ast.Sem.ArraySize; return tInt; }
-        if (n.name == "data") { n.sem = ast.Sem.ArrayData; constData(c, n, false); return BufferOf(b.elem, -2); }
+        if (n.name == "data") { n.sem = ast.Sem.ArrayData; return dataType(c, n, false, b.elem); }
         err(c, n, "array only has size and data fields: " + n.name);
         return tInvalid;
     }
@@ -441,7 +441,7 @@ func unaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
             // the address of a C global (§11.6)
             if (isExternVar(ex)) {
                 n.a.sem = ast.Sem.ExternGlobal;
-                if (ex.constVar) { err(c, n, "cannot take the address of const " + ex.name); return tInvalid; }
+                if (ex.constVar) return ConstPtrTo(ex.ty);
                 return PtrTo(ex.ty);
             }
             // the C function pointer of an extern func or declared extern (§11.9);
@@ -452,11 +452,11 @@ func unaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         t := valueExpr(c, n.a);
         if (t.kind == ast.TK.Invalid) return t;
         checkAddressable(c, n.a, true);
-        // there are no pointers to immutable storage
-        if (constPath(n.a)) { err(c, n, "cannot take the address of " + constRoot(n.a)); return tInvalid; }
-        // nor to storage below its natural alignment
+        // no pointers to storage below its natural alignment
         lf := lowField(c, n.a);
         if (lf != "") { err(c, n, "cannot take the address of packed field " + lf); return tInvalid; }
+        // the address of immutable storage is read-only
+        if (constPath(n.a)) return ConstPtrTo(t);
         return PtrTo(t);
     case scanner.Kind.PlusPlus, scanner.Kind.MinusMinus:
         return incExpr(c, n, n.a);
@@ -790,7 +790,8 @@ func comparable(c *Checker, n *ast.Node, ta *ast.Type, tb *ast.Type) bool {
         if (ta.kind == ast.TK.Named || tb.kind == ast.TK.Named) return Identical(ta, tb);
         return !nilT(c.NumericResult(ta, tb));
     }
-    if (ta.kind == ast.TK.Ptr && tb.kind == ast.TK.Ptr) return IsVoidPtr(ta) || IsVoidPtr(tb);
+    // pointers to the same type compare whether or not one is *const
+    if (ta.kind == ast.TK.Ptr && tb.kind == ast.TK.Ptr) return IsVoidPtr(ta) || IsVoidPtr(tb) || Identical(ta.elem, tb.elem);
     if ((ta.kind == ast.TK.Ptr && tb.kind == ast.TK.Buffer) || (tb.kind == ast.TK.Ptr && ta.kind == ast.TK.Buffer)) return IsVoidPtr(ta) || IsVoidPtr(tb);
     if (ta.kind == ast.TK.Interface || tb.kind == ast.TK.Interface || ta.kind == ast.TK.Union || tb.kind == ast.TK.Union) {
         if (ta.kind == ast.TK.Interface || ta.kind == ast.TK.Union) return c.Assignable(tb, ta) || tb.kind == ast.TK.Interface || tb.kind == ast.TK.Union;
@@ -865,7 +866,8 @@ func rootSym(c *Checker, n *ast.Node) *ast.Symbol {
 
 // constPath reports whether a checked lvalue denotes immutable storage: a
 // const variable or parameter, part of one held by value (a field, an element,
-// a map entry). Const does not reach through pointers or unsized buffers.
+// a map entry), or what a *const T or buffer<const T> reaches. Const does not
+// reach through ordinary pointers or unsized buffers.
 func constPath(n *ast.Node) bool {
     if (nilN(n)) return false;
     switch (n.kind) {
@@ -873,19 +875,29 @@ func constPath(n *ast.Node) bool {
     case ast.NK.Member:
         if (n.sem == ast.Sem.PkgMember) return !nilS(n.sym) && n.sym.constVar;
         if (n.sem == ast.Sem.Field || n.sem == ast.Sem.BitField || n.sem == ast.Sem.ArrayData) {
-            if (nilT(n.a.ty) || n.a.ty.kind == ast.TK.Ptr) return false;
+            if (nilT(n.a.ty)) return false;
+            if (n.a.ty.kind == ast.TK.Ptr) return IsReadOnly(memberPtr(n.a.ty));
             return constPath(n.a);
         }
         return false;
     case ast.NK.Index:
         if (nilT(n.a.ty)) return false;
         u := Underlying(n.a.ty);
-        if (u.kind == ast.TK.Ptr) return false;
+        if (u.kind == ast.TK.Ptr) return u.ro;
         // an unsized buffer is a pointer, except array.data indexed directly
-        if (u.kind == ast.TK.Buffer && u.len == -2) return n.a.kind == ast.NK.Member && n.a.sem == ast.Sem.ArrayData && constPath(n.a);
+        if (u.kind == ast.TK.Buffer && u.len == -2) return u.ro || (n.a.kind == ast.NK.Member && n.a.sem == ast.Sem.ArrayData && constPath(n.a));
         return constPath(n.a);
+    case ast.NK.Unary:
+        return n.op == scanner.Kind.Star && !nilT(n.a.ty) && IsReadOnly(n.a.ty);
     }
     return false;
+}
+
+// memberPtr is the pointer a member access goes through: the last of a
+// chain of pointers (p.x with p a **T goes through the inner *T).
+func memberPtr(t *ast.Type) *ast.Type {
+    for (t.kind == ast.TK.Ptr && !nilT(t.elem) && t.elem.kind == ast.TK.Ptr) t = t.elem;
+    return t;
 }
 
 // lowField names a packed field below its type's alignment that holds the
@@ -919,29 +931,39 @@ func lowField(c *Checker, n *ast.Node) string {
     return "";
 }
 
-// constData rejects array.data of const storage unless it is indexed
-// directly or copy-assigned (which checkWritable reports): the unsized buffer
-// it yields is a pointer, so any other use would let the elements be changed.
-// A string's .data is also allowed as a C call argument, which receives an
-// isolated copy (§11.6).
-func constData(c *Checker, n *ast.Node, isString bool) {
-    if (c.dataOK == n || (isString && c.cDataOK == n) || !constPath(n)) return;
-    if (isString) err(c, n, "cannot use .data of " + constRoot(n) + " except to read an element (.data[i]) or as an extern call argument");
-    else err(c, n, "cannot use .data of " + constRoot(n) + " except to read an element (.data[i])");
-}
-
-// constRoot names what makes a const path immutable, for diagnostics.
+// constRoot names what makes a const path immutable, for diagnostics: the
+// const variable, or the *const T or buffer<const T> it is reached through.
 func constRoot(n *ast.Node) string {
+    // a const variable the path starts from, through fields and elements
+    for (v := n; !nilN(v); v = v.a) {
+        if ((v.kind == ast.NK.Ident || v.kind == ast.NK.ExternRef) && !nilS(v.sym) && v.sym.constVar) return "const " + v.sym.name;
+        if (v.kind == ast.NK.Member && v.sem == ast.Sem.PkgMember && !nilS(v.sym) && v.sym.constVar) return "const " + v.sym.name;
+        if (v.kind != ast.NK.Member && v.kind != ast.NK.Index) break;
+    }
     for (!nilN(n)) {
         if ((n.kind == ast.NK.Ident || n.kind == ast.NK.ExternRef) && !nilS(n.sym) && n.sym.constVar) return "const " + n.sym.name;
         if (n.kind == ast.NK.Member && n.sem == ast.Sem.PkgMember && !nilS(n.sym) && n.sym.constVar) return "const " + n.sym.name;
-        if (n.kind == ast.NK.Member || n.kind == ast.NK.Index) {
-            n = n.a;
-            continue;
+        through := n.kind == ast.NK.Member || n.kind == ast.NK.Index || (n.kind == ast.NK.Unary && n.op == scanner.Kind.Star);
+        if (!through) break;
+        if (!nilN(n.a) && !nilT(n.a.ty)) {
+            pt := n.a.ty.kind == ast.TK.Ptr && n.kind == ast.NK.Member ? memberPtr(n.a.ty) : n.a.ty;
+            if (IsReadOnly(pt)) {
+                what := n.kind == ast.NK.Index && Underlying(pt).kind == ast.TK.Buffer ? "an element of " : "the pointee of ";
+                if (n.a.kind == ast.NK.Ident) return what + n.a.name + " (a " + TypeString(pt) + ")";
+                return what + "a " + TypeString(pt);
+            }
         }
-        break;
+        n = n.a;
     }
     return "a const value";
+}
+
+// dataType is the unsized buffer array.data gives: read-only for const
+// storage (or storage reached through *const T), except a const string's
+// .data as a C call argument, which receives an isolated copy (§11.6).
+func dataType(c *Checker, n *ast.Node, isString bool, elem *ast.Type) *ast.Type {
+    if (!constPath(n) || (isString && c.cDataOK == n)) return BufferOf(elem, -2);
+    return ConstBufferOf(elem);
 }
 
 // checkWritable verifies an assignment target (§10.2).
