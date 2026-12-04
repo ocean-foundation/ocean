@@ -106,7 +106,7 @@ func cLeaves(g *Gen, t *ast.Type, base int, out *[]CLeaf) {
     l: CLeaf;
     l.off = base;
     l.size = sizeOf(g, u);
-    if (u.kind == ast.TK.Float) { l.float = true; l.ty = u.bits == 32 ? "float" : "double"; }
+    if (u.kind == ast.TK.Float) { l.float = true; l.ty = ll(u); }
     else if (u.kind == ast.TK.Int) l.ty = "i" + itoa(u.bits);
     else if (u.kind == ast.TK.Bool) { l.ty = "i8"; l.boolean = true; }
     else l.ty = "ptr";
@@ -171,10 +171,12 @@ func cSigOf(g *Gen, ft *ast.Type) *CSig {
             r := cStructResult(g, abi, rt);
             if (r.kind == 2) { sig.sret = true; gpr--; }
             sig.ret = r;
-        } else sig.ret = cScalar(rt);
+        } else if (cWin128(rt)) sig.ret = cWin128Result(rt);
+        else sig.ret = cScalar(rt);
     }
     for (_, p0 := range ft.params) {
         p := sub(g, p0);
+        if (cWin128(p)) { sig.params.append(cWin128Param(p)); continue; }
         if (!isCStruct(p)) {
             a := cScalar(p);
             u := under(p);
@@ -234,6 +236,23 @@ func cScalar(t *ast.Type) *CArg {
     return a;
 }
 
+// cInt128 reports a 128-bit integer, which Win64 passes through a pointer to
+// a caller copy and returns as <2 x i64> in XMM0, as Clang does.
+func cWin128(t *ast.Type) bool { u := under(t); return cABI() == "win64" && u.kind == ast.TK.Int && u.bits == 128; }
+
+func cWin128Param(t *ast.Type) *CArg {
+    a := new(CArg);
+    a.t = t; a.kind = 2; a.size = 16; a.align = 16;
+    return a;
+}
+
+func cWin128Result(t *ast.Type) *CArg {
+    a := new(CArg);
+    a.t = t; a.size = 16; a.align = 16;
+    cWhole(a, "<2 x i64>");
+    return a;
+}
+
 func cStructParam(g *Gen, abi string, t *ast.Type, gpr *int, fpr *int) *CArg {
     a := newCStruct(g, t);
     leaves := make([]CLeaf);
@@ -260,7 +279,7 @@ func cStructParam(g *Gen, abi string, t *ast.Type, gpr *int, fpr *int) *CArg {
     case "riscv":
         if (!cUnionIn(g, t, false) && riscvFP(a, leaves)) {
             nf := 0; ni := 0;
-            for (_, p := range a.pieces) { if (p == "float" || p == "double") nf++; else ni++; }
+            for (_, p := range a.pieces) { if (cFPTy(p)) nf++; else ni++; }
             if (*fpr >= nf && *gpr >= ni) { *fpr -= nf; *gpr -= ni; a.kind = 1; a.flat = true; cJoin(a); return a; }
             a.pieces = make([]string); a.offs = make([]int);
         }
@@ -304,6 +323,14 @@ func sysvPieces(a *CArg, leaves []CLeaf) bool {
     if (a.size > 16) return false;
     // a scalar below its natural alignment (packed) makes the struct MEMORY
     for (_, l := range leaves) { if (l.off % l.size != 0) return false; }
+    // a struct of one __int128 is that i128 (in two integer registers)
+    for (_, l := range leaves) {
+        if (l.size != 16) continue;
+        if (len(leaves) != 1 || a.size != 16) return false;
+        a.pieces = make([]string); a.offs = make([]int);
+        cPiece(a, "i128", 0);
+        return true;
+    }
     n := (a.size + 7) / 8;
     cls := make([]int);
     for (i := 0; i < n; i++) cls.append(0);
@@ -324,11 +351,8 @@ func sysvPieces(a *CArg, leaves []CLeaf) bool {
         if (first >= 0) {
             l := leaves[first];
             alone := !cUserData(leaves, o + l.size, o + 8);
-            if (cls[i] == 2) {
-                if (l.ty == "double") ty = "double";
-                else if (alone) ty = "float";
-                else ty = "<2 x float>";
-            } else if (!l.float) {
+            if (cls[i] == 2) ty = sseTypeAt(leaves, o, a.size);
+            else if (!l.float) {
                 if (l.ty == "ptr" || l.ty == "i64") ty = l.ty;
                 else if (alone) ty = l.ty;
             }
@@ -338,10 +362,42 @@ func sysvPieces(a *CArg, leaves []CLeaf) bool {
     if (len(a.pieces) == 2) {
         // a small first piece would move the second one off byte 8 in {lo, hi}
         lo := a.pieces[0];
-        if (cTySize(lo) < 8 && cTyAlign(a.pieces[1]) < 8 && alignUp(cTySize(lo), cTyAlign(a.pieces[1])) != 8) a.pieces[0] = lo == "float" ? "double" : "i64";
+        if (cTySize(lo) < 8 && cTyAlign(a.pieces[1]) < 8 && alignUp(cTySize(lo), cTyAlign(a.pieces[1])) != 8) a.pieces[0] = cIsFP(lo) ? "double" : "i64";
     }
     return true;
 }
+
+// sseTypeAt is Clang's IR type for an SSE eightbyte at offset o of a struct
+// of size bytes (GetSSETypeAtOffset): double, a lone float or 16-bit float,
+// two floats as <2 x float>, 16-bit floats as <2 x half> or <4 x half> (or
+// bfloat), and a 16-bit float beside a float as <4 x half>.
+func sseTypeAt(leaves []CLeaf, o int, size int) string {
+    t0 := leafAt(leaves, o);
+    if (t0 == "" || t0 == "double") return "double";
+    rest := size - o;
+    s0 := cTySize(t0);
+    t1 := rest > s0 ? leafAt(leaves, o + s0) : "";
+    if (t1 == "") {
+        if (cIs16(t0) && rest > 4) t1 = leafAt(leaves, o + 4);
+        if (t1 == "") return t0;
+    }
+    if (t0 == "float" && t1 == "float") return "<2 x float>";
+    if (cIs16(t0) && cIs16(t1)) {
+        t2 := rest > 4 ? leafAt(leaves, o + 4) : "";
+        return t2 == "" ? "<2 x " + t0 + ">" : "<4 x " + t0 + ">";
+    }
+    if (cIs16(t0) || cIs16(t1)) return "<4 x half>";
+    return "double";
+}
+
+// leafAt is the IR type of the float scalar at offset o, or "".
+func leafAt(leaves []CLeaf, o int) string {
+    for (_, l := range leaves) { if (l.off == o && l.float) return l.ty; }
+    return "";
+}
+
+func cIs16(ty string) bool { return ty == "half" || ty == "bfloat"; }
+func cFPTy(ty string) bool { return ty == "float" || ty == "double" || cIs16(ty); }
 
 // cUserData reports a leaf overlapping bytes [from, to).
 func cUserData(leaves []CLeaf, from int, to int) bool {
@@ -351,8 +407,9 @@ func cUserData(leaves []CLeaf, from int, to int) bool {
 
 func cTySize(ty string) int {
     switch (ty) {
-    case "float": return 4;
-    case "double", "ptr", "<2 x float>": return 8;
+    case "half", "bfloat": return 2;
+    case "float", "<2 x half>", "<2 x bfloat>": return 4;
+    case "double", "ptr", "<2 x float>", "<4 x half>", "<4 x bfloat>": return 8;
     }
     if (ty[0] == 'i') { b := 0; for (k := 1; k < len(ty); k++) b = b * 10 + (ty[k] - '0') -> int; return (b + 7) / 8; }
     return 8;
@@ -364,7 +421,7 @@ func cTyAlign(ty string) int {
     return sz;
 }
 func alignUp(n int, a int) int { return (n + a - 1) / a * a; }
-func cIsFP(ty string) bool { return ty == "float" || ty == "double" || ty == "<2 x float>"; }
+func cIsFP(ty string) bool { return cFPTy(ty) || ty[0] == '<'; }
 
 // aapcsHFA makes a homogeneous floating-point aggregate direct as [N x float].
 func aapcsHFA(a *CArg, leaves []CLeaf) bool {
@@ -383,7 +440,7 @@ func riscvFP(a *CArg, leaves []CLeaf) bool {
     if (len(leaves) == 0 || len(leaves) > 2) return false;
     if (len(leaves) == 1 && !leaves[0].float) return false;
     if (len(leaves) == 2 && !leaves[0].float && !leaves[1].float) return false;
-    for (_, l := range leaves) { if (l.ty == "ptr") return false; }
+    for (_, l := range leaves) { if (l.ty == "ptr" || (!l.float && l.size > 8)) return false; }
     a.pieces = make([]string); a.offs = make([]int);
     for (_, l := range leaves) cPiece(a, cLeafTy(l), l.off);
     return true;
@@ -483,6 +540,12 @@ func cBuf(g *Gen, a *CArg) string {
 // cArgText passes value v (a struct's address for structs) as parameter a.
 func cArgText(g *Gen, a *CArg, v V) string {
     if (a.kind == 0) return cParam(a.t) + " " + v.r;
+    if (a.kind == 2 && !isCStruct(a.t)) {
+        // a Win64 __int128: a pointer to a copy of the value
+        cp := allocaBytes(g, 16, 16);
+        emit(g, "store i128 " + v.r + ", ptr " + cp);
+        return "ptr align 16 " + cp;
+    }
     if (a.kind == 2) {
         if (a.byval) {
             // byval copies at the call, after later arguments run, so snapshot
@@ -564,6 +627,7 @@ func cEmitCallTo(g *Gen, fn string, sig *CSig, args string, t *ast.Type) V {
     if (sig.ret.kind == 0) { res.r = r; res.t = sig.ret.t; return res; }
     buf := cBuf(g, sig.ret);
     cStoreValue(g, sig.ret, r, buf);
+    if (!isCStruct(sig.ret.t)) { res.r = load(g, sig.ret.t, buf).r; res.t = sig.ret.t; return res; }   // a Win64 __int128
     return freshV(g, buf, sig.ret.t);
 }
 
@@ -590,6 +654,7 @@ func cDefineParams(sig *CSig) string {
 func cParamArg(g *Gen, sig *CSig, i int) string {
     a := sig.params[i];
     name := "%p" + itoa(i);
+    if (a.kind == 2 && !isCStruct(a.t)) return load(g, a.t, name).r;   // a Win64 __int128
     if (a.kind != 1) return name;
     buf := cBuf(g, a);
     if (!a.flat) cStorePiece(g, a.ty, name, buf, a.offs[0]);

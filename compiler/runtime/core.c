@@ -443,10 +443,32 @@ static uint64_t load_u(const void *p, int64_t size) {
     return v;
 }
 
+/* oc_load_float reads a float of any width as a double: f16 (IEEE half) and
+ * bf16 (descriptor flag 128) are decoded from their bits, which every value
+ * of either survives exactly. */
+static double oc_load_float(const OcType *t, const void *p) {
+    if (t->bits == 32) return *(const float *)p;
+    if (t->bits != 16) return *(const double *)p;
+    uint16_t h; memcpy(&h, p, 2);
+    if (t->flags & 128) { uint32_t w = (uint32_t)h << 16; float f; memcpy(&f, &w, 4); return f; }
+    /* rebuild the same value as float bits */
+    uint32_t sign = (uint32_t)(h & 0x8000) << 16, e = (h >> 10) & 31, m = h & 1023, w;
+    if (e == 31) w = sign | 0x7f800000u | (m << 13);
+    else if (e != 0) w = sign | ((e + 112) << 23) | (m << 13);
+    else if (m == 0) w = sign;
+    else {
+        uint32_t fe = 113;   /* a subnormal half: normalize it */
+        while (!(m & 1024)) { m <<= 1; fe--; }
+        w = sign | (fe << 23) | ((m & 1023) << 13);
+    }
+    float f; memcpy(&f, &w, 4);
+    return f;
+}
+
 /* Numeric view of a boxed number for exact cross-type comparison. */
 typedef struct { int kind; /* 0 int, 1 float */ int neg; uint64_t mag[4]; int wide; double f; long double ld; } Num;
 static int num_of(const OcType *t, const void *p, int64_t *ival, uint64_t *uval, double *fval, int *isunsigned) {
-    if (t->kind == K_FLOAT) { *fval = t->bits == 32 ? *(const float *)p : *(const double *)p; return 2; }
+    if (t->kind == K_FLOAT) { *fval = oc_load_float(t, p); return 2; }
     if (t->kind == K_BOOL) return 0;
     if (t->kind != K_INT) return 0;
     if (t->bits > 64) return 3;
@@ -684,7 +706,7 @@ int64_t oc_equal(const void *a, const void *b, const OcType *t) {
         if (t->bits < 64) { uint64_t m = ((uint64_t)1 << t->bits) - 1; x &= m; y &= m; }
         return x == y;
     }
-    case K_FLOAT: return t->bits == 32 ? *(const float *)a == *(const float *)b : *(const double *)a == *(const double *)b;
+    case K_FLOAT: return oc_load_float(t, a) == oc_load_float(t, b);
     case K_BOOL: return (*(const unsigned char *)a & 1) == (*(const unsigned char *)b & 1);
     case K_STRING: return oc_str_eq(*(OcArr *const *)a, *(OcArr *const *)b);
     case K_PTR: return load_u(a, t->size) == load_u(b, t->size);

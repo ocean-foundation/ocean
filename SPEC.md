@@ -142,7 +142,8 @@ exponent  = ( 'e' | 'E' ) [ '+' | '-' ] decimal_digits .   (* decimal only *)
 - Exponents are permitted only on decimal literals. Hexadecimal `p` exponents
   are not supported.
 - Float literals default to `float` (binary64). When a context expects
-  `f32`, the literal is rounded directly to binary32 (§7.4).
+  `f32`, the literal is rounded directly to binary32 (§7.4); when it expects
+  `f16` or `bf16`, it is rounded to binary64 and then to the 16-bit format.
 - A non-finite result at the selected precision is an error.
 
 ### 2.7 Character literals
@@ -647,7 +648,7 @@ _, y := f();
 | Signed integers | `i8`, `i16`, `i32`, `int` (= `i64`) |
 | Unsigned integers | `u8`, `u16`, `u32`, `uint` (= `u64`) |
 | Parameterized integers | `varint(n)` (signed), `varuint(n)` (unsigned), 1 ≤ n ≤ 8,388,608 |
-| Floating point | `f32`, `float` (= `f64`) |
+| Floating point | `f16`, `bf16`, `f32`, `float` (= `f64`) |
 | Boolean | `bool` |
 | String | `string` |
 | No value | `void` (only as an extern result or `*void`) |
@@ -676,7 +677,16 @@ Structs cannot be indexed.
 
 - Integers are two's complement with the stated width. `bool` is 1 bit of
   information.
-- `float` is IEEE-754 binary64; `f32` binary32.
+- `float` is IEEE-754 binary64; `f32` binary32; `f16` binary16 (C's
+  `_Float16`); `bf16` bfloat16 (C's `__bf16`: binary32's sign and 8-bit
+  exponent with a 7-bit fraction). `f16` and `bf16` occupy 2 bytes, aligned
+  to 2.
+- Arithmetic on `f16` and `bf16` is done in `f32` and each result is rounded
+  back to the operand type (correctly rounded, as `f32` holds every exact
+  sum, difference, product and quotient of 16-bit values before rounding);
+  comparisons compare the exact values.
+- Mixing float types in an operation gives the wider type (`f16` with `f32`
+  is `f32`); `f16` with `bf16` gives `f32`, which holds both exactly.
 - Arithmetic on integers **wraps** modulo 2ⁿ of the operation's type.
 
 #### 6.2.1 Parameterized integers: `varint(n)` and `varuint(n)`
@@ -1344,7 +1354,9 @@ assignments, arguments, returns, composite elements, `+=` operands) if:
    with `width(D) ≥ width(A)`, or `A` unsigned, `D` signed and
    `width(D) > width(A)` (e.g. `u8`→`i16`, `i8`→`i32`; not `int`→`i8`, not
    `u64`→`int`, not signed→unsigned), or
-3. `A` is `f32` and `D` is `float` (`f64`), or
+3. both are float types and every value of `A` is a value of `D`: `f16` and
+   `bf16` to `f32` or `float`, and `f32` to `float` (`f16` and `bf16` do not
+   convert implicitly to each other), or
 4. `D` is `any`, or `D` is an interface `A` satisfies, or `A` is itself an
    interface/`any` and `D` is an interface, or
 5. `A` is `null` and `D` (or its underlying type) is an interface, `any`,
@@ -1378,7 +1390,7 @@ to any floating type (they become float literals). Literals out of range are an
 error ("integer literal is out of range"). An integer literal of any width
 becomes a float rounded once, to nearest-even, directly to the destination width.
 A literal too large for that width becomes infinity with a warning ("integer
-literal is out of range for `f32`/`f64` and becomes infinity; cast it with
+literal is out of range for `f16`/`bf16`/`f32`/`f64` and becomes infinity; cast it with
 `->f64` if that is intended"); this also applies to an explicit `->f32` cast.
 An explicit `->f64` (or `->float`) cast suppresses the warning. An untyped
 literal does not convert to a defined type.
@@ -1430,9 +1442,10 @@ outside the `int` range). In a binary operation with a typed integer operand, th
 literal takes the other operand's type if it fits. For example,
 `y: i8 = -2;` and `z: u32 = 531;` use the stated integer types.
 
-A floating-point literal, optionally negated, takes type `f32` in an
-initializer, assignment, compound assignment, argument, return, or composite
-element that expects `f32`. Otherwise it defaults to `float`. String literals
+A floating-point literal, optionally negated, takes type `f32` (or `f16`,
+`bf16`) in an initializer, assignment, compound assignment, argument, return,
+or composite element that expects that type; one out of its range is an
+error. Otherwise it defaults to `float`. String literals
 are `string`.
 
 ### 7.5 Explicit conversions (`x->T`)
@@ -2137,22 +2150,29 @@ AsmLabel    = 'asm' '(' string ')' .
 - Types must match the C ABI by hand (C `int` is `i32`; Ocean `int` is 64-bit).
   Use `buffer<i8>` for `char *`, `*void` for `void *`.
 - An extern parameter or result may be `varint(n)` or `varuint(n)` (directly or
-  through a defined type or alias) only when `n` is 8, 16, 32, or 64; these are
-  passed exactly like `i8`…`int` and `u8`…`uint`, including in calls whose
-  arguments are expanded at run time. Any other width, including widths above
-  64 bits, is an error in the declaration itself ("C has no 6-bit integer
+  through a defined type or alias) only when `n` is 8, 16, 32, 64, or 128; the
+  first four are passed exactly like `i8`…`int` and `u8`…`uint`, including in
+  calls whose arguments are expanded at run time, and `varint(128)` and
+  `varuint(128)` exactly like C's `__int128` and `unsigned __int128` (on
+  Windows x86-64, through a pointer to a copy, and returned in XMM0). Any other
+  width is an error in the declaration itself ("C has no 6-bit integer
   type: …"), because C has no integer of that width.
   Declare a C-sized parameter and cast the value with `->`.
-- Passing an integer wider than 64 bits to an extern, including as a variadic
-  argument, is an error ("integers wider than 64 bits require an explicit
-  narrowing cast for C interoperability"). Narrow it with `->`, or pass a pointer
-  to its storage.
+- `f16` and `bf16` are passed like C's `_Float16` and `__bf16`, also as
+  variadic arguments, where they are not promoted. libffi has no 16-bit
+  floats, so they cannot be passed in calls whose arguments are expanded at
+  run time (a compile error for a parameter or result, a panic for an
+  expanded element). C has neither type on WebAssembly.
+- Passing an integer wider than 64 bits to an extern, other than to a 128-bit
+  parameter, including as a variadic argument, is an error ("integers wider
+  than 64 bits require an explicit narrowing cast for C interoperability").
+  Narrow it with `->`, or pass a pointer to its storage.
 - **Structs by value.** A parameter or the result may be a C-compatible struct,
   passed exactly as C passes the struct with the same fields in the same order
   on the build target (in registers, in stack memory, or through a pointer to a
   copy, as that target's C ABI requires). A struct is C-compatible when it has
   at least one field and every field is
-  - `bool`, a float, an 8, 16, 32 or 64-bit integer (including `varint(n)` and
+  - `bool`, a float, an 8, 16, 32, 64 or 128-bit integer (including `varint(n)` and
     `varuint(n)` of those widths), a pointer, or an unsized `buffer<T>`;
   - a sized buffer `buffer<T, N>` of such elements (a C array `T[N]`); or
   - a C-compatible struct or union (§6.7.2).
@@ -2357,7 +2377,7 @@ through the C ABI.
   unless declared `export extern func`; other packages then call it (and take
   its C function pointer) as `pkg.name`, with the C calling convention.
 - At most one result. Each parameter and the result must be a C ABI scalar:
-  `bool`, a float, an integer of 8, 16, 32, or 64 bits (including `varint(n)`
+  `bool`, a float, an integer of 8, 16, 32, 64, or 128 bits (including `varint(n)`
   and `varuint(n)` of those widths), a pointer (including `*void`), or an
   unsized buffer (`buffer<T>`, received as a C pointer); or a C-compatible
   struct (§11.6), received and returned as C passes it. Strings, arrays,
@@ -2503,10 +2523,11 @@ files Clang evaluates, so no C is parsed by hand.
   instead (`struct _Foo` beside `typedef int Foo;` gives `struct S_Foo`).
   `--raw` keeps C names for types and constants and declares functions and
   globals with plain `extern` (not exported). Functions and globals named by
-  an Ocean keyword or a predeclared type name (`u64`, `string`, ...), static or inline functions, functions taking a
-  `va_list`, and declarations using `long double` (where it is not `double`),
-  `__int128`, complex, or vector types are listed in a trailing comment
-  instead.
+  an Ocean keyword or a predeclared type name (`u64`, `string`, ...), static
+  or inline functions, and declarations using `long double` (where it is not
+  `double`), complex, or vector types are listed in a trailing comment
+  instead. `__int128` becomes `varint(128)` (`varuint(128)` unsigned),
+  `_Float16` and `__fp16` become `f16`, and `__bf16` becomes `bf16`.
 - **Targets.** Output is for the build target unless `--targets` lists
   targets (`x86_64-linux,aarch64-macos`, `native`, `all`, or `installed`,
   every target whose C headers are available): declarations that
