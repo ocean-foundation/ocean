@@ -2070,10 +2070,24 @@ dispatches dynamically.
 
 ```
 ExternDecl = [ 'export' ] 'extern' ( Type | 'void' ) identifier
-             '(' [ 'void' | ExternParam { ',' ExternParam } [ ',' '...' ] ] ')' ';'
-           | [ 'export' ] 'extern' Type identifier ';' .   (* a C global variable *)
+             '(' [ 'void' | ExternParam { ',' ExternParam } [ ',' '...' ] ] ')' [ AsmLabel ] ';'
+           | [ 'export' ] 'extern' Type identifier [ AsmLabel ] ';' .   (* a C global variable *)
 ExternParam = Type [ identifier | '_' ] .
+AsmLabel    = 'asm' '(' string ')' .
 ```
+
+- **C symbol names.** A declaration binds the C symbol of its name unless an
+  `asm("symbol")` label names the symbol, as C's asm labels do:
+  `extern i32 scanf(buffer<i8> fmt, ...) asm("__isoc99_scanf");` is called
+  as `extern.scanf` but links to `__isoc99_scanf`. The label is the
+  assembler-level name, used exactly: the target's C symbol prefix is not
+  added, so on macOS `asm("_fopen$UNIX2003")` names the symbol that C's
+  `fopen` there binds. It is a non-empty string of letters, digits, `_`,
+  `$`, `.` and `@`. Every redeclaration of the name in its package must give
+  the same label (or none). Agreement between declarations (below) is by C
+  symbol: two declarations of different names that bind one symbol must
+  agree, and `extern T f();` and `extern T g() asm("f");` (`asm("_f")` on
+  macOS) are declarations of one symbol.
 
 - **Extern variables.** `extern T name;` declares a C global variable, used
   as `extern.name`: read, assigned, and addressed (`&extern.name` is `*T`)
@@ -2436,7 +2450,9 @@ files Clang evaluates, so no C is parsed by hand.
   its C name (`cstdio.stdout`); thread-local globals are not translated.
 - **Functions.** Each linkable function becomes an `export extern`
   declaration (§11.6), called from other packages under its C name
-  (`zlib.deflate(...)`); no wrappers are generated. Types and constants are
+  (`zlib.deflate(...)`); no wrappers are generated. A function or global
+  that C binds to another symbol with an asm label (glibc's `scanf` is
+  `__isoc99_scanf`) keeps it as `asm("...")`. Types and constants are
   capitalized to export them (`z_stream` becomes `Z_stream`), choosing names
   that do not collide with the exported C function and variable names.
   Typedef names are chosen before struct, union, and enum tags; a tag whose
