@@ -1128,8 +1128,15 @@ or `align`.
   offset 1. A blank bitfield `_ T : n` is `n` padding bits in the unit:
   `struct { pack align(4) a i32 : 30; pack _ u8 : 2; pack b i32 : 4; }`
   puts `b` at bit 32, as C does when a bitfield would straddle its type.
-- **Packed fields must be plain data**, as union fields are (§6.7.2), and
-  cannot have a type-parameter type.
+- **A packed field may have any type**, owned ones (strings, arrays, dynamic
+  arrays, maps, interfaces, function values, enums) and type parameters
+  included. Copies, zero values, releasing, equality, hashing, boxing and
+  reflection reach a field below its alignment through an aligned copy, as do
+  `append` and the other dynamic-array methods, map writes, `delete` and
+  `free` on it, so the runtime never touches a misaligned owned value. A
+  deferred `delete`, `free` or dynamic-array method on a packed field is an
+  error (the deferred call would keep its misaligned address); copy the
+  value to a local first.
 - A field placed below its type's natural alignment, and everything stored in
   it, is **not addressable**. These are compile errors:
   - `&s.field`, or `&` of anything stored in such a field;
