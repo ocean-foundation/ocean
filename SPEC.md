@@ -2559,10 +2559,23 @@ files Clang evaluates, so no C is parsed by hand.
   instead (`struct _Foo` beside `typedef int Foo;` gives `struct S_Foo`).
   `--raw` keeps C names for types and constants and declares functions and
   globals with plain `extern` (not exported). Functions and globals named by
-  an Ocean keyword or a predeclared type name (`u64`, `string`, ...), static
-  or inline functions, and declarations using `long double` (where it is not
-  `double`), complex, or vector types are listed in a trailing comment
-  instead. `__int128` becomes `varint(128)` (`varuint(128)` unsigned),
+  an Ocean keyword or a predeclared type name (`u64`, `string`, ...), and
+  declarations using `long double` (where it is not `double`), complex, or
+  vector types are listed in a trailing comment instead.
+- **Static and inline functions** defined in a header have no symbol to
+  bind, so cgen compiles each for the target: a C wrapper taking every
+  argument and the result through one array of pointers is compiled by
+  Clang at `-O2` (with the function inlined into it), and its instructions,
+  with the constants, strings and static data they use (each local symbol
+  renamed for the function), become an `asm` block (§10.13) inside an
+  exported Ocean function of the C function's name that calls them as a
+  local subroutine: `static inline double scale(double x)` becomes
+  `func Scale(x f64) f64` in `target x86_64/linux { ... }` and the like. The
+  block passes only the argument array, saves the registers Ocean's `asm`
+  blocks keep (AArch64 `x9`–`x15`, RISC-V `t3`–`t6`), and aligns the stack
+  (with Win64's shadow space). Variadic ones, and all of them on
+  WebAssembly, are listed in the trailing comment. A function-local
+  `static` keeps one instance per Ocean program. `__int128` becomes `varint(128)` (`varuint(128)` unsigned),
   `_Float16` and `__fp16` become `f16`, and `__bf16` becomes `bf16`.
 - **Targets.** Output is for the build target unless `--targets` lists
   targets (`x86_64-linux,aarch64-macos`, `native`, `all`, or `installed`,

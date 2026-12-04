@@ -1,0 +1,385 @@
+package cgen;
+import "github.com/ocean-foundation/ocean/compiler/scanner";
+import "github.com/ocean-foundation/ocean/compiler/util";
+import "strings";
+import "strconv";
+
+// ---- static inline functions ----
+//
+// A static inline function has no symbol to bind, so cgen compiles it for
+// each target: a C wrapper taking every argument and the result through one
+// array of pointers,
+//
+//   void __oc_w_f(void **a) { *(__typeof__(f(...)) *)a[2] = f(*(__typeof__(int) *)a[0], ...); }
+//
+// is compiled by Clang at -O2 to assembly (f inlined into it), and the
+// wrapper's instructions, with the constants, strings and static data they
+// use, become an asm block inside an Ocean function of f's name that calls
+// them as a local subroutine:
+//
+//   target x86_64/linux { func F(x i32, y i32) i32 { ...; asm x86_64 { <call 1>; ... } return r; } }
+//
+// Passing everything through memory means the C calling convention is the
+// target's own; the block only calls the wrapper. It saves the registers
+// Ocean's asm blocks do not clobber, and aligns the stack (with Win64's
+// shadow space). Every local symbol is renamed per function. WebAssembly
+// cannot run such blocks, so there the function is not translated.
+
+// An Inline is an own static inline function with a body.
+struct Inline { name string; node *J; params []string; code string; why string; }
+
+// wrapperName is the C name of f's wrapper.
+func wrapperName(name string) string { return "__oc_w_" + name; }
+
+// inlineWrapper writes f's C wrapper, or returns "" when f cannot have one.
+func inlineWrapper(f *Inline, ft *CT) string {
+    b: util.Buf;
+    n := len(ft.params);
+    b.Add("void ").Add(wrapperName(f.name)).Add("(void **a) { ");
+    call := f.name + "(";
+    for (i, p := range f.params) {
+        if (i > 0) call += ", ";
+        call += "*(__typeof__(" + p + ") *)a[" + strconv.Itoa(i) + "]";
+    }
+    call += ")";
+    if (ft.elem.kind == 'b' && ft.elem.name == "void") b.Add(call).Add("; }\n");
+    else b.Add("*(__typeof__(").Add(call).Add(") *)a[").Add(strconv.Itoa(n)).Add("] = ").Add(call).Add("; }\n");
+    return b.String();
+}
+
+// probeInlines compiles every own static inline function's wrapper for the
+// target and extracts its assembly.
+func probeInlines(g *Gen, o *Options, dir string, base []string) {
+    if (len(g.inlines) == 0) return;
+    if (g.target.Wasm()) { for (_, f := range g.inlines) f.why = "static inline function (WebAssembly cannot run the assembly it is translated to)"; return; }
+    src: util.Buf;
+    src.Add(includes(o));
+    ready := make([]*Inline);
+    for (_, f := range g.inlines) {
+        ft := inlineType(f.node);
+        if (ft.kind != 'f') { f.why = "cannot parse its type " + f.node.qualType(); continue; }
+        if (ft.variadic) { f.why = "variadic static inline function"; continue; }
+        if (len(f.params) != len(ft.params)) { f.why = "static inline function without a prototype"; continue; }
+        src.Add(inlineWrapper(f, ft));
+        ready.append(f);
+    }
+    if (len(ready) == 0) return;
+    text, ok := compileAsm(g, dir, base, src.String());
+    if (!ok) {
+        // isolate the functions whose wrapper does not compile
+        for (_, f := range ready) {
+            one: util.Buf;
+            one.Add(includes(o)).Add(inlineWrapper(f, inlineType(f.node)));
+            t1, ok1 := compileAsm(g, dir, base, one.String());
+            if (!ok1) { f.why = "its C wrapper did not compile for " + g.target.Name(); continue; }
+            f.code, f.why = extractWrapper(g, t1, f.name);
+        }
+        return;
+    }
+    for (_, f := range ready) f.code, f.why = extractWrapper(g, text, f.name);
+}
+
+func inlineType(f *J) *CT {
+    ft := parseCType(f.qualType());
+    if (ft.kind != 'f') ft = parseCType(f.get("type").str("desugaredQualType"));
+    return ft;
+}
+
+// compileAsm compiles C source for the target to assembly at -O2, position
+// independent, without unwind tables or stack protectors, in the syntax
+// Ocean's asm blocks use (Intel on x86-64).
+func compileAsm(g *Gen, dir string, base []string, src string) (string, bool) {
+    path := dir + "/inline.c";
+    util.WriteFile(path, src);
+    args := make([]string);
+    args.append(base...);
+    args.append("-w", "-O2", "-S", "-fPIC", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables", "-fno-exceptions",
+        "-fno-stack-protector", "-fcf-protection=none", "-fno-stack-clash-protection");
+    if (g.target.arch == "x86_64") args.append("-masm=intel");
+    if (g.target.arch == "aarch64" && g.target.system == "linux") args.append("-ffixed-x18");
+    args.append("-o", dir + "/inline.s", path);
+    if (!runTo(args, dir + "/inline.out", dir + "/inline.err")) return "", false;
+    return readText(dir + "/inline.s"), true;
+}
+
+// ---- assembly ----
+
+// An AsmData is a data object of the compiled file: a label with its
+// section, alignment and data directives, or a zero-filled symbol.
+struct AsmData { name string; section string; align string; lines []string; fill string; }
+
+func (g *Gen) macho() bool { return g.target.system == "macos"; }
+func (g *Gen) coff() bool { return g.target.system == "windows"; }
+
+// stripComment drops the target's assembly comment from a line (outside
+// string literals).
+func (g *Gen) stripComment(line string) string {
+    quote := false;
+    for (i := 0; i < len(line); i++) {
+        c := line[i];
+        if (quote) { if (c == '\\') { i++; continue; } if (c == '"') quote = false; continue; }
+        if (c == '"') { quote = true; continue; }
+        if (c == '/' && i + 1 < len(line) && line[i + 1] == '/') return line[0:i];
+        if (c == '#' && g.target.arch != "aarch64") return line[0:i];
+        if (c == ';' && g.macho() && g.target.arch == "aarch64") return line[0:i];
+    }
+    return line;
+}
+
+func isSymByte(c i8) bool { return isIdentByte(c) || c == '.' || c == '$'; }
+
+// labelOf returns the label a line defines (`name:`), or "".
+func labelOf(line string) string {
+    k := 0;
+    for (k < len(line) && isSymByte(line[k])) k++;
+    if (k == 0 || k >= len(line) || line[k] != ':') return "";
+    if (strings.TrimSpace(line[k + 1:]) != "") return "";
+    return line[0:k];
+}
+
+// sectionOf returns the section a directive switches to ("" if none): "text"
+// for code, otherwise its specification, without a COFF comdat.
+func (g *Gen) sectionOf(d string) string {
+    if (d == ".text") return "text";
+    if (d == ".data") return ".data";
+    if (d == ".bss") return ".bss";
+    if (!strings.HasPrefix(d, ".section")) return "";
+    spec := strings.TrimSpace(d[8:]);
+    if (strings.HasPrefix(spec, ".text") || strings.HasPrefix(spec, "__TEXT,__text")) return "text";
+    if (g.coff()) {
+        // `.rdata,"dr",discard,__real@...`: keep the section, not the comdat
+        parts := strings.Split(spec, ",");
+        if (len(parts) >= 2) spec = parts[0] + "," + parts[1];
+    }
+    return spec;
+}
+
+// extractWrapper returns the asm block body for f's wrapper in the compiled
+// file, or why it cannot be used.
+func extractWrapper(g *Gen, text string, name string) (string, string) {
+    sym := (g.macho() ? "_" : "") + wrapperName(name);
+    body := make([]string);
+    datas := make([]*AsmData);
+    locals := make(map[string]bool);
+    section := "text";
+    align := "";
+    inFn := false; found := false;
+    cur := zero(*AsmData);
+    for (_, raw := range strings.Split(text, "\n")) {
+        line := strings.TrimSpace(g.stripComment(raw));
+        if (line == "") continue;
+        l := labelOf(line);
+        if (line[0] == '.' && l == "") {
+            word := line;
+            sp := strings.IndexAny(line, " \t");
+            if (sp > 0) word = line[0:sp];
+            s := g.sectionOf(line);
+            if (s != "") { section = s; align = ""; cur = zero(*AsmData); if (inFn && s != "text") inFn = false; continue; }
+            if (word == ".globl" || word == ".def" || word == ".cfi_endproc") { inFn = false; cur = zero(*AsmData); continue; }
+            if (word == ".p2align" || word == ".align" || word == ".balign") { align = line; continue; }
+            if (word == ".local") { locals[strings.TrimSpace(line[sp:])] = true; continue; }
+            if (word == ".comm" || word == ".lcomm" || word == ".zerofill") {
+                d := new(AsmData);
+                d.fill = word; d.lines.append(strings.TrimSpace(line[sp:]));
+                parts := strings.Split(d.lines[0], ",");
+                d.name = strings.TrimSpace(parts[word == ".zerofill" ? 2 : 0]);
+                datas.append(d);
+                continue;
+            }
+            if (inFn) continue;   // .cfi_*, .loh, .seh_*, .p2align inside code
+            if (!nilAD(cur) && dataDirective(word)) cur.lines.append(line);
+            continue;
+        }
+        if (l != "") {
+            if (l == sym) { inFn = true; found = true; continue; }
+            if (strings.HasPrefix(l, ".Lfunc_end")) { inFn = false; continue; }
+            if (inFn) { body.append(line); locals[l] = true; continue; }
+            if (section != "text") {
+                cur = new(AsmData);
+                cur.name = l; cur.section = section; cur.align = align; align = "";
+                datas.append(cur);
+            }
+            continue;
+        }
+        if (inFn) body.append(line);
+    }
+    if (!found) return "", "Clang emitted no code for its wrapper on " + g.target.Name();
+    for (_, d := range datas) locals[d.name] = true;
+    // the data the code needs, and the data that data needs
+    need := make(map[string]bool);
+    queue := make([]string);
+    for (_, line := range body) { for (_, s := range symbolsIn(line, locals)) { if (!isSet(need, s)) { need[s] = true; queue.append(s); } } }
+    for (len(queue) > 0) {
+        s := queue[len(queue) - 1];
+        queue.pop();
+        for (_, d := range datas) {
+            if (d.name != s || d.fill != "") continue;
+            for (_, line := range d.lines) { for (_, t := range symbolsIn(line, locals)) { if (!isSet(need, t)) { need[t] = true; queue.append(t); } } }
+        }
+    }
+    // unique names for every local symbol
+    names := make(map[string]string);
+    k := 0;
+    prefix := g.macho() ? "Locw_" : ".Locw_";
+    zerofilled := make(map[string]bool);
+    for (_, d := range datas) { if (d.fill == ".zerofill") zerofilled[d.name] = true; }
+    for (s, _ := range locals) {
+        // a Mach-O zero-filled symbol must not be assembler-temporary
+        names[s] = (isSet(zerofilled, s) ? "_ocw_" : prefix) + name + "_" + strconv.Itoa(k);
+        k++;
+    }
+    out: util.Buf;
+    bodyL := prefix + name + "_body"; endL := prefix + name + "_end";
+    for (_, line := range g.trampoline(bodyL, endL)) out.Add(line).Add("\n");
+    out.Add(bodyL).Add(":\n");
+    for (_, line := range body) out.Add(renameSyms(line, names)).Add("\n");
+    out.Add(endL).Add(":\n");
+    usedData := false;
+    for (_, d := range datas) {
+        if (!isSet(need, d.name)) continue;
+        if (d.fill != "") {
+            if (d.fill == ".zerofill") {
+                out.Add(".zerofill ").Add(renameSyms(d.lines[0], names)).Add("\n");
+            } else {
+                if (g.coff() || d.fill == ".lcomm") out.Add(".lcomm ").Add(renameSyms(d.lines[0], names)).Add("\n");
+                else out.Add(".local ").Add(names[d.name]).Add("\n.comm ").Add(renameSyms(d.lines[0], names)).Add("\n");
+            }
+            continue;
+        }
+        usedData = true;
+        if (g.macho()) out.Add(".section ").Add(d.section).Add("\n");
+        else out.Add(".pushsection ").Add(d.section).Add("\n");
+        if (d.align != "") out.Add(d.align).Add("\n");
+        out.Add(names[d.name]).Add(":\n");
+        for (_, line := range d.lines) out.Add(renameSyms(line, names)).Add("\n");
+        if (!g.macho()) out.Add(".popsection\n");
+    }
+    if (usedData && g.macho()) out.Add(".section __TEXT,__text,regular,pure_instructions\n");
+    return out.String(), "";
+}
+
+func nilAD(d *AsmData) bool { return (d -> int) == 0; }
+
+// dataDirective reports a directive that emits data into a data object.
+func dataDirective(word string) bool {
+    for (_, w := range []string{".byte", ".short", ".hword", ".2byte", ".word", ".long", ".4byte", ".int", ".quad", ".8byte", ".xword",
+        ".ascii", ".asciz", ".string", ".zero", ".space", ".skip", ".float", ".double", ".single", ".p2align", ".align", ".balign"}) {
+        if (word == w) return true;
+    }
+    return false;
+}
+
+// symbolsIn lists the local symbols a line mentions (outside strings).
+func symbolsIn(line string, locals map[string]bool) []string {
+    out := make([]string);
+    quote := false;
+    i := 0;
+    for (i < len(line)) {
+        c := line[i];
+        if (quote) { if (c == '\\') i++; else if (c == '"') quote = false; i++; continue; }
+        if (c == '"') { quote = true; i++; continue; }
+        if (!isSymByte(c)) { i++; continue; }
+        j := i;
+        for (j < len(line) && isSymByte(line[j])) j++;
+        tok := line[i:j];
+        if (isSet(locals, tok)) out.append(tok);
+        i = j;
+    }
+    return out;
+}
+
+// renameSyms replaces the local symbols a line mentions with their new names.
+func renameSyms(line string, names map[string]string) string {
+    b: util.Buf;
+    quote := false;
+    i := 0;
+    for (i < len(line)) {
+        c := line[i];
+        if (quote) { b.Addc(c); if (c == '\\' && i + 1 < len(line)) { i++; b.Addc(line[i]); } else if (c == '"') quote = false; i++; continue; }
+        if (c == '"') { quote = true; b.Addc(c); i++; continue; }
+        if (!isSymByte(c)) { b.Addc(c); i++; continue; }
+        j := i;
+        for (j < len(line) && isSymByte(line[j])) j++;
+        tok := line[i:j];
+        n, ok := names[tok];
+        b.Add(ok ? n : tok);
+        i = j;
+    }
+    return b.String();
+}
+
+// trampoline calls the wrapper at bodyL with the argument array ${p}, saving
+// what Ocean's asm blocks keep, and continues at endL.
+func (g *Gen) trampoline(bodyL string, endL string) []string {
+    switch (g.target.arch) {
+    case "x86_64":
+        win := g.coff();
+        out := []string{(win ? "mov rcx, ${p}" : "mov rdi, ${p}"), "mov rbx, rsp", "and rsp, -16"};
+        if (win) out.append("sub rsp, 32");
+        out.append("call " + bodyL, "mov rsp, rbx", "jmp " + endL);
+        return out;
+    case "aarch64":
+        // x9-x15 are not clobbered by a block with operands
+        return []string{"ldr x0, ${p}", "stp x9, x10, [sp, #-64]!", "stp x11, x12, [sp, #16]", "stp x13, x14, [sp, #32]", "stp x15, x30, [sp, #48]",
+            "bl " + bodyL, "ldp x15, x30, [sp, #48]", "ldp x13, x14, [sp, #32]", "ldp x11, x12, [sp, #16]", "ldp x9, x10, [sp], #64", "b " + endL};
+    case "riscv64":
+        // t3-t6 are not clobbered by a block with operands
+        return []string{"ld a0, ${p}", "addi sp, sp, -48", "sd t3, 0(sp)", "sd t4, 8(sp)", "sd t5, 16(sp)", "sd t6, 24(sp)", "sd ra, 32(sp)",
+            "jal ra, " + bodyL, "ld ra, 32(sp)", "ld t6, 24(sp)", "ld t5, 16(sp)", "ld t4, 8(sp)", "ld t3, 0(sp)", "addi sp, sp, 48", "j " + endL};
+    }
+    return make([]string);
+}
+
+// inlineFunction emits f as an Ocean function around its assembly.
+func (g *Gen) inlineFunction(f *Inline) {
+    what := "function " + f.name;
+    if (f.why != "") { g.skip(what, f.why); return; }
+    if (f.code == "") { g.skip(what, "static inline function"); return; }
+    ft := inlineType(f.node);
+    ret := "void";
+    if (!(ft.elem.kind == 'b' && ft.elem.name == "void")) {
+        r, why := g.oType(ft.elem, "", true);
+        if (why != "" || r == "") { g.skip(what, "result: " + why); return; }
+        ret = r;
+    }
+    types := make([]string);
+    names := make([]string);
+    params := make([]*J);
+    for (_, p := range f.node.inner()) { if (p.str("kind") == "ParmVarDecl") params.append(p); }
+    for (i, pt := range ft.params) {
+        t, w := g.oType(pt, "", true);
+        if (w != "" || t == "void") { g.skip(what, "parameter " + strconv.Itoa(i + 1) + ": " + w); return; }
+        types.append(t);
+        pn := i < len(params) ? params[i].str("name") : "";
+        if (pn == "" || scanner.IsKeyword(pn) || pn == "_" || builtinName(pn) || pn == "r" || pn == "args" || pn == "p" || (len(pn) > 1 && pn[0] == 'v' && isDigits(pn[1:]))) pn = "a" + strconv.Itoa(i);
+        names.append(pn);
+    }
+    n := len(types);
+    slots := n + (ret == "void" ? 0 : 1);
+    b: util.Buf;
+    b.Add("func ").Add(g.nameFor("fi:" + f.name, f.name)).Add("(");
+    for (i, t := range types) { if (i > 0) b.Add(", "); b.Add(names[i]).Add(" ").Add(t); }
+    b.Add(")");
+    if (ret != "void") b.Add(" ").Add(ret);
+    b.Add(" {\n");
+    for (i, nm := range names) b.Add("    v").Add(strconv.Itoa(i)).Add(" := ").Add(nm).Add(";\n");
+    if (ret != "void") b.Add("    r: ").Add(ret).Add(" = zero(").Add(ret).Add(");\n");
+    if (slots > 0) {
+        b.Add("    args: buffer<*void, ").Add(strconv.Itoa(slots)).Add(">;\n");
+        for (i := 0; i < n; i++) b.Add("    args[").Add(strconv.Itoa(i)).Add("] = (&v").Add(strconv.Itoa(i)).Add(") -> (*void);\n");
+        if (ret != "void") b.Add("    args[").Add(strconv.Itoa(n)).Add("] = (&r) -> (*void);\n");
+        b.Add("    p: *void = (&args) -> (*void);\n");
+    } else b.Add("    p: *void = zero(*void);\n");
+    b.Add("    asm ").Add(g.target.arch).Add(" {\n");
+    for (_, line := range strings.Split(f.code, "\n")) { if (line != "") b.Add("        ").Add(line).Add("\n"); }
+    b.Add("    }\n");
+    if (ret != "void") b.Add("    return r;\n");
+    b.Add("}");
+    g.emit("fi:" + f.name, 4, 0, b.String());
+}
+
+func isDigits(s string) bool {
+    if (s == "") return false;
+    for (i := 0; i < len(s); i++) { if (s[i] < '0' || s[i] > '9') return false; }
+    return true;
+}
