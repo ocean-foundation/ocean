@@ -924,30 +924,93 @@ func IsBlankField(f *ast.FieldInfo) bool { return f.name == "_" && !f.valueParam
 // Anonymous types are structural: every one with the same kind, field names,
 // field types and bitfield widths in the same order (in any package) is the
 // same type, represented by one synthetic struct symbol.
+//
+// One whose fields mention type parameters of an enclosing generic is an
+// implicit generic over those parameters, instantiated with them; once
+// substitution makes them concrete, Subst rebuilds it as the concrete
+// anonymous type of its fields (concreteAnon), so struct { v T; } with T =
+// int is struct { v int; }.
 func anonStruct(c *Checker, n *ast.Node) *ast.Type {
     s := newSym(c, ast.SK.Struct, n.flag ? "union" : "struct", n);
     s.anon = true;
     s.state = 1;
     resolveStruct(c, s);
     s.state = 2;
-    key := n.flag ? "u{" : "s{";
+    params := make([]*ast.Symbol);
     for (_, f := range s.fields) {
-        if (HasParams(f.ty)) { err(c, f.node, "anonymous struct and union fields cannot use type parameters; declare a named generic struct"); return tInvalid; }
         for (at := f.ty; at.kind == ast.TK.Array; at = at.elem) {
             if (at.len < 0) { err(c, f.node, "anonymous struct and union fields need constant array lengths"); return tInvalid; }
         }
         if (f.ty.kind == ast.TK.Invalid) return tInvalid;
-        key += f.name + ":" + TypeKey(f.ty) + ":" + itoa(f.bits) + ":" + (f.pack ? "p" : "") + itoa(f.align) + ";";
+        collectParams(f.ty, &params, 0);
     }
-    key += "}";
-    if (s.packed) key = "pack " + key;
+    key := anonShapeKey(s.isUnion, s.packed, s.fields);
     cached, ok := c.anonTypes[key];
     if (ok) { n.sym = cached.sym; return cached; }
     s.name = anonName(s);
-    c.anonTypes[key] = s.ty;
     n.sym = s;
+    if (len(params) > 0) {
+        for (_, p := range params) { if (nilT(p.ty)) p.ty = ParamType(p); }
+        s.typeParams = params;
+        s.self = zero(*ast.Type);
+        s.ty = selfType(c, s);
+        c.anonTypes[key] = s.ty;
+        return s.ty;
+    }
+    c.anonTypes[key] = s.ty;
     c.CheckLayoutSize(n, s.ty);
     checkInstanceBitfields(c, n, s.ty);
+    return s.ty;
+}
+
+// anonShapeKey is the structural identity of an anonymous struct or union.
+func anonShapeKey(isUnion bool, packed bool, fields []*ast.FieldInfo) string {
+    key := isUnion ? "u{" : "s{";
+    for (_, f := range fields) key += f.name + ":" + TypeKey(f.ty) + ":" + itoa(f.bits) + ":" + (f.pack ? "p" : "") + itoa(f.align) + ";";
+    key += "}";
+    if (packed) key = "pack " + key;
+    return key;
+}
+
+// collectParams appends the type parameters t mentions, once each.
+func collectParams(t *ast.Type, out *[]*ast.Symbol, depth int) {
+    if (nilT(t) || depth > 64) return;
+    switch (t.kind) {
+    case ast.TK.Param:
+        for (_, p := range *out) { if (p == t.sym) return; }
+        out.append(t.sym);
+    case ast.TK.Ptr, ast.TK.Dyn, ast.TK.Array, ast.TK.Buffer: collectParams(t.elem, out, depth + 1);
+    case ast.TK.Map: collectParams(t.key, out, depth + 1); collectParams(t.elem, out, depth + 1);
+    case ast.TK.Func, ast.TK.Tuple:
+        for (_, p := range t.params) collectParams(p, out, depth + 1);
+        for (_, r := range t.results) collectParams(r, out, depth + 1);
+    case ast.TK.Struct, ast.TK.Enum, ast.TK.Interface:
+        for (_, a := range t.args) collectParams(a, out, depth + 1);
+    case ast.TK.Union:
+        for (_, a := range t.terms) collectParams(a, out, depth + 1);
+    }
+}
+
+// concreteAnon is the concrete anonymous type of an implicit generic one
+// instantiated with concrete arguments: the anonymous type of its fields
+// after substitution, so it is identical to one written with those types.
+func concreteAnon(c *Checker, t *ast.Type) *ast.Type {
+    g := t.sym;
+    env := makeEnv(g.typeParams, t.args);
+    fields := make([]*ast.FieldInfo);
+    for (_, f := range g.fields) {
+        nf := new(ast.FieldInfo);
+        nf.name = f.name; nf.ty = Subst(f.ty, env); nf.bits = f.bits; nf.pack = f.pack; nf.align = f.align; nf.node = f.node;
+        fields.append(nf);
+    }
+    key := anonShapeKey(g.isUnion, g.packed, fields);
+    cached, ok := c.anonTypes[key];
+    if (ok) return cached;
+    s := newSym(c, ast.SK.Struct, g.isUnion ? "union" : "struct", g.node);
+    s.anon = true; s.isUnion = g.isUnion; s.packed = g.packed; s.fields = fields; s.state = 2;
+    s.name = anonName(s);
+    s.ty = selfType(c, s);
+    c.anonTypes[key] = s.ty;
     return s.ty;
 }
 

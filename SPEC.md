@@ -993,9 +993,13 @@ struct Outer { tag int; val union { i i32; f f32; }; }
   bitfield widths, and `pack`/`align(n)` modifiers in the same order, wherever they are written (in any
   package). They are never identical to a named struct.
 - Fields follow the rules of named structs and unions (§6.7, §6.7.2), except
-  that anonymous types have no type or value parameters, their fields
-  cannot mention type parameters of an enclosing generic declaration, and
+  that anonymous types have no type or value parameters of their own, and
   array lengths in their fields must be integer literals.
+- Fields may mention type parameters of an enclosing generic declaration:
+  `func pair<T>(a, b T) struct { first T; second T; }`. Each instantiation
+  gives the anonymous type of the substituted fields, so `pair<int>` returns
+  exactly `struct { first int; second int; }`, identical to that type written
+  anywhere else (and boxed values of it assert to it).
 - They have no methods; they are C-compatible (§11.6) under the same rules as
   named structs.
 
