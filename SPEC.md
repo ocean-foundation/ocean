@@ -1018,9 +1018,8 @@ or `align`.
 - **`pack name T;`** gives the field alignment 1: it starts right after the
   previous field, with no padding. In `Header`, `length` is at offset 1.
 - **`align(n) name T;`** raises the field's alignment to at least `n`. `n` is
-  a constant integer expression, a power of two from 1 through 16 (16 is the
-  alignment every Ocean allocation guarantees). `pack align(n)` sets it to
-  exactly `n`.
+  a constant integer expression, a power of two from 1 through 4096.
+  `pack align(n)` sets it to exactly `n`.
 - **`pack struct` / `pack union`**, and `pack struct { ... }` or
   `pack union { ... }` for an anonymous type, pack every field. A packed
   struct with no `align(n)` field has alignment 1 and no padding at all.
@@ -1028,6 +1027,11 @@ or `align`.
   rounded up to it, so `align(n)` also aligns every variable, element, and
   allocation of the struct. These match GCC and Clang's `packed` and
   `aligned(n)` attributes on members and structs.
+- Heap allocations (`new`, dynamic arrays, maps, boxed values, closure
+  environments) are aligned to 16, or to the strictest struct or union
+  alignment in the program when that is larger. A program with an alignment
+  above 16 pays for it on every allocation (up to that many bytes each), so
+  keep large alignments to the types that need them.
 - The modifiers apply to every name in a grouped declaration
   (`pack a, b u16;`). Value parameters cannot be packed or aligned.
 - **Bitfields.** `pack` and `align(n)` on a bitfield apply to its storage

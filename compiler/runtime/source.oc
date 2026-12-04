@@ -102,6 +102,9 @@ static void *xcalloc(size_t count, size_t sz) {
     if (!p) __builtin_trap();
     return p;
 }
+/* The alignment every Ocean heap block has: 16 (calloc's), or the program's
+ * strictest struct alignment (align(n) up to 4096), set by the compiler. */
+extern const int64_t oc_heap_align;
 static int64_t alloc_total, alloc_count;
 static int alloc_stats = -1;
 static void report_allocs(void) {
@@ -123,6 +126,17 @@ void *oc_alloc(int64_t n) {
         __atomic_fetch_add(&alloc_count, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&alloc_total, n, __ATOMIC_RELAXED);
     }
+    if (oc_heap_align > 16) {
+        /* over-allocate, and keep the C block and the size just below the
+         * aligned address (oc_free and oc_realloc read them back) */
+        size_t a = (size_t)oc_heap_align;
+        char *raw = calloc(1, checked_add(sz, a + 16));
+        if (!raw) __builtin_trap();
+        char *p = (char *)(((uintptr_t)raw + 16 + a - 1) & ~(uintptr_t)(a - 1));
+        ((void **)p)[-1] = raw;
+        ((size_t *)p)[-2] = sz;
+        return p;
+    }
     void *p = calloc(1, sz);
     if (!p) __builtin_trap();
     return p;
@@ -131,20 +145,30 @@ static void *oc_alloc_size(size_t n) {
     if (n > (size_t)INT64_MAX) __builtin_trap();
     return oc_alloc((int64_t)n);
 }
+void oc_free(void *p) {
+    if (!p) return;
+    if (oc_heap_align > 16) p = ((void **)p)[-1];
+    free(p);
+}
 void *oc_realloc(void *p, int64_t n) {
     if (n < 0 || (uint64_t)n > SIZE_MAX) __builtin_trap();
     size_t sz = n == 0 ? 1 : (size_t)n;
+    if (oc_heap_align > 16) {
+        void *q = oc_alloc(n);
+        if (p) { size_t old = ((size_t *)p)[-2]; memcpy(q, p, old < sz ? old : sz); oc_free(p); }
+        return q;
+    }
     void *q = realloc(p, sz);
     if (!q) __builtin_trap();
     return q;
 }
-void oc_free(void *p) { if (p) free(p); }
 void oc_trap(void) { __builtin_trap(); }
 
 /* ---------------- strings ---------------- */
-/* An array is one allocation: a 32-byte header followed by the elements and
- * one zero byte (so string data is always NUL-terminated). */
-#define ARR_HDR 32
+/* An array is one allocation: a 32-byte header (or the heap alignment, when
+ * larger, so elements stay aligned) followed by the elements and one zero
+ * byte (so string data is always NUL-terminated). */
+#define ARR_HDR (oc_heap_align > 32 ? (size_t)oc_heap_align : (size_t)32)
 static OcArr *arr_make(int64_t len, int64_t cap, int64_t es) {
     if (len < 0 || cap < 0 || es < 0) __builtin_trap();
     size_t payload = 0;
@@ -670,11 +694,11 @@ uint64_t oc_hash(const void *p, const OcType *t) {
         for (int64_t i = 0; i < t->nfields; i++) {
             const OcField *f = &t->fields[i];
             if (f->bits) {
-                char stack_tmp[16] = {0};
-                char *tmp = f->type->size > 16 ? xcalloc(1, checked_i64_size(f->type->size)) : stack_tmp;
+                _Alignas(16) char stack_tmp[16] = {0};
+                char *tmp = f->type->size > 16 ? oc_alloc(f->type->size) : stack_tmp;
                 read_bits(p, f, tmp, f->type);
                 uint64_t fh = oc_hash(tmp, f->type);
-                if (tmp != stack_tmp) free(tmp);
+                if (tmp != stack_tmp) oc_free(tmp);
                 h = mix(h * 31 + fh);
             } else h = mix(h * 31 + oc_hash((const char *)p + f->offset, f->type));
         }
@@ -744,13 +768,13 @@ int64_t oc_equal(const void *a, const void *b, const OcType *t) {
         for (int64_t i = 0; i < t->nfields; i++) {
             const OcField *f = &t->fields[i];
             if (f->bits) {
-                char sx[16] = {0}, sy[16] = {0};
-                char *x = f->type->size > 16 ? xcalloc(1, checked_i64_size(f->type->size)) : sx;
-                char *y = f->type->size > 16 ? xcalloc(1, checked_i64_size(f->type->size)) : sy;
+                _Alignas(16) char sx[16] = {0}; _Alignas(16) char sy[16] = {0};
+                char *x = f->type->size > 16 ? oc_alloc(f->type->size) : sx;
+                char *y = f->type->size > 16 ? oc_alloc(f->type->size) : sy;
                 read_bits(a, f, x, f->type); read_bits(b, f, y, f->type);
                 int64_t eq = oc_equal(x, y, f->type);
-                if (x != sx) free(x);
-                if (y != sy) free(y);
+                if (x != sx) oc_free(x);
+                if (y != sy) oc_free(y);
                 if (!eq) return 0;
             } else if (!oc_equal((const char *)a + f->offset, (const char *)b + f->offset, f->type)) return 0;
         }
@@ -795,7 +819,7 @@ void oc_destroy(void *slot, const OcType *t) {
     switch (t->kind) {
     case K_STRING: {
         OcArr *a = *(OcArr **)slot;
-        if (a && a->cap >= 0) free(a);
+        if (a && a->cap >= 0) oc_free(a);
         break;
     }
     case K_DYN: { OcArr *a = *(OcArr **)slot; oc_arr_free(&a, t->elem); break; }
@@ -807,7 +831,7 @@ void oc_destroy(void *slot, const OcType *t) {
             oc_destroy(m->keys + i * m->kt->size, m->kt);
             oc_destroy(m->vals + i * m->vt->size, m->vt);
         }
-        free(m->hashes); free(m->keys); free(m->vals); free(m);
+        oc_free(m->hashes); oc_free(m->keys); oc_free(m->vals); oc_free(m);
         break;
     }
     case K_ARRAY: {
@@ -815,7 +839,7 @@ void oc_destroy(void *slot, const OcType *t) {
         if (!blk) break;
         int64_t off = array_elems_offset(t->elem), n = block_count(blk, t->elem);
         if (owned(t->elem)) for (int64_t i = 0; i < n; i++) oc_destroy(blk + off + i * t->elem->size, t->elem);
-        if (t->bits < 0) free(blk);
+        if (t->bits < 0) oc_free(blk);
         break;
     }
     case K_BUFFER:
@@ -845,7 +869,7 @@ static void destroy_boxed(const OcType *t, void *data) {
     if (!data || (t->kind == K_BUFFER && t->bits <= 0)) return;
     if (t->kind == K_ARRAY && t->bits < 0) { oc_destroy(&data, t); return; }
     oc_destroy(data, t);
-    free(data);
+    oc_free(data);
 }
 /* Destroy then clear a slot (temporaries, reassignment, scope exit). */
 void oc_drop(void *slot, const OcType *t) {
@@ -855,7 +879,7 @@ void oc_drop(void *slot, const OcType *t) {
 void oc_free_ptr(void *p, const OcType *pointee) {
     if (!p) return;
     if (pointee) oc_destroy(p, pointee);
-    free(p);
+    oc_free(p);
 }
 void oc_buf_push(void **head, void *blk, const OcType *elem) {
     if (!head || !blk) return;
@@ -879,7 +903,7 @@ void oc_buf_drop(void **head) {
                     oc_destroy((char *)n->blk + off + i * n->elem->size, n->elem);
                 }
             }
-            free(n->blk);
+            oc_free(n->blk);
         }
         free(n);
         n = next;
@@ -957,7 +981,7 @@ void *oc_env_snapshot(void *env) {
 }
 static void env_free(OcEnvHdr *h) {
     if (h->owned) oc_destroy((char *)h + env_storage_offset(h->caps), h->caps);
-    free(h);
+    oc_free(h);
 }
 void oc_env_release(void *env) {
     if (!env) return;
@@ -1012,7 +1036,7 @@ void oc_cell_drop(void **head) {
     while (n) {
         OcBufNode *next = n->next;
         if (n->elem) oc_destroy(n->blk, n->elem);
-        free(n->blk);
+        oc_free(n->blk);
         free(n);
         n = next;
     }
@@ -1038,11 +1062,11 @@ void oc_data_copy_elems(void *dst, const void *src, int64_t count, const OcType 
         if (bytes) memmove(dst, src, bytes);
         return;
     }
-    char *tmp = xmalloc(bytes ? bytes : 1);
+    char *tmp = oc_alloc_size(bytes);
     for (int64_t i = 0; i < count; i++) oc_copy(tmp + (size_t)i * es, (const char *)src + (size_t)i * es, elem);
     for (int64_t i = 0; i < count; i++) oc_destroy((char *)dst + (size_t)i * es, elem);
     if (bytes) memcpy(dst, tmp, bytes);
-    free(tmp);
+    oc_free(tmp);
 }
 
 /* ---------------- boxing ---------------- */
@@ -1068,7 +1092,7 @@ static void reserve(OcArr **slot, int64_t need, int64_t es) {
     /* malloc/free only (no realloc): allocation tracking tools see every block. */
     OcArr *b = arr_make(a->len, cap, es);
     if (a->len) memcpy(b->data, a->data, checked_mul(checked_i64_size(a->len), checked_i64_size(es)));
-    if (a->cap >= 0) free(a);
+    if (a->cap >= 0) oc_free(a);
     *slot = b;
 }
 /* Open a gap of 'count' elements at 'index'; returns its address. */
@@ -1091,11 +1115,11 @@ void oc_arr_insert_from(OcArr **slot, int64_t index, const void *src, int64_t co
     size_t bytes = checked_mul(checked_i64_size(count), checked_i64_size(es));
     if (bytes && !src) __builtin_trap();
     /* the source may alias the destination array: snapshot it first */
-    char *copy = bytes ? xmalloc(bytes) : NULL;
+    char *copy = bytes ? oc_alloc_size(bytes) : NULL;
     if (bytes) memcpy(copy, src, bytes);
     char *dst = oc_arr_insert(slot, index, count, es, site);
     if (bytes) memcpy(dst, copy, bytes);
-    free(copy);
+    oc_free(copy);
     if (owned(elem)) for (int64_t i = 0; i < count; i++) oc_copy(dst + i * es, dst + i * es, elem);
 }
 void *oc_arr_push(OcArr **slot, int64_t es) {
@@ -1167,7 +1191,7 @@ void oc_arr_free(OcArr **slot, const OcType *elem) {
     OcArr *a = *slot;
     if (a && a->cap >= 0) {
         if (owned(elem)) for (int64_t i = 0; i < a->len; i++) oc_destroy(a->data + i * elem->size, elem);
-        free(a);
+        oc_free(a);
     }
     *slot = NULL;
 }
@@ -1233,7 +1257,7 @@ static void map_grow(OcMap *m) {
         if (m->kt->size) memcpy(m->keys + j * m->kt->size, ok + i * m->kt->size, (size_t)m->kt->size);
         if (m->vt->size) memcpy(m->vals + j * m->vt->size, ov + i * m->vt->size, (size_t)m->vt->size);
     }
-    free(oh); free(ok); free(ov);
+    oc_free(oh); oc_free(ok); oc_free(ov);
 }
 /* Returns the value slot for key, or NULL when absent. */
 void *oc_map_get(OcMap *m, const void *key, const OcType *kt) {
@@ -1251,13 +1275,13 @@ void oc_map_set(OcMap **slot, const void *key, const void *val, const OcType *kt
         /* Replacement reuses the bucket; the copy is made before releasing the old value. */
         char *old = m->vals + i * vt->size;
         if (owned(vt)) {
-            char stack_tmp[256];
+            _Alignas(16) char stack_tmp[256];
             size_t vsz = vt->size ? checked_i64_size(vt->size) : 1;
-            char *tmp = vsz <= sizeof(stack_tmp) ? stack_tmp : xmalloc(vsz);
+            char *tmp = vsz <= sizeof(stack_tmp) && vt->align <= 16 ? stack_tmp : oc_alloc_size(vsz);
             oc_copy(tmp, val, vt);
             oc_destroy(old, vt);
             if (vt->size) memcpy(old, tmp, (size_t)vt->size);
-            if (tmp != stack_tmp) free(tmp);
+            if (tmp != stack_tmp) oc_free(tmp);
         } else oc_copy(old, val, vt);
         return;
     }
@@ -1274,12 +1298,12 @@ void oc_map_set(OcMap **slot, const void *key, const void *val, const OcType *kt
 void *oc_map_slot(OcMap **slot, const void *key, const OcType *kt, const OcType *vt) {
     void *p = oc_map_get(*slot, key, kt);
     if (p) return p;
-    char stack_zero[256];
+    _Alignas(16) char stack_zero[256];
     size_t vsz = vt->size ? checked_i64_size(vt->size) : 1;
-    char *zero = vsz <= sizeof(stack_zero) ? stack_zero : xmalloc(vsz);
+    char *zero = vsz <= sizeof(stack_zero) && vt->align <= 16 ? stack_zero : oc_alloc_size(vsz);
     oc_zero(zero, vt);
     oc_map_set(slot, key, zero, kt, vt);
-    if (zero != stack_zero) free(zero);
+    if (zero != stack_zero) oc_free(zero);
     return oc_map_get(*slot, key, kt);
 }
 void oc_map_delete(OcMap **slot, const void *key, const OcType *kt) {
@@ -1366,11 +1390,11 @@ void *oc_reflect_fields(const OcType *t, const void *data) {
             out[i].name = oc_str_c(f->name);
             out[i].value.t = f->type;
             if (f->bits) {
-                char stack_tmp[16] = {0};
-                char *tmp = f->type->size > 16 ? xcalloc(1, checked_i64_size(f->type->size)) : stack_tmp;
+                _Alignas(16) char stack_tmp[16] = {0};
+                char *tmp = f->type->size > 16 ? oc_alloc(f->type->size) : stack_tmp;
                 read_bits(data, f, tmp, f->type);
                 out[i].value.data = oc_box(f->type, tmp);
-                if (tmp != stack_tmp) free(tmp);
+                if (tmp != stack_tmp) oc_free(tmp);
             }
             else if (f->type->kind == K_IFACE) oc_copy(&out[i].value, (const char *)data + f->offset, f->type);
             else out[i].value.data = oc_box(f->type, (const char *)data + f->offset);
@@ -1472,7 +1496,7 @@ void *oc_box_elements_block(const OcType *t, const void *data) {
     char *r = oc_alloc(checked_i64_add(8, payload));
     *(int64_t *)r = payload;
     if (n) memcpy(r + 8, a->data, (size_t)payload);
-    if (a) free(a); /* elements were moved into the block */
+    if (a) oc_free(a); /* elements were moved into the block */
     return r;
 }
 
@@ -1514,7 +1538,7 @@ static int is_strict_ancestor(const OcFrame *anc, const OcFrame *f) {
 
 static void release_defer(OcDefer *d) {
     d->thunk(d, 0);
-    free(d);
+    oc_free(d);
 }
 
 void oc_run_defers(OcFrame *f) {
