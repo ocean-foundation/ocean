@@ -2610,7 +2610,11 @@ files Clang evaluates, so no C is parsed by hand.
   works). cgen refuses a target whose `<stdlib.h>` is not found, or is found
   only in the host's include directories, instead of letting Clang fall back
   to the host's headers. `OCEAN_SYSROOT` applies to every target and is
-  checked the same way (`OCEAN_SYSROOT=/` gives the host's headers).
+  checked the same way (`OCEAN_SYSROOT=/` gives the host's headers). On a
+  Debian multiarch host, `libc6-dev:<arch>` provides a target's headers;
+  Debian's `libc6-dev-<arch>-cross` headers under `/usr/<arch>-linux-gnu`
+  are found beside `gcc-<arch>-linux-gnu`, or with
+  `OCEAN_SYSROOT=/usr/<arch>-linux-gnu`, which the refusal suggests.
 
 ## 12. Memory and ownership
 
