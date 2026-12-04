@@ -837,10 +837,19 @@ elements. It can grow.
 StructDecl  = [ 'pack' ] 'struct' identifier [ TypeParams ] [ ValueParams ] '{' { FieldDecl } '}' .
 ValueParams = '(' [ ValueGroup { ',' ValueGroup } [ ',' ] ] ')' .
 ValueGroup  = identifier { ',' identifier } Constraint .
-FieldDecl   = { 'pack' | 'align' '(' Expression ')' } identifier { ',' identifier } Type [ ':' int_lit ] ';' .
+FieldDecl   = { 'pack' | 'align' '(' Expression ')' } FieldName { ',' FieldName } Type [ ':' int_lit ] ';' .
+FieldName   = identifier | '_' .
 ```
 
 - Fields are `name Type;`; grouped names share a type (`x, y int;`).
+- **Blank fields** `_ T;` are padding: they take storage and alignment like any
+  field, but have no name. A struct or union may have any number of them.
+  Nothing can name a blank field, so it is never read or written; it is
+  zeroed with its struct, copied bytewise with it, and ignored by equality,
+  hashing, printing, and reflection. Positional literals skip blank fields
+  (`S{1, 2}` sets the first two named fields), and a keyed literal cannot
+  name one. A blank field must be plain data (§6.7.2: scalars, pointers,
+  buffers, and structs or unions of them) and cannot be a bitfield.
 - **Value parameters** `struct Config(size int, tag string) { value int; }`
   declare immutable fields placed **before** the body fields, in parameter
   order. The full field order is value parameters then body fields. Value
