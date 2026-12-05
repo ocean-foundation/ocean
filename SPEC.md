@@ -2620,7 +2620,7 @@ files Clang evaluates, so no C is parsed by hand.
   record C aligns more strictly than its fields gets `align(n)` on its first
   field; and blank `_ buffer<u8, N>` fields (§6.7) fill any other gap and
   reach the C size. A
-  record C aligns to more than 16 bytes carries a comment saying so (an Ocean
+  record C aligns to more than 4096 bytes carries a comment saying so (an Ocean
   variable of it may be less aligned than C expects). C11 anonymous members
   are laid out the same way from Clang's layout of the member itself.
   Records with bitfields get their fields too: each bitfield becomes a packed
@@ -2630,12 +2630,12 @@ files Clang evaluates, so no C is parsed by hand.
   offset against Clang's layout of the record; a record Ocean cannot lay out
   the same way, a union with bitfields, or a member record with bitfields
   becomes a struct with the C size and an `_opaque` storage field (aligned
-  with `align(n)` up to 16), and an anonymous member with bitfields gets a
+  with `align(n)` up to 4096), and an anonymous member with bitfields gets a
   named opaque type (`Outer_anon1`). Records with bitfields are not passed by
   value. Records with `pack`,
   `align(n)` and blank fields pass by value as C passes them, so functions
   taking or returning them are translated; functions passing records with
-  bitfields, opaque storage, or a C alignment above 16 by value are not.
+  bitfields, opaque storage, or a C alignment above 4096 by value are not.
 - **Constants.** Enum constants and object-like macros whose value is an
   integer, float, or string constant become immutable package variables of
   the C type (`Z_OK: const i32 = 0;`, §6.16). An enum type becomes an alias
