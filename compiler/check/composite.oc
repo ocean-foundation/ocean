@@ -54,6 +54,7 @@ func standaloneLiteral(c *Checker, n *ast.Node) *ast.Type {
 
 func literalOf(c *Checker, n *ast.Node, t *ast.Type) *ast.Type {
     n.tyAlt = t;
+    checkLenNodes(c, t);
     c.CheckLayoutSize(n, t);
     checkInstanceBitfields(c, n, t);
     u := Underlying(t);
@@ -164,6 +165,28 @@ func recordType(c *Checker, et *ast.Type, v *ast.VariantInfo) *ast.Type {
     key := TypeKey(et) + "." + v.name;
     cached, ok := c.recordTypes[key];
     if (ok) return cached;
+    if (!nilS(et.sym) && len(et.sym.typeParams) > 0 && len(et.args) > 0) {
+        baseKey := "#base#" + itoa(et.sym.id) + "." + v.name;
+        baseT, bok := c.recordTypes[baseKey];
+        s := zero(*ast.Symbol);
+        if (bok) {
+            s = baseT.sym;
+        } else {
+            s = newSym(c, ast.SK.Struct, et.sym.name + "." + v.name, v.node);
+            tmplV := v;
+            if (v.index >= 0 && v.index < len(et.sym.variants)) tmplV = et.sym.variants[v.index];
+            s.typeParams = et.sym.typeParams;
+            s.fields = tmplV.fields;
+            s.state = 2; s.immutable = true; s.pkg = et.sym.pkg;
+            s.ty = selfType(c, s);
+            c.recordTypes[baseKey] = s.ty;
+        }
+        t := ast.NewType(ast.TK.Struct);
+        t.sym = s;
+        t.args = et.args;
+        c.recordTypes[key] = t;
+        return t;
+    }
     s := newSym(c, ast.SK.Struct, et.sym.name + "." + v.name, v.node);
     s.fields = v.fields; s.state = 2; s.immutable = true; s.pkg = et.sym.pkg;
     t := selfType(c, s);
@@ -184,12 +207,14 @@ func assertExpr(c *Checker, n *ast.Node) *ast.Type {
     }
     target := resolveTypeOrUnion(c, n.b);
     n.tyAlt = target;
+    checkLenNodes(c, target);
+    if (target.kind == ast.TK.Void) { err(c, n, "void is not a valid type assertion target"); return tInvalid; }
+    if (hasInferredArray(target)) { err(c, n, "Inferred array length requires a literal body"); return tInvalid; }
     if (xt.kind != ast.TK.Interface && xt.kind != ast.TK.Union && xt.kind != ast.TK.Param && xt.kind != ast.TK.Family &&
         !(xt.kind == ast.TK.Buffer && nilT(xt.elem)) && !(xt.kind == ast.TK.Array && xt.len == -2)) {
         err(c, n, "type assertion requires an interface or any value");
         return target;
     }
-    if (target.kind == ast.TK.Array && target.len == -3) { err(c, n, "Inferred array length requires a literal body"); return tInvalid; }
     if (n.flag2) return target;
     return target;
 }
@@ -262,11 +287,11 @@ func castExpr(c *Checker, n *ast.Node) *ast.Type {
         st = defaultType(c, n.a, st);
     }
     ust := Underlying(st); utgt := Underlying(target);
-    if (ust.kind == ast.TK.Interface && utgt.kind != ast.TK.Interface && !IsAny(utgt)) {
+    if (ust.kind == ast.TK.Interface && !isTypeList(ust) && utgt.kind != ast.TK.Interface && !IsAny(utgt)) {
         err(c, n, "invalid conversion");
         return target;
     }
-    if (target.kind == ast.TK.Array && target.len == -3) { err(c, n, "Inferred array length requires a literal body"); return tInvalid; }
+    if (hasInferredArray(target)) { err(c, n, "Inferred array length requires a literal body"); return tInvalid; }
     if (!c.Convertible(st, target)) {
         ua := Underlying(st); ud := Underlying(target);
         if ((isStringPtr(ua) || isStringPtr(ud)) && (ua.kind == ast.TK.Ptr || ua.kind == ast.TK.Buffer || ua.kind == ast.TK.Array) && (ud.kind == ast.TK.Ptr || ud.kind == ast.TK.Buffer || ud.kind == ast.TK.Array)) err(c, n, "cannot cast between pointers to immutable strings and mutable values");
@@ -283,6 +308,8 @@ func storageType(c *Checker, n *ast.Node, t *ast.Type, what string) bool {
 func zeroExpr(c *Checker, n *ast.Node) *ast.Type {
     t := resolveTypeOrFamily(c, n.a);
     n.tyAlt = t;
+    checkLenNodes(c, t);
+    if (hasInferredArray(t)) { err(c, n, "Inferred array length requires a literal body"); return tInvalid; }
     if (t.kind == ast.TK.Void) { err(c, n, "void has no value representation"); return tInvalid; }
     if (IsAny(t) && n.a.kind == ast.NK.Ident && n.a.name == "any") { err(c, n, "zero requires a storage type or a type parameter, not any"); return tInvalid; }
     if (t.kind == ast.TK.Buffer && nilT(t.elem)) { err(c, n, "zero requires a concrete buffer element type"); return tInvalid; }
@@ -297,6 +324,7 @@ func zeroExpr(c *Checker, n *ast.Node) *ast.Type {
 func newExpr(c *Checker, n *ast.Node) *ast.Type {
     t := resolveTypeOrFamily(c, n.a);
     n.tyAlt = t;
+    if (hasInferredArray(t)) { err(c, n, "Inferred array length requires a literal body"); return tInvalid; }
     if (t.kind == ast.TK.Array && t.len == -2) { err(c, n, "array<T> cannot instantiate an array; use T[n]"); return tInvalid; }
     runtimeSized := t.kind == ast.TK.Array && t.len == -1 && !nilN(t.lenNode);
     if (t.kind == ast.TK.Void || (t.kind == ast.TK.Array && t.len < 0 && !runtimeSized) || t.kind == ast.TK.Family || (t.kind == ast.TK.Buffer && t.len <= 0)) {
@@ -311,17 +339,41 @@ func newExpr(c *Checker, n *ast.Node) *ast.Type {
 func makeExpr(c *Checker, n *ast.Node) *ast.Type {
     t := resolveTypeOrFamily(c, n.a);
     n.tyAlt = t;
+    if (hasInferredArray(t)) { err(c, n, "Inferred array length requires a literal body"); return tInvalid; }
+    checkLenNodes(c, t);
     if (t.kind != ast.TK.Dyn && t.kind != ast.TK.Map) { err(c, n, "make requires a dynamic array type T[] or map[K]V"); return tInvalid; }
     return t;
 }
 
+// The type parser prefers pointer types and bare buffer syntax. A value
+// binding at the leaf makes the same spelling an expression.
+func sizeofType(c *Checker, n *ast.Node) (*ast.Type, bool) {
+    if (n.kind == ast.NK.TPtr) {
+        elem, ok := sizeofType(c, n.a);
+        if (ok) return PtrTo(elem), true;
+        n.kind = ast.NK.Unary;
+        n.op = scanner.Kind.Star;
+        return tInvalid, false;
+    }
+    if (n.kind == ast.NK.TBuffer && nilN(n.a)) {
+        binding := lookup(c, "buffer");
+        if (!nilS(binding) && binding.kind == ast.SK.Var) {
+            n.kind = ast.NK.Ident;
+            n.name = "buffer";
+            return tInvalid, false;
+        }
+    }
+    return typeOfExpr(c, n);
+}
+
 func sizeofExpr(c *Checker, n *ast.Node) *ast.Type {
-    t, isType := typeOfExpr(c, n.a);
+    t, isType := sizeofType(c, n.a);
     if (!isType) {
         t = valueExpr(c, n.a);
     }
     if (t.kind == ast.TK.Void) err(c, n, "void has no storage size");
-    if (t.kind == ast.TK.Array && t.len == -3) t = tInvalid;
+    if (hasInferredArray(t)) { err(c, n, "Inferred array length requires a literal body"); t = tInvalid; }
+    checkLenNodes(c, t);
     c.CheckLayoutSize(n, t);
     checkInstanceBitfields(c, n, t);
     n.tyAlt = t;
@@ -331,6 +383,9 @@ func sizeofExpr(c *Checker, n *ast.Node) *ast.Type {
 func arrayAllocExpr(c *Checker, n *ast.Node) *ast.Type {
     if (n.flag) { err(c, n, "Inferred array length requires a literal body"); return tInvalid; }
     e := resolveTypeOrUnion(c, n.a);
+    if (e.kind == ast.TK.Void) { err(c, n, "void is not an array element storage type"); return tInvalid; }
+    if (hasInferredArray(e)) { err(c, n, "Inferred array length requires a literal body"); return tInvalid; }
+    checkLenNodes(c, e);
     lt := expr(c, n.b, tInt);
     if (isUntyped(lt)) defaultType(c, n.b, lt);
     if (!IsInteger(n.b.ty) && n.b.ty.kind != ast.TK.Invalid) err(c, n.b, "invalid allocation length");
@@ -344,6 +399,9 @@ func arrayAllocExpr(c *Checker, n *ast.Node) *ast.Type {
 func bufferAllocExpr(c *Checker, n *ast.Node) *ast.Type {
     if (nilN(n.a) || nilN(n.b)) { err(c, n, "Array type expression requires a literal body"); return tInvalid; }
     e := resolveTypeOrUnion(c, n.a);
+    if (e.kind == ast.TK.Void) { err(c, n, "void is not a buffer element storage type"); return tInvalid; }
+    if (hasInferredArray(e)) { err(c, n, "Inferred array length requires a literal body"); return tInvalid; }
+    checkLenNodes(c, e);
     lt := expr(c, n.b, tInt);
     if (isUntyped(lt)) defaultType(c, n.b, lt);
     if (!IsInteger(n.b.ty) && n.b.ty.kind != ast.TK.Invalid) err(c, n.b, "invalid runtime buffer size");
@@ -360,6 +418,8 @@ func funcLit(c *Checker, n *ast.Node) *ast.Type {
     c.literals.append(n);
     f := new(FuncCtx);
     f.node = n; f.outer = c.fn; f.isLiteral = true;
+    f.freed = make(map[int]bool);
+    if (!nilF(f.outer)) mergeFreed(&f.freed, f.outer.freed);
     f.level = nilF(c.fn) ? 1 : c.fn.level + 1;
     f.results = ft.results;
     saved := c.fn;
@@ -403,13 +463,77 @@ func declareParams(c *Checker, params []*ast.Node, results []*ast.Node, f *FuncC
 
 func isScanKind(c *Checker, k scanner.Kind) bool { return k == scanner.Kind.EOF; }
 
-// checkLenNodes types the runtime length expressions of (nested) array types.
-func checkLenNodes(c *Checker, t *ast.Type) {
-    for (at := t; !nilT(at) && (at.kind == ast.TK.Array || at.kind == ast.TK.Buffer); at = at.elem) {
-        if (at.len == -1 && !nilN(at.lenNode) && nilT(at.lenNode.ty)) {
-            lt := expr(c, at.lenNode, tInt);
-            if (isUntyped(lt)) lt = defaultType(c, at.lenNode, lt);
-            if (!IsInteger(lt) && lt.kind != ast.TK.Invalid) mismatch(c, at.lenNode, tInt, lt);
-        }
+func hasInferredArray(t *ast.Type) bool {
+    seen: map[int]bool;
+    return hasInferredArrayWalk(t, &seen);
+}
+
+func hasInferredArrayWalk(t *ast.Type, seen *map[int]bool) bool {
+    if (nilT(t)) return false;
+    k := t -> int;
+    sv, sok := (*seen)[k];
+    if (sok && sv) return false;
+    (*seen)[k] = true;
+    res := false;
+    switch (t.kind) {
+    case ast.TK.Array:
+        if (t.len == -3) res = true;
+        else res = hasInferredArrayWalk(t.elem, seen);
+    case ast.TK.Ptr, ast.TK.Dyn, ast.TK.Buffer:
+        res = hasInferredArrayWalk(t.elem, seen);
+    case ast.TK.Map:
+        res = hasInferredArrayWalk(t.key, seen) || hasInferredArrayWalk(t.elem, seen);
+    case ast.TK.Func, ast.TK.Tuple:
+        for (_, p := range t.params) { if (hasInferredArrayWalk(p, seen)) { res = true; break; } }
+        if (!res) { for (_, r := range t.results) { if (hasInferredArrayWalk(r, seen)) { res = true; break; } } }
+    case ast.TK.Struct, ast.TK.Enum:
+        for (_, a := range t.args) { if (hasInferredArrayWalk(a, seen)) { res = true; break; } }
+    case ast.TK.Union:
+        for (_, term := range t.terms) { if (hasInferredArrayWalk(term, seen)) { res = true; break; } }
+    case ast.TK.Interface:
+        for (_, a := range t.args) { if (hasInferredArrayWalk(a, seen)) { res = true; break; } }
+        if (!res) { for (_, term := range t.terms) { if (hasInferredArrayWalk(term, seen)) { res = true; break; } } }
     }
+    (*seen)[k] = false;
+    return res;
+}
+
+// checkLenNodes types the runtime length expressions of (nested) array and buffer types.
+func checkLenNodes(c *Checker, t *ast.Type) {
+    seen: map[int]bool;
+    checkLenNodesWalk(c, t, &seen);
+}
+
+func checkLenNodesWalk(c *Checker, t *ast.Type, seen *map[int]bool) {
+    if (nilT(t)) return;
+    k := t -> int;
+    sv, sok := (*seen)[k];
+    if (sok && sv) return;
+    (*seen)[k] = true;
+    switch (t.kind) {
+    case ast.TK.Array, ast.TK.Buffer:
+        if (t.len == -1 && !nilN(t.lenNode) && nilT(t.lenNode.ty)) {
+            lt := expr(c, t.lenNode, tInt);
+            if (!checkValue(c, t.lenNode)) lt = tInvalid;
+            if (isUntyped(lt)) lt = defaultType(c, t.lenNode, lt);
+            if (!IsInteger(lt) && lt.kind != ast.TK.Invalid) mismatch(c, t.lenNode, tInt, lt);
+        }
+        checkLenNodesWalk(c, t.elem, seen);
+    case ast.TK.Ptr, ast.TK.Dyn:
+        checkLenNodesWalk(c, t.elem, seen);
+    case ast.TK.Map:
+        checkLenNodesWalk(c, t.key, seen);
+        checkLenNodesWalk(c, t.elem, seen);
+    case ast.TK.Func, ast.TK.Tuple:
+        for (_, p := range t.params) checkLenNodesWalk(c, p, seen);
+        for (_, r := range t.results) checkLenNodesWalk(c, r, seen);
+    case ast.TK.Struct, ast.TK.Enum:
+        for (_, a := range t.args) checkLenNodesWalk(c, a, seen);
+    case ast.TK.Union:
+        for (_, term := range t.terms) checkLenNodesWalk(c, term, seen);
+    case ast.TK.Interface:
+        for (_, a := range t.args) checkLenNodesWalk(c, a, seen);
+        for (_, term := range t.terms) checkLenNodesWalk(c, term, seen);
+    }
+    (*seen)[k] = false;
 }

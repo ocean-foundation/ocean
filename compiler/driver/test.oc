@@ -32,6 +32,8 @@ struct Reporter {
     packageOutput string;
     grantFD int;
     held int; waiting int;
+    pendingAcquire int;
+    activeSlots int;
     shared bool;
     displayFD int;
     displayPID int;
@@ -126,22 +128,43 @@ func jsonElapsed(line string) float {
     p := strings.Index(line, "\"Elapsed\":");
     if (p < 0) return 0.0;
     i := p + 10;
+    for (i < len(line) && (line[i] == ' ' || line[i] == '\t')) i++;
     j := i;
-    for (j < len(line) && (unicode.IsDigit(line[j]) || line[j] == '.' || line[j] == '-' || line[j] == 'e')) j++;
+    for (j < len(line) && (unicode.IsDigit(line[j]) || line[j] == '.' || line[j] == '-' || line[j] == '+' || line[j] == 'e' || line[j] == 'E')) j++;
     return parseFloatText(line[i:j]);
 }
 func parseFloatText(s string) float {
+    if (s == "") return 0.0;
     neg := false; i := 0;
-    if (len(s) > 0 && s[0] == '-') { neg = true; i = 1; }
+    if (s[0] == '-') { neg = true; i = 1; }
+    else if (s[0] == '+') { i = 1; }
     v := 0.0; frac := 0.0; scale := 1.0; seenDot := false;
+    digits := 0;
     for (; i < len(s); i++) {
         c := s[i];
-        if (c == '.') { seenDot = true; continue; }
+        if (c == '.') { if (seenDot) break; seenDot = true; continue; }
         if (!unicode.IsDigit(c)) break;
+        digits++;
         d := (c - '0') -> float;
         if (seenDot) { scale = scale / 10.0; frac = frac + d * scale; } else v = v * 10.0 + d;
     }
+    if (digits == 0) return 0.0;
     v = v + frac;
+    if (i < len(s) && (s[i] == 'e' || s[i] == 'E')) {
+        i++;
+        expNeg := false;
+        if (i < len(s) && (s[i] == '+' || s[i] == '-')) { expNeg = s[i] == '-'; i++; }
+        exp := 0; expDigits := 0;
+        for (; i < len(s) && unicode.IsDigit(s[i]); i++) {
+            expDigits++;
+            if (exp < 1000) exp = exp * 10 + ((s[i] - '0') -> int);
+        }
+        if (expDigits > 0 && v != 0.0) {
+            if (exp >= 350) return 0.0;
+            if (expNeg) { for (k := 0; k < exp; k++) v = v / 10.0; }
+            else { for (k := 0; k < exp; k++) v = v * 10.0; }
+        }
+    }
     return neg ? -v : v;
 }
 
@@ -220,6 +243,9 @@ func testEvent(r *Reporter, line string) {
     name := jsonField(line, "Test");
     output := jsonField(line, "Output");
     if (action == "acquire" || action == "release") {
+        if (action == "acquire") r.pendingAcquire++;
+        else if (r.activeSlots > 0) r.activeSlots--;
+        else if (r.pendingAcquire > 0) r.pendingAcquire--;
         if (r.shared) emitJSON(r, action, "", "", 0.0);
         else {
             if (action == "acquire") r.waiting++;
@@ -231,6 +257,10 @@ func testEvent(r *Reporter, line string) {
     elapsed := jsonElapsed(line);
     if (action == "complete") { r.completed = true; return; }
     emitJSON(r, action, name, output, elapsed);
+    if (name != "" && action == "run" && r.pendingAcquire > 0) {
+        r.pendingAcquire--;
+        r.activeSlots++;
+    }
     res := findResult(r, name);
     if (name != "" && action == "run" && nilResult(res)) {
         res = new(TestResult);
@@ -381,40 +411,83 @@ func testExecute(r *Reporter, executable string, displayExe string) int {
     else maps.append(199, 199);
     if (!r.shared) util.SetNonblock(grR);
     argv := []string{executable, "--ocean-test-workers", strconv.Itoa(r.workers)};
-    pid := util.SpawnMapped(argv.array(), maps, r.displayFD >= 0, false);
+    proc := util.SpawnTestProcess(argv.array(), maps, r.displayFD >= 0, r.shared ? 199 : -1);
+    defer util.CloseTestJob(&proc);
+    pid := proc.pid;
     util.CloseFd(evW); util.CloseFd(outW);
     if (!r.shared) { util.CloseFd(grR); r.grantFD = grW; util.SetNonblock(grW); }
     if (pid < 0) {
         util.CloseFd(evR); util.CloseFd(outR);
         if (r.grantFD >= 0) { util.CloseFd(r.grantFD); r.grantFD = -1; }
         stopDisplay(r, 0.0, 1);
-        util.Stderr("ocean test: fork\n"); return 1;
+        util.Stderr("ocean test: could not launch test executable\n"); return 1;
     }
+    if (r.shared && !util.Windows()) emitJSON(r, "workerGroup", "", strconv.Itoa(pid), 0.0);
+    r.pendingAcquire = 0; r.activeSlots = 0;
+    activeElapsed := 0.0;
+    slotClockStart := start;
+    slotClockRunning := true;
     timedOut := false;
+    pidReaped := false;
+    reapedStatus := util.Status{Code: 0, Signal: 0, Failed: false};
+    exitedAt := 0.0;
     pending := "";
     fds := []int{evR, outR};
     open := 2;
     interrupted := 0;
-    if (!r.shared) signal.Block();
-    for (open > 0) {
-        if (!r.shared) {
-            sig := signal.Pending();
-            if (sig == 0 && checkDisplay(r)) sig = 2;
-            if (sig != 0 && interrupted == 0) { interrupted = sig; util.Kill(pid, sig); }
+    interruptedAt := 0.0;
+    signal.Block();
+    for (open > 0 || !pidReaped) {
+        sig := signal.Pending();
+        if (sig == 0 && r.displayPID > 0 && checkDisplay(r)) sig = 2;
+        if (sig != 0 && (!util.Windows() || !pidReaped)) {
+            if (interrupted == 0) {
+                interrupted = sig;
+                interruptedAt = util.MonoSeconds();
+                util.StopTestProcess(&proc, sig);
+            } else {
+                util.StopTestProcess(&proc, 9);
+            }
+        }
+        if (r.shared && (!util.Windows() || !pidReaped) && interrupted != 0 && util.MonoSeconds() - interruptedAt >= 0.5) {
+            util.StopTestProcess(&proc, 9);
         }
         if (!r.shared) grant(r);
-        if (!timedOut && r.timeout > 0.0 && util.MonoSeconds() - start >= r.timeout) {
+        if (!pidReaped) {
+            done, rst := util.WaitNoHang(pid);
+            if (done) {
+                pidReaped = true;
+                reapedStatus = rst;
+                util.CloseTestJob(&proc);
+                exitedAt = util.MonoSeconds();
+                if (!util.Windows() && (timedOut || interrupted != 0)) util.StopTestProcess(&proc, 9);
+            }
+        }
+        now := util.MonoSeconds();
+        budgetUsed := activeElapsed;
+        if (slotClockRunning) budgetUsed += now - slotClockStart;
+        if (!timedOut && !pidReaped && r.timeout > 0.0 && budgetUsed >= r.timeout) {
             timedOut = true;
-            util.Kill(pid, 9);
-            emitJSON(r, "output", "", "test timed out\n", util.MonoSeconds() - start);
+            util.StopTestProcess(&proc, 9);
+            emitJSON(r, "output", "", "test timed out\n", now - start);
             r.packageOutput += "test timed out after " + util.FormatFixed(r.timeout, 3) + "s\n";
         }
         flushDisplay(r);
+        pollMs := 100;
+        if (timedOut || interrupted != 0 || pidReaped) {
+            pollMs = 10;
+        } else if (r.timeout > 0.0 && slotClockRunning) {
+            remMs := ((r.timeout - budgetUsed) * 1000.0) -> int;
+            if (remMs < 1) remMs = 1;
+            if (remMs < pollMs) pollMs = remMs;
+        }
         polled := make([]int); evs := make([]int);
         for (_, f := range fds) { polled.append(f); evs.append(1); }
-        rev := util.Poll(polled, evs, 100);
+        rev := util.Poll(polled, evs, pollMs);
+        activity := false;
         for (i := 0; i < 2; i++) {
             if (fds[i] < 0 || (rev[i] & (1 | 16 | 8)) == 0) continue;
+            activity = true;
             chunk := util.ReadFd(fds[i], 4096);
             if (chunk == "") { util.CloseFd(fds[i]); fds[i] = -1; open--; continue; }
             if (i == 1) { emitJSON(r, "output", "", chunk, 0.0); r.packageOutput += chunk; }
@@ -423,17 +496,41 @@ func testExecute(r *Reporter, executable string, displayExe string) int {
                 for (_, line := range takeLines(&pending)) testEvent(r, line);
             }
         }
+        clockNow := util.MonoSeconds();
+        if (r.activeSlots > 0 || r.pendingAcquire == 0) {
+            if (!slotClockRunning) {
+                slotClockStart = clockNow;
+                slotClockRunning = true;
+            }
+        } else if (slotClockRunning) {
+            activeElapsed += clockNow - slotClockStart;
+            slotClockRunning = false;
+        }
+        if (!activity) {
+            if (pidReaped && (open == 0 || timedOut)) break;
+            if (pidReaped && clockNow - exitedAt >= 0.2) break;
+        }
     }
-    st := util.Wait(pid);
-    if (!r.shared) signal.Unblock();
+    for (i := 0; i < 2; i++) {
+        if (fds[i] >= 0) { util.CloseFd(fds[i]); fds[i] = -1; }
+    }
+    if (pending != "") testEvent(r, pending);
+    st := pidReaped ? reapedStatus : util.Wait(pid);
+    util.CloseTestJob(&proc);
+    if (r.shared && !util.Windows()) {
+        util.StopTestProcess(&proc, 9);
+        emitJSON(r, "workerGroup", "", "0", 0.0);
+    }
+    signal.Unblock();
     if (r.grantFD >= 0) { util.CloseFd(r.grantFD); r.grantFD = -1; }
     status := st.Code;
     if (st.Failed) status = 1;
     if (interrupted != 0) status = 128 + interrupted;
+    if (timedOut && status == 0) status = 1;
     if (!r.completed && status == 0) status = 1;
     if (r.failed > 0 && status == 0) status = 1;
     stopDisplay(r, util.MonoSeconds() - start, status);
-    emitJSON(r, status != 0 ? "fail" : "pass", "", !r.completed ? "test process did not complete" : "", util.MonoSeconds() - start);
+    emitJSON(r, (status != 0 || timedOut) ? "fail" : "pass", "", timedOut ? "test timed out" : (!r.completed ? "test process did not complete" : ""), util.MonoSeconds() - start);
     summary(r, util.MonoSeconds() - start, status);
     return status;
 }
@@ -575,7 +672,7 @@ func outputOverwritesInput(outPath string, prog *Program) bool {
 }
 
 // testOne runs one package's tests (args exclude program name and "test").
-func testOne(args []string, shared bool) int {
+func testOne(args []string, shared bool, project string) int {
     location := "."; reportPath := ""; jsonPath := "";
     haveLocation := false; noTTY := false;
     r := newReporter();
@@ -622,7 +719,7 @@ func testOne(args []string, shared bool) int {
     if (!dok) { util.Stderr("ocean test: temporary directory\n"); return 1; }
     exe := dir + "/program" + os.ExeSuffix();
     diags := newDiags();
-    prog := Frontend(location, true, dir + "/harness", diags);
+    prog := frontendForProject(location, true, dir + "/harness", diags, project);
     failed := prog.fatal || !prog.ok;
     overwrite := false;
     if (outputOverwritesInput(reportPath, prog) || outputOverwritesInput(jsonPath, prog)) {
@@ -646,6 +743,7 @@ func testOne(args []string, shared bool) int {
         r.jsonFile = util.NewBuf();
         r.jsonFD = util.OpenTrunc(jsonPath);
         if (r.jsonFD < 0) { util.Stderr("ocean test: result file: could not open " + jsonPath + "\n"); util.RemoveAll(dir); return 1; }
+        util.SetCloexec(r.jsonFD);
     }
     pkg, ok := util.Realpath(location);
     if (ok && !util.IsDir(pkg)) pkg = filepath.Dir(pkg);
@@ -678,19 +776,30 @@ func findPackages(list *[]string, path string) bool {
     names, ok := util.ListDir(path);
     if (!ok) { util.Stderr(path + ": cannot read directory\n"); return false; }
     sources := false;
-    for (_, n := range names) { if (len(n) > 3 && strings.HasSuffix(n, ".oc")) sources = true; }
-    if (sources) addLocation(list, path);
+    for (_, n := range names) {
+        if (len(n) > 3 && strings.HasSuffix(n, ".oc") && loader.TargetSource(n) && util.IsRegular(util.JoinPath(path, n))) {
+            sources = true;
+            break;
+        }
+    }
+    if (sources && !addLocation(list, path)) return false;
     for (_, n := range names) {
         if (n[0] == '.' || n == "vendor" || n == "node_modules") continue;
-        child := path + "/" + n;
-        if (util.IsDir(child) && !util.IsSymlink(child)) findPackages(list, child);
+        child := util.JoinPath(path, n);
+        if (util.IsDir(child) && !util.IsSymlink(child)) {
+            if (!findPackages(list, child)) return false;
+        }
     }
     return true;
 }
 
 func addLocation(list *[]string, path string) bool {
-    resolved := loader.NewBuild(newDiags()).PackageTestLocation(path);
-    if (resolved == "") { util.Stderr(path + ": No such file or directory\n"); return false; }
+    b := loader.NewBuild(newDiags());
+    resolved := b.PackageTestLocation(path);
+    if (resolved == "") {
+        if (b.Errors() == 0) util.Stderr(path + ": No such file or directory\n");
+        return false;
+    }
     if (!util.IsDir(resolved)) {
         if (!strings.HasSuffix(resolved, ".oc")) { util.Stderr("ocean test: expected an Ocean file or package directory: " + path + "\n"); return false; }
         resolved = filepath.Dir(resolved);
@@ -701,12 +810,17 @@ func addLocation(list *[]string, path string) bool {
 }
 
 func testMain(args []string) int {
+    util.Setenv("OCEAN_TEST_COMPILER", util.Executable());
     if (!(len(args) == 3 && (args[2] == "--help" || args[2] == "-h")) &&
         (!validateTarget() || !requireHostTarget("test"))) return 1;
-    if (len(args) > 2 && args[2] == "--internal-test-package") return testOne(args[3:], true);
+    if (len(args) > 2 && args[2] == "--internal-test-package") {
+        if (len(args) < 4) return 1;
+        return testOne(args[4:], true, args[3]);
+    }
     rest := args[2:];
     flags := make([]string);
     list := make([]string);
+    projects: map[string]string;
     count := 0; recursive := false; failedList := false;
     report := ""; jsonFile := ""; json := false; notty := false;
     for (i := 0; i < len(rest); i++) {
@@ -723,7 +837,9 @@ func testMain(args []string) int {
             flags.append(a);
             if (a == "--json" || a == "-json") json = true;
             if (a == "--notty" || a == "-notty" || a == "--no-tui") notty = true;
-            value := a == "-t" || a == "--timeout" || a == "-timeout" || a == "--outfile" || a == "-outfile" || a == "-o" || a == "--jsonfile" || a == "-jsonfile";
+            timeoutOption := a == "--timeout" || a == "-timeout";
+            if (timeoutOption && i + 1 >= len(rest)) { util.Stderr("ocean test: --timeout requires a duration\n"); return 1; }
+            value := a == "-t" || timeoutOption || a == "--outfile" || a == "-outfile" || a == "-o" || a == "--jsonfile" || a == "-jsonfile";
             if (value && i + 1 < len(rest)) {
                 i++;
                 flags.append(rest[i]);
@@ -733,19 +849,29 @@ func testMain(args []string) int {
             continue;
         }
         count++;
+        before := len(list);
+        selector := a;
         if (a == "..." || strings.HasSuffix(a, "/...")) {
             recursive = true;
             base := a == "..." ? "." : a[0:len(a) - 4];
             if (base == "") base = "/";
-            resolved := loader.NewBuild(newDiags()).PackageTestLocation(base);
-            if (resolved == "") { util.Stderr("[.:1:1]: package error: package not found: " + base + "\n" + "ocean test: package not found: " + base + "\n"); failedList = true; }
+            selector = base;
+            b := loader.NewBuild(newDiags());
+            resolved := b.PackageTestLocation(base);
+            if (resolved == "") {
+                if (b.Errors() == 0) util.Stderr("[.:1:1]: package error: package not found: " + base + "\n" + "ocean test: package not found: " + base + "\n");
+                failedList = true;
+            }
             else if (!findPackages(&list, resolved)) failedList = true;
         } else if (!addLocation(&list, a)) failedList = true;
+        _, local := util.Realpath(selector);
+        project := local ? "" : util.Getcwd();
+        for (j := before; j < len(list); j++) projects[list[j]] = project;
     }
-    if (count == 0) return testOne(rest, false);
+    if (count == 0) return testOne(rest, false, "");
     if (count == 1 && !recursive && !failedList && len(list) == 1) {
         flags.append(list[0]);
-        return testOne(flags, false);
+        return testOne(flags, false, projects[list[0]]);
     }
     if (failedList || len(list) == 0) {
         if (len(list) == 0) util.Stderr("ocean test: no packages matched\n");
@@ -765,5 +891,5 @@ func testMain(args []string) int {
             }
         }
     }
-    return testPackages(flags, list, report, jsonFile, json, notty);
+    return testPackages(flags, list, projects, report, jsonFile, json, notty);
 }

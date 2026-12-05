@@ -221,7 +221,10 @@ use `ocean run . -- -o literal --check` to forward those strings as program argu
 
 Configure an editor's LSP client with command `ocean` and arguments
 `["check", "--lsp"]`. It supports diagnostics for ordinary and test files with unsaved buffers, completion,
-hover, navigation, references, and rename. Diagnostics stop after scanning, parsing,
+hover, navigation, references, and rename for symbols in the current module and
+local replacements. References and rename use the active package and its loaded
+dependencies. Sibling packages that import a local replacement are outside that
+index unless loaded. Diagnostics stop after scanning, parsing,
 package resolution, and semantic analysis; the server does not run backend lowering,
 LLVM verification, or native compilation/linking and does not require Clang for
 validation. Use standalone `ocean check` to verify backend support and linking.
@@ -731,8 +734,8 @@ only the affected suffix. `contains(v)` reports whether any element `== v`
 using Ocean equality (strings and aggregates by content, NaN never matches);
 it does not mutate, and is available on dynamic arrays only. Removed values remain independent copies. Value copies
 remain independent. Dynamic-array `+=` accepts a single element or concatenates
-compatible arrays, including self-concatenation; strings and fixed-array `+=`
-retain their existing copy behavior. Strings expose byte counts and `.array()`,
+compatible arrays, including self-concatenation. Use `+` to construct a larger
+fixed array. Strings expose byte counts and `.array()`,
 but reject element writes and mutation methods.
 
 Construct arrays using `x: [n]T` or `[n]T{...}`. For compatibility, expression
@@ -745,7 +748,8 @@ Typed literals are required in call arguments and return expressions:
 `consume([]int{1, 2});`, not `consume({1, 2});`. Assignment destinations supply
 literal types. Fixed array/buffer literals zero-fill omitted elements. Struct
 literals accept positional or keyed fields. `+` concatenates collections or
-adds a compatible element; `+=` replaces the destination. `.data = {...}` copies
+adds a compatible element. `+=` replaces a writable dynamic-array destination;
+using it on a fixed array is a compile error. `.data = {...}` copies
 into existing payload storage rather than rebinding the collection.
 
 Slicing uses `items[start:end]`, including `start` and excluding `end`.

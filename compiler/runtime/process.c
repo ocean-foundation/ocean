@@ -18,6 +18,7 @@
 #include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <crt_externs.h>
@@ -120,42 +121,92 @@ static wchar_t *command_line(const char *const *argv) {
     }
     *out = 0; return line;
 }
+static int is_win_drive(const char *s) {
+    return s && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':';
+}
+static int is_win_abs(const char *s) {
+    if (!s) return 0;
+    if (is_win_drive(s) && (s[2] == '\\' || s[2] == '/')) return 1;
+    return (s[0] == '\\' || s[0] == '/') && (s[1] == '\\' || s[1] == '/');
+}
+static int is_abs_win_dir(const wchar_t *p, size_t len) {
+    if (len >= 3 && ((p[0] >= L'A' && p[0] <= L'Z') || (p[0] >= L'a' && p[0] <= L'z')) &&
+        p[1] == L':' && (p[2] == L'\\' || p[2] == L'/')) return 1;
+    return len >= 3 && (p[0] == L'\\' || p[0] == L'/') && (p[1] == L'\\' || p[1] == L'/') && p[2] != L'\\' && p[2] != L'/';
+}
 char *ocean_process_lookpath(const char *name) {
     if (!name || !*name) return NULL;
     wchar_t *input = wide(name);
     if (!input) return NULL;
     wchar_t *found = malloc(32768 * sizeof(wchar_t));
-    wchar_t *cwd = malloc(32768 * sizeof(wchar_t));
-    wchar_t *pathEnv = NULL;
-    if (!found || !cwd) { free(input); free(found); free(cwd); return NULL; }
+    if (!found) { free(input); return NULL; }
     int explicit = strchr(name, '/') || strchr(name, '\\') || strchr(name, ':');
-    const wchar_t *search_dir = NULL;
-    if (!explicit) {
-        pathEnv = malloc(32768 * sizeof(wchar_t));
-        if (!pathEnv) { free(input); free(found); free(cwd); return NULL; }
-        DWORD plen = GetEnvironmentVariableW(L"PATH", pathEnv, 32768);
-        if (!plen || plen >= 32768) { free(input); free(found); free(cwd); free(pathEnv); return NULL; }
-        search_dir = pathEnv;
+    if (explicit) {
+        for (wchar_t *q = input; *q; q++) if (*q == L'/') *q = L'\\';
+        DWORD n = GetFullPathNameW(input, 32768, found, NULL);
+        if (n && n < 32768) {
+            const wchar_t *base = wcsrchr(found, L'\\');
+            if (!wcschr(base ? base + 1 : found, L'.')) {
+                if (n + 4 >= 32768) n = 0;
+                else { memcpy(found + n, L".exe", 5 * sizeof(wchar_t)); n += 4; }
+            }
+        }
+        DWORD attr = n && n < 32768 ? GetFileAttributesW(found) : INVALID_FILE_ATTRIBUTES;
+        free(input);
+        if (!n || n >= 32768 || attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            free(found); return NULL;
+        }
+        char *res = utf8(found);
+        free(found);
+        return res;
     }
-    DWORD n = SearchPathW(search_dir, input, L".exe", 32768, found, NULL);
-    free(input);
-    free(pathEnv);
-    DWORD attr = n && n < 32768 ? GetFileAttributesW(found) : INVALID_FILE_ATTRIBUTES;
-    if (!n || n >= 32768 || attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) {
-        free(found); free(cwd); return NULL;
+    wchar_t *pathEnv = malloc(32768 * sizeof(wchar_t));
+    wchar_t *dir = malloc(32768 * sizeof(wchar_t));
+    if (!pathEnv || !dir) { free(input); free(found); free(pathEnv); free(dir); return NULL; }
+    DWORD plen = GetEnvironmentVariableW(L"PATH", pathEnv, 32768);
+    if (!plen || plen >= 32768) { free(input); free(found); free(pathEnv); free(dir); return NULL; }
+    int matched = 0;
+    for (const wchar_t *at = pathEnv; ; ) {
+        const wchar_t *end = wcschr(at, L';');
+        size_t len = end ? (size_t)(end - at) : wcslen(at);
+        const wchar_t *seg = at;
+        if (len >= 2 && seg[0] == L'"' && seg[len - 1] == L'"') { seg++; len -= 2; }
+        if (len > 0 && len < 32768 && is_abs_win_dir(seg, len)) {
+            memcpy(dir, seg, len * sizeof(wchar_t));
+            for (size_t i = 0; i < len; i++) if (dir[i] == L'/') dir[i] = L'\\';
+            size_t min_len = dir[1] == L':' ? 3 : ((len >= 7 && wcsncmp(dir, L"\\\\?\\", 4) == 0 && dir[5] == L':') ? 7 : 2);
+            while (len > min_len && dir[len - 1] == L'\\') len--;
+            dir[len] = 0;
+            DWORD n = SearchPathW(dir, input, L".exe", 32768, found, NULL);
+            DWORD attr = n && n < 32768 ? GetFileAttributesW(found) : INVALID_FILE_ATTRIBUTES;
+            if (n && n < 32768 && attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                matched = 1;
+                break;
+            }
+        }
+        if (!end) break;
+        at = end + 1;
     }
-    /* Reject the implicit current-directory search, matching exec.LookPath. */
-    if (!explicit) {
-        DWORD clen = GetCurrentDirectoryW(32768, cwd);
-        if (!clen || clen >= 32768) { free(found); free(cwd); return NULL; }
-        wchar_t *slash = wcsrchr(found, L'\\');
-        if (slash) { *slash = 0; int same = !_wcsicmp(found, cwd); *slash = L'\\'; if (same) { free(found); free(cwd); return NULL; } }
-    }
+    free(input); free(pathEnv); free(dir);
+    if (!matched) { free(found); return NULL; }
     char *res = utf8(found);
-    free(found); free(cwd);
+    free(found);
     return res;
 }
-static int compare_env(const void *a, const void *b) { return _wcsicmp(*(const wchar_t *const *)a, *(const wchar_t *const *)b); }
+static int compare_env(const void *a, const void *b) {
+    const wchar_t *sa = *(const wchar_t *const *)a;
+    const wchar_t *sb = *(const wchar_t *const *)b;
+    const wchar_t *ea = wcschr(sa[0] == L'=' ? sa + 1 : sa, L'=');
+    const wchar_t *eb = wcschr(sb[0] == L'=' ? sb + 1 : sb, L'=');
+    size_t la = ea ? (size_t)(ea - sa) : wcslen(sa);
+    size_t lb = eb ? (size_t)(eb - sb) : wcslen(sb);
+    if (!la || !lb) return (la > 0) - (lb > 0);
+    int cmp = CompareStringOrdinal(sa, (int)la, sb, (int)lb, TRUE);
+    if (cmp == CSTR_LESS_THAN) return -1;
+    if (cmp == CSTR_GREATER_THAN) return 1;
+    cmp = CompareStringOrdinal(sa, -1, sb, -1, FALSE);
+    return (cmp == CSTR_GREATER_THAN) - (cmp == CSTR_LESS_THAN);
+}
 static HANDLE inherited(HANDLE original) {
     HANDLE result = INVALID_HANDLE_VALUE;
     if (!original || original == INVALID_HANDLE_VALUE || !DuplicateHandle(GetCurrentProcess(), original, GetCurrentProcess(), &result, 0, TRUE, DUPLICATE_SAME_ACCESS)) return INVALID_HANDLE_VALUE;
@@ -231,7 +282,36 @@ static HANDLE input_file(const char *input, int64_t size) {
 /* Starts p with the given standard-input and capture handles (either may be
  * INVALID_HANDLE_VALUE to inherit). Returns the process handle or NULL. */
 static HANDLE spawn(OceanProcess *p, HANDLE input, HANDLE capture) {
-    char *resolved = ocean_process_lookpath(p->path);
+    if (!p->path || !*p->path) { fail(p, "exec: executable not found"); return NULL; }
+    char *joined = NULL;
+    const char *lookup = p->path;
+    int has_sep = strchr(p->path, '/') != NULL || strchr(p->path, '\\') != NULL;
+    if (p->directory && *p->directory && has_sep && !is_win_abs(p->path) && !is_win_drive(p->path)) {
+        if (p->path[0] == '\\' || p->path[0] == '/') {
+            if (is_win_drive(p->directory)) {
+                size_t plen = strlen(p->path);
+                if (plen > SIZE_MAX - 3) { fail(p, "exec: allocation failed"); return NULL; }
+                joined = malloc(plen + 3);
+                if (!joined) { fail(p, "exec: allocation failed"); return NULL; }
+                joined[0] = p->directory[0];
+                joined[1] = ':';
+                memcpy(joined + 2, p->path, plen + 1);
+                lookup = joined;
+            }
+        } else {
+            size_t dlen = strlen(p->directory), plen = strlen(p->path);
+            int need_sep = p->directory[dlen - 1] != '\\' && p->directory[dlen - 1] != '/';
+            if (dlen > SIZE_MAX - plen - 2) { fail(p, "exec: allocation failed"); return NULL; }
+            joined = malloc(dlen + (need_sep ? 1 : 0) + plen + 1);
+            if (!joined) { fail(p, "exec: allocation failed"); return NULL; }
+            memcpy(joined, p->directory, dlen);
+            if (need_sep) joined[dlen++] = '\\';
+            memcpy(joined + dlen, p->path, plen + 1);
+            lookup = joined;
+        }
+    }
+    char *resolved = ocean_process_lookpath(lookup);
+    free(joined);
     if (!resolved) { fail(p, "exec: executable not found"); return NULL; }
     wchar_t *application = wide(resolved), *line = command_line(p->argv);
     wchar_t *directory = p->directory && *p->directory ? wide(p->directory) : NULL;
@@ -239,18 +319,27 @@ static HANDLE spawn(OceanProcess *p, HANDLE input, HANDLE capture) {
     if (!application || !line || (p->directory && *p->directory && !directory)) { free(application); free(line); free(directory); fail(p, "exec: invalid UTF-8 or allocation failed"); return NULL; }
     wchar_t *environment = NULL;
     if (p->environment) {
-        size_t count = 2; for (size_t i = 0; p->environment[i]; i++) count += strlen(p->environment[i]) + 1;
-        environment = calloc(count, sizeof(*environment));
-        if (!environment) { free(application); free(line); free(directory); fail(p, "exec: allocation failed"); return NULL; }
-        size_t total = 0; while (p->environment[total]) total++;
+        size_t total = 0;
+        for (size_t i = 0; p->environment[i]; i++) if (*p->environment[i]) total++;
         wchar_t **entries = calloc(total ? total : 1, sizeof(*entries));
-        if (!entries) { free(application); free(line); free(directory); free(environment); fail(p, "exec: allocation failed"); return NULL; }
+        if (!entries) { free(application); free(line); free(directory); fail(p, "exec: allocation failed"); return NULL; }
+        size_t count = 2, filled = 0;
         int valid = 1;
-        for (size_t i = 0; i < total; i++) if (!(entries[i] = wide(p->environment[i]))) valid = 0;
-        if (!valid) { for (size_t i = 0; i < total; i++) free(entries[i]); free(entries); free(application); free(line); free(directory); free(environment); fail(p, "exec: invalid environment"); return NULL; }
-        qsort(entries, total, sizeof(*entries), compare_env);
+        for (size_t i = 0; p->environment[i]; i++) {
+            if (!*p->environment[i]) continue;
+            wchar_t *w = wide(p->environment[i]);
+            if (!w) { valid = 0; break; }
+            size_t len = wcslen(w) + 1;
+            if (len > SIZE_MAX / sizeof(*environment) - count) { free(w); valid = 0; break; }
+            count += len;
+            entries[filled++] = w;
+        }
+        if (!valid) { for (size_t i = 0; i < filled; i++) free(entries[i]); free(entries); free(application); free(line); free(directory); fail(p, "exec: invalid environment"); return NULL; }
+        if (filled > 1) qsort(entries, filled, sizeof(*entries), compare_env);
+        environment = calloc(count, sizeof(*environment));
+        if (!environment) { for (size_t i = 0; i < filled; i++) free(entries[i]); free(entries); free(application); free(line); free(directory); fail(p, "exec: allocation failed"); return NULL; }
         wchar_t *at = environment;
-        for (size_t i = 0; i < total; i++) { size_t n = wcslen(entries[i])+1; memcpy(at,entries[i],n*sizeof(*at)); at += n; free(entries[i]); }
+        for (size_t i = 0; i < filled; i++) { size_t n = wcslen(entries[i]) + 1; memcpy(at, entries[i], n * sizeof(*at)); at += n; free(entries[i]); }
         free(entries);
     }
     HANDLE handles[3] = {input != INVALID_HANDLE_VALUE ? input : inherited(GetStdHandle(STD_INPUT_HANDLE)), p->capture ? capture : inherited(GetStdHandle(STD_OUTPUT_HANDLE)), p->combined ? capture : inherited(GetStdHandle(STD_ERROR_HANDLE))};
@@ -331,6 +420,7 @@ int32_t ocean_process_wait(int64_t handle, int64_t block, int64_t *exit_code, in
     if (!waited) return -1;
     *exit_code = (int64_t)code; return 1;
 }
+int32_t ocean_process_test_kill(int64_t handle) { (void)handle; return -1; }
 int32_t ocean_process_kill(int64_t handle) {
     if (!handle || (HANDLE)(intptr_t)handle == INVALID_HANDLE_VALUE) return -1;
     return TerminateProcess((HANDLE)(intptr_t)handle, 1) ? 0 : -1;
@@ -459,7 +549,22 @@ int32_t ocean_process_run_input(OceanProcess *p, const char *input, int64_t inpu
     if (stdin_file >= 0) close(stdin_file);
     if (child < 0) { if (file >= 0) close(file); return 1; }
     int status;
-    while (waitpid(child, &status, 0) < 0) { if (errno != EINTR) { if (file >= 0) close(file); return fail(p, "exec: wait failed"); } if (interrupted) kill(child, SIGTERM); }
+    int signaled = 0;
+    for (;;) {
+        pid_t waited = waitpid(child, &status, WNOHANG);
+        if (waited == child) break;
+        if (waited < 0 && errno != EINTR) {
+            if (file >= 0) close(file);
+            return fail(p, "exec: wait failed");
+        }
+        if (interrupted && !signaled) {
+            kill(child, SIGTERM);
+            signaled = 1;
+        }
+        // Bound the delay even if a handler ran just before sleeping.
+        struct timespec delay = {0, 10000000};
+        nanosleep(&delay, NULL);
+    }
     p->exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     int read_ok = 1;
     if (file >= 0) {
@@ -492,7 +597,7 @@ int32_t ocean_process_start(OceanProcess *p, const char *input, int64_t input_si
  * without block), or -1 on failure. A signal exit reports exit code -1. */
 int32_t ocean_process_wait(int64_t handle, int64_t block, int64_t *exit_code, int64_t *signal_number) {
     *exit_code = -1; *signal_number = 0;
-    if (handle <= 0) return -1;
+    if (handle <= 0 || handle > INT32_MAX) return -1;
     int status; pid_t result;
     while ((result = waitpid((pid_t)handle, &status, block ? 0 : WNOHANG)) < 0) if (errno != EINTR) return -1;
     if (result == 0) return 0;
@@ -500,9 +605,13 @@ int32_t ocean_process_wait(int64_t handle, int64_t block, int64_t *exit_code, in
     else if (WIFSIGNALED(status)) *signal_number = WTERMSIG(status);
     return 1;
 }
-int32_t ocean_process_kill(int64_t handle) {
-    if (handle <= 0) return -1;
-    return kill((pid_t)handle, SIGKILL) ? -1 : 0;
+static int send_kill(int64_t handle, int (*send)(pid_t, int)) {
+    if (handle <= 0 || handle > INT32_MAX) return -1;
+    return send((pid_t)handle, SIGKILL) ? -1 : 0;
 }
+int32_t ocean_process_kill(int64_t handle) { return send_kill(handle, kill); }
+/* The regression test uses a harmless stand-in for the signaling syscall. */
+static int record_kill_attempt(pid_t pid, int signal) { (void)pid; (void)signal; return 0; }
+int32_t ocean_process_test_kill(int64_t handle) { return send_kill(handle, record_kill_attempt); }
 int32_t ocean_process_run(OceanProcess *p) { return ocean_process_run_input(p, NULL, 0, 0); }
 #endif

@@ -247,10 +247,157 @@ func semanticRequest(s *Server, id *J, method string, params *J) {
     else reply(id, out);
 }
 
-// isolated runs an analysis in a forked child so failures and memory growth
+workerTimeoutSeconds := 30.0;
+
+func encodeDocJSON(d *Document) string {
+    return "{\"uri\":" + Quote(d.uri) + ",\"path\":" + Quote(d.path) + ",\"text\":" + Quote(d.text) + ",\"version\":" + strconv.Itoa(d.version) + "}";
+}
+
+func decodeDocJSON(j *J) (*Document, bool) {
+    if (nilJ(j) || j.kind != 'o') return zero(*Document), false;
+    path := j.Get("path").Str();
+    text := j.Get("text");
+    if (path == "" || !text.IsStr()) return zero(*Document), false;
+    d := new(Document);
+    d.uri = j.Get("uri").Str();
+    d.path = path;
+    d.text = text.Str();
+    d.version = j.Get("version").Int(0);
+    return d, true;
+}
+
+func encodeWorkerRequest(s *Server, d *Document, method string, params *J) string {
+    b: util.Buf;
+    b.Add("{\"method\":").Add(Quote(method)).Add(",\"docs\":[");
+    docIndex := -1;
+    if ((s -> int) != 0) {
+        for (i, o := range s.docs) {
+            if (i > 0) b.Add(",");
+            b.Add(encodeDocJSON(o));
+            if (o == d || (o.uri != "" && o.uri == d.uri && o.path == d.path && o.text == d.text)) {
+                if (docIndex < 0) docIndex = i;
+            }
+        }
+    }
+    b.Add("]");
+    if (docIndex >= 0) b.Add(",\"docIndex\":").AddInt(docIndex);
+    else b.Add(",\"doc\":").Add(encodeDocJSON(d));
+    b.Add(",\"params\":");
+    if (nilJ(params) || params.raw == "") b.Add("null");
+    else b.Add(params.raw);
+    b.Add("}");
+    return b.String();
+}
+
+func runWorkerRequest(input string) (string, bool) {
+    root, ok := Parse(input);
+    if (!ok || root.kind != 'o') return "", false;
+    methodVal := root.Get("method");
+    if (!methodVal.IsStr()) return "", false;
+    method := methodVal.Str();
+    s := new(Server);
+    docsVal := root.Get("docs");
+    if (!nilJ(docsVal) && docsVal.kind == 'a') {
+        for (_, item := range docsVal.items) {
+            doc, dok := decodeDocJSON(item);
+            if (!dok) return "", false;
+            s.docs.append(doc);
+        }
+    }
+    d := zero(*Document);
+    idxVal := root.Get("docIndex");
+    if (!nilJ(idxVal) && idxVal.kind == 'n') {
+        idx := idxVal.Int(-1);
+        if (idx < 0 || idx >= len(s.docs)) return "", false;
+        d = s.docs[idx];
+    } else {
+        doc, dok := decodeDocJSON(root.Get("doc"));
+        if (!dok) return "", false;
+        d = doc;
+    }
+    params := root.Get("params");
+    if (!nilJ(params) && params.kind == 'z') params = zero(*J);
+    return answer(s, d, method, params), true;
+}
+
+// WorkerMain runs one isolated LSP analysis request serialized over stdin/stdout.
+func WorkerMain() int {
+    input := util.ReadAllFd(0);
+    if (input == "") return 1;
+    out, ok := runWorkerRequest(input);
+    if (!ok) return 1;
+    if (!util.WriteFd(1, out)) return 1;
+    return 0;
+}
+
+func isolatedWorkerWith(argv array<string>, timeoutSec float, s *Server, d *Document, method string, params *J) string {
+    if (len(argv) == 0 || argv[0] == "") return answer(s, d, method, params);
+    deadline := util.MonoSeconds() + timeoutSec;
+    // A worker that never reads stdin cannot block the server on a pipe write.
+    dir, made := util.MakeTempDir("ocean-lsp-worker-");
+    if (!made) return fallback(method);
+    defer util.RemoveAll(dir);
+    request := dir + "/request";
+    if (!util.WriteFileMode(request, encodeWorkerRequest(s, d, method, params), 384)) return fallback(method);
+    inR := util.OpenRead(request);
+    if (inR < 0) return fallback(method);
+    outR, outW, ok := util.Pipe();
+    if (!ok) {
+        util.CloseFd(inR);
+        return fallback(method);
+    }
+    util.SetCloexec(outR);
+    maps := []int{inR, 0, outW, 1};
+    pid := util.SpawnMapped(argv, maps, false, true);
+    util.CloseFd(inR);
+    util.CloseFd(outW);
+    if (pid < 0) {
+        util.CloseFd(outR);
+        return fallback(method);
+    }
+    outBuf: util.Buf;
+    for (;;) {
+        rem := deadline - util.MonoSeconds();
+        if (rem <= 0.0) {
+            util.KillGroup(pid, 9);
+            util.CloseFd(outR);
+            util.Wait(pid);
+            return fallback(method);
+        }
+        waitMs := (rem * 1000.0) -> int;
+        if (waitMs > 100) waitMs = 100;
+        if (waitMs < 1) waitMs = 1;
+        rev := util.Poll([]int{outR}, []int{1}, waitMs);
+        if ((rev[0] & (1 | 8 | 16)) != 0) {
+            chunk := util.ReadFd(outR, 65536);
+            if (chunk == "") break;
+            outBuf.Add(chunk);
+        }
+    }
+    util.CloseFd(outR);
+    for (util.MonoSeconds() < deadline) {
+        done, st := util.WaitNoHang(pid);
+        if (done) {
+            if (st.Failed || st.Signal != 0 || st.Code != 0) return fallback(method);
+            return outBuf.String();
+        }
+        util.Poll(make([]int), make([]int), 10);
+    }
+    util.KillGroup(pid, 9);
+    util.Wait(pid);
+    return fallback(method);
+}
+
+func isolatedWorker(s *Server, d *Document, method string, params *J) string {
+    exe := util.Executable();
+    if (exe == "") return answer(s, d, method, params);
+    return isolatedWorkerWith([]string{exe, "check", "--lsp-worker"}.array(), workerTimeoutSeconds, s, d, method, params);
+}
+
+// isolated runs an analysis in a child process so failures and memory growth
 // never affect the server. The child writes its JSON answer to a pipe.
 func isolated(s *Server, d *Document, method string, params *J) string {
-    if (util.Windows()) return answer(s, d, method, params);
+    if (util.Windows()) return isolatedWorker(s, d, method, params);
     r, w, ok := util.Pipe();
     if (!ok) return answer(s, d, method, params);
     pid := util.Fork();

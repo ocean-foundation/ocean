@@ -205,6 +205,19 @@ func TestHardeningAndEdgeCases(t *testing.T) {
     rwMod := ParseForFix(srcMod, dFix, known);
     if (len(rwMod) != 0) t.Error("speculative fix rewrite leaked: ", len(rwMod));
 
+    shadows := new(ast.Source); shadows.path = "shadows.oc";
+    shadows.text = "package p; func f() { string := [1]i8{1}; _ = string[0]; " +
+        "{ Box := [1]int{2}; _ = Box[0]; } _ = Box[2]{}; }";
+    shadows.tokens, _ = scanner.Scan(shadows.path, shadows.text, dFix, true);
+    rwShadow := ParseForFix(shadows, dFix, known);
+    if (len(rwShadow) != 1 || rwShadow[0].text != "[2]Box") t.Error("expected one rewrite outside the shadowing block");
+
+    top := new(ast.Source); top.path = "top.oc";
+    top.text = "package p; func f() { _ = Box[0]; _ = buffer[0]; } " +
+        "Box := [1]int{1}; buffer := [1]int{2};";
+    top.tokens, _ = scanner.Scan(top.path, top.text, dFix, true);
+    if (len(ParseForFix(top, dFix, known)) != 0) t.Error("rewrote a shadowed package-level value");
+
     // HIGH-11: deep recursion limit and nested sizeof(...) must fail cleanly in bounded time.
     deep := "package p; func f() { x := ";
     for (i := 0; i < 450; i++) deep += "- ";
@@ -234,4 +247,66 @@ func TestTrialCacheRespectsNestingBudget(t *testing.T) {
 func TestBitfieldWidthLimit(t *testing.T) {
     expectError(t, "package p; struct Wide { field varuint(128) : 65; }",
         "bitfield size must be an integer literal from 1 through 64");
+}
+
+func TestFrontendParserAndLegacyFixes(t *testing.T) {
+    // ++i, j = j - 1 in for-post must parse as Seq rather than MultiAssign.
+    forFile, dFor, okFor := parse("package p; func f() { for (i := 0; i < 5; ++i, j = j - 1) {} }");
+    if (!okFor) t.Error("for post seq failed: ", dFor.items[0].message);
+    else {
+        post := forFile.list[0].b.list[0].c;
+        if (post.kind != ast.NK.Comma || len(post.list) != 2 ||
+            post.list[0].kind != ast.NK.Unary || post.list[0].op != scanner.Kind.PlusPlus ||
+            post.list[1].kind != ast.NK.Assign || post.list[1].a.name != "j") t.Error("for post lost an operation");
+    }
+
+    // make(mixed []any) and user-defined make([]int{1, 2}).
+    _, dMake, okMake := parse("package p; func f() { a := make(mixed []any); b := make([]int{1, 2}); }");
+    if (!okMake) t.Error("make variants failed: ", dMake.items[0].message);
+
+    // map as variable vs map[K]V{} composite literal.
+    _, dMap, okMap := parse("package p; func f() { map := [3]int{1, 2, 3}; x := map[0]; m := map[string]int{\"a\": 1}; }");
+    if (!okMap) t.Error("map identifier indexing vs composite failed: ", dMap.items[0].message);
+
+    // buffer.Reader qualified type vs buffer<T> and trailing >= after type args.
+    _, dTypes, okTypes := parse("package p; import \"bufio\" as buffer; func f(r buffer.Reader) { x: Box<int,>= Box<int>{1}; y: Box<Box<int>>= Box<Box<int>>{Box<int>{2}}; }");
+    if (!okTypes) t.Error("qualified buffer / >= after generics failed: ", dTypes.items[0].message);
+
+    // Grouped blank parameter and empty/duplicate type parameter and value parameter checks.
+    _, dBlank, okBlank := parse("package p; func f(_, x int) {}");
+    if (!okBlank) t.Error("grouped blank param failed: ", dBlank.items[0].message);
+    bad := []string{
+        "package p; func f(_) {}",
+        "package p; func f() { x: Box<>; }",
+        "package p; struct B<> {}",
+        "package p; enum E<> { A }",
+        "package p; interface I<> {}",
+        "package p; func f<>() {}",
+        "package p; func (b B<>) m() {}",
+        "package p; func f() { g<>(); }",
+        "package p; struct B<T, T> {}",
+        "package p; func f<T, T>() {}",
+        "package p; func (b B<T, T>) m() {}",
+        "package p; struct S(a, a int) {}",
+        "package p; struct S(_ int) {}",
+        "package p; func (b B<array>) m() {}",
+    };
+    for (_, src := range bad) {
+        _, _, okBad := parse(src);
+        if (okBad) t.Error("invalid syntax accepted: ", src);
+    }
+
+    // UTF-8 ${name} asm operand interpolation.
+    _, dAsm, okAsm := parse("package p; func f() { café := 1; asm x86_64/linux { mov rax, ${café} }; }");
+    if (!okAsm) t.Error("UTF-8 asm operand failed: ", dAsm.items[0].message);
+
+    // Multiline import block spec ending on a different line (import "c" as d\n. "e").
+    _, dImp, okImp := parse("package p; import ( \"a\"\n \"b\" as c\n \"d\" )");
+    if (!okImp) t.Error("multiline import failed: ", dImp.items[0].message);
+    _, _, okSameLine := parse("package p; import ( \"a\" \"b\" )");
+    if (okSameLine) t.Error("same-line imports without comma accepted");
+
+    // Legacy buffer<T>[] and buffer<T, N>[M] diagnostics.
+    expectError(t, "package p; func f() { x: buffer<i8>[]; }", "Square brackets go before the type for an array. Did you mean '[]buffer<i8>'?");
+    expectError(t, "package p; func f() { x: buffer<i8, 4>[3]; }", "Square brackets go before the type for an array. Did you mean '[3]buffer<i8, 4>'?");
 }

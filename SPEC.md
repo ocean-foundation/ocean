@@ -434,6 +434,9 @@ replace (
 )
 ```
 
+The root module’s `replace` directives apply throughout the dependency graph.
+Dependencies’ `replace` directives are ignored.
+
 A module path consists of `/`-separated non-empty segments of
 `[A-Za-z0-9._~-]`, excluding `.` and `..` segments.
 
@@ -712,7 +715,7 @@ an immutable `int` header holding the **payload size in bytes**.
   `array` is not a type.
 - Operations: `len(a)` (element count = `a.size / sizeof(T)`), `a.size`
   (read-only, bytes), `a.data` (§6.8), checked indexing, two-value indexing
-  (§9.4), slicing, `range`, `==`/`!=`, `+`/`+=` (§9.3).
+  (§9.4), slicing, `range`, `==`/`!=`, and `+` (§9.3).
 - `sizeof([N]T) = 8 + N*sizeof(T)` plus alignment; the header is included.
   Static type layout sizes must not overflow signed pointer width (`isize::MAX`:
   `INT64_MAX` / `2^63 - 1` on 64-bit targets, `INT32_MAX` / `2^31 - 1` (2 GiB)
@@ -752,8 +755,9 @@ elements. It can grow.
   are runtime bounds errors. `array()` also works on strings, yielding a mutable
   `array<i8>`.
 - A mutation method requires a writable (non-immutable) dynamic array.
-- `free(d)` releases the backing storage early; using `d` afterwards (in the
-  same function, before reassigning it) is a compile error.
+- `free(d)` requires writable storage and clears the variable after releasing its
+  value. Using a local variable after freeing it and before reassigning it is a
+  compile error. A closure cannot free a captured array or string variable.
 - **`mixed []I`** (where `I` is an interface or `any`) allows elements of
   different concrete types, each satisfying `I`. A non-mixed `[]I` is
   **homogeneous**: all elements must have the same concrete type (checked at
@@ -859,6 +863,8 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   `buffer<T, n>`), except buffer parameters (whose length is erased).
 - Passing a sized buffer to a `buffer<T>` parameter passes its address; buffer
   parameters erase their length. A sized cast `p->buffer<T, n>` restores length metadata.
+- Passing a sized buffer to a sized parameter borrows its storage. The caller
+  retains ownership and element writes through the parameter affect that storage.
 - Assigning or passing an unsized buffer copies the pointer (aliasing).
 - Element types must have a fixed storage size.
 - An array's `.data` has type `buffer<T>`.
@@ -1387,8 +1393,10 @@ unrelated struct is an error).
 - `A + e` / `e + A` where `e` is compatible with the element type: append/prepend one element.
   For `[][]int + []int` the right side is one element.
 - Fixed arrays: `[N]T + [M]T` is `[N+M]T` (or `array<T>` if a length is not static).
-- `A += B` / `A += e` replace `A` with the concatenation; `A` must be a
-  writable variable. `+=` cannot widen an element type to `any`.
+- For a writable dynamic array, `A += B` / `A += e` replaces `A` with the
+  concatenation. `+=` cannot widen the element type to `any`. When `+` is used
+  on fixed arrays, it constructs a bigger fixed array. Using `+=` on `[N]T`
+  or `array<T>` is a compile error.
 - Operands are unchanged; elements are copied by value. Two raw buffers cannot be added.
 
 ### 9.4 Indexing
@@ -1485,7 +1493,8 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
   (matches homogeneous arrays), `mixed []any` (matches any array), or `mixed []I`
   (checks each element).
 - Defined types keep their identity in boxes; an alias matches its target.
-- On enums `x.(E.V)` is variant extraction (§6.10).
+- On enums `x.(E.V)` extracts the variant payload and traps on a mismatch
+  (§6.10). Use `match` for conditional extraction.
 
 ### 9.9 Address-of and dereference
 
@@ -1587,7 +1596,7 @@ ForHeader = [ Init ] ';' [ 'defer' ] [ Expr ] ';' [ Expr ]     (* three-clause *
 - `defer` before the condition skips **only the first** check: the body always
   runs at least once (`for (defer c) body` is a do-while).
 - **Range** over arrays, dynamic arrays, strings, and fixed-size buffers
-  `buffer<T, N>`: `for (i, v := range x)` binds
+  sized buffers: `for (i, v := range x)` binds
   the index (`int`) and a copy of the element (`i8` for strings); one binding
   receives only the index. Over maps: key, value (or key only). The range
   expression is evaluated once and iterates over a snapshot of the collection,
@@ -1704,6 +1713,9 @@ Platform = 'linux' | 'macos' | 'windows' .
   scalar variable (integer, float, `bool`), pointer, or unsized `buffer<T>` as a
   **memory operand** of its storage width. Repeated uses share one operand. At most 4 distinct operands
   for `aarch64` and `riscv64`; none for `wasm`; unlimited for `x86_64`.
+- On x86-64, interpolated operands are staged in stack slots. If the block
+  changes an operand variable's original storage through an alias, that change
+  takes precedence over writes to its interpolated slot.
 - x86-64 uses Intel syntax. The block is treated as clobbering general and
   vector registers, flags, and memory. It must not return, branch out, or unwind,
   and must restore the stack pointer. Reserved registers: x86-64 `rbp`; AArch64
@@ -1775,6 +1787,8 @@ dispatches dynamically.
   called from a helper, no panic in progress, or a second call) it returns
   `null`. `defer recover();` does not recover.
 - A panic raised inside a deferred call starts a new unwinding from there.
+  During `threads.Return()` or `threads.Kill()`, a deferred call can recover its
+  own panic. Thread termination continues after recovery.
 - An unrecovered panic prints the diagnostic (§13.4) and exits with status 1.
 - Runtime errors that are reported as panics (integer division/remainder by
   zero, negative shift counts, map missing key, null-interface method call,
@@ -2092,8 +2106,8 @@ Ocean has no garbage collector and no reference counting; ownership is static.
   collection or box, when its thread finishes, or by `free(p)` for a heap
   closure from `new(F)`.
 - Global owned values live for the whole process.
-- `free(x)` on an owned dynamic array/string releases it early; later scope
-  cleanup will not double-free it.
+- `free(x)` requires writable storage for a dynamic array or string and clears
+  that storage after releasing its value.
 - Mutating an array parameter affects only the callee's copy; use `*[]T`/`&a`
   for shared mutation. Assigning through `*array<T>` replaces the owned storage;
   assigning an `array<T>` through `*[N]T` traps if the source has fewer than `N`
@@ -2135,6 +2149,7 @@ forward-referenced globals. Runtime-sized buffer globals are rejected.
 | Calling an uninitialized function value | `Panic: call of an uninitialized function`; recoverable |
 | `panic`, `return panic`, `unwrap` failure | `Panic: <message>` + location + call trace; recoverable |
 | Missing map key on single-value read | `Panic: map key does not exist`; recoverable |
+| Using a closed mutex or wait group, including a waiter woken by closing it | `Panic: synchronization object is closed`; recoverable |
 | Method call on null interface | `Panic: method call on null interface`; recoverable |
 | Integer division or remainder by zero | `Panic: ...`; recoverable |
 | Negative shift count | `Panic: ...`; recoverable |
@@ -2173,7 +2188,9 @@ executable. File paths are relative to the compiler's working directory.
   `ocean clean --cache`, `ocean fix [locations…]`, `ocean -v|--version`,
   `ocean target --list`, `ocean target --sets`,
   `ocean target [--force | --remove] [--<set>...] [<target>...]`.
-  `-ldflags "-X importpath.name=value"` sets a package-level string variable.
+  `-ldflags "-X importpath.name=value"` replaces a package-level initializer.
+  Declare the target explicitly as `string` or initialize it with a string
+  literal. When replaced, the original initializer is skipped.
 - `ocean fetch` downloads declared external dependencies into the module cache
   and updates `ocean.mod` and `ocean.sum` (§4.3).
 - `ocean fix` rewrites removed postfix type syntax to prefix syntax in place

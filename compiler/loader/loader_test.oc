@@ -1,7 +1,9 @@
 package loader;
 import "testing";
+import "github.com/ocean-foundation/ocean/compiler/ast";
 import "github.com/ocean-foundation/ocean/compiler/diag";
 import "github.com/ocean-foundation/ocean/compiler/util";
+import "os";
 import "path" as filepath;
 import "strings";
 
@@ -17,6 +19,21 @@ func writeTree(t *testing.T, files []string) string {
         util.WriteFile(path, files[i + 1]);
     }
     return real;
+}
+
+func TestPackageTestsUseInvokingProjectReplacements(t *testing.T) {
+    root := writeTree(t, []string{
+        "ocean.mod", "module example.com/app\nreplace example.com/lib => ./vendor-lib\nreplace example.com/dep => ./vendor-dep\n",
+        "vendor-lib/ocean.mod", "module example.com/other-lib\n",
+        "vendor-lib/sub/sub_test.oc", "package sub; import \"example.com/dep\"; import \"testing\"; func TestDependency(t *testing.T) {}",
+        "vendor-dep/ocean.mod", "module example.com/dep\n",
+        "vendor-dep/p.oc", "package dep;",
+    });
+    defer util.RemoveAll(root);
+    b := NewBuild(quiet());
+    if (!b.LoadTestPackageFrom(root + "/vendor-lib/sub", root + "/harness", root)) {
+        t.Error("test harness could not resolve the invoking project's dependency replacement");
+    }
 }
 
 func TestModuleResolution(t *testing.T) {
@@ -194,4 +211,334 @@ func TestCacheVersionPaths(t *testing.T) {
     b.sumRoot = root + "/other";
     _, problem := verifyBuildModule(b, "example.com/dep", "latest", cache);
     if (!strings.Contains(problem, "missing ocean.sum entry")) t.Error("verification leaked across checksum manifests");
+}
+
+func TestModuleSecurityAndValidation(t *testing.T) {
+    for (_, path := range []string{".git", ".GIT", ".git.", "example.com/.git", "example.com/.GiT../sub", "example.com/.GiT/sub"}) {
+        if (ValidModulePath(path)) t.Error("ValidModulePath accepted a .git segment: ", path);
+    }
+
+    root := writeTree(t, []string{
+        "mod/.git/HEAD", "ref: refs/heads/main\n",
+        "mod/sub/.git/config", "a\n",
+        "mod/a.oc", "package a;\n",
+        "bad_syntax/ocean.mod", "module bad path\n",
+        "mismatch/ocean.mod", "module example.com/other\n",
+        "good/ocean.mod", "module example.com/dep\n",
+    });
+    defer util.RemoveAll(root);
+
+    h1, ok1 := util.HashDir(root + "/mod");
+    if (!ok1) t.Fatal("hash mod failed");
+    util.WriteFile(root + "/mod/.git/HEAD", "changed\n");
+    h2, ok2 := util.HashDir(root + "/mod");
+    if (!ok2 || h1 != h2) t.Error("top-level .git should be ignored by HashDir");
+    util.WriteFile(root + "/mod/sub/.git/config", "changed\n");
+    h3, ok3 := util.HashDir(root + "/mod");
+    if (!ok3 || h1 != h3) t.Error("nested sub/.git should be ignored by HashDir");
+
+    if (!strings.Contains(ValidateModuleManifest(root + "/missing", "example.com/dep", false), "no ocean.mod")) t.Error("expected missing ocean.mod failure");
+    util.MkdirAll(root + "/dirmod/ocean.mod");
+    if (!strings.Contains(ValidateModuleManifest(root + "/dirmod", "example.com/dep", false), "no ocean.mod")) t.Error("expected directory ocean.mod failure");
+    if (!strings.Contains(ValidateModuleManifest(root + "/bad_syntax", "example.com/dep", false), "invalid ocean.mod")) t.Error("expected invalid syntax failure");
+    if (!strings.Contains(ValidateModuleManifest(root + "/mismatch", "example.com/dep", false), "expected example.com/dep")) t.Error("expected mismatch failure");
+    if (ValidateModuleManifest(root + "/good", "example.com/dep", false) != "") t.Error("expected valid manifest to pass");
+    if (ValidateModuleManifest(root + "/mismatch", "example.com/dep", true) != "") t.Error("a replacement may declare its own module path");
+
+    util.MkdirAll(root + "/mod/.git/hidden");
+    util.WriteFile(root + "/mod/.git/hidden/hidden.oc", "package hidden;");
+    physical, ok := util.PhysicalPath(root + "/mod/.git/hidden");
+    if (!ok || !strings.HasSuffix(physical, "/mod/.git/hidden")) t.Error("could not inspect physical package path");
+    if (util.Windows()) {
+        alias := root + "/mod/GIT~1/hidden";
+        if (util.IsDir(alias)) {
+            b := NewBuild(quiet());
+            if (checkedImportDirectory(b, root, "GIT~1/hidden", alias, root + "/mod") != "" || b.Errors() == 0) {
+                t.Error("accepted a Windows short-name alias to .git");
+            }
+        }
+    } else {
+        alias := root + "/mod/alias";
+        st := util.Run([]string{"ln", "-s", root + "/mod/.git/hidden", alias}.array());
+        if (st.Code != 0) t.Fatal("could not create .git alias fixture");
+        b := NewBuild(quiet());
+        if (checkedImportDirectory(b, root, "alias", alias, root + "/mod") != "" || b.Errors() == 0) {
+            t.Error("accepted a symlink alias to .git");
+        }
+    }
+
+    if (!util.Windows()) {
+        util.MkdirAll(root + "/sym_top");
+        st := util.Run([]string{"ln", "-s", root + "/good/ocean.mod", root + "/sym_top/.git"}.array());
+        if (!st.Failed && st.Code == 0) {
+            _, hok := util.HashDir(root + "/sym_top");
+            if (hok) t.Error("HashDir must reject top-level .git symlink");
+        }
+        util.MkdirAll(root + "/sym_mod");
+        st2 := util.Run([]string{"ln", "-s", root + "/good/ocean.mod", root + "/sym_mod/ocean.mod"}.array());
+        if (!st2.Failed && st2.Code == 0) {
+            if (ValidateModuleManifest(root + "/sym_mod", "example.com/dep", false) == "") t.Error("symlink ocean.mod must be rejected");
+        }
+        util.MkdirAll(root + "/outside");
+        util.WriteFile(root + "/outside/s.oc", "package escape;\n");
+        util.MkdirAll(root + "/esc");
+        util.WriteFile(root + "/esc/ocean.mod", "module example.com/esc\n");
+        util.WriteFile(root + "/esc/main.oc", "package main; import \"example.com/esc/sub\"; func main() {}\n");
+        st3 := util.Run([]string{"ln", "-s", root + "/outside", root + "/esc/sub"}.array());
+        if (!st3.Failed && st3.Code == 0) {
+            d := quiet();
+            if (NewBuild(d).LoadPackage(root + "/esc")) t.Error("symlink escape out of module root must fail");
+            if (len(d.items) == 0 || !strings.Contains(d.items[0].message, "escapes root")) {
+                t.Error("expected escape diagnostic, got: ", len(d.items) > 0 ? d.items[0].message : "");
+            }
+        }
+    }
+}
+
+func TestLinkerFlagsAndInjectStrings(t *testing.T) {
+    saved := injections;
+    injections = make([]*Injection);
+    defer func() { injections = saved; }();
+
+    if (SetLinkerFlags("-X \"m.v=unclosed")) t.Error("expected unclosed double quote to fail");
+    if (SetLinkerFlags("-X 'm.v=unclosed")) t.Error("expected unclosed single quote to fail");
+    words, wOk := ldWords("-X\r\nm.v=ok\r");
+    if (!wOk || len(words) != 2 || words[0] != "-X" || words[1] != "m.v=ok") t.Error("CRLF ldWords failed");
+
+    if (!SetLinkerFlags("--X=example.com/app.strA=v1 --X=example.com/app.strB=v2 -X=example.com/app.strC=v3")) {
+        t.Fatal("expected --X=spec and -X=spec to parse");
+    }
+    root := writeTree(t, []string{
+        "ocean.mod", "module example.com/app\n",
+        "main.oc", "package main;\nstrA: string;\nstrB: string = \"old\";\nstrC := \"old\";\nfunc main() {}\n",
+        "bad_typed/ocean.mod", "module example.com/bad1\n",
+        "bad_typed/main.oc", "package main; count: int = 1; func main() {}\n",
+        "bad_inferred/ocean.mod", "module example.com/bad2\n",
+        "bad_inferred/main.oc", "package main; count := 1; func main() {}\n",
+    });
+    defer util.RemoveAll(root);
+
+    bGood := NewBuild(quiet());
+    if (!bGood.LoadPackage(root)) t.Fatal("valid string injections failed");
+    decls := bGood.root.files[0].file.list;
+    if (decls[0].list2[0].kind != ast.NK.StrLit || decls[0].list2[0].text != "v1") t.Error("strA not injected");
+    if (decls[1].list2[0].kind != ast.NK.StrLit || decls[1].list2[0].text != "v2") t.Error("strB not injected");
+    if (decls[2].list2[0].kind != ast.NK.StrLit || decls[2].list2[0].text != "v3") t.Error("strC not injected");
+
+    if (!SetLinkerFlags("--X=example.com/bad1.count=nope -X example.com/bad2.count=nope")) t.Fatal("set bad flags");
+    d1 := quiet();
+    if (NewBuild(d1).LoadPackage(root + "/bad_typed")) t.Error("injecting into explicit int must fail");
+    if (len(d1.items) == 0 || !strings.Contains(d1.items[0].message, "string variable")) t.Error("bad_typed diag: ", len(d1.items) > 0 ? d1.items[0].message : "");
+
+    d2 := quiet();
+    if (NewBuild(d2).LoadPackage(root + "/bad_inferred")) t.Error("injecting into inferred int must fail");
+    if (len(d2.items) == 0 || !strings.Contains(d2.items[0].message, "declare the target as string")) t.Error("bad_inferred diag: ", len(d2.items) > 0 ? d2.items[0].message : "");
+}
+
+func TestReplacePathsRootSlashAndTestDiagnostics(t *testing.T) {
+    if (!IsLocalReplace("D:/deps/lib") || !IsLocalReplace("D:\\deps\\lib") || IsLocalReplace("example.com/lib")) {
+        t.Error("IsLocalReplace failed on drive-letter or module path");
+    }
+    if (ResolveLocalReplace("C:/app", "D:/deps/lib") != "D:/deps/lib") t.Error("ResolveLocalReplace drive path failed");
+
+    mUnix := ast.Module{path: "example.com/app", root: "/"};
+    if (modulePackagePath(&mUnix, "/sub") != "example.com/app/sub") t.Error("unix root sub: ", modulePackagePath(&mUnix, "/sub"));
+    if (modulePackagePath(&mUnix, "/") != "example.com/app") t.Error("unix root self");
+    mWin := ast.Module{path: "example.com/app", root: "D:/"};
+    if (modulePackagePath(&mWin, "D:/sub") != "example.com/app/sub") t.Error("win root sub: ", modulePackagePath(&mWin, "D:/sub"));
+
+    root := writeTree(t, []string{
+        "mod/ocean.mod", "module example.com/app\nreplace example.com/dep => example.com/alt v1.0.0\nreplace example.com/dep => ./local\n",
+        "mod/local/ocean.mod", "module example.com/local\n",
+        "mod/main.oc", "package main; func main() {}\n",
+        "ext/ocean.mod", "module example.com/ext\n",
+        "ext/p/p.oc", "package p;\n",
+        "ext/p/ext_test.oc", "package p_test; func Broken(\n",
+        "sum/ocean.mod", "module example.com/sumtest\nrequire example.com/dep v1.0.0\n",
+        "sum/main.oc", "package main; func main() {}\n",
+        "cache/example.com/dep@v1.0.0/ocean.mod", "module example.com/dep\n",
+        "cache/example.com/dep@v1.0.0/dep.oc", "package dep;\n",
+    });
+    defer util.RemoveAll(root);
+
+    bMod := NewBuild(quiet());
+    m := bMod.FindModule(root + "/mod");
+    _, hasStaleVer := m.replaceVersions["example.com/dep"];
+    if (hasStaleVer) t.Error("stale replaceVersions entry was not cleared");
+
+    // External test parse error must be emitted once (not duplicated across internal/external passes).
+    for (_, rec := range []bool{false, true}) {
+        dExt := quiet();
+        bExt := NewBuild(dExt);
+        bExt.SetRecover(rec);
+        if (bExt.LoadTestPackage(root + "/ext/p", root + "/ext/.harness")) t.Error("expected external test parse failure");
+        if (len(dExt.items) != 1) t.Error("expected 1 diagnostic for recover=", rec, ", got ", len(dExt.items));
+    }
+
+    // PackageTestLocation must propagate ocean.sum/cache errors instead of discarding them.
+    if (!WriteSum(root + "/sum", []SumEntry{SumEntry{module: "example.com/dep", version: "v1.0.0", hash: "sha256:0000"}})) t.Fatal("write bad sum");
+    prevCwd := util.Getcwd();
+    prevCache, hadCache := util.Getenv("OCEAN_MOD_CACHE");
+    util.Setenv("OCEAN_MOD_CACHE", root + "/cache");
+    os.Chdir(root + "/sum").unwrap();
+    dSum := quiet();
+    bSum := NewBuild(dSum);
+    if (bSum.PackageTestLocation("example.com/dep") != "") t.Error("expected mismatch to fail");
+    if (bSum.Errors() == 0 || len(dSum.items) == 0 || !strings.Contains(dSum.items[0].message, "checksum mismatch")) {
+        t.Error("expected checksum mismatch diagnostic, got ", len(dSum.items) > 0 ? dSum.items[0].message : "none");
+    }
+    dMissing := quiet();
+    bMissing := NewBuild(dMissing);
+    if (bMissing.PackageTestLocation("no-such-dir") != "" || bMissing.Errors() != 0) {
+        t.Error("plain missing directory should not record package diagnostics");
+    }
+    os.Chdir(prevCwd).unwrap();
+    if (hadCache) util.Setenv("OCEAN_MOD_CACHE", prevCache); else util.Unsetenv("OCEAN_MOD_CACHE");
+
+    // POSIX reports a failed child setup as 127; Windows reports spawn failure as 1.
+    expectedSpawnFailure := util.Windows() ? 1 : 127;
+    // The compiler executable is known to handle --version in every build.
+    compiler, hasCompiler := util.Getenv("OCEAN_TEST_COMPILER");
+    if (!hasCompiler || compiler == "") { t.Error("test compiler path is unavailable"); return; }
+    cmd := []string{compiler, "--version"}.array();
+    baseline := util.NewRedirect();
+    good := util.Wait(util.SpawnWith(cmd, &baseline));
+    if (good.Failed || good.Code != 0) { t.Error("baseline process launch failed"); return; }
+    rStdin := util.NewRedirect();
+    rStdin.stdinPath = root + "/no-such-stdin";
+    stStdin := util.Wait(util.SpawnWith(cmd, &rStdin));
+    if (stStdin.Code != expectedSpawnFailure) t.Error("unexpected exit status on missing stdinPath: ", stStdin.Code);
+
+    rDir := util.NewRedirect();
+    rDir.dir = root + "/no-such-dir";
+    stDir := util.Wait(util.SpawnWith(cmd, &rDir));
+    if (stDir.Code != expectedSpawnFailure) t.Error("unexpected exit status on missing chdir: ", stDir.Code);
+}
+
+func TestRootOnlyReplaceScoping(t *testing.T) {
+    root := writeTree(t, []string{
+        // Case (a)+(c): root replaces example.com/b with relative ../root-local-b,
+        // and replaces example.com/c with cached example.com/c-alt@v2.0.0.
+        // Dependency A (in cache) has its own replace directives and its own sibling ../root-local-b;
+        // both A's replace directives and A-relative path must be ignored.
+        "ws/app/ocean.mod", "module example.com/app\nrequire example.com/a v1.0.0\nreplace example.com/b => ../root-local-b\nreplace example.com/c => example.com/c-alt v2.0.0\n",
+        "ws/app/main.oc", "package main; import \"example.com/a\"; func main() {}\n",
+        "ws/root-local-b/ocean.mod", "module example.com/b\n",
+        "ws/root-local-b/b.oc", "package b; func FromRootLocal() int { return 1; }\n",
+
+        "cache/example.com/a@v1.0.0/ocean.mod", "module example.com/a\nrequire (\n  example.com/b v1.0.0\n  example.com/c v1.0.0\n)\nreplace example.com/b => ./dep-evil-b\nreplace example.com/c => ./dep-evil-c\n",
+        "cache/example.com/a@v1.0.0/a.oc", "package a; import \"example.com/b\"; import \"example.com/c\";\n",
+        "cache/example.com/a@v1.0.0/example.com/b/b.oc", "package bundledb;",
+        "cache/example.com/a@v1.0.0/dep-evil-b/ocean.mod", "module example.com/b\n",
+        "cache/example.com/a@v1.0.0/dep-evil-b/b.oc", "package evilb;\n",
+        "cache/example.com/a@v1.0.0/dep-evil-c/ocean.mod", "module example.com/c\n",
+        "cache/example.com/a@v1.0.0/dep-evil-c/c.oc", "package evilc;\n",
+        // Trap sibling next to cache/example.com/a@v1.0.0 matching ../root-local-b:
+        "cache/example.com/root-local-b/ocean.mod", "module example.com/b\n",
+        "cache/example.com/root-local-b/b.oc", "package cachetrap;\n",
+
+        "cache/example.com/c-alt@v2.0.0/ocean.mod", "module example.com/c-alt\n",
+        "cache/example.com/c-alt@v2.0.0/c.oc", "package calt;\n",
+        "cache/example.com/b@v1.0.0/ocean.mod", "module example.com/b\n",
+        "cache/example.com/b@v1.0.0/b.oc", "package bcached;\n",
+        "cache/example.com/c@v1.0.0/ocean.mod", "module example.com/c\n",
+        "cache/example.com/c@v1.0.0/c.oc", "package ccached;\n",
+        "std/example.com/c/c.oc", "package stdshadow;\n",
+
+        // Case (b): root has NO replaces; dependency A has both require+replace and replace-only.
+        "plain/ocean.mod", "module example.com/plain\nrequire example.com/a v1.0.0\n",
+        "plain/main.oc", "package main; import \"example.com/a\"; func main() {}\n",
+        "baddep/ocean.mod", "module example.com/app2\nrequire example.com/d v1.0.0\n",
+        "baddep/main.oc", "package main; import \"example.com/d\"; func main() {}\n",
+        "cache/example.com/d@v1.0.0/ocean.mod", "module example.com/d\nreplace example.com/ghost => ./ghost\n",
+        "cache/example.com/d@v1.0.0/d.oc", "package d; import \"example.com/ghost\";\n",
+        "cache/example.com/d@v1.0.0/ghost/ocean.mod", "module example.com/ghost\n",
+        "cache/example.com/d@v1.0.0/ghost/g.oc", "package ghost;\n",
+    });
+    defer util.RemoveAll(root);
+
+    prevCache, hadCache := util.Getenv("OCEAN_MOD_CACHE");
+    util.Setenv("OCEAN_MOD_CACHE", root + "/cache");
+    defer func() {
+        if (hadCache) util.Setenv("OCEAN_MOD_CACHE", prevCache); else util.Unsetenv("OCEAN_MOD_CACHE");
+    }();
+
+    hA, okA := util.HashDir(root + "/cache/example.com/a@v1.0.0");
+    hB, okB := util.HashDir(root + "/cache/example.com/b@v1.0.0");
+    hC, okC := util.HashDir(root + "/cache/example.com/c@v1.0.0");
+    hCAlt, okCAlt := util.HashDir(root + "/cache/example.com/c-alt@v2.0.0");
+    hD, okD := util.HashDir(root + "/cache/example.com/d@v1.0.0");
+    if (!okA || !okB || !okC || !okCAlt || !okD) t.Fatal("HashDir failed");
+
+    // 1. Root replaces apply transitively when dep A imports B and C; relative path resolves from root dir.
+    if (!WriteSum(root + "/ws/app", []SumEntry{
+        SumEntry{module: "example.com/a", version: "v1.0.0", hash: hA},
+        SumEntry{module: "example.com/c-alt", version: "v2.0.0", hash: hCAlt},
+    })) t.Fatal("write sum ws/app");
+
+    d1 := quiet();
+    b1 := NewBuild(d1);
+    b1.stdRoot = root + "/std";
+    b1.stdRootSet = true;
+    if (!b1.LoadPackage(root + "/ws/app")) t.Fatal("root transitive replace failed: ", len(d1.items) > 0 ? d1.items[0].message : "");
+    sawRootLocalB := false;
+    sawCAlt := false;
+    for (_, p := range b1.Packages()) {
+        if (p.dir == root + "/ws/root-local-b") sawRootLocalB = true;
+        if (p.dir == root + "/cache/example.com/c-alt@v2.0.0") sawCAlt = true;
+        if (p.name == "evilb" || p.name == "evilc" || p.name == "cachetrap") {
+            t.Error("unexpected replaced package loaded: ", p.dir);
+        }
+    }
+    if (!sawRootLocalB) t.Error("root relative replace ../root-local-b did not resolve from root module dir");
+    if (!sawCAlt) t.Error("root module replace example.com/c => example.com/c-alt v2.0.0 did not apply transitively");
+
+    // 2. Without root replaces, dependency A's replace directives are ignored and bundled B and cached C@v1.0.0 are used.
+    if (!WriteSum(root + "/plain", []SumEntry{
+        SumEntry{module: "example.com/a", version: "v1.0.0", hash: hA},
+        SumEntry{module: "example.com/b", version: "v1.0.0", hash: hB},
+        SumEntry{module: "example.com/c", version: "v1.0.0", hash: hC},
+    })) t.Fatal("write sum plain");
+
+    d2 := quiet();
+    b2 := NewBuild(d2);
+    if (!b2.LoadPackage(root + "/plain")) t.Fatal("plain load failed: ", len(d2.items) > 0 ? d2.items[0].message : "");
+    sawBundledB := false;
+    sawCCached := false;
+    for (_, p := range b2.Packages()) {
+        if (p.dir == root + "/cache/example.com/a@v1.0.0/example.com/b") sawBundledB = true;
+        if (p.dir == root + "/cache/example.com/c@v1.0.0") sawCCached = true;
+        if (p.name == "evilb" || p.name == "evilc") t.Error("dependency replace was not ignored: ", p.dir);
+    }
+    if (!sawBundledB || !sawCCached) t.Error("expected cached b@v1.0.0 and c@v1.0.0 when dependency replace is ignored");
+
+    // 3. Replace-only entry in dependency D's ocean.mod must also be ignored during resolution.
+    if (!WriteSum(root + "/baddep", []SumEntry{
+        SumEntry{module: "example.com/d", version: "v1.0.0", hash: hD},
+    })) t.Fatal("write sum baddep");
+    d3 := quiet();
+    if (NewBuild(d3).LoadPackage(root + "/baddep")) t.Error("replace-only entry in dependency ocean.mod should not resolve local ghost dir");
+}
+
+func TestPackageTestLocationNestedReplacement(t *testing.T) {
+    root := writeTree(t, []string{
+        "app/ocean.mod", "module example.com/app\nreplace example.com/app/sub => ../replacement\nrequire example.com/app/sub/shadowed v1.0.0\n",
+        "app/sub/original.oc", "package original;",
+        "app/local/only_test.oc", "package local;",
+        "replacement/ocean.mod", "module example.com/app/sub\n",
+        "replacement/only_test.oc", "package replacement;",
+        "app/sub/shadowed/only_test.oc", "package shadowed;",
+    });
+    defer util.RemoveAll(root);
+    previous := util.Getcwd();
+    os.Chdir(root + "/app").unwrap();
+    defer func() { os.Chdir(previous).unwrap(); }();
+    b := NewBuild(quiet());
+    replaced := b.PackageTestLocation("example.com/app/sub");
+    if (replaced != root + "/replacement") t.Error("test location ignored nested replacement: ", replaced, " (cwd: ", util.Getcwd(), ")");
+    shadowed := b.PackageTestLocation("example.com/app/sub/shadowed");
+    if (shadowed != root + "/app/sub/shadowed") t.Error("longer require did not preserve the in-tree test location: ", shadowed);
+    local := b.PackageTestLocation("example.com/app/local");
+    if (local != root + "/app/local") t.Error("ordinary test-only location did not resolve: ", local, " (expected ", root + "/app/local", ")");
+    if (b.Errors() != 0) t.Error("resolving test-only locations reported package errors");
 }
