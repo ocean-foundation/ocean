@@ -120,6 +120,7 @@ static ffi_type *member_type(const OcType *t, Pool *pool, int depth) {
     case K_BOOL: return &ffi_type_uint8;
     case K_FLOAT:
         if (t->bits == 16) bad_struct(pool, "a struct with f16 or bf16 fields cannot be passed through a run-time variadic expansion (libffi has no 16-bit floats)");
+        if (t->bits == 80 || t->bits == 128) bad_struct(pool, "a struct with f80 or f128 fields cannot be passed through a run-time variadic expansion; pass a pointer");
         return t->bits == 32 ? &ffi_type_float : &ffi_type_double;
     case K_PTR: return &ffi_type_pointer;
     case K_BUFFER: if (t->bits <= 0) return &ffi_type_pointer; break;
@@ -183,6 +184,7 @@ static void promote(const OcAny *a, int64_t *kind, uint64_t *value) {
     }
     if (t->kind == K_FLOAT) {
         if (t->bits == 16) { oc_panic(oc_str_c("an f16 or bf16 value cannot be passed through a run-time variadic expansion (libffi has no 16-bit floats)"), 0); __builtin_trap(); }
+        if (t->bits == 80 || t->bits == 128) { oc_panic(oc_str_c("an f80 or f128 value cannot be passed through a run-time variadic expansion"), 0); __builtin_trap(); }
         double d = t->bits == 32 ? *(const float *)a->data : *(const double *)a->data;
         memcpy(value, &d, 8); *kind = 3; return;
     }
