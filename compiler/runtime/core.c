@@ -1976,7 +1976,12 @@ static void oc_proc_args(void) {
     size_t len = 0, cap = 4096;
     char *buf = xmalloc(cap);
     for (;;) {
-        if (len == cap) { cap = checked_add(cap, cap); buf = realloc(buf, cap); if (!buf) { close(fd); return; } }
+        if (len == cap) {
+            cap = checked_add(cap, cap);
+            char *grown = realloc(buf, cap);
+            if (!grown) { free(buf); close(fd); return; }
+            buf = grown;
+        }
         ssize_t n = read(fd, buf + len, cap - len);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
