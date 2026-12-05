@@ -56,6 +56,11 @@ def build_matrix():
     return {"include": matrix}
 
 
+def write_matrix(args):
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+        print(f"matrix={json.dumps(build_matrix(), separators=(',', ':'))}", file=stream)
+
+
 def prepare(args):
     tag = args.tag
     if not (NIGHTLY.fullmatch(tag) or VERSION.fullmatch(tag)):
@@ -113,20 +118,39 @@ def native_path(path):
     return str(path)
 
 
-def package(args):
-    arch, system = args.target.split("-", 1)
+def runner_target(target):
+    arch, system = target.split("-", 1)
     actual_system = {"Linux": "linux", "Darwin": "macos", "Windows": "windows"}[platform.system()]
     actual_arch = {"AMD64": "x86_64", "arm64": "aarch64", "ARM64": "aarch64"}.get(
         platform.machine(), platform.machine())
     if (arch, system) != (actual_arch, actual_system):
-        raise RuntimeError(f"{args.target} requires a matching runner, got {actual_arch}-{actual_system}")
-    suffix = ".exe" if system == "windows" else ""
-    stdlib = Path("build/.nightly-stdlib").resolve()
-    bootstrap_binary = Path("build/bootstrap") / ("ocean" + suffix)
-    env = dict(os.environ, OCEAN_SRC=native_path(stdlib), OCEAN_BUILD_CACHE="off")
+        raise RuntimeError(f"{target} requires a matching runner, got {actual_arch}-{actual_system}")
+    return arch, system, ".exe" if system == "windows" else ""
+
+
+def build_env(system, stdlib):
+    env = dict(os.environ, OCEAN_SRC=native_path(Path(stdlib).resolve()), OCEAN_BUILD_CACHE="off")
     if system == "macos":
         # Link the compiler against the SDK's libffi, which ships with macOS.
         env.update(PKG_CONFIG_LIBDIR="", PKG_CONFIG_PATH="")
+    return env
+
+
+def selfhost(args):
+    _, system, suffix = runner_target(args.target)
+    env = build_env(system, args.stdlib)
+    bootstrap_binary = Path("build/bootstrap") / ("ocean" + suffix)
+    subprocess.run([str(bootstrap_binary.resolve()), "--version"], check=True)
+    subprocess.run(["make", "selfhost", f"OCEAN={native_path(bootstrap_binary.resolve())}"], env=env, check=True)
+    stage2 = Path("build") / ("ocean-stage2" + suffix)
+    subprocess.run([str(stage2.resolve()), "test", "./...", "--notty",
+                    "--outfile", "build/stage2-report.txt"], env=env, check=True)
+
+
+def package(args):
+    arch, system, suffix = runner_target(args.target)
+    bootstrap_binary = Path("build/bootstrap") / ("ocean" + suffix)
+    env = build_env(system, "build/.nightly-stdlib")
     subprocess.run([str(bootstrap_binary.resolve()), "--version"], check=True)
     subprocess.run(["make", "release", f"VERSION={args.tag}", f"CROSS_TARGETS={args.target}",
                     f"OCEAN={native_path(bootstrap_binary.resolve())}",
@@ -169,11 +193,15 @@ def compress(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
-    for name, handler in (("prepare", prepare), ("bootstrap", bootstrap), ("package", package), ("compress", compress)):
+    for name, handler in (("prepare", prepare), ("matrix", write_matrix), ("bootstrap", bootstrap),
+                          ("package", package), ("compress", compress), ("selfhost", selfhost)):
         command = commands.add_parser(name)
-        command.add_argument("--tag", required=True)
-        if name != "prepare":
+        if name not in ("matrix", "selfhost"):
+            command.add_argument("--tag", required=True)
+        if name not in ("prepare", "matrix"):
             command.add_argument("--target", required=True)
+        if name == "selfhost":
+            command.add_argument("--stdlib", required=True)
         command.set_defaults(handler=handler)
         if name == "bootstrap":
             command.add_argument("--repo", required=True)
