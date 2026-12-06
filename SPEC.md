@@ -2677,7 +2677,8 @@ files Clang evaluates, so no C is parsed by hand.
   listed in the trailing comment; other function-like macros are not
   translated.
 - **Function pointers and globals.** A function pointer becomes an extern func
-  type (§6.13), or `*void` when variadic or not expressible. A global variable
+  type (§6.13), or `*void` when variadic, not expressible, or of a calling
+  convention cgen skips (below). A global variable
   becomes an `export extern` variable (§11.6), used from other packages under
   its C name (`cstdio.stdout`), and a thread-local one an `export extern
   thread_local` variable. A macro that stands for a variable, either
@@ -2691,7 +2692,12 @@ files Clang evaluates, so no C is parsed by hand.
   or view it as `(&extern.table) -> buffer<T>`.
 - **Functions.** Each linkable function becomes an `export extern`
   declaration (§11.6), called from other packages under its C name
-  (`zlib.deflate(...)`); no wrappers are generated. A function or global
+  (`zlib.deflate(...)`); no wrappers are generated. Ocean calls C functions
+  with the target's default convention, so a function whose calling-convention
+  attribute changes how C calls it on the target (`ms_abi` off Windows,
+  `sysv_abi` on Windows x86-64, `vectorcall`, `preserve_most`, ...) is not
+  translated; one that is the target's default or that Clang ignores there
+  (`stdcall` on x86-64) is. A function or global
   that C binds to another symbol with an asm label (glibc's `scanf` is
   `__isoc99_scanf`) keeps it as `asm("...")`. One whose C name is an Ocean
   keyword or type name (`match`, `string`, `u64`) is declared under that name
