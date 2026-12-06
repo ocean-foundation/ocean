@@ -2235,6 +2235,13 @@ AsmLabel    = 'asm' '(' string ')' .
   one Ocean cannot assign or take the address of. `T` must be a C type: a C ABI
   scalar, pointer (including an unsized `buffer<T>`, C's `T *`), extern func
   type, sized `buffer<T, N>` (C's `T name[N]`), or C-compatible struct.
+  Since a variable shares C's storage rather than passing a copy, its struct
+  (or array element) may also have bitfields. They keep Ocean's layout
+  (§6.7.1), which sizes a storage unit by its bits rather than by the
+  declared type, so it matches C's only where each bitfield is placed as C
+  places it on the target; `ocean cgen` does so with `pack`, `align(n)` and
+  blank fields, but a hand-written struct is not checked against C
+  (`flags u32 : 3` is one byte where C's `unsigned flags : 3` is four).
   `extern.name(args)` calls through a variable of extern func type.
   `extern thread_local T name;` declares a C thread-local variable
   (`_Thread_local`): each thread reads, writes and addresses its own
