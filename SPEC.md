@@ -2296,7 +2296,8 @@ AsmLabel    = 'asm' '(' string ')' .
   expanded element). C has neither type on WebAssembly.
 - Passing an integer wider than 64 bits to an extern, other than to a 128-bit
   parameter, including as a variadic argument, is an error ("integers wider
-  than 64 bits require an explicit narrowing cast for C interoperability").
+  than 64 bits require an explicit narrowing cast for C interoperability"),
+  and a panic for such an element of arguments expanded at run time.
   Narrow it with `->`, or pass a pointer to its storage.
 - **Structs by value.** A parameter or the result may be a C-compatible struct,
   passed exactly as C passes the struct with the same fields in the same order

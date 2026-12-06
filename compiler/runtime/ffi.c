@@ -170,6 +170,11 @@ static void promote(const OcAny *a, int64_t *kind, uint64_t *value) {
         store_slot(8, (uint64_t)(uintptr_t)a->data, value);
         return;
     }
+    if (t->kind == K_INT && t->bits > 64) {
+        /* SPEC 11.6: C interop takes integers wider than 64 bits only as 128-bit parameters */
+        oc_panic(oc_str_c("an integer wider than 64 bits cannot be passed as a C variadic argument; narrow it with ->"), 0);
+        __builtin_trap();
+    }
     if (t->kind == K_INT || t->kind == K_BOOL) {
         int64_t bits = t->kind == K_BOOL ? 1 : t->bits;
         uint64_t raw = 0;
