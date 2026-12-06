@@ -2896,8 +2896,17 @@ executable. File paths are relative to the compiler's working directory.
   a C header declaring the `extern func`s (§11.9) of the program's
   non-standard packages, with `<stdint.h>` and `<stdbool.h>` types, `extern "C"`
   for C++, and a definition of each C-compatible struct or union they pass by
-  value or through a pointer. Pointers to types C cannot spell are `void *`;
-  a parameter named with a C keyword is left unnamed. A struct is tagged with
+  value or through a pointer. Pointers to types C cannot spell are `void *`.
+  A struct keeps its Ocean layout (§6.7.4): `pack` and `align(n)` become
+  GCC/Clang member attributes (`__attribute__((packed))`,
+  `__attribute__((aligned(n)))`, both for `pack align(n)`), and a blank field
+  becomes a member named `_ocean_padN` (N its field index). Names become C
+  identifiers: a non-ASCII byte becomes `_`, a field named with a C or C++
+  keyword (including C23's and C++'s alternative operator names such as
+  `and` and `not`) gets `_` appended, and a parameter named with one is left
+  unnamed. A field or parameter whose C name repeats an earlier one in the
+  same struct or parameter list gets `_2`, `_3`, ... appended (`class` and
+  `class_` become `class_` and `class__2`). A struct is tagged with
   its Ocean name, prefixed with its package name (`pkg_Name`) when another
   package's struct already took it; the built package names its structs first.
 - `ocean check --all-targets` runs the checker and IR generation (but not
