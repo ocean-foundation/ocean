@@ -2285,7 +2285,10 @@ AsmLabel    = 'asm' '(' string ')' .
   first four are passed exactly like `i8`…`int` and `u8`…`uint`, including in
   calls whose arguments are expanded at run time, and `varint(128)` and
   `varuint(128)` exactly like C's `__int128` and `unsigned __int128` (on
-  Windows x86-64, through a pointer to a copy, and returned in XMM0). Any other
+  Windows x86-64, through a pointer to a copy, and returned in XMM0), except
+  in a call whose arguments are expanded at run time, where a 128-bit
+  parameter or result is an error (libffi has 128-bit integers only in some
+  versions). Any other
   width is an error in the declaration itself ("C has no 6-bit integer
   type: …"), because C has no integer of that width.
   Declare a C-sized parameter and cast the value with `->`.
