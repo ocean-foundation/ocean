@@ -2894,7 +2894,8 @@ executable. File paths are relative to the compiler's working directory.
   modules' `link` inputs (§4.2).
 - `ocean build --header out.h` (also `-h out.h`, `--header=out.h`) also writes
   a C header declaring the `extern func`s (§11.9) of the program's
-  non-standard packages, with `<stdint.h>` and `<stdbool.h>` types, `extern "C"`
+  non-standard packages, with `<stdint.h>` and `<stdbool.h>` types (and
+  `__int128` and `unsigned __int128` for 128-bit integers), `extern "C"`
   for C++, and a definition of each C-compatible struct or union they pass by
   value or through a pointer. Pointers to types C cannot spell are `void *`.
   A struct keeps its Ocean layout (§6.7.4): `pack` and `align(n)` become
