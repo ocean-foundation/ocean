@@ -2645,7 +2645,10 @@ files Clang evaluates, so no C is parsed by hand.
   value. Records with `pack`,
   `align(n)` and blank fields pass by value as C passes them, so functions
   taking or returning them are translated; functions passing records with
-  bitfields, opaque storage, or a C alignment above 4096 by value are not.
+  bitfields, opaque storage, or a C alignment above 4096 by value are not,
+  nor, on AArch64 Linux, functions taking by value a record of at most 16
+  bytes that an `aligned` attribute makes 16-aligned (§11.6; a function
+  pointer taking one becomes `*void`).
 - **Constants.** Enum constants and object-like macros whose value is an
   integer, float, or string constant become immutable package variables of
   the C type (`Z_OK: const i32 = 0;`, §6.16). An enum type becomes an alias
