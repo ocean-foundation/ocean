@@ -2729,7 +2729,9 @@ files Clang evaluates, so no C is parsed by hand.
   `--raw` keeps C names for types and constants and declares functions and
   globals with plain `extern` (not exported). Functions and globals named by
   an Ocean keyword or a predeclared type name (`u64`, `string`, ...) are
-  declared under another name with an asm label (see Functions), and
+  declared under another name with an asm label (see Functions); a record
+  field named so (or `_`) gets `_` appended, more while another field of the
+  record has that name (`match` beside `match_` becomes `match__`); and
   declarations using vector types are listed in a trailing comment instead.
 - **Static and inline functions** defined in a header have no symbol to
   bind, so cgen compiles each for the target: a C wrapper taking every
