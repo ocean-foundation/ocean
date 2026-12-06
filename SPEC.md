@@ -1115,8 +1115,10 @@ or `align`.
 - Heap allocations (`new`, dynamic arrays, maps, boxed values, closure
   environments) are aligned to 16, or to the strictest struct or union
   alignment in the program when that is larger. A program with an alignment
-  above 16 pays for it on every allocation (up to that many bytes each), so
-  keep large alignments to the types that need them.
+  above 16 pays for it on every allocation (up to that many bytes each, and
+  about twice that for a string or dynamic array, whose header grows to the
+  alignment), so `align(4096)` anywhere costs about 8 KB per string; keep
+  large alignments to the types that need them.
 - The modifiers apply to every name in a grouped declaration
   (`pack a, b u16;`). Value parameters cannot be packed or aligned.
 - **Bitfields.** `pack` and `align(n)` on a bitfield apply to its storage
