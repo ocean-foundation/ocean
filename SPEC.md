@@ -2324,6 +2324,15 @@ AsmLabel    = 'asm' '(' string ')' .
   a C function could change them. A struct owns nothing, so it is
   copied bytewise into and out of the call. Generic struct instances qualify
   when their fields do.
+- On AArch64 Linux, a struct of at most 16 bytes that `align(n)` on its own
+  fields makes 16-aligned (no field's type is 16-aligned) cannot be a
+  parameter or variadic argument by value, of an `extern` declaration, an
+  `extern func`, or an `extern func` type. C passes such a struct in an
+  aligned register pair when the alignment comes from an `aligned` attribute
+  on a field, but in the next two registers when it comes from one on the
+  struct, and `align(n)` cannot say which (`ocean cgen` writes a struct's
+  attribute on its first field). It may still be a result, which both come
+  back in. Pass a pointer instead.
 - Enums cannot be passed or returned by value; pass a pointer.
 - A variadic extern (`, ...`) may have struct parameters and a struct result,
   and a C-compatible struct may be a C variadic argument, passed as C passes
