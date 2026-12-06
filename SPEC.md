@@ -2656,6 +2656,8 @@ files Clang evaluates, so no C is parsed by hand.
   `align(n)` and blank fields pass by value as C passes them, so functions
   taking or returning them are translated; functions passing records with
   bitfields, opaque storage, or a C alignment above 4096 by value are not,
+  nor ones passing a GNU empty struct (`struct E {}`, size 0 in C, which
+  Ocean has no struct for: a record holding one is opaque storage),
   nor, on AArch64 Linux, functions taking by value a record of at most 16
   bytes that an `aligned` attribute makes 16-aligned (§11.6; a function
   pointer taking one becomes `*void`).
