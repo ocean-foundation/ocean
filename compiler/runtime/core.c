@@ -810,13 +810,52 @@ static uint64_t hash_bytes(const void *p, int64_t n) {
     for (int64_t i = 0; i < n; i++) { h ^= ((const unsigned char *)p)[i]; h *= 1099511628211ULL; }
     return h;
 }
+static uint64_t hash_twos_comp(const unsigned char *b, int64_t n, int neg) {
+    int64_t used = n;
+    while (used > 1) {
+        unsigned char top = b[used - 1];
+        unsigned char prev = b[used - 2];
+        if (neg && top == 0xff && (prev & 0x80)) used--;
+        else if (!neg && top == 0x00) used--;
+        else break;
+    }
+    uint64_t h = 1469598103934665603ULL ^ (uint64_t)(neg ? 1 : 0);
+    for (int64_t i = 0; i < used; i++) { h ^= b[i]; h *= 1099511628211ULL; }
+    return mix(h);
+}
 static uint64_t hash_number(const OcType *t, const void *p) {
     int64_t iv = 0; uint64_t uv = 0; double fv = 0; int us = 0;
     int k = num_of(t, p, &iv, &uv, &fv, &us);
     if (k == 2) {
         if (fv == 0) return mix(0);
-        if (integral(fv) && fv >= -9223372036854775808.0 && fv < 9223372036854775808.0) return mix((uint64_t)(int64_t)fv);
-        if (integral(fv) && fv >= 0 && fv < 18446744073709551616.0) return mix((uint64_t)fv);
+        if (integral(fv)) {
+            if (fv >= -9223372036854775808.0 && fv < 9223372036854775808.0) return mix((uint64_t)(int64_t)fv);
+            if (fv >= 0 && fv < 18446744073709551616.0) return mix((uint64_t)fv);
+            int neg = fv < 0;
+            double af = neg ? -fv : fv;
+            uint64_t bits; memcpy(&bits, &af, 8);
+            int exp = (int)((bits >> 52) & 0x7ff);
+            uint64_t m = (bits & ((1ull << 52) - 1)) | (1ull << 52);
+            int shift = exp - 1075;
+            int nbytes = (shift + 53 + 7) / 8 + 1;
+            unsigned char buf[136] = {0};
+            for (int i = 0; i < nbytes; i++) {
+                int bit = i * 8 - shift;
+                unsigned char b = 0;
+                if (bit >= 0 && bit < 64) b = (unsigned char)(m >> bit);
+                else if (bit < 0 && bit > -8) b = (unsigned char)(m << (-bit));
+                buf[i] = b;
+            }
+            if (neg) {
+                int carry = 1;
+                for (int i = 0; i < nbytes; i++) {
+                    int x = (unsigned char)~buf[i] + carry;
+                    buf[i] = (unsigned char)x;
+                    carry = x >> 8;
+                }
+            }
+            return hash_twos_comp(buf, nbytes, neg);
+        }
         uint64_t bits; memcpy(&bits, &fv, 8); return mix(bits ^ 0x9e3779b97f4a7c15ULL);
     }
     if (k == 1) return mix(us ? uv : (uint64_t)iv);
@@ -827,17 +866,13 @@ static uint64_t hash_number(const OcType *t, const void *p) {
         for (int64_t i = 8; i < n; i++) if (wide_byte(t, p, i, neg) != (neg ? 0xff : 0)) { fits = 0; break; }
         uint64_t low = load_u(p, 8);
         if (fits && (!neg || (int64_t)low < 0)) return mix(low);
-        int64_t used = n;
-        while (used > 1) {
-            int top = wide_byte(t, p, used - 1, neg);
-            int prev = wide_byte(t, p, used - 2, neg);
-            if (neg && top == 0xff && (prev & 0x80)) used--;
-            else if (!neg && top == 0x00) used--;
-            else break;
-        }
-        uint64_t h = 1469598103934665603ULL ^ (uint64_t)(neg ? 1 : 0);
-        for (int64_t i = 0; i < used; i++) { h ^= (unsigned char)wide_byte(t, p, i, neg); h *= 1099511628211ULL; }
-        return mix(h);
+        unsigned char stack_buf[256];
+        size_t buf_sz = checked_i64_size(n);
+        unsigned char *buf = buf_sz <= sizeof(stack_buf) ? stack_buf : xmalloc(buf_sz);
+        for (int64_t i = 0; i < n; i++) buf[i] = (unsigned char)wide_byte(t, p, i, neg);
+        uint64_t h = hash_twos_comp(buf, n, neg);
+        if (buf != stack_buf) free(buf);
+        return h;
     }
     return 0;
 }
@@ -857,7 +892,7 @@ uint64_t oc_hash(const void *p, const OcType *t) {
     case K_STRING: case K_DYN: {
         const OcArr *a = *(OcArr *const *)p;
         if (!a || !a->len) return 3;
-        if (t->kind == K_STRING || (t->elem->kind == K_INT && t->elem->size == 1)) return hash_bytes(a->data, a->len);
+        if (t->kind == K_STRING || (t->elem->kind == K_INT && t->elem->size == 1 && t->elem->bits == 8)) return hash_bytes(a->data, a->len);
         uint64_t h = 5;
         for (int64_t i = 0; i < a->len; i++) h = mix(h * 31 + oc_hash(a->data + i * t->elem->size, t->elem));
         return h;
@@ -1019,7 +1054,12 @@ int64_t oc_any_equal(const OcType *ta, const void *da, const OcType *tb, const v
 }
 
 /* ---------------- destruction ---------------- */
-typedef struct OcMapHdr { int64_t count, cap, tombs; const OcType *kt, *vt; uint64_t *hashes; char *keys, *vals; } OcMapHdr;
+struct OcMap {
+    int64_t count, cap, tombs;
+    const OcType *kt, *vt;
+    uint64_t *hashes;   /* 0 empty, 1 tombstone, else hash|2 */
+    char *keys, *vals;
+};
 static void destroy_boxed(const OcType *t, void *data);
 /* Release everything owned by the value stored at slot (slot itself stays). */
 void oc_destroy(void *slot, const OcType *t) {
@@ -1032,7 +1072,7 @@ void oc_destroy(void *slot, const OcType *t) {
     }
     case K_DYN: { OcArr *a = *(OcArr **)slot; oc_arr_free(&a, t->elem); break; }
     case K_MAP: {
-        OcMapHdr *m = *(OcMapHdr **)slot;
+        OcMap *m = *(OcMap **)slot;
         if (!m) break;
         for (int64_t i = 0; i < m->cap; i++) {
             if (m->hashes[i] < 2) continue;
@@ -1326,6 +1366,8 @@ void *oc_arr_insert(OcArr **slot, int64_t index, int64_t count, int64_t es, int6
 }
 void oc_arr_insert_from(OcArr **slot, int64_t index, const void *src, int64_t count, const OcType *elem, int64_t site) {
     if (count < 0) __builtin_trap();
+    int64_t len = alen(*slot);
+    if (index < 0 || index > len) oc_bounds(index, len, site);
     if (count == 0) return;
     int64_t es = elem->size;
     size_t bytes = checked_mul(checked_i64_size(count), checked_i64_size(es));
@@ -1412,14 +1454,46 @@ void oc_arr_free(OcArr **slot, const OcType *elem) {
     *slot = NULL;
 }
 /* Homogeneous interface arrays: elements [start, start+count) must share the
- * dynamic type of the rest of the array (or of element start). */
+ * dynamic type of the rest of the array (or of the non-null elements). */
 void oc_hom_range(OcArr *a, int64_t start, int64_t count) {
     int64_t n = alen(a);
-    if (n < 2 || count <= 0) return;
+    if (n < 2 || count <= 0 || start >= n) return;
+    if (start < 0) {
+        if (start <= -count) return;
+        count += start;
+        start = 0;
+    }
+    int64_t end = count > n - start ? n : start + count;
     OcAny *e = (OcAny *)a->data;
-    int64_t ref = start > 0 ? 0 : (start + count < n ? start + count : start);
-    for (int64_t i = start; i < start + count && i < n; i++)
-        if (e[i].t != e[ref].t) __builtin_trap();
+    const OcType *ref = NULL;
+    for (int64_t i = start; i < end && !ref; i++) ref = e[i].t;
+    if (!ref) return;
+    for (int64_t i = start; i-- > 0;) {
+        if (e[i].t && e[i].t != ref) __builtin_trap();
+        if (e[i].t) break;
+    }
+    for (int64_t i = end; i < n; i++) {
+        if (e[i].t && e[i].t != ref) __builtin_trap();
+        if (e[i].t) break;
+    }
+    for (int64_t i = start; i < end; i++) {
+        if (!e[i].t) continue;
+        if (!ref) ref = e[i].t;
+        else if (e[i].t != ref) __builtin_trap();
+    }
+}
+
+/* Adjacent initialized slots make sequential writes cheap even when a long
+ * prefix is null. Ignore the replaced slot when choosing the reference type. */
+void oc_hom_store_check(OcArr *a, int64_t index, const OcType *type) {
+    if (!type || alen(a) < 2) return;
+    const OcAny *items = (const OcAny *)a->data;
+    const OcType *ref = index > 0 ? items[index - 1].t : NULL;
+    if (!ref && index < a->len - 1) ref = items[index + 1].t;
+    for (int64_t i = 0; !ref && i < a->len; i++) {
+        if (i != index) ref = items[i].t;
+    }
+    if (ref && ref != type) __builtin_trap();
 }
 
 /* Fixed-array block from a dynamic array (array() method). */
@@ -1434,12 +1508,6 @@ void *oc_arr_to_block(OcArr *a, const OcType *elem) {
 }
 
 /* ---------------- maps ---------------- */
-struct OcMap {
-    int64_t count, cap, tombs;
-    const OcType *kt, *vt;
-    uint64_t *hashes;   /* 0 empty, 1 tombstone, else hash|2 */
-    char *keys, *vals;
-};
 /* Home bucket for a stored hash. Bit 1 is always set (key_hash), so the
  * index comes from the bits above it; otherwise only half the buckets
  * could ever be a key's starting point. */
@@ -1457,7 +1525,8 @@ static int64_t map_find(const OcMap *m, const void *key, uint64_t h) {
 static uint64_t key_hash(const OcType *kt, const void *key) { return oc_hash(key, kt) | 2; }
 static void map_grow(OcMap *m) {
     int64_t old = m->cap; uint64_t *oh = m->hashes; char *ok = m->keys, *ov = m->vals;
-    int64_t cap = old ? checked_i64_mul(old, 2) : 8;
+    /* Rebuild in place only when clearing tombstones leaves room for churn. */
+    int64_t cap = old ? ((m->count + 1) <= old / 4 ? old : checked_i64_mul(old, 2)) : 8;
     while ((m->count + 1) > cap / 2) cap = checked_i64_mul(cap, 2);
     int64_t ks = m->kt->size ? m->kt->size : 1;
     int64_t vs = m->vt->size ? m->vt->size : 1;
@@ -1481,15 +1550,16 @@ void *oc_map_get(OcMap *m, const void *key, const OcType *kt) {
     int64_t i = map_find(m, key, key_hash(kt, key));
     return i < 0 ? NULL : m->vals + i * m->vt->size;
 }
-/* Insert or replace; key and value are copied deeply. */
-void oc_map_set(OcMap **slot, const void *key, const void *val, const OcType *kt, const OcType *vt) {
+/* Insert (or replace when replace != 0) and return the value slot directly. */
+static void *map_put(OcMap **slot, const void *key, const void *val, const OcType *kt, const OcType *vt, int replace) {
     OcMap *m = *slot;
     if (!m) { m = oc_alloc(sizeof(OcMap)); m->kt = kt; m->vt = vt; *slot = m; }
     uint64_t h = key_hash(kt, key);
     int64_t i = map_find(m, key, h);
     if (i >= 0) {
-        /* Replacement reuses the bucket; the copy is made before releasing the old value. */
         char *old = m->vals + i * vt->size;
+        if (!replace) return old;
+        /* Replacement reuses the bucket; the copy is made before releasing the old value. */
         if (owned(vt)) {
             _Alignas(16) char stack_tmp[256];
             size_t vsz = vt->size ? checked_i64_size(vt->size) : 1;
@@ -1499,28 +1569,27 @@ void oc_map_set(OcMap **slot, const void *key, const void *val, const OcType *kt
             if (vt->size) memcpy(old, tmp, (size_t)vt->size);
             if (tmp != stack_tmp) oc_free(tmp);
         } else oc_copy(old, val, vt);
-        return;
+        return old;
     }
-    if ((m->count + m->tombs) * 2 >= m->cap) map_grow(m); /* at most half full */
+    if (m->count + m->tombs >= m->cap / 2) map_grow(m); /* at most half full */
     int64_t j = map_home(h, m->cap);
     while (m->hashes[j] >= 2) j = (j + 1) & (m->cap - 1);
     if (m->hashes[j] == 1) m->tombs--;
     m->hashes[j] = h;
     oc_copy(m->keys + j * kt->size, key, kt);
-    oc_copy(m->vals + j * vt->size, val, vt);
+    char *vslot = m->vals + j * vt->size;
+    if (val) oc_copy(vslot, val, vt);
+    else oc_zero(vslot, vt);
     m->count++;
+    return vslot;
+}
+/* Insert or replace; key and value are copied deeply. */
+void oc_map_set(OcMap **slot, const void *key, const void *val, const OcType *kt, const OcType *vt) {
+    map_put(slot, key, val, kt, vt, 1);
 }
 /* Address of the value for key, inserting a zero value if missing (for m[k] op= v). */
 void *oc_map_slot(OcMap **slot, const void *key, const OcType *kt, const OcType *vt) {
-    void *p = oc_map_get(*slot, key, kt);
-    if (p) return p;
-    _Alignas(16) char stack_zero[256];
-    size_t vsz = vt->size ? checked_i64_size(vt->size) : 1;
-    char *zero = vsz <= sizeof(stack_zero) && vt->align <= 16 ? stack_zero : oc_alloc_size(vsz);
-    oc_zero(zero, vt);
-    oc_map_set(slot, key, zero, kt, vt);
-    if (zero != stack_zero) oc_free(zero);
-    return oc_map_get(*slot, key, kt);
+    return map_put(slot, key, NULL, kt, vt, 0);
 }
 void oc_map_delete(OcMap **slot, const void *key, const OcType *kt) {
     OcMap *m = *slot;
@@ -1749,11 +1818,27 @@ typedef struct OcPanic {
     int recovered, active, returnPanic;
 } OcPanic;
 static __thread OcPanic *panicking;
+static __thread int thread_returning;
+static __thread jmp_buf thread_return_jb;
+static __thread OcFrame *thread_return_next;
+static __thread OcFrame *thread_return_cur;
 
 static int is_strict_ancestor(const OcFrame *anc, const OcFrame *f) {
     if (!anc || !f) return 0;
     for (const OcFrame *c = f->prev; c; c = c->prev) if (c == anc) return 1;
     return 0;
+}
+
+static void clear_panics_for_frame(OcFrame *f, int all) {
+    extern const OcType oc_type_string;
+    while (panicking && (all || !is_strict_ancestor(panicking->deferFrame, f))) {
+        OcPanic *old = panicking;
+        panicking = old->outer;
+        if (old->msg) oc_drop(&old->msg, &oc_type_string);
+        free(old->header);
+        old->header = NULL;
+        old->active = 0;
+    }
 }
 
 static void release_defer(OcDefer *d) {
@@ -1762,6 +1847,7 @@ static void release_defer(OcDefer *d) {
 }
 
 void oc_run_defers(OcFrame *f) {
+    f->site &= ~FORWARD_BIT;
     while (f->defers) {
         OcDefer *d = f->defers;
         f->defers = d->next;
@@ -1843,20 +1929,26 @@ static void unwind(OcArr *msg, int64_t site, OcFrame *start, OcFrame *traceFrom,
     panicking = &p;
     for (OcFrame *f = start; f; f = f->prev) {
         oc_top = f;
+        int on_return_chain = 0;
+        if (thread_returning && (f == thread_return_cur || is_strict_ancestor(f, thread_return_cur))) {
+            on_return_chain = 1;
+            thread_return_cur = f;
+            thread_return_next = f->prev;
+        }
         abandon_active_defers(f);
         if (f->defers) {
             p.deferFrame = f;
             oc_run_defers(f);
-            if (p.recovered && f->jb) {
-                extern const OcType oc_type_string;
-                while (panicking && !is_strict_ancestor(panicking->deferFrame, f)) {
-                    OcPanic *old = panicking;
-                    panicking = old->outer;
-                    if (old->msg) oc_drop(&old->msg, &oc_type_string);
-                    free(old->header);
-                    old->header = NULL;
-                }
+            if (p.recovered && (on_return_chain || f->jb)) {
+                clear_panics_for_frame(f, 0);
                 discard_defers(f);
+                if (on_return_chain) {
+                    drop_locals(f, 0);
+                    oc_in_defer = f->in_defer;
+                    oc_top = f;
+                    thread_return_next = f->prev;
+                    longjmp(thread_return_jb, 1);
+                }
                 drop_locals(f, 1);
                 oc_in_defer = f->in_defer;
                 oc_top = f;
@@ -1864,7 +1956,7 @@ static void unwind(OcArr *msg, int64_t site, OcFrame *start, OcFrame *traceFrom,
             }
         }
         /* the panic continues past this frame: release what it owns */
-        if (f->locals && (p.recovered || recovery_possible(f->prev))) drop_locals(f, 0);
+        if (f->locals && (p.recovered || thread_returning || recovery_possible(f->prev))) drop_locals(f, 0);
     }
     oc_trace(p.header, p.header_length, site, traceFrom, traceSite);
     die();
@@ -1888,9 +1980,13 @@ void oc_return_panic(OcArr *msg, int64_t site) {
     while (target->prev && target->prev->name && (target->site & FORWARD_BIT)) target = target->prev;
     int can_rec = recovery_possible(target);
     for (OcFrame *s = f; s && s != target; s = s->prev) {
+        if (thread_returning && (s == thread_return_cur || is_strict_ancestor(s, thread_return_cur))) {
+            thread_return_cur = s->prev;
+            thread_return_next = s->prev ? s->prev->prev : NULL;
+        }
         abandon_active_defers(s);
         discard_defers(s);
-        if (can_rec) drop_locals(s, 0);
+        if (can_rec || thread_returning) drop_locals(s, 0);
     }
     unwind(msg, target->site & ~FORWARD_BIT, target, f, site);
 }
@@ -1915,12 +2011,26 @@ extern _Noreturn void ocean_threads_exit(void);
 extern void ocean_threads_begin_return(void);
 void ocean_runtime_thread_return(void) {
     if (ocean_threads_begin_return) ocean_threads_begin_return();
-    for (OcFrame *f = oc_top; f; f = f->prev) {
+    clear_panics_for_frame(NULL, 1);
+    thread_returning = 1;
+    thread_return_cur = NULL;
+    thread_return_next = oc_top;
+    if (setjmp(thread_return_jb)) {
+        /* Resumed after a defer panic unwind; continue with thread_return_next. */
+    }
+    while (thread_return_next) {
+        OcFrame *f = thread_return_next;
+        thread_return_cur = f;
+        thread_return_next = f->prev;
         oc_top = f;
         abandon_active_defers(f);
         oc_run_defers(f);
         drop_locals(f, 0);
     }
+    thread_returning = 0;
+    thread_return_cur = NULL;
+    thread_return_next = NULL;
+    oc_in_defer = 0;
     oc_top = NULL;
     if (ocean_threads_exit) ocean_threads_exit();
     exit(0);

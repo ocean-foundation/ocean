@@ -22,13 +22,20 @@ struct FuncCtx {
     isLiteral bool;
     typeParams []*ast.Symbol;
     returnsSeen int;
+    branchTargets []*ast.Node;
+    freed map[int]bool;
+    freedAtLabel map[string]map[int]bool;
+    freedAtBreak map[int]map[int]bool;
 }
+
+struct PendingConstraint { at *ast.Node; params []*ast.Symbol; args []*ast.Type; }
+struct DeferredMethod { pkg *ast.Package; src *ast.Source; decl *ast.Node; recv *ast.Node; base *ast.Node; alias *ast.Symbol; ptr bool; }
 
 struct Checker {
     ptrSize int;
     heapAlign int;                    // the strictest struct alignment laid out (HeapAlign)
-    assignTarget bool;
     deferredCall *ast.Node;
+    assignTarget bool;
     litCache map[int]*BigNat;
     diags *diag.List;
     universe *ast.Scope;
@@ -71,6 +78,10 @@ struct Checker {
     alignMemo map[string]int;
     layoutOverflow map[string]bool;
     typeExpansionErrors map[int]bool;
+    pendingIfaceInst []*ast.Type;
+    resolvingDecls bool;
+    pendingConstraints []PendingConstraint;
+    deferredMethods []DeferredMethod;
 }
 
 func newSym(c *Checker, k ast.SK, name string, node *ast.Node) *ast.Symbol {
@@ -132,8 +143,11 @@ func nilF(f *FuncCtx) bool { return (f -> int) == 0; }
 // lookup resolves a name through local scopes, file imports, the package,
 // dot imports, and the universe.
 func lookup(c *Checker, name string) *ast.Symbol {
-    s := c.scope.Lookup(name);
-    if (!nilS(s)) return s;
+    pkgScope := nilPkg(c.pkg) ? zero(*ast.Scope) : c.pkg.scope;
+    for (sc := c.scope; !ast.NilScope(sc) && sc != c.universe && sc != pkgScope; sc = sc.parent) {
+        s := sc.LookupLocal(name);
+        if (!nilS(s)) return s;
+    }
     if (!nilSrc(c.src)) {
         imp, ok := c.src.imports[name];
         if (ok) return imp;
@@ -300,31 +314,61 @@ func collectPackage(c *Checker, p *ast.Package) {
     }
 }
 
-func sameSyntaxList(xs []*ast.Node, ys []*ast.Node, depth int) bool {
-    if (len(xs) != len(ys)) return false;
-    for (i := 0; i < len(xs); i++) {
-        if (!sameSyntax(xs[i], ys[i], depth)) return false;
+func attachMethod(c *Checker, p *ast.Package, src *ast.Source, d *ast.Node, owner *ast.Symbol, base *ast.Node, refSymNode *ast.Symbol, ptr bool) {
+    recv := d.a;
+    if (owner.kind != ast.SK.Struct && owner.kind != ast.SK.Enum && owner.kind != ast.SK.TypeDef) {
+        err(c, recv, "method receiver must name a struct, enum, or defined type");
+        return;
     }
-    return true;
+    if (refSymNode.pkg == p) refSym(c, base, base.line, base.col, refSymNode, zero(*ast.Type));
+    m := newSym(c, ast.SK.Func, d.name, d);
+    m.owner = owner; m.recvPtr = ptr;
+    declRef(c, src, d.nameLine, d.nameCol, m, zero(*ast.Type));
+    if (p == c.builtinPkg) { m.builtin = true; m.exported = true; }
+    d.sym = m;
+    nTP := 0;
+    if (!nilN(owner.node)) nTP = len(owner.node.list3);
+    if (len(d.list4) != nTP) {
+        if (len(d.list4) > 0 || nTP > 0) { err(c, recv, "receiver type parameter count mismatch"); return; }
+    }
+    for (_, rp := range d.list4) {
+        if (rp.name == "array") { err(c, rp, "array is a reserved type name"); }
+        else if (!nilS(lookup(c, rp.name))) { err(c, rp, "receiver type arguments must declare fresh type parameter names"); }
+        for (_, prev := range m.recvParams) {
+            if (prev.name == rp.name) { err(c, rp, "duplicate type parameter: " + rp.name); break; }
+        }
+        tp := newSym(c, ast.SK.TypeParam, rp.name, rp);
+        m.recvParams.append(tp);
+        rp.sym = tp;
+    }
+    _, dup := owner.methods[d.name];
+    if (dup) { err(c, d, "duplicate method declaration"); return; }
+    owner.methods[d.name] = m;
+    owner.methodList.append(m);
+    c.funcs.append(m);
 }
 
-func sameSyntax(a *ast.Node, b *ast.Node, depth int) bool {
-    if (nilN(a) || nilN(b)) return nilN(a) && nilN(b);
-    if (depth > 64) return false;
-    if (a.kind != b.kind || a.name != b.name || a.text != b.text || a.text2 != b.text2) return false;
-    if (a.op != b.op || a.flag != b.flag || a.flag2 != b.flag2 || a.flag3 != b.flag3 || a.ival != b.ival) return false;
-    if (!sameSyntax(a.a, b.a, depth + 1) || !sameSyntax(a.b, b.b, depth + 1) ||
-        !sameSyntax(a.c, b.c, depth + 1) || !sameSyntax(a.d, b.d, depth + 1)) return false;
-    if (!sameSyntaxList(a.list, b.list, depth + 1) || !sameSyntaxList(a.list2, b.list2, depth + 1) ||
-        !sameSyntaxList(a.list3, b.list3, depth + 1) || !sameSyntaxList(a.list4, b.list4, depth + 1)) return false;
-    return true;
-}
-
-func sameTypeSyntax(a *ast.Node, b *ast.Node) bool { return sameSyntax(a, b, 0); }
-func sameExtern(a *ast.Node, b *ast.Node) bool {
-    if (len(a.list) != len(b.list) || a.flag != b.flag || a.flag3 != b.flag3 || !sameTypeSyntax(a.a, b.a)) return false;
-    for (i := 0; i < len(a.list); i++) { if (!sameTypeSyntax(a.list[i].a, b.list[i].a)) return false; }
-    return true;
+func attachDeferredMethods(c *Checker, p *ast.Package) {
+    c.pkg = p;
+    for (_, dm := range c.deferredMethods) {
+        if (dm.pkg != p) continue;
+        c.src = dm.src;
+        t := dm.alias.ty;
+        if (nilT(t) || t.kind == ast.TK.Invalid) continue;
+        if (!nilS(t.sym) && t.sym.pkg != p) {
+            err(c, dm.recv, "cannot define a method on a type from another package");
+            continue;
+        }
+        if (t.kind == ast.TK.Family && (nilS(t.sym) || t.sym.pkg != p)) {
+            err(c, dm.recv, "cannot define a method on a type from another package");
+            continue;
+        }
+        if (!nilS(t.sym) && (t.kind == ast.TK.Struct || t.kind == ast.TK.Enum || t.kind == ast.TK.Named || t.kind == ast.TK.Family)) {
+            attachMethod(c, p, dm.src, dm.decl, t.sym, dm.base, dm.alias, dm.ptr);
+        } else {
+            err(c, dm.recv, "method receiver must name a struct, enum, or defined type");
+        }
+    }
 }
 
 // sortedExterns returns a package's extern declarations in source order.
@@ -380,57 +424,26 @@ func collectMethods(c *Checker, p *ast.Package) {
             ptr := false;
             if (base.kind == ast.NK.TPtr) { ptr = true; base = base.a; }
             owner := p.scope.LookupLocal(base.name);
-            if (nilS(owner) || owner.kind == ast.SK.Alias) {
-                if (!nilS(owner) && owner.kind == ast.SK.Alias) {
-                    // methods on an alias attach to its target
-                    t := resolveSymType(c, owner);
-                    if (!nilT(t) && !nilS(t.sym) && t.sym.pkg == p && (t.kind == ast.TK.Struct || t.kind == ast.TK.Enum || t.kind == ast.TK.Named)) owner = t.sym;
-                    else {
-                        owner = zero(*ast.Symbol);
-                        if (!nilT(t) && !nilS(t.sym) && t.sym.pkg != p) { err(c, recv, "cannot define a method on a type from another package"); continue; }
-                        if (!nilT(t) && t.kind == ast.TK.Family && t.sym.pkg != p) { err(c, recv, "cannot define a method on a type from another package"); continue; }
-                    }
-                }
-                if (nilS(owner)) {
-                    u := c.universe.LookupLocal(base.name);
-                    dotted := false;
-                    for (_, dp := range src.dotImports) { ds := dp.scope.LookupLocal(base.name); if (!nilS(ds) && ds.exported) dotted = true; }
-                    for (_, imp := range src.importNodes) {
-                        if (imp.name != ".") continue;
-                        ds := imp.sym.importPkg.scope;
-                        if (!ast.NilScope(ds) && !nilS(ds.LookupLocal(base.name))) dotted = true;
-                    }
-                    if (!nilS(u) || dotted || !nilS(lookupAnyPackage(c, base.name))) err(c, recv, "cannot define a method on a type from another package");
-                    else err(c, recv, "method receiver must name a struct, enum, or defined type");
-                    continue;
-                }
-            }
-            if (owner.kind != ast.SK.Struct && owner.kind != ast.SK.Enum && owner.kind != ast.SK.TypeDef) {
-                err(c, recv, "method receiver must name a struct, enum, or defined type");
+            if (!nilS(owner) && owner.kind == ast.SK.Alias) {
+                dm: DeferredMethod;
+                dm.pkg = p; dm.src = src; dm.decl = d; dm.recv = recv; dm.base = base; dm.alias = owner; dm.ptr = ptr;
+                c.deferredMethods.append(dm);
                 continue;
             }
-            if (owner.pkg == p) refSym(c, base, base.line, base.col, owner, zero(*ast.Type));
-            m := newSym(c, ast.SK.Func, d.name, d);
-            m.owner = owner; m.recvPtr = ptr;
-            declRef(c, src, d.nameLine, d.nameCol, m, zero(*ast.Type));
-            if (p == c.builtinPkg) { m.builtin = true; m.exported = true; }
-            d.sym = m;
-            nTP := 0;
-            if (!nilN(owner.node)) nTP = len(owner.node.list3);
-            if (len(d.list4) != nTP) {
-                if (len(d.list4) > 0 || nTP > 0) { err(c, recv, "receiver type parameter count mismatch"); continue; }
+            if (nilS(owner)) {
+                u := c.universe.LookupLocal(base.name);
+                dotted := false;
+                for (_, dp := range src.dotImports) { ds := dp.scope.LookupLocal(base.name); if (!nilS(ds) && ds.exported) dotted = true; }
+                for (_, imp := range src.importNodes) {
+                    if (imp.name != ".") continue;
+                    ds := imp.sym.importPkg.scope;
+                    if (!ast.NilScope(ds) && !nilS(ds.LookupLocal(base.name))) dotted = true;
+                }
+                if (!nilS(u) || dotted || !nilS(lookupAnyPackage(c, base.name))) err(c, recv, "cannot define a method on a type from another package");
+                else err(c, recv, "method receiver must name a struct, enum, or defined type");
+                continue;
             }
-            for (_, rp := range d.list4) {
-                if (!nilS(lookup(c, rp.name)) && !nilS(p.scope.LookupLocal(rp.name))) { err(c, rp, "receiver type arguments must declare fresh type parameter names"); }
-                tp := newSym(c, ast.SK.TypeParam, rp.name, rp);
-                m.recvParams.append(tp);
-                rp.sym = tp;
-            }
-            _, dup := owner.methods[d.name];
-            if (dup) { err(c, d, "duplicate method declaration"); continue; }
-            owner.methods[d.name] = m;
-            owner.methodList.append(m);
-            c.funcs.append(m);
+            attachMethod(c, p, src, d, owner, base, owner, ptr);
         }
     }
 }
@@ -526,6 +539,13 @@ func (c *Checker) OsSetArgs() *ast.Symbol { return c.osSetArgs; }
 
 func resolveDecls(c *Checker, p *ast.Package) {
     c.pkg = p;
+    c.resolvingDecls = true;
+    for (_, s := range p.syms) {
+        if (s.kind != ast.SK.Alias) continue;
+        c.src = s.src;
+        resolveSymType(c, s);
+    }
+    attachDeferredMethods(c, p);
     for (_, s := range p.syms) {
         c.src = s.src;
         resolveSymType(c, s);
@@ -539,7 +559,18 @@ func resolveDecls(c *Checker, p *ast.Package) {
             checkMethodNames(c, s);
         }
     }
+    c.resolvingDecls = false;
+    flushPendingConstraints(c);
     checkPackageDeclsLayout(c, p);
+}
+
+func flushPendingConstraints(c *Checker) {
+    checks := c.pendingConstraints;
+    c.pendingConstraints = make([]PendingConstraint);
+    for (_, pc := range checks) {
+        c.src = pc.at.src;
+        checkTypeArgConstraints(c, pc.at, pc.params, pc.args);
+    }
 }
 
 func checkPackageDeclsLayout(c *Checker, p *ast.Package) {
@@ -647,6 +678,9 @@ func declareTypeParams(c *Checker, nodes []*ast.Node, owner *ast.Symbol) []*ast.
     out := make([]*ast.Symbol);
     for (_, n := range nodes) {
         if (n.name == "array") err(c, n, "array is a reserved type name");
+        for (_, prev := range out) {
+            if (prev.name == n.name) { err(c, n, "duplicate type parameter: " + n.name); break; }
+        }
         s := newSym(c, ast.SK.TypeParam, n.name, n);
         s.ty = ParamType(s);
         n.sym = s;
@@ -663,12 +697,48 @@ func withTypeParams(c *Checker, params []*ast.Symbol) {
     }
 }
 
+func constraintReaches(t *ast.Type, active *map[int]bool, seenType *map[int]bool) bool {
+    if (nilT(t)) return false;
+    if (t.kind == ast.TK.Param) {
+        if (nilS(t.sym)) return false;
+        av, aok := (*active)[t.sym.id];
+        if (aok && av) return true;
+        (*active)[t.sym.id] = true;
+        hit := constraintReaches(t.sym.constraint, active, seenType);
+        (*active)[t.sym.id] = false;
+        return hit;
+    }
+    if (t.kind == ast.TK.Union || (t.kind == ast.TK.Interface && len(t.terms) > 0)) {
+        tk := t -> int;
+        sv, sok := (*seenType)[tk];
+        if (sok && sv) return false;
+        (*seenType)[tk] = true;
+        for (_, term := range t.terms) {
+            if (constraintReaches(term, active, seenType)) { (*seenType)[tk] = false; return true; }
+        }
+        (*seenType)[tk] = false;
+    }
+    return false;
+}
+
 func resolveConstraints(c *Checker, params []*ast.Symbol) {
     for (_, s := range params) {
-        if (!nilT(s.constraint)) continue;
+        if (!nilT(s.constraint) || s.state == 1) continue;
         n := s.node;
-        if (nilN(n) || nilN(n.a)) { s.constraint = tAny; continue; }
+        if (nilN(n) || nilN(n.a)) { s.constraint = tAny; s.state = 2; continue; }
+        s.state = 1;
         s.constraint = resolveConstraint(c, n.a);
+        s.state = 2;
+    }
+    for (_, s := range params) {
+        if (nilT(s.constraint) || s.state != 2) continue;
+        active: map[int]bool;
+        seenType: map[int]bool;
+        active[s.id] = true;
+        if (constraintReaches(s.constraint, &active, &seenType)) {
+            err(c, s.node, "cyclic type constraint: " + s.name);
+            s.constraint = tAny;
+        }
     }
 }
 

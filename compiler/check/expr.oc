@@ -12,7 +12,24 @@ func exprExpect(c *Checker, n *ast.Node, d *ast.Type) bool {
 // valueExpr checks n and defaults untyped results.
 func valueExpr(c *Checker, n *ast.Node) *ast.Type {
     t := expr(c, n, zero(*ast.Type));
+    if (!checkValue(c, n)) return tInvalid;
     return defaultType(c, n, t);
+}
+
+// checkValue rejects syntax that denotes a type, bound method, or payload
+// constructor instead of a value. Calls and patterns inspect these directly.
+func checkValue(c *Checker, n *ast.Node) bool {
+    if (n.kind == ast.NK.Member && (n.sem == ast.Sem.Method || n.sem == ast.Sem.IfaceMethod)) {
+        err(c, n, "bound method values are not supported");
+    } else if (n.kind == ast.NK.Member && n.sem == ast.Sem.EnumSelector) {
+        err(c, n, "enum payload variant requires construction");
+    } else if (n.sem == ast.Sem.TypeName && (n.kind == ast.NK.Ident || n.kind == ast.NK.Member || n.kind == ast.NK.Inst)) {
+        err(c, n, "a type is not a value; use T{...}, zero(T), or [n]T to construct one");
+    } else {
+        return true;
+    }
+    n.ty = tInvalid;
+    return false;
 }
 
 // expr type-checks an expression with an optional contextual type.
@@ -26,8 +43,10 @@ func expr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
 func expr1(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     switch (n.kind) {
     case ast.NK.IntLit:
-        if (!nilT(expected) && expected.kind == ast.TK.Int && litFits(intLiteral(c, n), expected.bits, expected.signed)) return expected;
-        if (!nilT(expected) && expected.kind == ast.TK.Float) { warnLiteralInfinity(c, n, intLiteral(c, n), expected); return expected; }
+        l := intLiteral(c, n);
+        if (!l.ok) return tInvalid;
+        if (!nilT(expected) && expected.kind == ast.TK.Int && litFits(l, expected.bits, expected.signed)) return expected;
+        if (!nilT(expected) && expected.kind == ast.TK.Float) { warnLiteralInfinity(c, n, l, expected); return expected; }
         return tUntypedInt;
     case ast.NK.FloatLit:
         if (!nilT(expected) && expected.kind == ast.TK.Float) {
@@ -101,7 +120,10 @@ func checkF32Literal(c *Checker, n *ast.Node, t *ast.Type) {
         return;
     }
     if (t.bits != 32) return;
-    v := scanner.ParseF32(n.text);
+    lit := n;
+    for (!nilN(lit) && lit.kind == ast.NK.Unary && (lit.op == scanner.Kind.Minus || lit.op == scanner.Kind.Plus)) lit = lit.a;
+    if (nilN(lit) || lit.kind != ast.NK.FloatLit) return;
+    v := scanner.ParseF32(lit.text);
     if (v - v != 0.0->f32) err(c, n, "floating-point literal is out of range for f32");
 }
 
@@ -138,6 +160,11 @@ func pow2(k int) float {
 func markCapture(c *Checker, s *ast.Symbol) {
     if (nilF(c.fn) || s.global || s.kind != ast.SK.Var) return;
     if (s.depth >= c.fn.level) return;
+    u := Underlying(s.ty);
+    if (u.kind == ast.TK.Buffer && u.len == -1) {
+        err(c, c.fn.node, "cannot capture a runtime-sized buffer; capture an unsized view instead");
+        return;
+    }
     s.captured = true;
     for (f := c.fn; !nilF(f) && f.level > s.depth; f = f.outer) {
         found := false;
@@ -172,7 +199,10 @@ func identExpr(c *Checker, n *ast.Node) *ast.Type {
         if (s.global) { n.sem = ast.Sem.GlobalVar; return resolveSymType(c, s); }
         n.sem = ast.Sem.LocalVar;
         markCapture(c, s);
-        if (s.freed && !c.assignTarget) err(c, n, "dynamic array has been freed; re-create it before use");
+        if (!nilF(c.fn) && !c.assignTarget) {
+            freed, _ := c.fn.freed[s.id];
+            if (freed) err(c, n, "dynamic array has been freed; re-create it before use");
+        }
         return s.ty;
     case ast.SK.Func:
         if (s.cexport) { err(c, n, cexportMisuse(c, s, n.name) + "; it cannot be used as a function value"); return tInvalid; }
@@ -320,9 +350,8 @@ func memberExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     t := paramBound(valueExpr(c, n.a));
     if (t.kind == ast.TK.Invalid) return tInvalid;
     base := t;
-    for (base.kind == ast.TK.Ptr && base.elem.kind == ast.TK.Ptr) base = base.elem;
-    if (base.kind == ast.TK.Ptr) {
-        base = base.elem;
+    for (!nilT(base) && Underlying(base).kind == ast.TK.Ptr) {
+        base = Underlying(base).elem;
         c.CheckLayoutSize(n, base);
         checkInstanceBitfields(c, n, base);
     }
@@ -343,14 +372,10 @@ func memberExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     if (b.kind == ast.TK.Map && (n.name == "keys" || n.name == "values")) {
         n.sem = ast.Sem.Method; n.text = n.name; return tVoid;
     }
-    if (b.kind == ast.TK.Dyn || b.kind == ast.TK.String) { err(c, n, "array only has size and data fields: " + n.name); return tInvalid; }
     if (b.kind == ast.TK.Array) {
         if (n.name == "size") { n.sem = ast.Sem.ArraySize; return tInt; }
         if (n.name == "data") { n.sem = ast.Sem.ArrayData; return dataType(c, n, false, b.elem); }
-        err(c, n, "array only has size and data fields: " + n.name);
-        return tInvalid;
     }
-    if (b.kind == ast.TK.Buffer) { err(c, n, "buffer has no members"); return tInvalid; }
     if (b.kind == ast.TK.Struct) {
         fs := c.FieldsOf(b);
         for (i, f := range fs) {
@@ -375,6 +400,8 @@ func memberExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
             return m.ty;
         }
     }
+    if (b.kind == ast.TK.Dyn || b.kind == ast.TK.String || b.kind == ast.TK.Array) { err(c, n, "array only has size and data fields: " + n.name); return tInvalid; }
+    if (b.kind == ast.TK.Buffer) { err(c, n, "buffer has no members"); return tInvalid; }
     if (base.kind == ast.TK.Interface) {
         for (_, m := range methodsOf(c, base)) {
             if (m.name == n.name) { n.sem = ast.Sem.IfaceMethod; n.text = n.name; return m.ty; }
@@ -418,6 +445,7 @@ func unaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
             return tUntypedInt;
         }
         t := expr(c, n.a, expected);
+        if (!checkValue(c, n.a)) return tInvalid;
         if (t.kind == ast.TK.UntypedInt) {
             if (!nilT(expected) && expected.kind == ast.TK.Int && litFits(intLiteral(c, n), expected.bits, expected.signed)) { setLitType(c, n.a, expected); return expected; }
             if (!nilT(expected) && expected.kind == ast.TK.Float) { setLitType(c, n.a, expected); return expected; }
@@ -462,6 +490,11 @@ func unaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         }
         t := valueExpr(c, n.a);
         if (t.kind == ast.TK.Invalid) return t;
+        u := Underlying(t);
+        if (u.kind == ast.TK.Buffer && u.len == -1) {
+            err(c, n, "cannot take the address of a runtime-sized buffer; cast it to an unsized buffer to access its elements");
+            return tInvalid;
+        }
         checkAddressable(c, n.a, true);
         // no pointers to storage below its natural alignment
         lf := lowField(c, n.a);
@@ -481,7 +514,8 @@ func incExpr(c *Checker, n *ast.Node, target *ast.Node) *ast.Type {
     if (t.kind == ast.TK.Invalid) return t;
     checkWritable(c, target, "increment requires a writable value");
     if (IsCFunc(Underlying(t))) { err(c, n, "invalid pointer arithmetic operands"); return tInvalid; }
-    if (Underlying(t).kind == ast.TK.Ptr && Underlying(t).elem.kind != ast.TK.Void) return t;
+    u := Underlying(t);
+    if (u.kind == ast.TK.Ptr) { ptrArith(c, n, u); return u.elem.kind == ast.TK.Void ? tInvalid : t; }
     if (!numericOp(c, t)) { err(c, n, "increment requires a writable value"); return tInvalid; }
     return t;
 }
@@ -489,17 +523,18 @@ func incExpr(c *Checker, n *ast.Node, target *ast.Node) *ast.Type {
 // termsOf yields the concrete types an operand may take (itself when concrete).
 func isTypeList(t *ast.Type) bool { return t.kind == ast.TK.Union || (t.kind == ast.TK.Interface && len(t.terms) > 0); }
 
-func operandTerms(c *Checker, t *ast.Type) []*ast.Type {
-    if (t.kind == ast.TK.Param || isTypeList(t)) return constraintTerms(c, t);
-    out := make([]*ast.Type);
-    out.append(t);
+func operandTermInfos(c *Checker, t *ast.Type) []TermInfo {
+    if (t.kind == ast.TK.Param || isTypeList(t)) return constraintTermInfos(c, t);
+    out := make([]TermInfo);
+    ti: TermInfo; ti.ty = t; ti.tilde = false;
+    out.append(ti);
     return out;
 }
 
 func allTerms(c *Checker, t *ast.Type, pred func(*ast.Type) bool) bool {
-    terms := operandTerms(c, t);
+    terms := operandTermInfos(c, t);
     if (len(terms) == 0) return false;
-    for (_, x := range terms) { if (!pred(Underlying(x))) return false; }
+    for (_, ti := range terms) { if (!pred(Underlying(ti.ty))) return false; }
     return true;
 }
 func numericOp(c *Checker, t *ast.Type) bool {
@@ -574,18 +609,23 @@ func unifyLiteral(c *Checker, lit *ast.Node, other *ast.Type) *ast.Type {
     if (lit.ty.kind == ast.TK.UntypedInt) {
         o := other;
         if (o.kind == ast.TK.Param) {
-            terms := constraintTerms(c, o);
-            ok := len(terms) > 0;
-            for (_, term := range terms) {
-                u := Underlying(term);
-                if (u.kind == ast.TK.Int && !litFits(intLiteral(c, lit), u.bits, u.signed)) ok = false;
-                if (u.kind != ast.TK.Int && u.kind != ast.TK.Float) ok = false;
+            infos := constraintTermInfos(c, o);
+            l := intLiteral(c, lit);
+            ok := len(infos) > 0;
+            for (_, ti := range infos) {
+                if (ti.tilde || ti.ty.kind == ast.TK.Named) { ok = false; break; }
+                if (ti.ty.kind == ast.TK.Int && !litFits(l, ti.ty.bits, ti.ty.signed)) { ok = false; break; }
+                if (ti.ty.kind != ast.TK.Int && ti.ty.kind != ast.TK.Float) { ok = false; break; }
             }
-            if (ok) { setLitType(c, lit, o); return o; }
+            if (ok) {
+                for (_, ti := range infos) { if (ti.ty.kind == ast.TK.Float) warnLiteralInfinity(c, lit, l, ti.ty); }
+                setLitType(c, lit, o);
+                return o;
+            }
             return defaultType(c, lit, lit.ty);
         }
         if (o.kind == ast.TK.Int && litFits(intLiteral(c, lit), o.bits, o.signed)) { setLitType(c, lit, o); return o; }
-        if (o.kind == ast.TK.Float) { setLitType(c, lit, o); return o; }
+        if (o.kind == ast.TK.Float) { setLitType(c, lit, o); warnLiteralInfinity(c, lit, intLiteral(c, lit), o); return o; }
         if (o.kind == ast.TK.String) {
             if (litFits(intLiteral(c, lit), 8, true)) { setLitType(c, lit, tI8); return tI8; }
         }
@@ -593,14 +633,23 @@ func unifyLiteral(c *Checker, lit *ast.Node, other *ast.Type) *ast.Type {
             e := o.elem;
             if (e.kind == ast.TK.Int && litFits(intLiteral(c, lit), e.bits, e.signed)) { setLitType(c, lit, e); return e; }
         }
-        if (o.kind == ast.TK.Ptr) { setLitType(c, lit, tInt); return tInt; }
+        if (o.kind == ast.TK.Ptr && litFits(intLiteral(c, lit), c.ptrSize * 8, true)) { setLitType(c, lit, tInt); return tInt; }
         return defaultType(c, lit, lit.ty);
     }
     if (lit.ty.kind == ast.TK.UntypedFloat) {
-        // beside an f80 or f128 a literal takes that type, keeping its precision
-        if (other.kind == ast.TK.Float && IsWideFloat(other)) { setLitType(c, lit, other); return other; }
-        if (other.kind == ast.TK.Float) { setLitType(c, lit, tFloat); return tFloat; }
-        if (other.kind == ast.TK.Param) { setLitType(c, lit, other); return other; }
+        if (other.kind == ast.TK.Float) { setLitType(c, lit, other); checkF32Literal(c, lit, other); return other; }
+        if (other.kind == ast.TK.Param) {
+            infos := constraintTermInfos(c, other);
+            ok := len(infos) > 0;
+            for (_, ti := range infos) {
+                if (ti.tilde || ti.ty.kind != ast.TK.Float) { ok = false; break; }
+            }
+            if (ok) {
+                for (_, ti := range infos) checkF32Literal(c, lit, ti.ty);
+                setLitType(c, lit, other);
+                return other;
+            }
+        }
         return defaultType(c, lit, lit.ty);
     }
     return lit.ty;
@@ -611,6 +660,7 @@ func binaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     if (op == scanner.Kind.AndAnd || op == scanner.Kind.OrOr) {
         a := valueExpr(c, n.a); b := valueExpr(c, n.b);
         if ((Underlying(a).kind != ast.TK.Bool && a.kind != ast.TK.Invalid) || (Underlying(b).kind != ast.TK.Bool && b.kind != ast.TK.Invalid)) { err(c, n, "invalid operands"); return tInvalid; }
+        if (a.kind != ast.TK.Invalid && b.kind != ast.TK.Invalid && !Identical(a, b)) { err(c, n, "invalid operands"); return tInvalid; }
         return a;
     }
     // an untyped {...} operand takes the other operand's type (p == {1, 2})
@@ -680,15 +730,21 @@ func binaryTypes(c *Checker, n *ast.Node, op scanner.Kind, ta *ast.Type, tb *ast
     ua := Underlying(ta); ub := Underlying(tb);
     if (IsComplex(ta) || IsComplex(tb)) return complexBinary(c, n, op, ta, tb);
     if (isOrder(op)) {
-        if (ua.kind == ast.TK.String && ub.kind == ast.TK.String) return tBool;
-        if (IsNumeric(ua) && IsNumeric(ub) && !nilT(c.NumericResult(ta, tb))) return tBool;
+        if (ua.kind == ast.TK.String && ub.kind == ast.TK.String && Identical(ta, tb)) return tBool;
+        if (IsNumeric(ua) && IsNumeric(ub)) {
+            r := c.NumericResult(ta, tb);
+            if (!nilT(r)) {
+                if (r.kind == ast.TK.Invalid) err(c, n, "mixed signed and unsigned integers need a result wider than 8388608 bits; use an explicit -> cast");
+                return tBool;
+            }
+        }
         err(c, n, "invalid operands");
         return tBool;
     }
     if (op == scanner.Kind.Plus) {
-        if (ua.kind == ast.TK.String && ub.kind == ast.TK.String) return tString;
-        if (ua.kind == ast.TK.String && ub.kind == ast.TK.Int && ub.bits == 8 && ub.signed) return tString;
-        if (ub.kind == ast.TK.String && ua.kind == ast.TK.Int && ua.bits == 8 && ua.signed) return tString;
+        if (ua.kind == ast.TK.String && ub.kind == ast.TK.String && Identical(ta, tb)) return ta;
+        if (ua.kind == ast.TK.String && Identical(tb, tI8)) return ta;
+        if (ub.kind == ast.TK.String && Identical(ta, tI8)) return tb;
         if (ua.kind == ast.TK.Ptr && ub.kind == ast.TK.Int) { ptrArith(c, n, ua); return ta; }
         if (ub.kind == ast.TK.Ptr && ua.kind == ast.TK.Int) { ptrArith(c, n, ub); return tb; }
         r := collectionAdd(c, n, ta, tb);
@@ -717,7 +773,7 @@ func binaryTypes(c *Checker, n *ast.Node, op scanner.Kind, ta *ast.Type, tb *ast
         if (ua.kind != ast.TK.Int || ub.kind != ast.TK.Int) { err(c, n, "operator requires integer operands"); return tInvalid; }
         r := c.NumericResult(ta, tb);
         if (nilT(r)) { err(c, n, "invalid operands"); return tInvalid; }
-        if (op == scanner.Kind.Shl || op == scanner.Kind.Shr) return r;
+        if (r.kind == ast.TK.Invalid) { err(c, n, "mixed signed and unsigned integers need a result wider than 8388608 bits; use an explicit -> cast"); return tInvalid; }
         return r;
     }
     err(c, n, "invalid operands");
@@ -739,8 +795,7 @@ func collectionAdd(c *Checker, n *ast.Node, ta *ast.Type, tb *ast.Type) *ast.Typ
     if (ta.kind == ast.TK.Dyn && c.Assignable(tb, ta.elem)) return ta;
     if (tb.kind == ast.TK.Dyn && c.Assignable(ta, tb.elem)) return tb;
     if (ta.kind == ast.TK.Array && tb.kind == ast.TK.Array && Identical(ta.elem, tb.elem)) {
-        if (ta.len >= 0 && tb.len >= 0) return ArrayOf(ta.elem, ta.len + tb.len);
-        return ArrayOf(ta.elem, -2);
+        return ArrayConcatType(ta, tb);
     }
     if (ta.kind == ast.TK.Array && c.Assignable(tb, ta.elem)) return ta.len >= 0 ? ArrayOf(ta.elem, ta.len + 1) : ArrayOf(ta.elem, -2);
     if (tb.kind == ast.TK.Array && c.Assignable(ta, tb.elem)) return tb.len >= 0 ? ArrayOf(tb.elem, tb.len + 1) : ArrayOf(tb.elem, -2);
@@ -755,45 +810,83 @@ func collectionAdd(c *Checker, n *ast.Node, ta *ast.Type, tb *ast.Type) *ast.Typ
 // paramBinary checks an operator over generic operands for every admitted type.
 func paramBinary(c *Checker, n *ast.Node, op scanner.Kind, ta *ast.Type, tb *ast.Type) *ast.Type {
     same := ta.kind == ast.TK.Param && tb.kind == ast.TK.Param && ta.sym == tb.sym;
-    termsA := operandTerms(c, ta); termsB := operandTerms(c, tb);
+    termsA := operandTermInfos(c, ta); termsB := operandTermInfos(c, tb);
     if (len(termsA) == 0 || len(termsB) == 0) { err(c, n, "operator is not supported by every possible operand type"); return tInvalid; }
+    res := zero(*ast.Type);
+    allSame := true;
+    alwaysA := ta.kind == ast.TK.Param;
+    alwaysB := tb.kind == ast.TK.Param;
     for (i, x := range termsA) {
         for (j, y := range termsB) {
             if (same && i != j) continue;
-            if (!validConcreteOp(c, op, x, y)) { err(c, n, "operator is not supported by every possible operand type"); return tInvalid; }
+            if (!same && (x.tilde || y.tilde)) { err(c, n, "operator is not supported by every possible operand type"); return tInvalid; }
+            if (!validConcreteOp(c, op, x.ty, y.ty)) { err(c, n, "operator is not supported by every possible operand type"); return tInvalid; }
+            ux := Underlying(x.ty); uy := Underlying(y.ty);
+            changesArray := op == scanner.Kind.Plus && ux.kind == ast.TK.Array;
+            if (!isOrder(op)) {
+                rt := x.ty;
+                if (changesArray) {
+                    rt = ArrayConcatType(ux, uy);
+                } else if (!same && ux.kind != ast.TK.String && ux.kind != ast.TK.Dyn) {
+                    rt = c.NumericResult(x.ty, y.ty);
+                    if (nilT(rt) || rt.kind == ast.TK.Invalid) { err(c, n, "operator is not supported by every possible operand type"); return tInvalid; }
+                }
+                if (nilT(res)) res = rt;
+                else if (!Identical(res, rt)) allSame = false;
+                if (!Identical(rt, x.ty)) alwaysA = false;
+                if (!Identical(rt, y.ty)) alwaysB = false;
+            }
         }
     }
     if (isOrder(op)) return tBool;
-    if (same) return ta;
-    if (ta.kind == ast.TK.Param && tb.kind != ast.TK.Param) return ta;
-    if (tb.kind == ast.TK.Param && ta.kind != ast.TK.Param) return tb;
-    return ta;
+    if (same && alwaysA) return ta;
+    if (allSame && !nilT(res)) return res;
+    if (alwaysA) return ta;
+    if (alwaysB) return tb;
+    err(c, n, "operator is not supported by every possible operand type");
+    return tInvalid;
 }
 
 func validConcreteOp(c *Checker, op scanner.Kind, x *ast.Type, y *ast.Type) bool {
     ux := Underlying(x); uy := Underlying(y);
-    if (isOrder(op)) return (ux.kind == ast.TK.String && uy.kind == ast.TK.String) || (IsNumeric(ux) && IsNumeric(uy));
-    if (op == scanner.Kind.Plus && ux.kind == ast.TK.String && uy.kind == ast.TK.String) return true;
-    if (op == scanner.Kind.Plus && (ux.kind == ast.TK.Dyn || ux.kind == ast.TK.Array) && Identical(ux, uy)) return true;
-    if (isArith(op)) return IsNumeric(ux) && IsNumeric(uy) && !nilT(c.NumericResult(x, y));
-    if (isIntOp(op)) return ux.kind == ast.TK.Int && uy.kind == ast.TK.Int;
+    if (isOrder(op)) {
+        if (ux.kind == ast.TK.String && uy.kind == ast.TK.String) return Identical(x, y);
+        if (IsNumeric(ux) && IsNumeric(uy)) { r := c.NumericResult(x, y); return !nilT(r) && r.kind != ast.TK.Invalid; }
+        return false;
+    }
+    if (op == scanner.Kind.Plus && ux.kind == ast.TK.String && uy.kind == ast.TK.String) return Identical(x, y);
+    if (op == scanner.Kind.Plus && (ux.kind == ast.TK.Dyn || ux.kind == ast.TK.Array) && Identical(x, y)) return true;
+    if (isArith(op)) {
+        if (!IsNumeric(ux) || !IsNumeric(uy)) return false;
+        r := c.NumericResult(x, y);
+        return !nilT(r) && r.kind != ast.TK.Invalid;
+    }
+    if (isIntOp(op)) {
+        if (ux.kind != ast.TK.Int || uy.kind != ast.TK.Int) return false;
+        r := c.NumericResult(x, y);
+        return !nilT(r) && r.kind != ast.TK.Invalid;
+    }
     return false;
 }
 
 // unionBinary types an operator over boxed type-list values (§7.3).
 func unionBinary(c *Checker, n *ast.Node, op scanner.Kind, ta *ast.Type, tb *ast.Type) *ast.Type {
-    termsA := operandTerms(c, ta); termsB := operandTerms(c, tb);
+    termsA := operandTermInfos(c, ta); termsB := operandTermInfos(c, tb);
     results := make([]*ast.Type);
     anyResult := false;
-    for (_, x := range termsA) {
-        for (_, y := range termsB) {
+    for (_, a := range termsA) {
+        x := a.ty;
+        for (_, b := range termsB) {
+            y := b.ty;
             if (!validConcreteOp(c, op, x, y)) { err(c, n, "operator is not supported by every possible operand type: " + scanner.KindText(op)); return tInvalid; }
             r := tBool;
             if (!isOrder(op)) {
-                if (Underlying(x).kind == ast.TK.String) r = tString;
-                else if (Underlying(x).kind == ast.TK.Dyn || Underlying(x).kind == ast.TK.Array) r = x;
+                ux := Underlying(x); uy := Underlying(y);
+                if (ux.kind == ast.TK.String) r = x;
+                else if (ux.kind == ast.TK.Array) r = ArrayConcatType(ux, uy);
+                else if (ux.kind == ast.TK.Dyn) r = x;
                 else r = c.NumericResult(x, y);
-                if (Underlying(x).kind == ast.TK.Int && Underlying(y).kind == ast.TK.Int && (nilT(r) || r.kind == ast.TK.Invalid)) { err(c, n, "operator is not supported by every possible operand type: " + scanner.KindText(op)); return tInvalid; }
+                if (ux.kind == ast.TK.Int && uy.kind == ast.TK.Int && (nilT(r) || r.kind == ast.TK.Invalid)) { err(c, n, "operator is not supported by every possible operand type: " + scanner.KindText(op)); return tInvalid; }
             }
             if (r.kind == ast.TK.Named || r.kind == ast.TK.Array) anyResult = true;
             dup := false;
@@ -809,6 +902,7 @@ func unionBinary(c *Checker, n *ast.Node, op scanner.Kind, ta *ast.Type, tb *ast
         for (_, r := range results) { if (!c.Assignable(r, side)) all = false; }
         if (all) return side;
     }
+    if (len(results) == 1 && results[0].kind == ast.TK.Array) return results[0];
     if (anyResult) return tAny;
     if (len(results) == 1) return results[0];
     u := ast.NewType(ast.TK.Union);
@@ -839,19 +933,43 @@ func comparable(c *Checker, n *ast.Node, ta *ast.Type, tb *ast.Type) bool {
     ua := Underlying(ta); ub := Underlying(tb);
     if (IsNumeric(ua) && IsNumeric(ub)) {
         if (ta.kind == ast.TK.Named || tb.kind == ast.TK.Named) return Identical(ta, tb);
-        return !nilT(c.NumericResult(ta, tb));
+        r := c.NumericResult(ta, tb);
+        return !nilT(r) && r.kind != ast.TK.Invalid;
     }
     // pointers to the same type compare whether or not one is *const
     if (ta.kind == ast.TK.Ptr && tb.kind == ast.TK.Ptr) return IsVoidPtr(ta) || IsVoidPtr(tb) || Identical(ta.elem, tb.elem);
-    if ((ta.kind == ast.TK.Ptr && tb.kind == ast.TK.Buffer) || (tb.kind == ast.TK.Ptr && ta.kind == ast.TK.Buffer)) return IsVoidPtr(ta) || IsVoidPtr(tb);
+    if ((ta.kind == ast.TK.Ptr && tb.kind == ast.TK.Buffer) || (tb.kind == ast.TK.Ptr && ta.kind == ast.TK.Buffer)) return (IsVoidPtr(ta) || IsVoidPtr(tb)) && !nilT(ua.elem) && !nilT(ub.elem);
     if (ta.kind == ast.TK.Interface || tb.kind == ast.TK.Interface || ta.kind == ast.TK.Union || tb.kind == ast.TK.Union) {
         if (ta.kind == ast.TK.Interface || ta.kind == ast.TK.Union) return c.Assignable(tb, ta) || tb.kind == ast.TK.Interface || tb.kind == ast.TK.Union;
         return c.Assignable(ta, tb);
     }
-    if (ta.kind == ast.TK.Param || tb.kind == ast.TK.Param) return ta.kind == tb.kind ? ta.sym == tb.sym : true;
-    if ((ua.kind == ast.TK.String || (ua.kind == ast.TK.Dyn && Identical(ua.elem, tI8))) && (ub.kind == ast.TK.String || (ub.kind == ast.TK.Dyn && Identical(ub.elem, tI8)))) return true;
-    if ((ua.kind == ast.TK.Array || ua.kind == ast.TK.Dyn) && (ub.kind == ast.TK.Array || ub.kind == ast.TK.Dyn)) return Identical(ua.elem, ub.elem);
-    if (ua.kind == ast.TK.Buffer && ub.kind == ast.TK.Buffer) return !nilT(ua.elem) && !nilT(ub.elem) && Identical(ua.elem, ub.elem);
+    if (ta.kind == ast.TK.Param && tb.kind == ast.TK.Param) {
+        if (ta.sym == tb.sym) return true;
+        infosA := constraintTermInfos(c, ta);
+        infosB := constraintTermInfos(c, tb);
+        if (len(infosA) == 0 || len(infosB) == 0) return false;
+        for (_, x := range infosA) {
+            for (_, y := range infosB) {
+                if (x.tilde || y.tilde || !comparable(c, n, x.ty, y.ty)) return false;
+            }
+        }
+        return true;
+    }
+    if (ta.kind == ast.TK.Param || tb.kind == ast.TK.Param) {
+        p := ta.kind == ast.TK.Param ? ta : tb;
+        other := ta.kind == ast.TK.Param ? tb : ta;
+        infos := constraintTermInfos(c, p);
+        if (len(infos) == 0) return false;
+        for (_, ti := range infos) {
+            if (ti.tilde || !comparable(c, n, ti.ty, other)) return false;
+        }
+        return true;
+    }
+    if (ta.kind != ast.TK.Named && tb.kind != ast.TK.Named) {
+        if ((ua.kind == ast.TK.String || (ua.kind == ast.TK.Dyn && Identical(ua.elem, tI8))) && (ub.kind == ast.TK.String || (ub.kind == ast.TK.Dyn && Identical(ub.elem, tI8)))) return true;
+        if ((ua.kind == ast.TK.Array || ua.kind == ast.TK.Dyn) && (ub.kind == ast.TK.Array || ub.kind == ast.TK.Dyn)) return Identical(ua.elem, ub.elem);
+        if (ua.kind == ast.TK.Buffer && ub.kind == ast.TK.Buffer) return !nilT(ua.elem) && !nilT(ub.elem) && Identical(ua.elem, ub.elem);
+    }
     return false;
 }
 
@@ -878,6 +996,9 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     own := nilT(expected) || !literalType(expected);   // no destination a literal can take
     if (own && untypedLiteral(n.b) && !untypedLiteral(n.c)) { tb = expr(c, n.c, expected); ta = expr(c, n.b, tb); }
     else { ta = expr(c, n.b, expected); tb = expr(c, n.c, own && untypedLiteral(n.c) ? ta : expected); }
+    validA := checkValue(c, n.b);
+    validB := checkValue(c, n.c);
+    if (!validA || !validB) return tInvalid;
     if (ta.kind == ast.TK.Null && tb.kind != ast.TK.Null) { coerce(c, n.b, tb, n.b); return defaultType(c, n.c, tb); }
     if (isUntyped(ta) && !isUntyped(tb)) {
         if (Underlying(tb).kind != ast.TK.Int && Underlying(tb).kind != ast.TK.Float) { dt := defaultType(c, n.b, ta); mismatch(c, n, dt, tb); return dt; }
@@ -890,7 +1011,10 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         tb = defaultType(c, n.c, tb);
         if (!Identical(ta, tb)) {
             r := c.NumericResult(ta, tb);
-            if (!nilT(r)) { return r; }
+            if (!nilT(r)) {
+                if (r.kind == ast.TK.Invalid) err(c, n, "mixed signed and unsigned integers need a result wider than 8388608 bits; use an explicit -> cast");
+                return r;
+            }
         }
         return ta;
     }
@@ -899,7 +1023,7 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     if (!c.Assignable(tb, ta) && !(IsVoidPtr(ta) || IsVoidPtr(tb))) { mismatch(c, n, ta, tb); return ta; }
     if (IsVoidPtr(ta) || IsVoidPtr(tb)) {
         // a read-only arm keeps the result read-only (*const void)
-        if ((ta.kind == ast.TK.Ptr || ta.kind == ast.TK.Buffer) && (tb.kind == ast.TK.Ptr || tb.kind == ast.TK.Buffer))
+        if ((ta.kind == ast.TK.Ptr || (ta.kind == ast.TK.Buffer && !nilT(ta.elem))) && (tb.kind == ast.TK.Ptr || (tb.kind == ast.TK.Buffer && !nilT(tb.elem))))
             return ta.ro || tb.ro ? ConstPtrTo(tVoid) : tVoidPtr;
     }
     coerce(c, n.c, ta, n.c);
@@ -1038,7 +1162,8 @@ func checkWritable(c *Checker, n *ast.Node, msg string) bool {
         if (n.sem == ast.Sem.PkgMember && !nilS(n.sym) && n.sym.kind == ast.SK.Var) return true;
         if (n.sem == ast.Sem.Field || n.sem == ast.Sem.BitField) {
             bt := n.a.ty;
-            if (!nilT(bt) && bt.kind == ast.TK.Ptr) bt = bt.elem;
+            deref := false;
+            for (!nilT(bt) && Underlying(bt).kind == ast.TK.Ptr) { bt = Underlying(bt).elem; deref = true; }
             if (!nilT(bt)) {
                 u := Underlying(bt);
                 if (u.kind == ast.TK.Struct) {
@@ -1047,19 +1172,22 @@ func checkWritable(c *Checker, n *ast.Node, msg string) bool {
                     if (!nilS(u.sym) && u.sym.immutable) { err(c, n, "cannot modify immutable struct parameter or field"); return false; }
                 }
             }
-            if (!nilT(n.a.ty) && n.a.ty.kind == ast.TK.Ptr) return true;
+            if (deref) return true;
             return checkWritable(c, n.a, msg);
         }
         if (n.sem == ast.Sem.ArrayData) {
-            if (!nilT(n.a.ty) && n.a.ty.kind == ast.TK.Ptr) return true;
+            if (!nilT(n.a.ty) && Underlying(n.a.ty).kind == ast.TK.Ptr) return true;
             return checkWritable(c, n.a, msg);
         }
         if (n.sem == ast.Sem.ArrayLength || n.sem == ast.Sem.ArrayCapacity || n.sem == ast.Sem.ArraySize) { err(c, n, "cannot modify immutable struct parameter or field"); return false; }
         err(c, n, msg); return false;
     case ast.NK.Index:
         at := n.a.ty;
-        if (!nilT(at) && Underlying(at).kind == ast.TK.String) { err(c, n, "strings are immutable; reassign the string instead"); return false; }
-        if (!nilT(at) && (at.kind == ast.TK.Buffer || at.kind == ast.TK.Ptr)) return true;
+        if (!nilT(at)) {
+            u := Underlying(at);
+            if (u.kind == ast.TK.String) { err(c, n, "strings are immutable; reassign the string instead"); return false; }
+            if (u.kind == ast.TK.Buffer || u.kind == ast.TK.Ptr) return true;
+        }
         return checkWritable(c, n.a, msg);
     case ast.NK.Unary:
         if (n.op == scanner.Kind.Star) return true;
@@ -1071,7 +1199,10 @@ func checkWritable(c *Checker, n *ast.Node, msg string) bool {
 func checkAddressable(c *Checker, n *ast.Node, mutable bool) bool {
     switch (n.kind) {
     case ast.NK.Ident:
-        if (n.sem == ast.Sem.LocalVar || n.sem == ast.Sem.GlobalVar) return true;
+        if (n.sem == ast.Sem.LocalVar || n.sem == ast.Sem.GlobalVar) {
+            if (mutable && !nilS(n.sym)) n.sym.addressTaken = true;
+            return true;
+        }
         err(c, n, "cannot take the address of this expression");
         return false;
     case ast.NK.ExternRef:
@@ -1087,14 +1218,15 @@ func checkAddressable(c *Checker, n *ast.Node, mutable bool) bool {
         }
         if (n.sem == ast.Sem.Field) {
             bt := n.a.ty;
-            if (!nilT(bt) && bt.kind == ast.TK.Ptr) bt = bt.elem;
+            deref := false;
+            for (!nilT(bt) && Underlying(bt).kind == ast.TK.Ptr) { bt = Underlying(bt).elem; deref = true; }
             if (!nilT(bt) && Underlying(bt).kind == ast.TK.Struct) {
                 u := Underlying(bt);
                 fs := c.FieldsOf(u);
                 if (n.ival < len(fs) && fs[n.ival].valueParam) { err(c, n, "cannot take a mutable address of an immutable struct parameter or field"); return false; }
                 if (!nilS(u.sym) && u.sym.immutable) { err(c, n, "cannot take a mutable address of an immutable struct parameter or field"); return false; }
             }
-            if (!nilT(n.a.ty) && n.a.ty.kind == ast.TK.Ptr) return true;
+            if (deref) return true;
             return checkAddressable(c, n.a, mutable);
         }
         if (n.sem == ast.Sem.PkgMember && !nilS(n.sym) && n.sym.kind == ast.SK.Var) return true;
@@ -1102,23 +1234,13 @@ func checkAddressable(c *Checker, n *ast.Node, mutable bool) bool {
         return false;
     case ast.NK.Index:
         at := n.a.ty;
-        if (!nilT(at) && at.kind == ast.TK.Map) { err(c, n, "cannot take the address of a map entry"); return false; }
-        if (!nilT(at) && Underlying(at).kind == ast.TK.String) { err(c, n, "cannot take a mutable address of an immutable struct parameter or field"); return false; }
-        if (!nilT(at) && Underlying(at).kind == ast.TK.Array) return checkAddressable(c, n.a, mutable);
-        if (!nilT(at) && (Underlying(at).kind == ast.TK.Buffer || Underlying(at).kind == ast.TK.Ptr)) return true;
-        if (n.a.kind == ast.NK.Member && n.a.sem == ast.Sem.Field && !nilT(n.a.a.ty)) {
-            bt := n.a.a.ty;
-            if (!nilT(bt) && bt.kind == ast.TK.Ptr) bt = bt.elem;
-            if (!nilT(bt) && Underlying(bt).kind == ast.TK.Struct) {
-                u := Underlying(bt);
-                fs := c.FieldsOf(u);
-                if ((n.a.ival < len(fs) && fs[n.a.ival].valueParam) || (!nilS(u.sym) && u.sym.immutable)) {
-                    err(c, n, "cannot take a mutable address of an immutable struct parameter or field");
-                    return false;
-                }
-            }
+        if (!nilT(at)) {
+            u := Underlying(at);
+            if (u.kind == ast.TK.Map) { err(c, n, "cannot take the address of a map entry"); return false; }
+            if (u.kind == ast.TK.String) { err(c, n, "cannot take a mutable address of an immutable struct parameter or field"); return false; }
+            if (u.kind == ast.TK.Buffer || u.kind == ast.TK.Ptr) return true;
         }
-        return true;
+        return checkAddressable(c, n.a, mutable);
     case ast.NK.Unary:
         if (n.op == scanner.Kind.Star) return true;
     }
@@ -1149,10 +1271,7 @@ func instExpr(c *Checker, n *ast.Node) *ast.Type {
         n.a.sym = fs;
         n.sym = fs;
         args := typeArgsOf(c, n.list);
-        if (len(args) != len(fs.typeParams)) { err(c, n, "type argument count mismatch"); return tInvalid; }
-        for (i, a := range args) {
-            if (!satisfies(c, a, fs.typeParams[i].constraint)) { err(c, n, "type argument does not satisfy its constraint"); return tInvalid; }
-        }
+        if (!checkTypeArgConstraints(c, n, fs.typeParams, args)) return tInvalid;
         n.targs = args;
         n.sem = ast.Sem.FuncValue;
         ft := Subst(fs.ty, makeEnv(fs.typeParams, args));

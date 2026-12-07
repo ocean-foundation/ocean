@@ -5,17 +5,19 @@ import "github.com/ocean-foundation/ocean/compiler/scanner";
 func block(p *Parser) *ast.Node {
     n := node(p, ast.NK.Block);
     if (!accept(p, scanner.Kind.LBrace)) { err(p, "Expected block start"); return n; }
+    pushShadow(p);
     for (!is(p, scanner.Kind.RBrace) && !is(p, scanner.Kind.EOF)) {
         before := p.pos;
         s := statement(p);
         if (p.failed) {
-            if (!p.recover || p.trial > 0) { n.list.append(s); return n; }
+            if (!p.recover || p.trial > 0) { n.list.append(s); popShadow(p); return n; }
             p.failed = false;
             recoverStmt(p, before);
             continue;
         }
         appendStmt(&n.list, s);
     }
+    popShadow(p);
     if (!accept(p, scanner.Kind.RBrace)) err(p, "Expected end of block");
     return finish(p, n);
 }
@@ -57,7 +59,23 @@ func recoverStmt(p *Parser, before int) {
 }
 
 func semi(p *Parser, msg string) {
-    if (!accept(p, scanner.Kind.Semi)) err(p, msg);
+    if (p.failed || accept(p, scanner.Kind.Semi)) return;
+    k := tk(p); // read before err: tk reports EOF once p.failed is set
+    err(p, msg);
+    if (!p.recover || p.fix || p.trial > 0 || p.funcDepth == 0) return;
+
+    // Keep the completed statement for editor queries and leave the boundary
+    // token for its enclosing block or switch. The diagnostic still counts.
+    if (k == scanner.Kind.RBrace || k == scanner.Kind.EOF || k == scanner.Kind.KwCase || k == scanner.Kind.KwDefault) {
+        p.failed = false;
+        return;
+    }
+    for (i := p.toks[p.pos - 1].end; i < tok(p).off; i++) {
+        if (p.src.text[i] == '\n') {
+            p.failed = false;
+            return;
+        }
+    }
 }
 
 // simpleOrDecl parses an initializer that may be a variable declaration.
@@ -171,6 +189,13 @@ func statement1(p *Parser) *ast.Node {
 }
 
 func ifStmt(p *Parser) *ast.Node {
+    pushShadow(p);
+    n := ifStmt1(p);
+    popShadow(p);
+    return n;
+}
+
+func ifStmt1(p *Parser) *ast.Node {
     n := node(p, ast.NK.If);
     next(p);
     if (!accept(p, scanner.Kind.LParen)) { err(p, "Expected condition for if statement"); return n; }
@@ -202,6 +227,13 @@ func isRangeHeader(p *Parser) bool {
 }
 
 func forStmt(p *Parser) *ast.Node {
+    pushShadow(p);
+    n := forStmt1(p);
+    popShadow(p);
+    return n;
+}
+
+func forStmt1(p *Parser) *ast.Node {
     n := node(p, ast.NK.For);
     next(p);
     if (!accept(p, scanner.Kind.LParen)) { err(p, "Expected start of for loop header"); return n; }
@@ -219,6 +251,7 @@ func forStmt(p *Parser) *ast.Node {
         next(p); next(p); next(p); // : = range
         r.a = expr(p);
         if (!accept(p, scanner.Kind.RParen)) { err(p, "Expected end of for loop header"); return r; }
+        addShadowNodes(p, r.list);
         r.d = statement(p);
         return finish(p, r);
     }
@@ -255,6 +288,13 @@ func forStmt(p *Parser) *ast.Node {
 func isTypeGuard(n *ast.Node) bool { return n.kind == ast.NK.TypeGuard; }
 
 func switchStmt(p *Parser) *ast.Node {
+    pushShadow(p);
+    n := switchStmt1(p);
+    popShadow(p);
+    return n;
+}
+
+func switchStmt1(p *Parser) *ast.Node {
     n := node(p, ast.NK.Switch);
     next(p);
     typeSwitch := false;
@@ -287,7 +327,10 @@ func switchStmt(p *Parser) *ast.Node {
         }
         if (!accept(p, scanner.Kind.RParen)) { err(p, "Expected end of switch expression"); return n; }
     }
-    if (typeSwitch) n.kind = ast.NK.TypeSwitch;
+    if (typeSwitch) {
+        n.kind = ast.NK.TypeSwitch;
+        if (n.name != "") addShadow(p, n.name);
+    }
     if (!accept(p, scanner.Kind.LBrace)) { err(p, "Expected switch body"); return n; }
     sawDefault := false;
     for (!is(p, scanner.Kind.RBrace) && !is(p, scanner.Kind.EOF)) {
@@ -304,10 +347,12 @@ func switchStmt(p *Parser) *ast.Node {
             }
         } else { err(p, "Expected case or default in switch"); return n; }
         if (!accept(p, scanner.Kind.Colon)) { err(p, "Expected colon after switch case"); return n; }
+        pushShadow(p);
         for (!is(p, scanner.Kind.KwCase) && !is(p, scanner.Kind.KwDefault) && !is(p, scanner.Kind.RBrace) && !is(p, scanner.Kind.EOF)) {
             appendStmt(&c.list2, statement(p));
-            if (p.failed) return n;
+            if (p.failed) { popShadow(p); return n; }
         }
+        popShadow(p);
         finish(p, c);
         n.list.append(c);
     }
@@ -335,7 +380,10 @@ func matchStmt(p *Parser) *ast.Node {
         arm.a = pattern(p);
         if (p.failed) return n;
         if (!accept(p, scanner.Kind.FatArrow)) { err(p, "Expected => after match pattern"); return n; }
+        pushShadow(p);
+        addShadowNodes(p, arm.a.list);
         arm.b = statement(p);
+        popShadow(p);
         accept(p, scanner.Kind.Semi);
         finish(p, arm);
         n.list.append(arm);
@@ -474,7 +522,7 @@ func asmOperands(p *Parser, n *ast.Node, body *scanner.Token) {
         if (c == '$' && nx == '{') {
             j := i + 2;
             start := j;
-            for (j < len(s) && (s[j] == '_' || (s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= '0' && s[j] <= '9' && j > start))) j++;
+            for (j < len(s) && (s[j] == '_' || (s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= '0' && s[j] <= '9' && j > start) || ((s[j] -> int) & 255) >= 128)) j++;
             if (j == start) { errTok(p, body, body.col, "Expected variable name in asm ${name} operand"); return; }
             if (j >= len(s) || s[j] != '}') { errTok(p, body, body.col, "Expected '}' after asm operand name"); return; }
             name := s[start:j];

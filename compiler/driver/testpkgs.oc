@@ -6,18 +6,24 @@ import "strconv";
 import "strings";
 
 struct PackageRun {
-    pid int;
+    process util.TestChild;
+    workerGroup int; workerStarted bool;
     out int; errs int; grant int;
     exited bool; status int; finished bool;
     held int; pending int;
     finalFailed bool;
     buffer string;
-    started float; elapsed float;
+    started float; elapsed float; exitedAt float;
     r *Reporter;
 }
 
 func packageLine(p *PackageRun, line string) {
     action := jsonField(line, "Action");
+    if (action == "workerGroup") {
+        pid := strconv.Atoi(jsonField(line, "Output"));
+        if (!pid.hasError()) p.workerGroup = pid.unwrap();
+        return;
+    }
     if (action == "acquire") { p.pending++; return; }
     if (action == "release") { if (p.held > 0) p.held--; return; }
     if (action != "") {
@@ -94,7 +100,32 @@ func packageSummary(out *Reporter, runs []*PackageRun, elapsed float) {
     }
 }
 
-func testPackages(flags []string, list []string, reportPath string, jsonPath string, json bool, notty bool) int {
+func abortPackageRuns(runs []*PackageRun, spawned int, ui *Reporter, start float, tmpDir string, jsonFD int, msg string) int {
+    for (i := 0; i < spawned; i++) {
+        p := runs[i];
+        if (!p.finished) {
+            if (!p.exited && p.process.pid > 0) {
+                util.StopTestProcess(&p.process, 9);
+                util.KillGroup(p.workerGroup, 9);
+                util.Wait(p.process.pid);
+                p.exited = true;
+            }
+            util.CloseTestJob(&p.process);
+            if (p.out >= 0) { util.CloseFd(p.out); p.out = -1; }
+            if (p.errs >= 0) { util.CloseFd(p.errs); p.errs = -1; }
+            if (p.grant >= 0) { util.CloseFd(p.grant); p.grant = -1; }
+            p.finished = true;
+        }
+    }
+    stopDisplay(ui, util.MonoSeconds() - start, 1);
+    if (tmpDir != "") util.RemoveAll(tmpDir);
+    if (jsonFD >= 0) util.Close(jsonFD);
+    signal.Unblock();
+    if (msg != "") util.Stderr(msg);
+    return 1;
+}
+
+func testPackages(flags []string, list []string, projects map[string]string, reportPath string, jsonPath string, json bool, notty bool) int {
     workers := 16;
     _, noColorEnv := util.Getenv("NO_COLOR");
     color := !noColorEnv;
@@ -104,11 +135,17 @@ func testPackages(flags []string, list []string, reportPath string, jsonPath str
         if (f == "--single-threaded") workers = 1;
         else if (f == "-t") {
             i++;
-            if (i >= len(flags)) { util.Stderr("ocean test: -t requires a thread count\n"); return 1; }
+            if (i >= len(flags)) { util.Stderr("ocean test: -t requires a positive thread count\n"); return 1; }
             parsed := strconv.Atoi(flags[i]);
             n := parsed.unwrapOrZero();
             if (parsed.hasError() || n < 1) { util.Stderr("ocean test: invalid thread count\n"); return 1; }
             workers = n;
+        } else if (f == "--outfile" || f == "-outfile" || f == "-o" || f == "--jsonfile" || f == "-jsonfile") {
+            i++;
+            if (i >= len(flags)) { util.Stderr("ocean test: " + f + " requires a path\n"); return 1; }
+        } else if (f == "--timeout" || f == "-timeout") {
+            i++;
+            if (i >= len(flags)) { util.Stderr("ocean test: --timeout requires a duration\n"); return 1; }
         } else if (f == "--no-color") color = false;
         else if (f == "-v" || f == "--include-passed") includePassed = true;
         else if (f == "--hide-skipped") includeSkipped = false;
@@ -123,8 +160,9 @@ func testPackages(flags []string, list []string, reportPath string, jsonPath str
         jsonBuf = util.NewBuf();
         jsonFD = util.OpenTrunc(jsonPath);
         if (jsonFD < 0) { util.Stderr("ocean test: result file: could not open " + jsonPath + "\n"); return 1; }
+        util.SetCloexec(jsonFD);
     }
-    childArgs := []string{loader.Executable(), "test", "--internal-test-package"};
+    childArgs := make([]string);
     for (i := 0; i < len(flags); i++) {
         f := flags[i];
         if (f == "--outfile" || f == "-outfile" || f == "-o" || f == "--jsonfile" || f == "-jsonfile") { i++; continue; }
@@ -170,11 +208,11 @@ func testPackages(flags []string, list []string, reportPath string, jsonPath str
         if (sig != 0 && interrupted == 0) interrupted = sig;
         if (interrupted != 0 && cancelled == 0.0) {
             cancelled = util.MonoSeconds(); status = 128 + interrupted;
-            for (i := 0; i < next; i++) { if (!runs[i].finished) util.KillGroup(runs[i].pid, interrupted); }
+            for (i := 0; i < next; i++) { if (!runs[i].exited) util.StopTestProcess(&runs[i].process, interrupted); }
         }
         if (cancelled > 0.0 && next == finished) break;
         if (cancelled > 0.0 && util.MonoSeconds() - cancelled > 1.0) {
-            for (i := 0; i < next; i++) { if (!runs[i].finished) util.KillGroup(runs[i].pid, 9); }
+            for (i := 0; i < next; i++) { if (!runs[i].finished) { if (!runs[i].exited) util.StopTestProcess(&runs[i].process, 9); util.KillGroup(runs[i].workerGroup, 9); } }
         }
         flushDisplay(ui);
         for (cancelled == 0.0 && next < len(runs) && active < workers) {
@@ -186,24 +224,20 @@ func testPackages(flags []string, list []string, reportPath string, jsonPath str
                 if (ok1) { util.CloseFd(o1); util.CloseFd(o2); }
                 if (ok2) { util.CloseFd(e1); util.CloseFd(e2); }
                 if (ok3) { util.CloseFd(g1); util.CloseFd(g2); }
-                stopDisplay(ui, util.MonoSeconds() - start, 1);
-                if (tmpDir != "") util.RemoveAll(tmpDir);
-                util.Stderr("ocean test: pipe\n"); return 1;
+                return abortPackageRuns(runs, next, ui, start, tmpDir, jsonFD, "ocean test: pipe\n");
             }
             util.SetCloexec(o1); util.SetCloexec(e1); util.SetCloexec(g2);
-            args := make([]string);
+            args := []string{loader.Executable(), "test", "--internal-test-package", projects[list[next]]};
             args.append(childArgs...);
             args.append(list[next]);
             maps := []int{o2, 1, e2, 2, g1, 199};
-            pid := util.SpawnMapped(args.array(), maps, true, true);
+            process := util.SpawnTestProcess(args.array(), maps, true, -1);
             util.CloseFd(o2); util.CloseFd(e2); util.CloseFd(g1);
-            if (pid < 0) {
+            if (process.pid < 0) {
                 util.CloseFd(o1); util.CloseFd(e1); util.CloseFd(g2);
-                stopDisplay(ui, util.MonoSeconds() - start, 1);
-                if (tmpDir != "") util.RemoveAll(tmpDir);
-                return 1;
+                return abortPackageRuns(runs, next, ui, start, tmpDir, jsonFD, "ocean test: could not launch package supervisor\n");
             }
-            p.started = util.MonoSeconds(); p.pid = pid; p.out = o1; p.errs = e1; p.grant = g2;
+            p.started = util.MonoSeconds(); p.process = process; p.out = o1; p.errs = e1; p.grant = g2;
             // show the package while it is still compiling
             if (p.r.displayFD >= 0 && !p.r.displayStarted) { displaySend(p.r, "start", "", "", 0.0); p.r.displayStarted = true; }
             util.SetNonblock(g2);
@@ -226,12 +260,23 @@ func testPackages(flags []string, list []string, reportPath string, jsonPath str
                     for (_, line := range takeLines(&p.buffer)) packageLine(p, line);
                 }
             }
+            if (!p.exited && p.workerGroup > 0 && !p.workerStarted && cancelled == 0.0 && !util.Windows()) {
+                p.workerStarted = util.WriteSome(p.grant, "G") == 1;
+            }
             if (!p.exited) {
-                done, st := util.WaitNoHang(p.pid);
+                done, st := util.WaitNoHang(p.process.pid);
                 if (done) {
-                    util.KillGroup(p.pid, 9);
-                    p.exited = true; p.status = st.Code;
+                    if (util.Windows()) util.CloseTestJob(&p.process);
+                    else util.KillGroup(p.process.pid, 9);
+                    if (st.Code != 0 || st.Signal != 0 || st.Failed) util.KillGroup(p.workerGroup, 9);
+                    p.exited = true; p.status = st.Code; p.exitedAt = util.MonoSeconds();
                 }
+            }
+            if (p.exited && (p.out >= 0 || p.errs >= 0) && util.MonoSeconds() - p.exitedAt >= 0.25 &&
+                (p.out < 0 || (rev[i * 2] & (1 | 8 | 16)) == 0) &&
+                (p.errs < 0 || (rev[i * 2 + 1] & (1 | 8 | 16)) == 0)) {
+                if (p.out >= 0) { util.CloseFd(p.out); p.out = -1; }
+                if (p.errs >= 0) { util.CloseFd(p.errs); p.errs = -1; }
             }
             if (p.exited && p.out < 0 && p.errs < 0) {
                 if (p.buffer != "") packageLine(p, p.buffer);

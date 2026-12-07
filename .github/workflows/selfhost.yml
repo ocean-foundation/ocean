@@ -1,0 +1,160 @@
+name: Self-host compiler tests
+
+on: push
+
+permissions:
+  contents: read
+
+concurrency:
+  group: selfhost-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.bootstrap.outputs.tag }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - id: bootstrap
+        name: Select the latest stable compiler
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "tag=$(gh api repos/ocean-foundation/ocean/releases/latest --jq .tag_name)" >> "$GITHUB_OUTPUT"
+
+      - id: matrix
+        name: Select the release runner matrix
+        run: python3 .github/scripts/release.py matrix
+
+  selfhost:
+    needs: prepare
+    name: ${{ matrix.arch }}-${{ matrix.system }}
+    runs-on: ${{ matrix.runner }}
+    # The riscv64 build runs under QEMU and takes about an hour.
+    timeout-minutes: ${{ matrix.image && 120 || 45 }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    env:
+      BOOTSTRAP_TAG: ${{ needs.prepare.outputs.tag }}
+      TARGET: ${{ matrix.arch }}-${{ matrix.system }}
+      PACKAGES: ${{ matrix.packages }}
+      TOOLCHAIN: ${{ matrix.toolchain }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out the matching standard library
+        uses: actions/checkout@v4
+        with:
+          repository: ocean-foundation/ocean-src
+          ref: refs/tags/${{ needs.prepare.outputs.tag }}
+          path: build/.stable-stdlib
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Linux dependencies
+        if: matrix.system == 'linux' && !matrix.image
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y $PACKAGES
+          bash .github/scripts/install-llvm.sh
+
+      - name: Install macOS dependencies
+        if: matrix.system == 'macos'
+        run: |
+          brew install $PACKAGES
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+
+      - name: Install Windows dependencies
+        if: matrix.system == 'windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msystem }}
+          update: true
+          install: ${{ matrix.packages }}
+
+      - name: Download and verify the latest stable compiler
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python .github/scripts/release.py bootstrap --repo ocean-foundation/ocean \
+            --tag "$BOOTSTRAP_TAG" --target "$TARGET"
+
+      - name: Self-host and test natively
+        if: matrix.system != 'windows' && !matrix.image
+        shell: bash
+        run: |
+          python .github/scripts/release.py selfhost --target "$TARGET" \
+            --stdlib build/.stable-stdlib 2>&1 | tee build/stage2-tests.log
+
+      - name: Self-host and test on Windows
+        if: matrix.system == 'windows'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$MINGW_PREFIX/bin/pkg-config.exe" ]]; then
+            cp "$MINGW_PREFIX/bin/pkgconf.exe" "$MINGW_PREFIX/bin/pkg-config.exe"
+          fi
+          python .github/scripts/release.py selfhost --target "$TARGET" \
+            --stdlib build/.stable-stdlib 2>&1 | tee build/stage2-tests.log
+
+      - uses: docker/setup-qemu-action@v3
+        if: matrix.image
+        with:
+          platforms: riscv64
+
+      - name: Self-host and test RISC-V under QEMU
+        if: matrix.image
+        env:
+          BUILD_IMAGE: ${{ matrix.image }}
+        run: |
+          docker run --rm --platform linux/riscv64 \
+            --volume "$PWD:/work" --workdir /work --env OCEAN_SLOW_RUNNER=1 \
+            --env TARGET --env PACKAGES "$BUILD_IMAGE" \
+            bash -euc '
+              apt-get update
+              apt-get install -y $PACKAGES
+              mkdir -p /tmp/ocean-tools
+              for tool in clang ld.lld wasm-ld llvm-ar llvm-ranlib; do
+                ln -s "/usr/bin/$tool-21" "/tmp/ocean-tools/$tool"
+              done
+              export PATH="/tmp/ocean-tools:$PATH"
+              git config --global --add safe.directory /work
+              set -o pipefail
+              python3 .github/scripts/release.py selfhost --target "$TARGET" \
+                --stdlib build/.stable-stdlib 2>&1 | tee build/stage2-tests.log
+            '
+
+      - name: Publish the test report
+        if: always() && hashFiles('build/stage2-tests.log') != ''
+        shell: bash
+        run: |
+          {
+            echo "## Stage 2 test results ($TARGET)"
+            echo
+            echo '```text'
+            if [ -f build/stage2-report.txt ]; then
+              tail -n 80 build/stage2-report.txt
+            else
+              tail -n 80 build/stage2-tests.log
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the stage 2 test log
+        if: always() && hashFiles('build/stage2-tests.log') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage2-test-log-${{ matrix.arch }}-${{ matrix.system }}
+          path: build/stage2-tests.log

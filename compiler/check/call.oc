@@ -48,7 +48,9 @@ func checkArgs(c *Checker, n *ast.Node, ft *ast.Type, args []*ast.Node, spread b
             if (t.kind == ast.TK.Tuple) { err(c, a, "expanded argument must be an array, not multiple return values"); continue; }
             if (isExtern) {
                 if (!ft.variadic || i < len(ft.params)) { err(c, a, "expanded argument requires an Ocean variadic function and its fixed parameters"); continue; }
-                if (t.kind != ast.TK.Dyn && t.kind != ast.TK.Array) err(c, a, "expanded argument must be an array");
+                ut := Underlying(t);
+                if (ut.kind != ast.TK.Dyn && ut.kind != ast.TK.Array) { err(c, a, "expanded argument must be an array"); continue; }
+                checkCVariadic(c, a, ut.elem);
                 continue;
             }
             if (!ft.variadic) { err(c, a, "expanded argument requires an Ocean variadic function and its fixed parameters"); continue; }
@@ -244,9 +246,8 @@ func valueCall(c *Checker, n *ast.Node, ft *ast.Type) *ast.Type {
 
 func genericCall(c *Checker, n *ast.Node, inst *ast.Node, s *ast.Symbol) *ast.Type {
     args := typeArgsOf(c, inst.list);
-    if (len(args) != len(s.typeParams)) { err(c, inst, "type argument count mismatch"); return tInvalid; }
-    for (i, a := range args) {
-        if (!satisfies(c, a, s.typeParams[i].constraint)) { err(c, inst, "type argument does not satisfy its constraint"); return tInvalid; }
+    if (!checkTypeArgConstraints(c, inst, s.typeParams, args)) return tInvalid;
+    for (_, a := range args) {
         c.CheckLayoutSize(inst, a);
         checkInstanceBitfields(c, inst, a);
     }
@@ -264,7 +265,7 @@ func genericCall(c *Checker, n *ast.Node, inst *ast.Node, s *ast.Symbol) *ast.Ty
 func receiverOK(c *Checker, recv *ast.Node, m *ast.Symbol) {
     if (!m.recvPtr) return;
     t := recv.ty;
-    if (!nilT(t) && t.kind == ast.TK.Ptr) {
+    if (!nilT(t) && Underlying(t).kind == ast.TK.Ptr) {
         if (IsReadOnly(memberPtr(t))) err(c, recv, "pointer method " + m.name + " cannot be called through a " + TypeString(memberPtr(t)));
         return;
     }
@@ -274,22 +275,34 @@ func receiverOK(c *Checker, recv *ast.Node, m *ast.Symbol) {
     switch (recv.kind) {
     case ast.NK.ExternRef:
         if (recv.sem == ast.Sem.ExternGlobal) return;
-    case ast.NK.Ident, ast.NK.Index:
-        if (recv.kind == ast.NK.Ident && recv.sem != ast.Sem.LocalVar && recv.sem != ast.Sem.GlobalVar) { err(c, recv, "pointer receiver requires an addressable value"); return; }
-        if (recv.kind == ast.NK.Index && !nilT(recv.a.ty) && recv.a.ty.kind == ast.TK.Map) { err(c, recv, "cannot take the address of a map entry"); return; }
+    case ast.NK.Ident:
+        if (recv.sem != ast.Sem.LocalVar && recv.sem != ast.Sem.GlobalVar) { err(c, recv, "pointer receiver requires an addressable value"); return; }
+        return;
+    case ast.NK.Index:
+        if (!nilT(recv.a.ty)) {
+            au := Underlying(recv.a.ty);
+            if (au.kind == ast.TK.Map) { err(c, recv, "cannot take the address of a map entry"); return; }
+            if (au.kind == ast.TK.Buffer || au.kind == ast.TK.Ptr) return;
+        }
+        receiverOK(c, recv.a, m);
         return;
     case ast.NK.Member:
         if (recv.sem == ast.Sem.BitField) { err(c, recv, "cannot take the address of a bitfield"); return; }
+        if (recv.sem == ast.Sem.PkgMember) return;
         if (recv.sem == ast.Sem.Field) {
             bt := recv.a.ty;
-            if (!nilT(bt) && bt.kind == ast.TK.Ptr) bt = bt.elem;
+            deref := false;
+            for (!nilT(bt) && Underlying(bt).kind == ast.TK.Ptr) { bt = Underlying(bt).elem; deref = true; }
             if (!nilT(bt) && Underlying(bt).kind == ast.TK.Struct) {
-                fs := c.FieldsOf(Underlying(bt));
+                u := Underlying(bt);
+                fs := c.FieldsOf(u);
                 if (recv.ival < len(fs) && fs[recv.ival].valueParam) { err(c, recv, "pointer receiver cannot borrow an immutable value"); return; }
+                if (!nilS(u.sym) && u.sym.immutable) { err(c, recv, "pointer receiver cannot borrow an immutable value"); return; }
             }
+            if (deref) return;
+            receiverOK(c, recv.a, m);
             return;
         }
-        if (recv.sem == ast.Sem.PkgMember) return;
     case ast.NK.Unary:
         if (recv.op == scanner.Kind.Star) return;
     }
@@ -304,9 +317,22 @@ func methodCall(c *Checker, n *ast.Node, f *ast.Node, mem *ast.Node, ft *ast.Typ
         if (f.kind != ast.NK.Inst) { err(c, n, "generic method requires explicit method type arguments"); return tInvalid; }
         args := typeArgsOf(c, f.list);
         if (len(args) != len(m.typeParams)) { err(c, f, "type argument count mismatch"); return tInvalid; }
+        resolveConstraints(c, m.typeParams);
+        env := makeEnv(m.typeParams, args);
+        base := mem.a.ty;
+        for (!nilT(base) && Underlying(base).kind == ast.TK.Ptr) base = Underlying(base).elem;
+        if (!nilT(base) && len(m.recvParams) > 0 && len(m.recvParams) == len(base.args)) {
+            allParams := make([]*ast.Symbol);
+            allArgs := make([]*ast.Type);
+            for (_, p := range m.recvParams) allParams.append(p);
+            for (_, p := range m.typeParams) allParams.append(p);
+            for (_, a := range base.args) allArgs.append(a);
+            for (_, a := range args) allArgs.append(a);
+            env = makeEnv(allParams, allArgs);
+        }
         for (i, a := range args) {
-            resolveConstraints(c, m.typeParams);
-            if (!satisfies(c, a, m.typeParams[i].constraint)) { err(c, f, "type argument does not satisfy its constraint"); return tInvalid; }
+            cons := Subst(m.typeParams[i].constraint, env);
+            if (!satisfies(c, a, cons)) { err(c, f, "type argument does not satisfy its constraint"); return tInvalid; }
             c.CheckLayoutSize(f, a);
             checkInstanceBitfields(c, f, a);
         }
@@ -322,21 +348,30 @@ func methodCall(c *Checker, n *ast.Node, f *ast.Node, mem *ast.Node, ft *ast.Typ
 func ifaceCall(c *Checker, n *ast.Node, f *ast.Node, mem *ast.Node, ft *ast.Type) *ast.Type {
     n.sem = ast.Sem.CallIface;
     base := mem.a.ty;
-    if (!nilT(base) && base.kind == ast.TK.Ptr) base = base.elem;
+    for (!nilT(base) && Underlying(base).kind == ast.TK.Ptr) base = Underlying(base).elem;
     if (!nilT(base) && base.kind == ast.TK.Param) n.sem = ast.Sem.CallParamMethod;
     // locate method type parameters
     iface := base;
-    if (base.kind == ast.TK.Param) iface = base.sym.constraint;
+    if (!nilT(base) && base.kind == ast.TK.Param) iface = base.sym.constraint;
     meth := zero(*ast.Method);
     for (_, m := range methodsOf(c, iface)) { if (m.name == mem.text) meth = m; }
     if ((meth -> int) != 0 && len(meth.typeParams) > 0) {
         if (f.kind != ast.NK.Inst) { err(c, n, "generic method requires explicit method type arguments"); return tInvalid; }
         args := typeArgsOf(c, f.list);
-        if (len(args) != len(meth.typeParams)) { err(c, f, "type argument count mismatch"); return tInvalid; }
+        if (!checkTypeArgConstraints(c, f, meth.typeParams, args)) return tInvalid;
+        for (_, a := range args) {
+            c.CheckLayoutSize(f, a);
+            checkInstanceBitfields(c, f, a);
+        }
         n.targs = args;
-        ft = Subst(ft, makeEnv(meth.typeParams, args));
+        ft = Subst(meth.ty, makeEnv(meth.typeParams, args));
         f.ty = ft;
+    } else if (f.kind == ast.NK.Inst) {
+        err(c, f, "this type does not accept type arguments");
+        return tInvalid;
     }
+    c.CheckLayoutSize(n, ft);
+    checkInstanceBitfields(c, n, ft);
     checkArgs(c, n, ft, n.list, n.flag, false);
     return resultType(c, ft);
 }
@@ -347,7 +382,8 @@ func collectionMethod(c *Checker, n *ast.Node, mem *ast.Node) *ast.Type {
     n.sem = ast.Sem.CallBuiltin;
     n.text = mem.text;
     t := mem.a.ty;
-    if (t.kind == ast.TK.Ptr) t = t.elem;
+    deref := false;
+    for (!nilT(t) && Underlying(t).kind == ast.TK.Ptr) { t = Underlying(t).elem; deref = true; }
     u := Underlying(t);
     name := mem.text;
     if (u.kind == ast.TK.Map) {
@@ -383,7 +419,7 @@ func collectionMethod(c *Checker, n *ast.Node, mem *ast.Node) *ast.Type {
         coerce(c, n.list[0], elem, n.list[0]);
         return tBool;
     }
-    if (mem.a.ty.kind != ast.TK.Ptr) checkWritable(c, mem.a, "dynamic array mutation requires a writable dynamic array");
+    if (!deref) checkWritable(c, mem.a, "dynamic array mutation requires a writable dynamic array");
     if (name == "pop") {
         if (len(n.list) != 0) err(c, n, "remove requires exactly one index; pop requires no arguments");
         return elem;
@@ -445,6 +481,16 @@ func complexCall(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     return instantiate(c, n, c.complexSym, []*ast.Type{u});
 }
 
+func supportsLen(c *Checker, t *ast.Type) bool {
+    terms := constraintTermInfos(c, t);
+    if (len(terms) == 0) return false;
+    for (_, ti := range terms) {
+        u := Underlying(ti.ty);
+        if (u.kind != ast.TK.Array && u.kind != ast.TK.Dyn && u.kind != ast.TK.String && u.kind != ast.TK.Map) return false;
+    }
+    return true;
+}
+
 func builtinCall(c *Checker, n *ast.Node, name string) *ast.Type {
     n.sem = ast.Sem.CallBuiltin;
     n.text = name;
@@ -462,9 +508,8 @@ func builtinCall(c *Checker, n *ast.Node, name string) *ast.Type {
         if (u.kind == ast.TK.Array || u.kind == ast.TK.Dyn || u.kind == ast.TK.String || u.kind == ast.TK.Map) return tInt;
         // a sized buffer parameter is a view of the caller's storage
         if (u.kind == ast.TK.Buffer && u.len > 0 && n.list[0].kind == ast.NK.Ident && !nilS(n.list[0].sym) && n.list[0].sym.param) { err(c, n, "len requires an array, dynamic array, string, or buffer with known length"); return tInt; }
-        if (u.kind == ast.TK.Buffer && u.len > 0) return tInt;
-        if (u.kind == ast.TK.Buffer && u.len == -1) return tInt;
-        if (u.kind == ast.TK.Param) return tInt;
+        if (u.kind == ast.TK.Buffer && (u.len > 0 || u.len == -1)) return tInt;
+        if (u.kind == ast.TK.Param && supportsLen(c, u)) return tInt;
         if (t.kind != ast.TK.Invalid) err(c, n, "len requires an array, dynamic array, string, or buffer with known length");
         return tInt;
     }
@@ -481,9 +526,11 @@ func builtinCall(c *Checker, n *ast.Node, name string) *ast.Type {
             err(c, a, "cannot free address of a local or global variable");
             return tVoid;
         }
-        if (n != c.deferredCall && (u.kind == ast.TK.Dyn || u.kind == ast.TK.String) &&
-            a.kind == ast.NK.Ident && a.sem == ast.Sem.LocalVar && !nilS(a.sym) && !nilF(c.fn) && a.sym.depth == c.fn.level) {
-            a.sym.freed = true;
+        if ((u.kind == ast.TK.Dyn || u.kind == ast.TK.String) && !checkWritable(c, a, "free requires a writable value")) return tVoid;
+        if ((u.kind == ast.TK.Dyn || u.kind == ast.TK.String) &&
+            a.kind == ast.NK.Ident && a.sem == ast.Sem.LocalVar && !nilS(a.sym) && !nilF(c.fn)) {
+            if (a.sym.depth < c.fn.level) err(c, a, "cannot free a captured variable");
+            else if (n != c.deferredCall) c.fn.freed[a.sym.id] = true;
         }
         return tVoid;
     }
@@ -594,10 +641,21 @@ func indexExpr(c *Checker, n *ast.Node) *ast.Type {
     if (u.kind == ast.TK.Ptr && !nilT(u.elem) && Underlying(u.elem).kind == ast.TK.Buffer) return u.elem;
     if (u.kind == ast.TK.Struct) { err(c, n, "value is not indexable"); return tInvalid; }
     if (u.kind == ast.TK.Param) {
-        terms := constraintTerms(c, u);
-        if (len(terms) > 0) {
-            first := Underlying(terms[0]);
-            if (first.kind == ast.TK.Array || first.kind == ast.TK.Dyn) return first.elem;
+        infos := constraintTermInfos(c, u);
+        if (len(infos) > 0) {
+            res := zero(*ast.Type);
+            ok := true;
+            for (_, ti := range infos) {
+                term := Underlying(ti.ty);
+                elem := zero(*ast.Type);
+                if (term.kind == ast.TK.Array || term.kind == ast.TK.Dyn) elem = term.elem;
+                else if (term.kind == ast.TK.String) elem = tI8;
+                else if (term.kind == ast.TK.Buffer && !nilT(term.elem)) elem = term.elem;
+                else { ok = false; break; }
+                if (nilT(res)) res = elem;
+                else if (!Identical(res, elem)) { ok = false; break; }
+            }
+            if (ok && !nilT(res)) return res;
         }
     }
     err(c, n, "value is not indexable");
@@ -669,30 +727,21 @@ func assignExpr(c *Checker, n *ast.Node) *ast.Type {
         checkWritable(c, target, "assignment requires a writable value");
         u := Underlying(tt);
         if (u.kind == ast.TK.String && n.op != scanner.Kind.PlusEq) { err(c, n, "strings support only = and += assignment"); return tt; }
-        if (n.op == scanner.Kind.PlusEq && (u.kind == ast.TK.Dyn || u.kind == ast.TK.Array)) {
+        if (n.op == scanner.Kind.PlusEq && u.kind == ast.TK.Array) {
+            valueExpr(c, n.b);
+            err(c, n, "array values do not support +=; use + to construct a new array");
+            return tt;
+        }
+        if (n.op == scanner.Kind.PlusEq && u.kind == ast.TK.Dyn) {
             vt := expr(c, n.b, u.elem);
             if (isUntyped(vt)) { coerce(c, n.b, u.elem, n.b); vt = n.b.ty; }
-            if (Identical(vt, tt) || c.Assignable(vt, u.elem) || (vt.kind == ast.TK.Array && Identical(vt.elem, u.elem)) || (vt.kind == ast.TK.Dyn && Identical(vt.elem, u.elem))) {
-                if (u.kind == ast.TK.Array && u.len >= 0) {
-                    // a fixed-array variable is replaced by the concatenation (§9.3.3):
-                    // its type becomes the longer fixed array from here on
-                    vu := Underlying(vt);
-                    add := -1;
-                    if (vu.kind == ast.TK.Array && vu.len >= 0 && Identical(vu.elem, u.elem)) add = vu.len;
-                    else if (vu.kind != ast.TK.Array && vu.kind != ast.TK.Dyn && c.Assignable(vt, u.elem)) add = 1;
-                    s := target.kind == ast.NK.Ident ? target.sym : zero(*ast.Symbol);
-                    if (add < 0 || nilS(s) || s.kind != ast.SK.Var || s.global || s.param || tt.kind == ast.TK.Named) { err(c, n, "array += requires a writable variable"); return tt; }
-                    nt := ArrayOf(u.elem, u.len + add);
-                    s.ty = nt;
-                    return nt;
-                }
-                return tt;
+            if (!Identical(vt, tt) && !c.Assignable(vt, u.elem) && !(vt.kind == ast.TK.Array && Identical(vt.elem, u.elem)) && !(vt.kind == ast.TK.Dyn && Identical(vt.elem, u.elem))) {
+                err(c, n, "array addition requires matching arrays or a compatible element");
             }
-            err(c, n, "array addition requires matching arrays or a compatible element");
             return tt;
         }
         vt := expr(c, n.b, zero(*ast.Type));
-        if (vt.kind == ast.TK.UntypedFloat && Underlying(tt).kind == ast.TK.Float) { setLitType(c, n.b, tt); vt = tt; }
+        if (vt.kind == ast.TK.UntypedFloat && Underlying(tt).kind == ast.TK.Float) { setLitType(c, n.b, tt); checkF32Literal(c, n.b, Underlying(tt)); vt = tt; }
         else if (isUntyped(vt)) vt = unifyLiteral(c, n.b, tt);
         if (u.kind == ast.TK.Ptr) {
             bop := compoundBase(n.op);
@@ -745,14 +794,16 @@ func isStackOrGlobalAddr(n *ast.Node) bool {
 }
 
 func freedReassign(c *Checker, target *ast.Node) {
-    if (target.kind == ast.NK.Ident && !nilS(target.sym)) target.sym.freed = false;
+    if (!nilF(c.fn) && target.kind == ast.NK.Ident && !nilS(target.sym)) delete(c.fn.freed, target.sym.id);
 }
 
 func dataAssign(c *Checker, n *ast.Node, target *ast.Node) *ast.Type {
     at := target.a.ty;
-    if (!nilT(at) && at.kind == ast.TK.Ptr) at = at.elem;
+    for (!nilT(at) && Underlying(at).kind == ast.TK.Ptr) at = Underlying(at).elem;
     u := Underlying(at);
     if (u.kind == ast.TK.String) { err(c, n, "strings are immutable; reassign the string instead"); return tVoid; }
+    checkWritable(c, target, "array data assignment requires a writable array");
+    if (u.kind == ast.TK.Struct || u.kind == ast.TK.Invalid || nilT(u.elem)) { err(c, n, "array.data assignment requires an array"); return tVoid; }
     v := n.b;
     if (v.kind == ast.NK.Composite) {
         for (_, e := range v.list) {
@@ -761,14 +812,33 @@ func dataAssign(c *Checker, n *ast.Node, target *ast.Node) *ast.Type {
         }
         if (!nilN(v.a)) {
             lt, isType := typeOfExpr(c, v.a);
-            if (isType && lt.kind != ast.TK.Array && lt.kind != ast.TK.Dyn && lt.kind != ast.TK.Buffer) err(c, v, "array data literal type must be an array or buffer");
+            if (!isType) {
+                err(c, v, "array data literal type must be an array or buffer");
+            } else {
+                checkLenNodes(c, lt);
+                ult := Underlying(lt);
+                if (ult.kind != ast.TK.Array && ult.kind != ast.TK.Dyn && ult.kind != ast.TK.Buffer) {
+                    err(c, v, "array data literal type must be an array or buffer");
+                } else if (!nilT(ult.elem) && !Identical(ult.elem, u.elem)) {
+                    mismatch(c, v, DynOf(u.elem), lt);
+                } else if (u.kind == ast.TK.Array && u.len >= 0 && len(v.list) > u.len) {
+                    err(c, v, "too many array literal entries");
+                } else if ((ult.kind == ast.TK.Array || ult.kind == ast.TK.Buffer) && ult.len >= 0 && len(v.list) > ult.len) {
+                    err(c, v, "too many array literal entries");
+                }
+            }
+        } else if (u.kind == ast.TK.Array && u.len >= 0 && len(v.list) > u.len) {
+            err(c, v, "too many array literal entries");
         }
         v.ty = DynOf(u.elem);
         n.flag2 = true;
         return tVoid;
     }
     vt := valueExpr(c, v);
-    if (vt.kind != ast.TK.Buffer) { err(c, n, "array.data assignment requires a buffer or composite literal"); return tVoid; }
+    if (vt.kind == ast.TK.Invalid) return tVoid;
+    uv := Underlying(vt);
+    if (uv.kind != ast.TK.Buffer || nilT(uv.elem)) { err(c, n, "array.data assignment requires a buffer or composite literal"); return tVoid; }
+    if (!Identical(uv.elem, u.elem)) mismatch(c, v, BufferOf(u.elem, -2), vt);
     return tVoid;
 }
 
@@ -785,16 +855,9 @@ func multiAssign(c *Checker, n *ast.Node) {
         tts.append(tt);
         checkWritable(c, t, "assignment requires a writable value");
     }
-    if (len(values) == 1 && len(targets) == 2 && (values[0].kind == ast.NK.Index || values[0].kind == ast.NK.Assert)) {
-        vt := commaOk(c, values[0]);
-        if (!nilT(tts[0]) && vt.kind != ast.TK.Invalid) { if (!c.Assignable(vt, tts[0])) mismatch(c, n, tts[0], vt); }
-        if (!nilT(tts[1]) && !c.Assignable(tBool, tts[1])) mismatch(c, n, tts[1], tBool);
-        for (_, t := range targets) freedReassign(c, t);
-        return;
-    }
     if (len(values) == 1 && len(targets) > 1) {
-        vt := valueExpr(c, values[0]);
-        if (vt.kind != ast.TK.Tuple || len(vt.results) != len(targets)) { if (vt.kind != ast.TK.Invalid) err(c, n, "assignment count mismatch"); return; }
+        vt := multiValue(c, n, values[0], len(targets));
+        if (vt.kind != ast.TK.Tuple) return;
         for (i, r := range vt.results) { if (!nilT(tts[i]) && !c.Assignable(r, tts[i])) mismatch(c, n, tts[i], r); }
         for (_, t := range targets) freedReassign(c, t);
         return;
@@ -875,7 +938,7 @@ func externTarget(c *Checker, f *ast.Node) *ast.Symbol {
         s := c.pkg.scope.LookupLocal(f.name);
         if (!nilS(s) && s.kind == ast.SK.Func && s.cexport) {
             resolveSymType(c, s);
-            refSym(c, f, f.line, f.col, s, zero(*ast.Type));
+            refSym(c, f, f.nameLine, f.nameCol, s, zero(*ast.Type));
             f.sym = s;
             return s;
         }

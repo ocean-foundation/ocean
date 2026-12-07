@@ -30,7 +30,7 @@ func precedence(k scanner.Kind) int {
 
 func validTarget(n *ast.Node) bool {
     k := n.kind;
-    return k == ast.NK.Ident || k == ast.NK.Blank || k == ast.NK.Index || k == ast.NK.Member || k == ast.NK.Unary || k == ast.NK.Inst;
+    return k == ast.NK.Ident || k == ast.NK.Blank || k == ast.NK.Index || k == ast.NK.Member || (k == ast.NK.Unary && n.op == scanner.Kind.Star) || k == ast.NK.Inst;
 }
 
 // expr parses a full expression including comma lists, rewriting
@@ -190,6 +190,7 @@ func tryTypeArgs(p *Parser) ([]*ast.Node, bool) {
 func fixEligible(p *Parser, n *ast.Node) bool {
     if (n.kind == ast.NK.Inst || n.kind == ast.NK.TBuffer || n.kind == ast.NK.TVarint) return true;
     if (n.kind == ast.NK.Ident) {
+        if (isShadowed(p, n.name)) return false;
         if (isBuiltinTypeName(n.name)) return true;
         _, ok := p.known[n.name];
         if (ok) return true;
@@ -197,6 +198,7 @@ func fixEligible(p *Parser, n *ast.Node) bool {
         return false;
     }
     if (n.kind == ast.NK.Member && n.a.kind == ast.NK.Ident) {
+        if (isShadowed(p, n.a.name)) return false;
         _, ok := p.known[n.a.name + "." + n.name];
         return ok;
     }
@@ -274,7 +276,7 @@ func postfix1(p *Parser, n *ast.Node) *ast.Node {
                 else err(p, "Unexpected ']', expected expression");
                 return n;
             }
-            if ((n.kind == ast.NK.Ident && isBuiltinTypeName(n.name)) || n.kind == ast.NK.Inst || n.kind == ast.NK.TBuffer || n.kind == ast.NK.TVarint) {
+            if ((n.kind == ast.NK.Ident && isBuiltinTypeName(n.name) && !isShadowed(p, n.name)) || n.kind == ast.NK.Inst || n.kind == ast.NK.TBuffer || n.kind == ast.NK.TVarint) {
                 r := legacy.TypeRewrite(&p.toks, indexOfNodeStart(p, n), p.src.text, true);
                 if (r.ok) { errNode(p, n, legacy.Message(r.text, r.kinds)); return n; }
             }
@@ -376,7 +378,7 @@ func castTarget(p *Parser) *ast.Node {
     k := tk(p);
     if (k == scanner.Kind.LParen) {
         next(p);
-        t := typ(p);
+        t := typeChecked(p);
         if (!accept(p, scanner.Kind.RParen)) err(p, "Expected closing parenthesis after cast type");
         return t;
     }
@@ -388,8 +390,11 @@ func castTarget(p *Parser) *ast.Node {
         n := node(p, ast.NK.Ident);
         n.name = tok(p).text;
         next(p);
-        // removed postfix syntax: x -> i8[] (fix rewrites it to x -> []i8)
-        if (is(p, scanner.Kind.LBrack) && (isBuiltinTypeName(n.name) || fixEligible(p, n))) legacyCheck(p, start);
+        // removed postfix syntax: x -> i8[] (fix rewrites it to x -> []i8);
+        // x -> string[0] and x -> Data[0] are cast-then-index, not array types.
+        emptySlice := is(p, scanner.Kind.LBrack) && peek(p, 1) == scanner.Kind.RBrack;
+        scalarArr := is(p, scanner.Kind.LBrack) && isBuiltinTypeName(n.name) && n.name != "string";
+        if ((emptySlice && (isBuiltinTypeName(n.name) || fixEligible(p, n))) || scalarArr) legacyCheck(p, start);
         return finish(p, n);
     }
     err(p, "Expected cast type; multi-token types require parentheses");
@@ -432,7 +437,7 @@ func parenType(p *Parser, k ast.NK, msg string) *ast.Node {
     n := node(p, k);
     next(p); // name
     next(p); // (
-    n.a = typ(p);
+    n.a = typeChecked(p);
     if (!accept(p, scanner.Kind.RParen)) err(p, msg);
     return finish(p, n);
 }
@@ -444,9 +449,20 @@ func tryParenType(p *Parser) bool {
     if (fok && ft) return false;
     m := save(p);
     next(p); next(p);
+    tStart := p.pos;
     p.trial++;
     typ(p);
     ok := !p.failed && is(p, scanner.Kind.RParen);
+    if (!p.failed && !ok && (is(p, scanner.Kind.Star) || is(p, scanner.Kind.LBrack))) {
+        r := legacy.TypeRewrite(&p.toks, tStart, p.src.text, true);
+        if (r.ok && tStart + r.consumed < len(p.toks) && p.toks[tStart + r.consumed].kind == scanner.Kind.RParen) {
+            t0 := p.toks[tStart];
+            if ((r.kinds & legacy.PointerKind()) != 0 || peek(p, 1) == scanner.Kind.RBrack ||
+                (t0.kind == scanner.Kind.Ident && isBuiltinTypeName(t0.text) && t0.text != "string" && !isShadowed(p, t0.text))) {
+                ok = true;
+            }
+        }
+    }
     p.trial--;
     restore(p, m);
     if (!ok) p.failedTrials[key] = true;
@@ -471,14 +487,16 @@ func primary1(p *Parser) *ast.Node {
             if (name == "new" && tryParenType(p)) return parenType(p, ast.NK.New, "Expected right paren");
             if (name == "make") {
                 k2 := peek(p, 2);
-                if (k2 == scanner.Kind.LBrack || (k2 == scanner.Kind.Ident && peekTok(p, 2).text == "map" && peek(p, 3) == scanner.Kind.LBrack)) return parenType(p, ast.NK.Make, "Expected right paren");
+                if ((k2 == scanner.Kind.LBrack || k2 == scanner.Kind.KwMixed || (k2 == scanner.Kind.Ident && peekTok(p, 2).text == "map" && peek(p, 3) == scanner.Kind.LBrack)) && tryParenType(p)) {
+                    return parenType(p, ast.NK.Make, "Expected right paren");
+                }
             }
             if (name == "sizeof") {
                 n := node(p, ast.NK.Sizeof);
                 if (tryParenType(p)) {
                     next(p); next(p);
-                    n.a = typ(p);
-                    next(p);
+                    n.a = typeChecked(p);
+                    if (!accept(p, scanner.Kind.RParen)) err(p, "Expected right paren");
                     return finish(p, n);
                 }
                 next(p); next(p);
@@ -510,14 +528,23 @@ func primary1(p *Parser) *ast.Node {
             }
         }
         if (name == "map" && peek(p, 1) == scanner.Kind.LBrack) {
-            mt := mapType(p);
-            if (is(p, scanner.Kind.LBrace)) {
-                c := nodeAt(p, ast.NK.Composite, mt);
-                c.a = mt;
-                c.list = compositeBody(p);
-                return finish(p, c);
+            mkey := trialKey(p, 4);
+            ft, fok := p.failedTrials[mkey];
+            if (!(fok && ft)) {
+                m := save(p);
+                p.trial++;
+                mt := mapType(p);
+                ok := !p.failed && is(p, scanner.Kind.LBrace);
+                p.trial--;
+                if (ok) {
+                    c := nodeAt(p, ast.NK.Composite, mt);
+                    c.a = mt;
+                    c.list = compositeBody(p);
+                    return finish(p, c);
+                }
+                restore(p, m);
+                p.failedTrials[mkey] = true;
             }
-            return mt;
         }
         n := node(p, ast.NK.Ident);
         n.name = name;
@@ -552,7 +579,7 @@ func primary1(p *Parser) *ast.Node {
         next(p);
         if (!accept(p, scanner.Kind.Dot)) { err(p, "Expected '.' after extern in an expression"); return n; }
         if (!is(p, scanner.Kind.Ident)) { err(p, "Expected extern function name after extern."); return n; }
-        n.name = tok(p).text;
+        n.name = tok(p).text; n.nameLine = tok(p).line; n.nameCol = tok(p).col;
         next(p);
         return finish(p, n);
     }
@@ -565,7 +592,11 @@ func primary1(p *Parser) *ast.Node {
         n.list2 = results(p);
         if (!is(p, scanner.Kind.LBrace)) { err(p, "Expected function body"); return n; }
         p.funcDepth++;
+        pushShadow(p);
+        addShadowNodes(p, n.list);
+        addShadowNodes(p, n.list2);
         n.b = block(p);
+        popShadow(p);
         p.funcDepth--;
         return finish(p, n);
     }
@@ -577,7 +608,7 @@ func primary1(p *Parser) *ast.Node {
     if (k == scanner.Kind.KwMixed || k == scanner.Kind.KwInterface ||
         ((k == scanner.Kind.KwStruct || k == scanner.Kind.KwUnion) && peek(p, 1) == scanner.Kind.LBrace) ||
         (packStruct(p) && peek(p, 2) == scanner.Kind.LBrace)) {
-        ty := typ(p);
+        ty := typeChecked(p);
         if (is(p, scanner.Kind.LBrace)) {
             c := nodeAt(p, ast.NK.Composite, ty);
             c.a = ty;

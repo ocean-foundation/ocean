@@ -209,7 +209,6 @@ func prologue(g *Gen, displayName string) {
     emit(g, ind + " = load i64, ptr @oc_in_defer");
     emit(g, "store i64 " + ind + ", ptr " + gep(g, f.frame, frameOff(g, "in_defer")));
     emit(g, "store ptr " + f.frame + ", ptr @oc_top");
-    if (g.usesThreads) emit(g, "call void @ocean_threads_checkpoint()");
 }
 
 // setupDefer installs the recovery point for functions containing defer.
@@ -236,19 +235,196 @@ func hasDefer(n *ast.Node) bool {
     return false;
 }
 
+func isBufferViewTarget(g *Gen, t *ast.Type) bool {
+    if (nilT(t)) return false;
+    u := under(sub(g, t));
+    return (u.kind == ast.TK.Buffer && u.len <= 0) || u.kind == ast.TK.Ptr;
+}
+
+func markBufferView(g *Gen, f *Fn, n *ast.Node) {
+    if (nilN(n)) return;
+    if (n.kind == ast.NK.Ternary) { markBufferView(g, f, n.b); markBufferView(g, f, n.c); return; }
+    if (n.kind == ast.NK.Cast) { markBufferView(g, f, n.a); return; }
+    if (n.kind == ast.NK.Comma && len(n.list) > 0) { markBufferView(g, f, n.list[len(n.list) - 1]); return; }
+    if (!nilT(n.ty)) {
+        u := under(sub(g, n.ty));
+        if (u.kind == ast.TK.Buffer && u.len > 0) {
+            s := rootSym(n);
+            if (!nilS(s)) f.addressed[s.id] = true;
+        }
+    }
+}
+
+func markViewIfNeeded(g *Gen, f *Fn, expr *ast.Node, target *ast.Type) {
+    if (!nilN(expr) && isBufferViewTarget(g, target)) markBufferView(g, f, expr);
+}
+
+func callParamMethodTarget(g *Gen, n *ast.Node) (*ast.Symbol, *ast.Type, bool) {
+    if (nilN(n.a)) return zero(*ast.Symbol), zero(*ast.Type), false;
+    mem := memberOf(n);
+    if (nilN(mem) || nilN(mem.a) || nilT(mem.a.ty)) return zero(*ast.Symbol), zero(*ast.Type), false;
+    rt := sub(g, mem.a.ty);
+    base := rt;
+    for (!nilT(base) && base.kind == ast.TK.Ptr) base = base.elem;
+    if (nilT(base) || base.kind == ast.TK.Interface) return zero(*ast.Symbol), zero(*ast.Type), false;
+    mr := g.c.FindMethod(base, mem.text);
+    if (!mr.ok) return zero(*ast.Symbol), zero(*ast.Type), false;
+    ft := check.Subst(mr.sym.ty, check.MakeEnv(mr.sym.recvParams, base.args).Extend(mr.sym.typeParams, n.targs));
+    return mr.sym, ft, true;
+}
+
+func callSigForAddressed(g *Gen, n *ast.Node) *ast.Type {
+    switch (n.sem) {
+    case ast.Sem.CallFunc, ast.Sem.CallIntrinsic:
+        if (nilS(n.sym)) return zero(*ast.Type);
+        ft := n.sym.ty;
+        if (len(n.targs) > 0) ft = check.Subst(ft, check.MakeEnv(n.sym.typeParams, n.targs));
+        return ft;
+    case ast.Sem.CallMethod:
+        if (nilS(n.sym) || nilN(n.a)) return zero(*ast.Type);
+        mem := memberOf(n);
+        if (nilN(mem) || nilN(mem.a) || nilT(mem.a.ty)) return zero(*ast.Type);
+        base := sub(g, mem.a.ty);
+        for (!nilT(base) && base.kind == ast.TK.Ptr) base = base.elem;
+        return check.Subst(n.sym.ty, check.MakeEnv(n.sym.recvParams, base.args).Extend(n.sym.typeParams, n.targs));
+    case ast.Sem.CallParamMethod:
+        _, ft, ok := callParamMethodTarget(g, n);
+        if (ok) return ft;
+        mem := memberOf(n);
+        if (!nilN(mem)) return n.a.kind == ast.NK.Inst ? sub(g, n.a.ty) : sub(g, mem.ty);
+    case ast.Sem.CallIface:
+        mem := memberOf(n);
+        if (!nilN(mem)) return n.a.kind == ast.NK.Inst ? sub(g, n.a.ty) : sub(g, mem.ty);
+    case ast.Sem.CallValue:
+        if (!nilN(n.a) && !nilT(n.a.ty)) return under(sub(g, n.a.ty));
+    case ast.Sem.CallExtern:
+        if (!nilS(n.sym)) return n.sym.ty;
+    }
+    return zero(*ast.Type);
+}
+
+func collectAddressedComposite(g *Gen, f *Fn, n *ast.Node) {
+    if (nilT(n.ty)) return;
+    t := sub(g, n.ty);
+    u := under(t);
+    if (n.sem == ast.Sem.CallEnum) {
+        if (u.kind != ast.TK.Enum) return;
+        vs := g.c.VariantsOf(u);
+        if (n.ival >= len(vs)) return;
+        v := vs[n.ival];
+        for (_, e := range n.list) {
+            if (e.ival < len(v.fields)) markViewIfNeeded(g, f, e.b, v.fields[e.ival].ty);
+        }
+        return;
+    }
+    switch (u.kind) {
+    case ast.TK.Dyn, ast.TK.Array, ast.TK.Buffer:
+        for (_, e := range n.list) markViewIfNeeded(g, f, e.b, u.elem);
+    case ast.TK.Map:
+        for (_, e := range n.list) {
+            markViewIfNeeded(g, f, e.a, u.key);
+            markViewIfNeeded(g, f, e.b, u.elem);
+        }
+    case ast.TK.Struct:
+        fs := g.c.FieldsOf(u);
+        for (_, e := range n.list) {
+            if (e.ival < len(fs)) markViewIfNeeded(g, f, e.b, fs[e.ival].ty);
+        }
+    }
+}
+
+func collectAddressedCall(g *Gen, f *Fn, n *ast.Node) {
+    if (n.sem == ast.Sem.CallEnum && !nilT(n.ty)) {
+        u := under(sub(g, n.ty));
+        if (u.kind == ast.TK.Enum) {
+            vs := g.c.VariantsOf(u);
+            if (n.ival < len(vs)) {
+                fs := g.c.VariantFields(vs[n.ival]);
+                for (i, a := range n.list) { if (i < len(fs)) markViewIfNeeded(g, f, a, fs[i].ty); }
+            }
+        }
+        return;
+    }
+    if (n.sem == ast.Sem.CallBuiltin) {
+        if ((n.text == "append" || n.text == "prepend" || n.text == "add" || n.text == "contains") && !nilN(n.a)) {
+            recv := memberOf(n).a;
+            if (!nilN(recv) && !nilT(recv.ty)) {
+                rt := sub(g, recv.ty);
+                for (rt.kind == ast.TK.Ptr) rt = rt.elem;
+                rt = under(rt);
+                if (rt.kind == ast.TK.Dyn) {
+                    start := n.text == "add" ? 1 : 0;
+                    for (i := start; i < len(n.list); i++) {
+                        if (!(n.flag && i == len(n.list) - 1)) markViewIfNeeded(g, f, n.list[i], rt.elem);
+                    }
+                }
+            }
+        } else if (n.text == "delete" && len(n.list) >= 2 && !nilT(n.list[0].ty)) {
+            mt := under(sub(g, n.list[0].ty));
+            if (mt.kind == ast.TK.Map) markViewIfNeeded(g, f, n.list[1], mt.key);
+        }
+        return;
+    }
+    ft := callSigForAddressed(g, n);
+    if (nilT(ft) || under(ft).kind != ast.TK.Func) return;
+    uft := under(ft);
+    fixed := len(uft.params);
+    if (uft.variadic && fixed > 0) fixed--;
+    for (i, a := range n.list) {
+        if (i < fixed) { markViewIfNeeded(g, f, a, uft.params[i]); continue; }
+        if (uft.variadic && len(uft.params) > 0 && !(n.flag && i == len(n.list) - 1)) {
+            vt := under(sub(g, uft.params[len(uft.params) - 1]));
+            if (vt.kind == ast.TK.Dyn) markViewIfNeeded(g, f, a, vt.elem);
+        }
+    }
+}
+
 // collectAddressed records in f.addressed the variables whose address the body
-// takes (&x, a pointer-receiver method called on x, or an x.data view of its
-// storage), including in nested literals.
-func collectAddressed(f *Fn, n *ast.Node) {
+// takes (&x, a pointer-receiver method called on x, an x.data view, or an
+// implicit buffer<T, N> -> buffer<T> view), including in nested literals.
+func collectAddressed(g *Gen, f *Fn, n *ast.Node) {
     if (nilN(n)) return;
     s := zero(*ast.Symbol);
     if (n.kind == ast.NK.Unary && n.op == scanner.Kind.Amp) s = rootSym(n.a);
     if (n.kind == ast.NK.Call && n.sem == ast.Sem.CallMethod && !nilS(n.sym) && n.sym.recvPtr && !nilN(n.a)) s = rootSym(memberOf(n).a);
+    if (n.kind == ast.NK.Call && n.sem == ast.Sem.CallParamMethod && !nilN(n.a)) {
+        m, _, ok := callParamMethodTarget(g, n);
+        if (ok && m.recvPtr) s = rootSym(memberOf(n).a);
+    }
     if (n.kind == ast.NK.Member && n.sem == ast.Sem.ArrayData) s = rootSym(n.a);
     if (!nilS(s)) f.addressed[s.id] = true;
-    collectAddressed(f, n.a); collectAddressed(f, n.b); collectAddressed(f, n.c); collectAddressed(f, n.d);
-    for (_, x := range n.list) collectAddressed(f, x);
-    for (_, x := range n.list2) collectAddressed(f, x);
+    switch (n.kind) {
+    case ast.NK.VarDecl:
+        if (len(n.list2) == len(n.list)) {
+            for (i, v := range n.list2) {
+                id := n.list[i];
+                dt := !nilS(id.sym) ? id.sym.ty : n.tyAlt;
+                markViewIfNeeded(g, f, v, dt);
+            }
+        }
+    case ast.NK.Assign:
+        if (!nilN(n.a) && !nilT(n.a.ty)) markViewIfNeeded(g, f, n.b, n.a.ty);
+    case ast.NK.MultiAssign:
+        for (i, tg := range n.list) {
+            if (i < len(n.list2) && !nilT(tg.ty)) markViewIfNeeded(g, f, n.list2[i], tg.ty);
+        }
+    case ast.NK.Return:
+        for (i, v := range n.list) {
+            if (i < len(f.resultTypes)) markViewIfNeeded(g, f, v, f.resultTypes[i]);
+        }
+    case ast.NK.Cast:
+        markViewIfNeeded(g, f, n.a, n.ty);
+    case ast.NK.Ternary:
+        markViewIfNeeded(g, f, n.b, n.ty);
+        markViewIfNeeded(g, f, n.c, n.ty);
+    case ast.NK.Composite:
+        collectAddressedComposite(g, f, n);
+    case ast.NK.Call:
+        collectAddressedCall(g, f, n);
+    }
+    collectAddressed(g, f, n.a); collectAddressed(g, f, n.b); collectAddressed(g, f, n.c); collectAddressed(g, f, n.d);
+    for (_, x := range n.list) collectAddressed(g, f, x);
+    for (_, x := range n.list2) collectAddressed(g, f, x);
 }
 
 // collectDeferRoots records in f.deferRoots the variables rooting the receiver
@@ -285,10 +461,10 @@ func hasAsm(n *ast.Node) bool {
 func localStorage(g *Gen, s *ast.Symbol, t *ast.Type) string {
     g.fn.declDepth[s.id] = len(g.fn.scopes);
     p := "";
-    if (s.captured) {
+    if (s.captured || isKeptInLoop(g, s)) {
         p = tmp(g);
         emit(g, p + " = call ptr @oc_alloc(i64 " + itoa(sizeOf(g, t)) + ")");
-        d := owned(g, t) ? desc(g, t) : "null";
+        d := g.trackTemps && owned(g, t) ? desc(g, t) : "null";
         emit(g, "call void @oc_cell_push(ptr " + cellList(g) + ", ptr " + p + ", ptr " + d + ")");
     } else p = alloca(g, t);
     g.fn.locals[s.id] = p;
@@ -318,7 +494,8 @@ func emitInst(g *Gen, inst *Inst) {
     g.fn = f;
     f.resultTypes = resultTypes;
     f.hasDefer = hasDefer(body);
-    collectAddressed(f, body);
+    collectLabelDepths(f, body, 0);
+    collectAddressed(g, f, body);
     if (f.hasDefer) collectDeferRoots(f, body);
     hdr: util.Buf;
     if (inst.cabi) {
@@ -353,30 +530,42 @@ func emitInst(g *Gen, inst *Inst) {
     // receiver and parameters
     if (!nilT(recvT)) {
         rs := n.a.sym;
-        bindParam(g, rs, recvT, "%recv");
+        bindParam(g, rs, recvT, "%recv", false);
     }
     for (i, p := range params) {
         pt := sub(g, ft.params[i]);
-        if (nilS(p.sym)) continue;
-        bindParam(g, p.sym, pt, inst.cabi ? cParamArg(g, f.csig, i) : "%p" + itoa(i));
+        bindParam(g, p.sym, pt, inst.cabi ? cParamArg(g, f.csig, i) : "%p" + itoa(i), true);
     }
     // results
     for (i, r := range results) {
         rt := resultTypes[i];
         slot := "";
         slot = alloca(g, rt);
-        if (!nilS(r.sym) && r.sym.name != "_") {
+        named := !nilS(r.sym) && r.sym.name != "_";
+        if (named) {
             f.locals[r.sym.id] = slot;
             if (under(rt).kind == ast.TK.Func) f.escapeResults.append(slot);
         }
+        if (f.hasDefer && (nilS(r.sym) || !r.sym.captured)) f.volatilePtrs[slot] = true;
         zeroInto(g, rt, slot);
+        if (g.trackTemps && owned(g, rt) && under(rt).kind != ast.TK.Func) {
+            if (named && f.hasDefer) {
+                rm := new(Local); rm.slot = "null"; rm.isResMark = true;
+                f.allLocals.append(rm);
+            }
+            registerUnwindSlot(g, slot, rt);
+        }
         f.resultSlots.append(slot);
     }
     for (i := len(f.resultSlots); i < len(resultTypes); i++) {
-        slot := alloca(g, resultTypes[i]);
-        zeroInto(g, resultTypes[i], slot);
+        rt := resultTypes[i];
+        slot := alloca(g, rt);
+        if (f.hasDefer) f.volatilePtrs[slot] = true;
+        zeroInto(g, rt, slot);
+        if (g.trackTemps && owned(g, rt) && under(rt).kind != ast.TK.Func) registerUnwindSlot(g, slot, rt);
         f.resultSlots.append(slot);
     }
+    if (g.usesThreads) emit(g, "call void @ocean_threads_checkpoint()");
     f.exit = "exit";
     recovered := "recovered";
     if (f.hasDefer) setupDefer(g, recovered);
@@ -417,7 +606,7 @@ func emitLocalTable(g *Gen) {
         f.allocas.Add("  ").Add(e).Add(" = getelementptr inbounds {ptr, ptr}, ptr %loctab, i64 ").AddInt(i).Add("\n");
         f.allocas.Add("  store ptr ").Add(l.slot).Add(", ptr ").Add(e).Add("\n");
         f.allocas.Add("  ").Add(e).Add(".t = getelementptr inbounds i8, ptr ").Add(e).Add(", i64 ").AddInt(g.c.PtrSize()).Add("\n");
-        tyDesc := l.isBufList ? "@oc_type_buflist" : (l.isCellList ? "@oc_type_celllist" : (l.isEnvPin ? "@oc_type_envpin" : (l.isResultEsc ? "@oc_type_resultesc" : desc(g, l.t))));
+        tyDesc := l.isBufList ? "@oc_type_buflist" : (l.isCellList ? "@oc_type_celllist" : (l.isEnvPin ? "@oc_type_envpin" : (l.isResultEsc ? "@oc_type_resultesc" : (l.isResMark ? resMarkDesc(g) : desc(g, l.t)))));
         f.allocas.Add("  store ptr ").Add(tyDesc).Add(", ptr ").Add(e).Add(".t\n");
     }
     f.allocas.Add("  %loctab.end = getelementptr inbounds {ptr, ptr}, ptr %loctab, i64 ").AddInt(n).Add("\n");
@@ -430,8 +619,24 @@ func (inst *Inst) sym_linkage(g *Gen) string {
 }
 
 // bindParam gives a parameter its storage. Parameters live for the whole call,
-// so captured ones stay in the frame too.
-func bindParam(g *Gen, s *ast.Symbol, t *ast.Type, arg string) {
+// so captured ones stay in the frame too. Sized buffer parameters borrow from
+// the caller without copying or dropping.
+func bindParam(g *Gen, s *ast.Symbol, t *ast.Type, arg string, isParam bool) {
+    if (isParam && isSizedBuffer(t)) {
+        if (!nilS(s)) g.fn.locals[s.id] = arg;
+        return;
+    }
+    if (nilS(s)) {
+        if (g.trackTemps && owned(g, t)) {
+            if (isAgg(t)) ownLocal(g, arg, t);
+            else {
+                slot := tempSlot(g, t);
+                emit(g, "store " + ll(t) + " " + arg + ", ptr " + slot);
+                ownLocal(g, slot, t);
+            }
+        }
+        return;
+    }
     if (isAgg(t)) {
         if (s.captured) {
             cell := alloca(g, t);
@@ -521,7 +726,10 @@ func emitThunk(g *Gen, inst *Inst) {
             if (isAgg(base)) recv = "ptr " + spill(g, v); else recv = ll(base) + " " + v.r;
         }
     } else {
-        v := copyV(g, load(g, base, "%data"));
+        ub := under(base);
+        v: V;
+        if ((ub.kind == ast.TK.Buffer && ub.len <= 0) || (ub.kind == ast.TK.Array && ub.len < 0)) v = copyV(g, mkV("%data", base));
+        else v = copyV(g, load(g, base, "%data"));
         if (isAgg(base)) recv = "ptr " + spill(g, v); else recv = ll(base) + " " + v.r;
     }
     args += ", " + recv;

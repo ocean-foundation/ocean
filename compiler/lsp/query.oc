@@ -8,6 +8,7 @@ import "github.com/ocean-foundation/ocean/compiler/scanner";
 import "github.com/ocean-foundation/ocean/compiler/util";
 import "path" as filepath;
 import "strconv";
+import "strings";
 
 struct Analysis { build *loader.Build; checker *check.Checker; diags *diag.List; src *ast.Source; doc *Document; }
 
@@ -37,8 +38,12 @@ func analyze(s *Server, d *Document) *Analysis {
     if (findDoc(s, d.uri) < 0) b.AddOverlay(d.path, d.text);
     a.build = b;
     dir := filepath.Dir(d.path);
-    if (b.HasTestSources(dir)) b.LoadTestPackage(dir, "/tmp/.ocean-check-harness");
-    else b.LoadPackage(dir);
+    if (b.HasTestSources(dir)) {
+        harness, hok := util.MakeTempDir(".ocean-lsp-harness-");
+        if (!hok) return a;
+        defer util.RemoveAll(harness);
+        b.LoadTestPackage(dir, harness);
+    } else b.LoadPackage(dir);
     if (b.IsFatal() || ast.NilPkg(b.Root())) return a;
     c := check.NewChecker(diags);
     c.SetBuiltin(builtinPackage(diags));
@@ -182,14 +187,58 @@ func refType(a *Analysis, r *check.Ref) *ast.Type {
 // leaves without hover or definition.
 func builtinTypeRef(r *check.Ref) bool { return !nilR(r) && !ast.NilSym(r.sym) && r.sym.kind == ast.SK.BuiltinType; }
 
+func functionDecl(s *ast.Symbol) *ast.Node {
+    if (ast.NilSym(s) || ast.Nil(s.node) || (s.kind != ast.SK.Func && s.kind != ast.SK.Extern)) return zero(*ast.Node);
+    return s.node;
+}
+
+func functionDetail(s *ast.Symbol, t *ast.Type) string {
+    n := functionDecl(s);
+    if (ast.Nil(n) || nilT(t) || t.kind != ast.TK.Func) return "";
+    return check.FunctionString(t, s.name, n.list);
+}
+
+// functionDocumentation reads the leading comments from the declaration's source snapshot.
+func functionDocumentation(n *ast.Node) string {
+    if (ast.Nil(n)) return "";
+    tokens := n.src.tokens;
+    lo := 0;
+    hi := len(tokens);
+    for (lo < hi) {
+        mid := lo + (hi - lo) / 2;
+        if (tokens[mid].off < n.off) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo == len(tokens) || tokens[lo].off != n.off) return "";
+    lines := make([]string);
+    for (_, comment := range tokens[lo].leadingComments) {
+        text := n.src.text[comment.start:comment.end];
+        if (strings.HasPrefix(text, "//")) {
+            lines.append(strings.TrimSuffix(strings.TrimPrefix(text[2:], " "), "\r"));
+        } else {
+            for (_, line := range strings.Split(text[2:len(text) - 2], "\n")) {
+                line = strings.TrimSpace(line);
+                lines.append(strings.TrimPrefix(strings.TrimPrefix(line, "*"), " "));
+            }
+        }
+    }
+    return strings.TrimSpace(strings.Join(lines, "\n"));
+}
+
 func hover(a *Analysis, off int) string {
     r := refAt(a, off);
     // like ocean-c: packages and builtin type names have no hover
     if (nilR(r) || r.kind == 7 || builtinTypeRef(r)) return "null";
     t := refType(a, r);
-    detail := r.name;
-    if (!nilT(t)) detail += ": " + check.TypeString(t);
-    return "{\"contents\":{\"kind\":\"markdown\",\"value\":" + Quote("```ocean\n" + detail + "\n```") + "},\"range\":" + refRange(a, r) + "}";
+    detail := functionDetail(r.sym, t);
+    if (detail == "") {
+        detail = r.name;
+        if (!nilT(t)) detail += ": " + check.TypeString(t);
+    }
+    value := "```ocean\n" + detail + "\n```";
+    docs := functionDocumentation(functionDecl(r.sym));
+    if (docs != "") value += "\n\n" + docs;
+    return "{\"contents\":{\"kind\":\"markdown\",\"value\":" + Quote(value) + "},\"range\":" + refRange(a, r) + "}";
 }
 
 func definition(a *Analysis, off int) string {
@@ -227,9 +276,57 @@ func references(a *Analysis, off int, includeDecl bool) string {
     return "[" + b.String() + "]";
 }
 
+func canonicalPath(path string) string {
+    if (path == "") return "";
+    if (path == "<builtin>") return path;
+    r, ok := util.Realpath(path);
+    if (ok) return util.Clean(util.NormalizePath(r));
+    dir, dok := util.Realpath(filepath.Dir(path));
+    if (dok) return util.Clean(util.JoinPath(dir, filepath.Base(path)));
+    return util.Clean(util.NormalizePath(path));
+}
+
+func pathWithin(path string, root string) bool {
+    cleanPath := canonicalPath(path);
+    cleanRoot := canonicalPath(root);
+    if (cleanPath == "" || cleanRoot == "") return false;
+    if (util.Windows()) {
+        cleanPath = lower(cleanPath);
+        cleanRoot = lower(cleanRoot);
+    }
+    if (cleanPath == cleanRoot) return true;
+    if (cleanRoot == "/") return strings.HasPrefix(cleanPath, "/");
+    return strings.HasPrefix(cleanPath, cleanRoot + "/");
+}
+
+func declScopeError(a *Analysis, decl *check.Ref) string {
+    if (nilA(a) || nilR(decl) || (decl.src -> int) == 0 || decl.src.abs == "" || decl.src.abs == "<builtin>") {
+        return "symbol cannot be renamed";
+    }
+    if (!ast.NilPkg(decl.src.pkg) && decl.src.pkg.std) {
+        return "cannot rename symbol declared in standard library";
+    }
+    if ((a.build -> int) != 0) {
+        std := a.build.StandardSource();
+        if (std != "" && pathWithin(decl.src.abs, std)) {
+            return "cannot rename symbol declared in standard library";
+        }
+    }
+    cacheDir, cok := loader.ModuleCacheDir();
+    if (cok && cacheDir != "" && pathWithin(decl.src.abs, cacheDir)) {
+        return "cannot rename symbol declared in cached external module";
+    }
+    return "";
+}
+
+func editableDecl(a *Analysis, r *check.Ref) bool {
+    if (nilA(a) || nilR(r)) return false;
+    return declScopeError(a, declOf(a, r)) == "";
+}
+
 func prepareRename(a *Analysis, off int) string {
     r := refAt(a, off);
-    if (!navigable(r) || nilR(declOf(a, r)) || r.kind == 7) return "null";
+    if (!navigable(r) || r.kind == 7 || !editableDecl(a, r)) return "null";
     return "{\"placeholder\":" + Quote(r.name) + ",\"range\":" + refRange(a, r) + "}";
 }
 
@@ -237,15 +334,111 @@ func validIdentifier(s string) bool {
     if (s == "" || s == "_" || scanner.IsKeyword(s)) return false;
     d := diag.NewList(); d.live = false;
     toks, ok := scanner.Scan("<name>", s, d, false);
-    return ok && len(toks) == 2 && toks[0].kind == scanner.Kind.Ident;
+    return ok && len(toks) == 2 && toks[0].kind == scanner.Kind.Ident && toks[0].off == 0 && toks[0].end == len(s);
+}
+
+func isCRuntimeSymbol(name string) bool {
+    for (_, n := range []string{
+        "main", "exit", "_Exit", "abort", "setjmp", "_setjmp", "_setjmpex", "sigsetjmp", "longjmp", "_longjmp",
+        "memcpy", "memmove", "memset", "memcmp", "bzero", "strlen",
+        "malloc", "calloc", "realloc", "free", "strdup", "strchr", "strcmp", "strncmp", "strcpy", "qsort",
+        "fprintf", "snprintf", "vsnprintf", "printf", "puts", "fputs", "fflush", "dprintf", "stdout", "stderr",
+        "write", "read", "_write", "close", "lseek", "fcntl", "stat",
+        "access", "unlink", "mkostemp", "getenv", "environ", "atexit", "kill", "waitpid", "sigaction", "sigemptyset",
+        "ffi_prep_cif_var", "ffi_call",
+        "clock_gettime", "wcslen", "wcsncmp", "wcsrchr", "_wcsicmp", "posix_spawn",
+        "posix_spawn_file_actions_init", "posix_spawn_file_actions_destroy", "posix_spawn_file_actions_adddup2",
+        "posix_spawn_file_actions_addchdir", "posix_spawn_file_actions_addchdir_np",
+        "pthread_create", "pthread_join", "pthread_exit", "pthread_self", "pthread_equal", "pthread_once",
+        "pthread_attr_init", "pthread_attr_destroy", "pthread_attr_getstacksize", "pthread_attr_setstacksize",
+        "pthread_mutex_init", "pthread_mutex_destroy", "pthread_mutex_lock", "pthread_mutex_unlock",
+        "pthread_cond_init", "pthread_cond_destroy", "pthread_cond_broadcast", "pthread_cond_timedwait",
+        "pthread_cond_timedwait_relative_np", "pthread_condattr_init", "pthread_condattr_destroy",
+        "pthread_condattr_setclock",
+        "CloseHandle", "CommandLineToArgvW", "CreateFileW", "CreateProcessW", "CreateThread",
+        "DeleteCriticalSection", "DeleteProcThreadAttributeList", "DuplicateHandle", "EnterCriticalSection",
+        "ExitThread", "GetCommandLineW", "GetCurrentDirectoryW", "GetCurrentProcess", "GetCurrentProcessId",
+        "GetCurrentThreadId", "GetEnvironmentVariableW", "GetExitCodeProcess", "GetFileAttributesW",
+        "GetFullPathNameW", "GetLastError", "GetProcessId", "GetStdHandle", "GetTempPathW",
+        "InitOnceExecuteOnce", "InitializeConditionVariable", "InitializeCriticalSection",
+        "InitializeProcThreadAttributeList", "InterlockedIncrement64", "LeaveCriticalSection", "LocalFree",
+        "MultiByteToWideChar", "QueryPerformanceCounter", "ReadFile", "SearchPathW", "SetConsoleCtrlHandler",
+        "SetFilePointerEx", "SleepConditionVariableCS", "TerminateProcess", "UpdateProcThreadAttribute",
+        "WaitForSingleObject", "WakeAllConditionVariable", "WideCharToMultiByte", "WriteFile",
+    }) {
+        if (n == name) return true;
+    }
+    return false;
+}
+
+func isTestShape(sym *ast.Symbol) bool {
+    if (ast.NilSym(sym) || nilSrc(sym.src) || !sym.src.test) return false;
+    ft := sym.ty;
+    if (nilT(ft) || ft.kind != ast.TK.Func || len(ft.params) != 1) return false;
+    p := ft.params[0];
+    if (p.kind != ast.TK.Ptr || nilT(p.elem) || ast.NilSym(p.elem.sym)) return false;
+    o := p.elem.sym;
+    return o.name == "T" && !ast.NilPkg(o.pkg) && o.pkg.std && o.pkg.path == "testing";
+}
+
+func reservedExternFuncName(a *Analysis, sym *ast.Symbol, name string) string {
+    for (i := 0; i < len(name); i++) {
+        c := name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) {
+            return "extern func name " + name + " must be an ASCII C identifier";
+        }
+    }
+    if (name == "main" || name == "init") return "extern func name " + name + " is reserved";
+    if ((len(name) >= 3 && name[:3] == "oc_") || (len(name) >= 6 && name[:6] == "ocean_")) {
+        return "extern func name " + name + " is reserved for the Ocean runtime";
+    }
+    if ((len(name) >= 2 && name[:2] == "__") || (len(name) >= 2 && name[0] == '_' && name[1] >= 'A' && name[1] <= 'Z')) {
+        return "extern func name " + name + " is reserved by C (names starting with __ or _ and an uppercase letter)";
+    }
+    if (isCRuntimeSymbol(name)) return "extern func name " + name + " clashes with a C function the Ocean runtime uses";
+    if (len(name) >= 4 && name[:4] == "Test" && isTestShape(sym)) {
+        return "extern func " + name + " cannot be a test function";
+    }
+    if ((a.build -> int) != 0) {
+        target := new(ast.Symbol);
+        target.name = name;
+        renamed := check.CSymbolKey(target);   // the C symbol the extern func would have
+        inStd := false;
+        if (!ast.NilPkg(sym.pkg)) inStd = sym.pkg.std;
+        for (_, p := range a.build.Order()) {
+            // externs are package-wide, keyed by Ocean name; an asm label may bind
+            // another C symbol, so compare C symbols with the one the new name binds
+            for (_, ex := range p.externs) {
+                if (check.CSymbolKey(ex) != renamed) continue;
+                if (!inStd && p.std) {
+                    return "extern func name " + name + " clashes with the C function " + name + " used by standard package " + p.path;
+                }
+                if (!nilT(ex.ty) && !nilT(sym.ty) && (ex.ty.variadic || !check.Identical(ex.ty, sym.ty))) {
+                    return "extern func name " + name + " conflicts with an incompatible C declaration in " + p.path;
+                }
+            }
+            for (_, s := range p.syms) {
+                if (s.kind == ast.SK.Func && s.cexport && s.name == name && s != sym) {
+                    return "extern func " + name + " is already defined";
+                }
+            }
+        }
+    }
+    return "";
 }
 
 func rename(a *Analysis, off int, newName string) string {
     r := refAt(a, off);
     if (!navigable(r) || r.kind == 7) return "!symbol cannot be renamed";
     decl := declOf(a, r);
-    if (nilR(decl)) return "!symbol cannot be renamed";
+    scopeErr := declScopeError(a, decl);
+    if (scopeErr != "") return "!" + scopeErr;
     if (!validIdentifier(newName)) return "!invalid identifier: " + newName;
+    if (r.kind == 3 && newName == "array") return "!array is a reserved type name";
+    if (!ast.NilSym(r.sym) && r.sym.cexport) {
+        why := reservedExternFuncName(a, r.sym, newName);
+        if (why != "") return "!" + why;
+    }
     refs := make([]*check.Ref);
     for (_, x := range a.checker.Index().refs) { if (x.key == r.key) refs.append(x); }
     crossPackage := false;

@@ -815,13 +815,52 @@ static uint64_t hash_bytes(const void *p, int64_t n) {
     for (int64_t i = 0; i < n; i++) { h ^= ((const unsigned char *)p)[i]; h *= 1099511628211ULL; }
     return h;
 }
+static uint64_t hash_twos_comp(const unsigned char *b, int64_t n, int neg) {
+    int64_t used = n;
+    while (used > 1) {
+        unsigned char top = b[used - 1];
+        unsigned char prev = b[used - 2];
+        if (neg && top == 0xff && (prev & 0x80)) used--;
+        else if (!neg && top == 0x00) used--;
+        else break;
+    }
+    uint64_t h = 1469598103934665603ULL ^ (uint64_t)(neg ? 1 : 0);
+    for (int64_t i = 0; i < used; i++) { h ^= b[i]; h *= 1099511628211ULL; }
+    return mix(h);
+}
 static uint64_t hash_number(const OcType *t, const void *p) {
     int64_t iv = 0; uint64_t uv = 0; double fv = 0; int us = 0;
     int k = num_of(t, p, &iv, &uv, &fv, &us);
     if (k == 2) {
         if (fv == 0) return mix(0);
-        if (integral(fv) && fv >= -9223372036854775808.0 && fv < 9223372036854775808.0) return mix((uint64_t)(int64_t)fv);
-        if (integral(fv) && fv >= 0 && fv < 18446744073709551616.0) return mix((uint64_t)fv);
+        if (integral(fv)) {
+            if (fv >= -9223372036854775808.0 && fv < 9223372036854775808.0) return mix((uint64_t)(int64_t)fv);
+            if (fv >= 0 && fv < 18446744073709551616.0) return mix((uint64_t)fv);
+            int neg = fv < 0;
+            double af = neg ? -fv : fv;
+            uint64_t bits; memcpy(&bits, &af, 8);
+            int exp = (int)((bits >> 52) & 0x7ff);
+            uint64_t m = (bits & ((1ull << 52) - 1)) | (1ull << 52);
+            int shift = exp - 1075;
+            int nbytes = (shift + 53 + 7) / 8 + 1;
+            unsigned char buf[136] = {0};
+            for (int i = 0; i < nbytes; i++) {
+                int bit = i * 8 - shift;
+                unsigned char b = 0;
+                if (bit >= 0 && bit < 64) b = (unsigned char)(m >> bit);
+                else if (bit < 0 && bit > -8) b = (unsigned char)(m << (-bit));
+                buf[i] = b;
+            }
+            if (neg) {
+                int carry = 1;
+                for (int i = 0; i < nbytes; i++) {
+                    int x = (unsigned char)~buf[i] + carry;
+                    buf[i] = (unsigned char)x;
+                    carry = x >> 8;
+                }
+            }
+            return hash_twos_comp(buf, nbytes, neg);
+        }
         uint64_t bits; memcpy(&bits, &fv, 8); return mix(bits ^ 0x9e3779b97f4a7c15ULL);
     }
     if (k == 1) return mix(us ? uv : (uint64_t)iv);
@@ -832,17 +871,13 @@ static uint64_t hash_number(const OcType *t, const void *p) {
         for (int64_t i = 8; i < n; i++) if (wide_byte(t, p, i, neg) != (neg ? 0xff : 0)) { fits = 0; break; }
         uint64_t low = load_u(p, 8);
         if (fits && (!neg || (int64_t)low < 0)) return mix(low);
-        int64_t used = n;
-        while (used > 1) {
-            int top = wide_byte(t, p, used - 1, neg);
-            int prev = wide_byte(t, p, used - 2, neg);
-            if (neg && top == 0xff && (prev & 0x80)) used--;
-            else if (!neg && top == 0x00) used--;
-            else break;
-        }
-        uint64_t h = 1469598103934665603ULL ^ (uint64_t)(neg ? 1 : 0);
-        for (int64_t i = 0; i < used; i++) { h ^= (unsigned char)wide_byte(t, p, i, neg); h *= 1099511628211ULL; }
-        return mix(h);
+        unsigned char stack_buf[256];
+        size_t buf_sz = checked_i64_size(n);
+        unsigned char *buf = buf_sz <= sizeof(stack_buf) ? stack_buf : xmalloc(buf_sz);
+        for (int64_t i = 0; i < n; i++) buf[i] = (unsigned char)wide_byte(t, p, i, neg);
+        uint64_t h = hash_twos_comp(buf, n, neg);
+        if (buf != stack_buf) free(buf);
+        return h;
     }
     return 0;
 }
@@ -862,7 +897,7 @@ uint64_t oc_hash(const void *p, const OcType *t) {
     case K_STRING: case K_DYN: {
         const OcArr *a = *(OcArr *const *)p;
         if (!a || !a->len) return 3;
-        if (t->kind == K_STRING || (t->elem->kind == K_INT && t->elem->size == 1)) return hash_bytes(a->data, a->len);
+        if (t->kind == K_STRING || (t->elem->kind == K_INT && t->elem->size == 1 && t->elem->bits == 8)) return hash_bytes(a->data, a->len);
         uint64_t h = 5;
         for (int64_t i = 0; i < a->len; i++) h = mix(h * 31 + oc_hash(a->data + i * t->elem->size, t->elem));
         return h;
@@ -1024,7 +1059,12 @@ int64_t oc_any_equal(const OcType *ta, const void *da, const OcType *tb, const v
 }
 
 /* ---------------- destruction ---------------- */
-typedef struct OcMapHdr { int64_t count, cap, tombs; const OcType *kt, *vt; uint64_t *hashes; char *keys, *vals; } OcMapHdr;
+struct OcMap {
+    int64_t count, cap, tombs;
+    const OcType *kt, *vt;
+    uint64_t *hashes;   /* 0 empty, 1 tombstone, else hash|2 */
+    char *keys, *vals;
+};
 static void destroy_boxed(const OcType *t, void *data);
 /* Release everything owned by the value stored at slot (slot itself stays). */
 void oc_destroy(void *slot, const OcType *t) {
@@ -1037,7 +1077,7 @@ void oc_destroy(void *slot, const OcType *t) {
     }
     case K_DYN: { OcArr *a = *(OcArr **)slot; oc_arr_free(&a, t->elem); break; }
     case K_MAP: {
-        OcMapHdr *m = *(OcMapHdr **)slot;
+        OcMap *m = *(OcMap **)slot;
         if (!m) break;
         for (int64_t i = 0; i < m->cap; i++) {
             if (m->hashes[i] < 2) continue;
@@ -1331,6 +1371,8 @@ void *oc_arr_insert(OcArr **slot, int64_t index, int64_t count, int64_t es, int6
 }
 void oc_arr_insert_from(OcArr **slot, int64_t index, const void *src, int64_t count, const OcType *elem, int64_t site) {
     if (count < 0) __builtin_trap();
+    int64_t len = alen(*slot);
+    if (index < 0 || index > len) oc_bounds(index, len, site);
     if (count == 0) return;
     int64_t es = elem->size;
     size_t bytes = checked_mul(checked_i64_size(count), checked_i64_size(es));
@@ -1417,14 +1459,46 @@ void oc_arr_free(OcArr **slot, const OcType *elem) {
     *slot = NULL;
 }
 /* Homogeneous interface arrays: elements [start, start+count) must share the
- * dynamic type of the rest of the array (or of element start). */
+ * dynamic type of the rest of the array (or of the non-null elements). */
 void oc_hom_range(OcArr *a, int64_t start, int64_t count) {
     int64_t n = alen(a);
-    if (n < 2 || count <= 0) return;
+    if (n < 2 || count <= 0 || start >= n) return;
+    if (start < 0) {
+        if (start <= -count) return;
+        count += start;
+        start = 0;
+    }
+    int64_t end = count > n - start ? n : start + count;
     OcAny *e = (OcAny *)a->data;
-    int64_t ref = start > 0 ? 0 : (start + count < n ? start + count : start);
-    for (int64_t i = start; i < start + count && i < n; i++)
-        if (e[i].t != e[ref].t) __builtin_trap();
+    const OcType *ref = NULL;
+    for (int64_t i = start; i < end && !ref; i++) ref = e[i].t;
+    if (!ref) return;
+    for (int64_t i = start; i-- > 0;) {
+        if (e[i].t && e[i].t != ref) __builtin_trap();
+        if (e[i].t) break;
+    }
+    for (int64_t i = end; i < n; i++) {
+        if (e[i].t && e[i].t != ref) __builtin_trap();
+        if (e[i].t) break;
+    }
+    for (int64_t i = start; i < end; i++) {
+        if (!e[i].t) continue;
+        if (!ref) ref = e[i].t;
+        else if (e[i].t != ref) __builtin_trap();
+    }
+}
+
+/* Adjacent initialized slots make sequential writes cheap even when a long
+ * prefix is null. Ignore the replaced slot when choosing the reference type. */
+void oc_hom_store_check(OcArr *a, int64_t index, const OcType *type) {
+    if (!type || alen(a) < 2) return;
+    const OcAny *items = (const OcAny *)a->data;
+    const OcType *ref = index > 0 ? items[index - 1].t : NULL;
+    if (!ref && index < a->len - 1) ref = items[index + 1].t;
+    for (int64_t i = 0; !ref && i < a->len; i++) {
+        if (i != index) ref = items[i].t;
+    }
+    if (ref && ref != type) __builtin_trap();
 }
 
 /* Fixed-array block from a dynamic array (array() method). */
@@ -1439,12 +1513,6 @@ void *oc_arr_to_block(OcArr *a, const OcType *elem) {
 }
 
 /* ---------------- maps ---------------- */
-struct OcMap {
-    int64_t count, cap, tombs;
-    const OcType *kt, *vt;
-    uint64_t *hashes;   /* 0 empty, 1 tombstone, else hash|2 */
-    char *keys, *vals;
-};
 /* Home bucket for a stored hash. Bit 1 is always set (key_hash), so the
  * index comes from the bits above it; otherwise only half the buckets
  * could ever be a key's starting point. */
@@ -1462,7 +1530,8 @@ static int64_t map_find(const OcMap *m, const void *key, uint64_t h) {
 static uint64_t key_hash(const OcType *kt, const void *key) { return oc_hash(key, kt) | 2; }
 static void map_grow(OcMap *m) {
     int64_t old = m->cap; uint64_t *oh = m->hashes; char *ok = m->keys, *ov = m->vals;
-    int64_t cap = old ? checked_i64_mul(old, 2) : 8;
+    /* Rebuild in place only when clearing tombstones leaves room for churn. */
+    int64_t cap = old ? ((m->count + 1) <= old / 4 ? old : checked_i64_mul(old, 2)) : 8;
     while ((m->count + 1) > cap / 2) cap = checked_i64_mul(cap, 2);
     int64_t ks = m->kt->size ? m->kt->size : 1;
     int64_t vs = m->vt->size ? m->vt->size : 1;
@@ -1486,15 +1555,16 @@ void *oc_map_get(OcMap *m, const void *key, const OcType *kt) {
     int64_t i = map_find(m, key, key_hash(kt, key));
     return i < 0 ? NULL : m->vals + i * m->vt->size;
 }
-/* Insert or replace; key and value are copied deeply. */
-void oc_map_set(OcMap **slot, const void *key, const void *val, const OcType *kt, const OcType *vt) {
+/* Insert (or replace when replace != 0) and return the value slot directly. */
+static void *map_put(OcMap **slot, const void *key, const void *val, const OcType *kt, const OcType *vt, int replace) {
     OcMap *m = *slot;
     if (!m) { m = oc_alloc(sizeof(OcMap)); m->kt = kt; m->vt = vt; *slot = m; }
     uint64_t h = key_hash(kt, key);
     int64_t i = map_find(m, key, h);
     if (i >= 0) {
-        /* Replacement reuses the bucket; the copy is made before releasing the old value. */
         char *old = m->vals + i * vt->size;
+        if (!replace) return old;
+        /* Replacement reuses the bucket; the copy is made before releasing the old value. */
         if (owned(vt)) {
             _Alignas(16) char stack_tmp[256];
             size_t vsz = vt->size ? checked_i64_size(vt->size) : 1;
@@ -1504,28 +1574,27 @@ void oc_map_set(OcMap **slot, const void *key, const void *val, const OcType *kt
             if (vt->size) memcpy(old, tmp, (size_t)vt->size);
             if (tmp != stack_tmp) oc_free(tmp);
         } else oc_copy(old, val, vt);
-        return;
+        return old;
     }
-    if ((m->count + m->tombs) * 2 >= m->cap) map_grow(m); /* at most half full */
+    if (m->count + m->tombs >= m->cap / 2) map_grow(m); /* at most half full */
     int64_t j = map_home(h, m->cap);
     while (m->hashes[j] >= 2) j = (j + 1) & (m->cap - 1);
     if (m->hashes[j] == 1) m->tombs--;
     m->hashes[j] = h;
     oc_copy(m->keys + j * kt->size, key, kt);
-    oc_copy(m->vals + j * vt->size, val, vt);
+    char *vslot = m->vals + j * vt->size;
+    if (val) oc_copy(vslot, val, vt);
+    else oc_zero(vslot, vt);
     m->count++;
+    return vslot;
+}
+/* Insert or replace; key and value are copied deeply. */
+void oc_map_set(OcMap **slot, const void *key, const void *val, const OcType *kt, const OcType *vt) {
+    map_put(slot, key, val, kt, vt, 1);
 }
 /* Address of the value for key, inserting a zero value if missing (for m[k] op= v). */
 void *oc_map_slot(OcMap **slot, const void *key, const OcType *kt, const OcType *vt) {
-    void *p = oc_map_get(*slot, key, kt);
-    if (p) return p;
-    _Alignas(16) char stack_zero[256];
-    size_t vsz = vt->size ? checked_i64_size(vt->size) : 1;
-    char *zero = vsz <= sizeof(stack_zero) && vt->align <= 16 ? stack_zero : oc_alloc_size(vsz);
-    oc_zero(zero, vt);
-    oc_map_set(slot, key, zero, kt, vt);
-    if (zero != stack_zero) oc_free(zero);
-    return oc_map_get(*slot, key, kt);
+    return map_put(slot, key, NULL, kt, vt, 0);
 }
 void oc_map_delete(OcMap **slot, const void *key, const OcType *kt) {
     OcMap *m = *slot;
@@ -1754,11 +1823,27 @@ typedef struct OcPanic {
     int recovered, active, returnPanic;
 } OcPanic;
 static __thread OcPanic *panicking;
+static __thread int thread_returning;
+static __thread jmp_buf thread_return_jb;
+static __thread OcFrame *thread_return_next;
+static __thread OcFrame *thread_return_cur;
 
 static int is_strict_ancestor(const OcFrame *anc, const OcFrame *f) {
     if (!anc || !f) return 0;
     for (const OcFrame *c = f->prev; c; c = c->prev) if (c == anc) return 1;
     return 0;
+}
+
+static void clear_panics_for_frame(OcFrame *f, int all) {
+    extern const OcType oc_type_string;
+    while (panicking && (all || !is_strict_ancestor(panicking->deferFrame, f))) {
+        OcPanic *old = panicking;
+        panicking = old->outer;
+        if (old->msg) oc_drop(&old->msg, &oc_type_string);
+        free(old->header);
+        old->header = NULL;
+        old->active = 0;
+    }
 }
 
 static void release_defer(OcDefer *d) {
@@ -1767,6 +1852,7 @@ static void release_defer(OcDefer *d) {
 }
 
 void oc_run_defers(OcFrame *f) {
+    f->site &= ~FORWARD_BIT;
     while (f->defers) {
         OcDefer *d = f->defers;
         f->defers = d->next;
@@ -1848,20 +1934,26 @@ static void unwind(OcArr *msg, int64_t site, OcFrame *start, OcFrame *traceFrom,
     panicking = &p;
     for (OcFrame *f = start; f; f = f->prev) {
         oc_top = f;
+        int on_return_chain = 0;
+        if (thread_returning && (f == thread_return_cur || is_strict_ancestor(f, thread_return_cur))) {
+            on_return_chain = 1;
+            thread_return_cur = f;
+            thread_return_next = f->prev;
+        }
         abandon_active_defers(f);
         if (f->defers) {
             p.deferFrame = f;
             oc_run_defers(f);
-            if (p.recovered && f->jb) {
-                extern const OcType oc_type_string;
-                while (panicking && !is_strict_ancestor(panicking->deferFrame, f)) {
-                    OcPanic *old = panicking;
-                    panicking = old->outer;
-                    if (old->msg) oc_drop(&old->msg, &oc_type_string);
-                    free(old->header);
-                    old->header = NULL;
-                }
+            if (p.recovered && (on_return_chain || f->jb)) {
+                clear_panics_for_frame(f, 0);
                 discard_defers(f);
+                if (on_return_chain) {
+                    drop_locals(f, 0);
+                    oc_in_defer = f->in_defer;
+                    oc_top = f;
+                    thread_return_next = f->prev;
+                    longjmp(thread_return_jb, 1);
+                }
                 drop_locals(f, 1);
                 oc_in_defer = f->in_defer;
                 oc_top = f;
@@ -1869,7 +1961,7 @@ static void unwind(OcArr *msg, int64_t site, OcFrame *start, OcFrame *traceFrom,
             }
         }
         /* the panic continues past this frame: release what it owns */
-        if (f->locals && (p.recovered || recovery_possible(f->prev))) drop_locals(f, 0);
+        if (f->locals && (p.recovered || thread_returning || recovery_possible(f->prev))) drop_locals(f, 0);
     }
     oc_trace(p.header, p.header_length, site, traceFrom, traceSite);
     die();
@@ -1893,9 +1985,13 @@ void oc_return_panic(OcArr *msg, int64_t site) {
     while (target->prev && target->prev->name && (target->site & FORWARD_BIT)) target = target->prev;
     int can_rec = recovery_possible(target);
     for (OcFrame *s = f; s && s != target; s = s->prev) {
+        if (thread_returning && (s == thread_return_cur || is_strict_ancestor(s, thread_return_cur))) {
+            thread_return_cur = s->prev;
+            thread_return_next = s->prev ? s->prev->prev : NULL;
+        }
         abandon_active_defers(s);
         discard_defers(s);
-        if (can_rec) drop_locals(s, 0);
+        if (can_rec || thread_returning) drop_locals(s, 0);
     }
     unwind(msg, target->site & ~FORWARD_BIT, target, f, site);
 }
@@ -1920,12 +2016,26 @@ extern _Noreturn void ocean_threads_exit(void);
 extern void ocean_threads_begin_return(void);
 void ocean_runtime_thread_return(void) {
     if (ocean_threads_begin_return) ocean_threads_begin_return();
-    for (OcFrame *f = oc_top; f; f = f->prev) {
+    clear_panics_for_frame(NULL, 1);
+    thread_returning = 1;
+    thread_return_cur = NULL;
+    thread_return_next = oc_top;
+    if (setjmp(thread_return_jb)) {
+        /* Resumed after a defer panic unwind; continue with thread_return_next. */
+    }
+    while (thread_return_next) {
+        OcFrame *f = thread_return_next;
+        thread_return_cur = f;
+        thread_return_next = f->prev;
         oc_top = f;
         abandon_active_defers(f);
         oc_run_defers(f);
         drop_locals(f, 0);
     }
+    thread_returning = 0;
+    thread_return_cur = NULL;
+    thread_return_next = NULL;
+    oc_in_defer = 0;
     oc_top = NULL;
     if (ocean_threads_exit) ocean_threads_exit();
     exit(0);
@@ -2238,6 +2348,14 @@ static void ensure(void) { if (!InitOnceExecuteOnce(&once, initialize_once, NULL
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static void ensure(void) { checked(pthread_once(&once, initialize)); }
 #endif
+#if defined(_MSC_VER)
+#pragma section(".CRT$XCU", read)
+static void __cdecl ocean_threads_startup(void) { ensure(); }
+__declspec(allocate(".CRT$XCU")) void (__cdecl *ocean_threads_startup_ptr)(void) = ocean_threads_startup;
+#else
+__attribute__((constructor))
+static void ocean_threads_startup(void) { ensure(); }
+#endif
 
 static Thread *find(int64_t id) {
     if (id == 0) return &main_thread;
@@ -2263,9 +2381,10 @@ static void complete(Thread *t) {
 }
 _Noreturn void ocean_threads_exit(void) {
     ensure();
-    if (!self) abort();
-    if (self != &main_thread) longjmp(self->root, 1);
-    complete(&main_thread);
+    if (self) {
+        if (self != &main_thread) longjmp(self->root, 1);
+        complete(&main_thread);
+    }
 #if defined(_WIN32)
     ExitThread(0);
 #else
@@ -2368,7 +2487,7 @@ int32_t ocean_threads_await(int64_t id) {
 }
 void ocean_threads_yield(void) {
     ensure();
-    if (!self) abort();
+    if (!self) { ocean_threads_checkpoint(); return; }
     lock(&registry);
     self->yielded = 1;
     while (self->yielded && !cancelled()) cond_wait(&changed, &registry);
@@ -2403,9 +2522,9 @@ static int is_current_os_thread(const Thread *t) {
 }
 static void shutdown_threads(void) {
     lock(&registry);
-    if (self != &main_thread && !main_thread.done) {
-        // Unrecovered worker panic: terminate without freeing shared storage.
-        unlock(&registry); _Exit(1);
+    if (self != &main_thread && (self || !main_thread.done)) {
+        // Worker-initiated exit: preserve caller exit status without freeing shared storage.
+        unlock(&registry); return;
     }
     shutting_down = 1;
     main_thread.done = 1;
@@ -2449,6 +2568,8 @@ struct Sync {
     Sync *prev, *next;
     Lock gate;
     Cond changed;
+    _Atomic size_t refs;
+    _Atomic int closed;
     int locked;
     int64_t count, waiters;
 };
@@ -2461,31 +2582,67 @@ static void free_sync(Sync *s) {
 #endif
     free(s);
 }
+static void sync_acquire(Sync *s) {
+    atomic_fetch_add_explicit(&s->refs, 1, memory_order_relaxed);
+}
+static void sync_release(Sync *s) {
+    if (atomic_fetch_sub_explicit(&s->refs, 1, memory_order_acq_rel) == 1) {
+        free_sync(s);
+    }
+}
+static int sync_is_closed(Sync *s) {
+    return atomic_load_explicit(&s->closed, memory_order_acquire);
+}
+static void sync_close_object(Sync *s) {
+    lock(&s->gate);
+    atomic_store_explicit(&s->closed, 1, memory_order_release);
+    broadcast(&s->changed);
+    unlock(&s->gate);
+    sync_release(s);
+}
 static Sync *synchronizer(void *slot) {
+    if (!slot) return NULL;
     _Atomic(uintptr_t) *location = slot;
-    uintptr_t present = atomic_load_explicit(location, memory_order_acquire);
-    if (present == SYNC_CLOSED) oc_panic_sync_closed();
-    if (present) return (Sync *)present;
-
     lock(&registry);
-    present = atomic_load_explicit(location, memory_order_relaxed);
+    uintptr_t present = atomic_load_explicit(location, memory_order_relaxed);
     if (present == SYNC_CLOSED) {
         unlock(&registry);
-        oc_panic_sync_closed();
+        return NULL;
     }
+    Sync *s;
     if (!present) {
-        Sync *value = calloc(1, sizeof(*value));
-        if (!value) abort();
-        lock_init(&value->gate);
-        cond_init(&value->changed);
-        value->next = sync_head;
-        if (sync_head) sync_head->prev = value;
-        sync_head = value;
-        present = (uintptr_t)value;
-        atomic_store_explicit(location, present, memory_order_release);
+        s = calloc(1, sizeof(*s));
+        if (!s) abort();
+        lock_init(&s->gate);
+        cond_init(&s->changed);
+        atomic_init(&s->refs, (size_t)2);
+        atomic_init(&s->closed, 0);
+        s->next = sync_head;
+        if (sync_head) sync_head->prev = s;
+        sync_head = s;
+        atomic_store_explicit(location, (uintptr_t)s, memory_order_release);
+    } else {
+        s = (Sync *)present;
+        if (sync_is_closed(s)) {
+            unlock(&registry);
+            return NULL;
+        }
+        sync_acquire(s);
     }
     unlock(&registry);
-    return (Sync *)present;
+    return s;
+}
+static Sync *sync_enter(void *slot) {
+    ensure();
+    Sync *s = synchronizer(slot);
+    if (!s) oc_panic_sync_closed();
+    lock(&s->gate);
+    if (sync_is_closed(s)) {
+        unlock(&s->gate);
+        sync_release(s);
+        oc_panic_sync_closed();
+    }
+    return s;
 }
 static void destroy_sync_slot(void *slot) {
     if (!slot) return;
@@ -2502,67 +2659,101 @@ static void destroy_sync_slot(void *slot) {
     if (s->prev) s->prev->next = s->next;
     else sync_head = s->next;
     if (s->next) s->next->prev = s->prev;
+    s->prev = NULL;
+    s->next = NULL;
     unlock(&registry);
-    free_sync(s);
+    sync_close_object(s);
 }
 void ocean_threads_mutex_lock(void *slot) {
-    ensure();
-    Sync *s = synchronizer(slot);
-    lock(&s->gate);
-    while (s->locked) {
-        if (cancelled()) { unlock(&s->gate); ocean_runtime_thread_return(); }
+    Sync *s = sync_enter(slot);
+    while (s->locked && !sync_is_closed(s)) {
+        if (cancelled()) { unlock(&s->gate); sync_release(s); ocean_runtime_thread_return(); }
+        s->waiters++;
         cond_wait(&s->changed, &s->gate);
+        s->waiters--;
     }
+    if (sync_is_closed(s)) { unlock(&s->gate); sync_release(s); oc_panic_sync_closed(); }
     // Cancel before taking ownership, so an unregistered defer cannot strand it.
-    if (cancelled()) { unlock(&s->gate); ocean_runtime_thread_return(); }
+    if (cancelled()) { unlock(&s->gate); sync_release(s); ocean_runtime_thread_return(); }
     s->locked = 1;
     unlock(&s->gate);
+    sync_release(s);
 }
 int32_t ocean_threads_mutex_try_lock(void *slot) {
-    ensure(); Sync *s = synchronizer(slot); lock(&s->gate);
+    Sync *s = sync_enter(slot);
     int result = !s->locked;
     if (result) s->locked = 1;
-    unlock(&s->gate); return result;
+    unlock(&s->gate);
+    sync_release(s);
+    return result;
 }
 int32_t ocean_threads_mutex_unlock(void *slot) {
-    ensure(); Sync *s = synchronizer(slot); lock(&s->gate);
-    if (!s->locked) { unlock(&s->gate); return -1; }
-    s->locked = 0; broadcast(&s->changed); unlock(&s->gate); return 0;
+    Sync *s = sync_enter(slot);
+    if (!s->locked) { unlock(&s->gate); sync_release(s); return -1; }
+    s->locked = 0;
+    broadcast(&s->changed);
+    unlock(&s->gate);
+    sync_release(s);
+    return 0;
 }
 void ocean_threads_mutex_destroy(void *slot) { destroy_sync_slot(slot); }
 void ocean_threads_mutex_close(void *slot) { destroy_sync_slot(slot); }
 int32_t ocean_threads_group_add(void *slot, int64_t delta) {
-    ensure(); Sync *s = synchronizer(slot); lock(&s->gate);
-    if (delta < -s->count) { unlock(&s->gate); return -1; }
-    if (delta > INT64_MAX - s->count) { unlock(&s->gate); return -2; }
-    if (delta > 0 && s->count == 0 && s->waiters) { unlock(&s->gate); return -3; }
+    Sync *s = sync_enter(slot);
+    if (delta < -s->count) { unlock(&s->gate); sync_release(s); return -1; }
+    if (delta > INT64_MAX - s->count) { unlock(&s->gate); sync_release(s); return -2; }
+    if (delta > 0 && s->count == 0 && s->waiters) { unlock(&s->gate); sync_release(s); return -3; }
     s->count += delta;
     if (!s->count) broadcast(&s->changed);
-    unlock(&s->gate); return 0;
+    unlock(&s->gate);
+    sync_release(s);
+    return 0;
 }
 void ocean_threads_group_wait(void *slot) {
-    ensure(); Sync *s = synchronizer(slot); lock(&s->gate);
+    Sync *s = sync_enter(slot);
     if (s->count) {
         s->waiters++;
-        while (s->count) {
+        while (s->count && !sync_is_closed(s)) {
             if (cancelled()) {
-                s->waiters--; unlock(&s->gate); ocean_runtime_thread_return();
+                s->waiters--; unlock(&s->gate); sync_release(s); ocean_runtime_thread_return();
             }
             cond_wait(&s->changed, &s->gate);
         }
         s->waiters--;
+        if (sync_is_closed(s)) {
+            unlock(&s->gate);
+            sync_release(s);
+            oc_panic_sync_closed();
+        }
     }
-    unlock(&s->gate); ocean_threads_checkpoint();
+    unlock(&s->gate);
+    sync_release(s);
+    ocean_threads_checkpoint();
+}
+/* Native regression tests use this snapshot to wait for the actual wait boundary. */
+int64_t ocean_threads_sync_waiters(void *slot) {
+    Sync *s = sync_enter(slot);
+    int64_t count = s->waiters;
+    unlock(&s->gate);
+    sync_release(s);
+    return count;
 }
 void ocean_threads_group_destroy(void *slot) { destroy_sync_slot(slot); }
 void ocean_threads_group_close(void *slot) { destroy_sync_slot(slot); }
 
 static void cleanup_sync(void) {
+    lock(&registry);
     while (sync_head) {
         Sync *s = sync_head;
         sync_head = s->next;
-        free_sync(s);
+        if (sync_head) sync_head->prev = NULL;
+        s->prev = NULL;
+        s->next = NULL;
+        unlock(&registry);
+        sync_close_object(s);
+        lock(&registry);
     }
+    unlock(&registry);
 }
 
 _Noreturn void ocean_threads_panic_exit(int32_t status) { _Exit(status); }
@@ -2590,6 +2781,7 @@ func Process() string {
 #include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <crt_externs.h>
@@ -2692,42 +2884,92 @@ static wchar_t *command_line(const char *const *argv) {
     }
     *out = 0; return line;
 }
+static int is_win_drive(const char *s) {
+    return s && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':';
+}
+static int is_win_abs(const char *s) {
+    if (!s) return 0;
+    if (is_win_drive(s) && (s[2] == '\\' || s[2] == '/')) return 1;
+    return (s[0] == '\\' || s[0] == '/') && (s[1] == '\\' || s[1] == '/');
+}
+static int is_abs_win_dir(const wchar_t *p, size_t len) {
+    if (len >= 3 && ((p[0] >= L'A' && p[0] <= L'Z') || (p[0] >= L'a' && p[0] <= L'z')) &&
+        p[1] == L':' && (p[2] == L'\\' || p[2] == L'/')) return 1;
+    return len >= 3 && (p[0] == L'\\' || p[0] == L'/') && (p[1] == L'\\' || p[1] == L'/') && p[2] != L'\\' && p[2] != L'/';
+}
 char *ocean_process_lookpath(const char *name) {
     if (!name || !*name) return NULL;
     wchar_t *input = wide(name);
     if (!input) return NULL;
     wchar_t *found = malloc(32768 * sizeof(wchar_t));
-    wchar_t *cwd = malloc(32768 * sizeof(wchar_t));
-    wchar_t *pathEnv = NULL;
-    if (!found || !cwd) { free(input); free(found); free(cwd); return NULL; }
+    if (!found) { free(input); return NULL; }
     int explicit = strchr(name, '/') || strchr(name, '\\') || strchr(name, ':');
-    const wchar_t *search_dir = NULL;
-    if (!explicit) {
-        pathEnv = malloc(32768 * sizeof(wchar_t));
-        if (!pathEnv) { free(input); free(found); free(cwd); return NULL; }
-        DWORD plen = GetEnvironmentVariableW(L"PATH", pathEnv, 32768);
-        if (!plen || plen >= 32768) { free(input); free(found); free(cwd); free(pathEnv); return NULL; }
-        search_dir = pathEnv;
+    if (explicit) {
+        for (wchar_t *q = input; *q; q++) if (*q == L'/') *q = L'\\';
+        DWORD n = GetFullPathNameW(input, 32768, found, NULL);
+        if (n && n < 32768) {
+            const wchar_t *base = wcsrchr(found, L'\\');
+            if (!wcschr(base ? base + 1 : found, L'.')) {
+                if (n + 4 >= 32768) n = 0;
+                else { memcpy(found + n, L".exe", 5 * sizeof(wchar_t)); n += 4; }
+            }
+        }
+        DWORD attr = n && n < 32768 ? GetFileAttributesW(found) : INVALID_FILE_ATTRIBUTES;
+        free(input);
+        if (!n || n >= 32768 || attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            free(found); return NULL;
+        }
+        char *res = utf8(found);
+        free(found);
+        return res;
     }
-    DWORD n = SearchPathW(search_dir, input, L".exe", 32768, found, NULL);
-    free(input);
-    free(pathEnv);
-    DWORD attr = n && n < 32768 ? GetFileAttributesW(found) : INVALID_FILE_ATTRIBUTES;
-    if (!n || n >= 32768 || attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) {
-        free(found); free(cwd); return NULL;
+    wchar_t *pathEnv = malloc(32768 * sizeof(wchar_t));
+    wchar_t *dir = malloc(32768 * sizeof(wchar_t));
+    if (!pathEnv || !dir) { free(input); free(found); free(pathEnv); free(dir); return NULL; }
+    DWORD plen = GetEnvironmentVariableW(L"PATH", pathEnv, 32768);
+    if (!plen || plen >= 32768) { free(input); free(found); free(pathEnv); free(dir); return NULL; }
+    int matched = 0;
+    for (const wchar_t *at = pathEnv; ; ) {
+        const wchar_t *end = wcschr(at, L';');
+        size_t len = end ? (size_t)(end - at) : wcslen(at);
+        const wchar_t *seg = at;
+        if (len >= 2 && seg[0] == L'"' && seg[len - 1] == L'"') { seg++; len -= 2; }
+        if (len > 0 && len < 32768 && is_abs_win_dir(seg, len)) {
+            memcpy(dir, seg, len * sizeof(wchar_t));
+            for (size_t i = 0; i < len; i++) if (dir[i] == L'/') dir[i] = L'\\';
+            size_t min_len = dir[1] == L':' ? 3 : ((len >= 7 && wcsncmp(dir, L"\\\\?\\", 4) == 0 && dir[5] == L':') ? 7 : 2);
+            while (len > min_len && dir[len - 1] == L'\\') len--;
+            dir[len] = 0;
+            DWORD n = SearchPathW(dir, input, L".exe", 32768, found, NULL);
+            DWORD attr = n && n < 32768 ? GetFileAttributesW(found) : INVALID_FILE_ATTRIBUTES;
+            if (n && n < 32768 && attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                matched = 1;
+                break;
+            }
+        }
+        if (!end) break;
+        at = end + 1;
     }
-    /* Reject the implicit current-directory search, matching exec.LookPath. */
-    if (!explicit) {
-        DWORD clen = GetCurrentDirectoryW(32768, cwd);
-        if (!clen || clen >= 32768) { free(found); free(cwd); return NULL; }
-        wchar_t *slash = wcsrchr(found, L'\\');
-        if (slash) { *slash = 0; int same = !_wcsicmp(found, cwd); *slash = L'\\'; if (same) { free(found); free(cwd); return NULL; } }
-    }
+    free(input); free(pathEnv); free(dir);
+    if (!matched) { free(found); return NULL; }
     char *res = utf8(found);
-    free(found); free(cwd);
+    free(found);
     return res;
 }
-static int compare_env(const void *a, const void *b) { return _wcsicmp(*(const wchar_t *const *)a, *(const wchar_t *const *)b); }
+static int compare_env(const void *a, const void *b) {
+    const wchar_t *sa = *(const wchar_t *const *)a;
+    const wchar_t *sb = *(const wchar_t *const *)b;
+    const wchar_t *ea = wcschr(sa[0] == L'=' ? sa + 1 : sa, L'=');
+    const wchar_t *eb = wcschr(sb[0] == L'=' ? sb + 1 : sb, L'=');
+    size_t la = ea ? (size_t)(ea - sa) : wcslen(sa);
+    size_t lb = eb ? (size_t)(eb - sb) : wcslen(sb);
+    if (!la || !lb) return (la > 0) - (lb > 0);
+    int cmp = CompareStringOrdinal(sa, (int)la, sb, (int)lb, TRUE);
+    if (cmp == CSTR_LESS_THAN) return -1;
+    if (cmp == CSTR_GREATER_THAN) return 1;
+    cmp = CompareStringOrdinal(sa, -1, sb, -1, FALSE);
+    return (cmp == CSTR_GREATER_THAN) - (cmp == CSTR_LESS_THAN);
+}
 static HANDLE inherited(HANDLE original) {
     HANDLE result = INVALID_HANDLE_VALUE;
     if (!original || original == INVALID_HANDLE_VALUE || !DuplicateHandle(GetCurrentProcess(), original, GetCurrentProcess(), &result, 0, TRUE, DUPLICATE_SAME_ACCESS)) return INVALID_HANDLE_VALUE;
@@ -2803,7 +3045,36 @@ static HANDLE input_file(const char *input, int64_t size) {
 /* Starts p with the given standard-input and capture handles (either may be
  * INVALID_HANDLE_VALUE to inherit). Returns the process handle or NULL. */
 static HANDLE spawn(OceanProcess *p, HANDLE input, HANDLE capture) {
-    char *resolved = ocean_process_lookpath(p->path);
+    if (!p->path || !*p->path) { fail(p, "exec: executable not found"); return NULL; }
+    char *joined = NULL;
+    const char *lookup = p->path;
+    int has_sep = strchr(p->path, '/') != NULL || strchr(p->path, '\\') != NULL;
+    if (p->directory && *p->directory && has_sep && !is_win_abs(p->path) && !is_win_drive(p->path)) {
+        if (p->path[0] == '\\' || p->path[0] == '/') {
+            if (is_win_drive(p->directory)) {
+                size_t plen = strlen(p->path);
+                if (plen > SIZE_MAX - 3) { fail(p, "exec: allocation failed"); return NULL; }
+                joined = malloc(plen + 3);
+                if (!joined) { fail(p, "exec: allocation failed"); return NULL; }
+                joined[0] = p->directory[0];
+                joined[1] = ':';
+                memcpy(joined + 2, p->path, plen + 1);
+                lookup = joined;
+            }
+        } else {
+            size_t dlen = strlen(p->directory), plen = strlen(p->path);
+            int need_sep = p->directory[dlen - 1] != '\\' && p->directory[dlen - 1] != '/';
+            if (dlen > SIZE_MAX - plen - 2) { fail(p, "exec: allocation failed"); return NULL; }
+            joined = malloc(dlen + (need_sep ? 1 : 0) + plen + 1);
+            if (!joined) { fail(p, "exec: allocation failed"); return NULL; }
+            memcpy(joined, p->directory, dlen);
+            if (need_sep) joined[dlen++] = '\\';
+            memcpy(joined + dlen, p->path, plen + 1);
+            lookup = joined;
+        }
+    }
+    char *resolved = ocean_process_lookpath(lookup);
+    free(joined);
     if (!resolved) { fail(p, "exec: executable not found"); return NULL; }
     wchar_t *application = wide(resolved), *line = command_line(p->argv);
     wchar_t *directory = p->directory && *p->directory ? wide(p->directory) : NULL;
@@ -2811,18 +3082,27 @@ static HANDLE spawn(OceanProcess *p, HANDLE input, HANDLE capture) {
     if (!application || !line || (p->directory && *p->directory && !directory)) { free(application); free(line); free(directory); fail(p, "exec: invalid UTF-8 or allocation failed"); return NULL; }
     wchar_t *environment = NULL;
     if (p->environment) {
-        size_t count = 2; for (size_t i = 0; p->environment[i]; i++) count += strlen(p->environment[i]) + 1;
-        environment = calloc(count, sizeof(*environment));
-        if (!environment) { free(application); free(line); free(directory); fail(p, "exec: allocation failed"); return NULL; }
-        size_t total = 0; while (p->environment[total]) total++;
+        size_t total = 0;
+        for (size_t i = 0; p->environment[i]; i++) if (*p->environment[i]) total++;
         wchar_t **entries = calloc(total ? total : 1, sizeof(*entries));
-        if (!entries) { free(application); free(line); free(directory); free(environment); fail(p, "exec: allocation failed"); return NULL; }
+        if (!entries) { free(application); free(line); free(directory); fail(p, "exec: allocation failed"); return NULL; }
+        size_t count = 2, filled = 0;
         int valid = 1;
-        for (size_t i = 0; i < total; i++) if (!(entries[i] = wide(p->environment[i]))) valid = 0;
-        if (!valid) { for (size_t i = 0; i < total; i++) free(entries[i]); free(entries); free(application); free(line); free(directory); free(environment); fail(p, "exec: invalid environment"); return NULL; }
-        qsort(entries, total, sizeof(*entries), compare_env);
+        for (size_t i = 0; p->environment[i]; i++) {
+            if (!*p->environment[i]) continue;
+            wchar_t *w = wide(p->environment[i]);
+            if (!w) { valid = 0; break; }
+            size_t len = wcslen(w) + 1;
+            if (len > SIZE_MAX / sizeof(*environment) - count) { free(w); valid = 0; break; }
+            count += len;
+            entries[filled++] = w;
+        }
+        if (!valid) { for (size_t i = 0; i < filled; i++) free(entries[i]); free(entries); free(application); free(line); free(directory); fail(p, "exec: invalid environment"); return NULL; }
+        if (filled > 1) qsort(entries, filled, sizeof(*entries), compare_env);
+        environment = calloc(count, sizeof(*environment));
+        if (!environment) { for (size_t i = 0; i < filled; i++) free(entries[i]); free(entries); free(application); free(line); free(directory); fail(p, "exec: allocation failed"); return NULL; }
         wchar_t *at = environment;
-        for (size_t i = 0; i < total; i++) { size_t n = wcslen(entries[i])+1; memcpy(at,entries[i],n*sizeof(*at)); at += n; free(entries[i]); }
+        for (size_t i = 0; i < filled; i++) { size_t n = wcslen(entries[i]) + 1; memcpy(at, entries[i], n * sizeof(*at)); at += n; free(entries[i]); }
         free(entries);
     }
     HANDLE handles[3] = {input != INVALID_HANDLE_VALUE ? input : inherited(GetStdHandle(STD_INPUT_HANDLE)), p->capture ? capture : inherited(GetStdHandle(STD_OUTPUT_HANDLE)), p->combined ? capture : inherited(GetStdHandle(STD_ERROR_HANDLE))};
@@ -2903,6 +3183,7 @@ int32_t ocean_process_wait(int64_t handle, int64_t block, int64_t *exit_code, in
     if (!waited) return -1;
     *exit_code = (int64_t)code; return 1;
 }
+int32_t ocean_process_test_kill(int64_t handle) { (void)handle; return -1; }
 int32_t ocean_process_kill(int64_t handle) {
     if (!handle || (HANDLE)(intptr_t)handle == INVALID_HANDLE_VALUE) return -1;
     return TerminateProcess((HANDLE)(intptr_t)handle, 1) ? 0 : -1;
@@ -3031,7 +3312,22 @@ int32_t ocean_process_run_input(OceanProcess *p, const char *input, int64_t inpu
     if (stdin_file >= 0) close(stdin_file);
     if (child < 0) { if (file >= 0) close(file); return 1; }
     int status;
-    while (waitpid(child, &status, 0) < 0) { if (errno != EINTR) { if (file >= 0) close(file); return fail(p, "exec: wait failed"); } if (interrupted) kill(child, SIGTERM); }
+    int signaled = 0;
+    for (;;) {
+        pid_t waited = waitpid(child, &status, WNOHANG);
+        if (waited == child) break;
+        if (waited < 0 && errno != EINTR) {
+            if (file >= 0) close(file);
+            return fail(p, "exec: wait failed");
+        }
+        if (interrupted && !signaled) {
+            kill(child, SIGTERM);
+            signaled = 1;
+        }
+        // Bound the delay even if a handler ran just before sleeping.
+        struct timespec delay = {0, 10000000};
+        nanosleep(&delay, NULL);
+    }
     p->exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     int read_ok = 1;
     if (file >= 0) {
@@ -3064,7 +3360,7 @@ int32_t ocean_process_start(OceanProcess *p, const char *input, int64_t input_si
  * without block), or -1 on failure. A signal exit reports exit code -1. */
 int32_t ocean_process_wait(int64_t handle, int64_t block, int64_t *exit_code, int64_t *signal_number) {
     *exit_code = -1; *signal_number = 0;
-    if (handle <= 0) return -1;
+    if (handle <= 0 || handle > INT32_MAX) return -1;
     int status; pid_t result;
     while ((result = waitpid((pid_t)handle, &status, block ? 0 : WNOHANG)) < 0) if (errno != EINTR) return -1;
     if (result == 0) return 0;
@@ -3072,10 +3368,14 @@ int32_t ocean_process_wait(int64_t handle, int64_t block, int64_t *exit_code, in
     else if (WIFSIGNALED(status)) *signal_number = WTERMSIG(status);
     return 1;
 }
-int32_t ocean_process_kill(int64_t handle) {
-    if (handle <= 0) return -1;
-    return kill((pid_t)handle, SIGKILL) ? -1 : 0;
+static int send_kill(int64_t handle, int (*send)(pid_t, int)) {
+    if (handle <= 0 || handle > INT32_MAX) return -1;
+    return send((pid_t)handle, SIGKILL) ? -1 : 0;
 }
+int32_t ocean_process_kill(int64_t handle) { return send_kill(handle, kill); }
+/* The regression test uses a harmless stand-in for the signaling syscall. */
+static int record_kill_attempt(pid_t pid, int signal) { (void)pid; (void)signal; return 0; }
+int32_t ocean_process_test_kill(int64_t handle) { return send_kill(handle, record_kill_attempt); }
 int32_t ocean_process_run(OceanProcess *p) { return ocean_process_run_input(p, NULL, 0, 0); }
 #endif
 `;
@@ -3101,7 +3401,7 @@ typedef struct { const OcType *t; void *data; } OcAny;
 typedef struct OcArr { int64_t len, cap; char *data; } OcArr;
 enum { K_INT = 1, K_FLOAT, K_BOOL, K_STRING, K_PTR, K_DYN, K_ARRAY, K_BUFFER, K_MAP, K_STRUCT, K_ENUM, K_IFACE, K_FUNC, K_BUFLIST };
 enum { F_SIGNED = 1, F_UNION = 32, F_CFUNC = 64 };
-/* slot kinds: 1 i32, 2 i64, 3 double, 4 float, 5 pointer, 6 i8, 7 i16, 8 struct (by address), 0 void */
+/* slot kinds: 1 i32, 2 i64, 3 double, 4 float, 5 pointer, 6 i8, 7 i16, 8 u8, 9 u16, 10 u32, 11 struct (by address), 0 void */
 static ffi_type *slot_type(int64_t k) {
     switch (k) {
     case 1: return &ffi_type_sint32;
@@ -3111,6 +3411,9 @@ static ffi_type *slot_type(int64_t k) {
     case 5: return &ffi_type_pointer;
     case 6: return &ffi_type_sint8;
     case 7: return &ffi_type_sint16;
+    case 8: return &ffi_type_uint8;
+    case 9: return &ffi_type_uint16;
+    case 10: return &ffi_type_uint32;
     }
     return &ffi_type_void;
 }
@@ -3230,7 +3533,16 @@ static void store_slot(int64_t kind, uint64_t raw, uint64_t *dst) {
     } else if (kind == 7) {
         int16_t iv = (int16_t)raw;
         memcpy(dst, &iv, sizeof(iv));
-    } else if (kind == 5 || kind == 8) {
+    } else if (kind == 8) {
+        uint8_t uv = (uint8_t)raw;
+        memcpy(dst, &uv, sizeof(uv));
+    } else if (kind == 9) {
+        uint16_t uv = (uint16_t)raw;
+        memcpy(dst, &uv, sizeof(uv));
+    } else if (kind == 10) {
+        uint32_t uv = (uint32_t)raw;
+        memcpy(dst, &uv, sizeof(uv));
+    } else if (kind == 5 || kind == 11) {
         void *p = (void *)(uintptr_t)raw;
         memcpy(dst, &p, sizeof(p));
     } else {
@@ -3250,8 +3562,8 @@ static void promote(const OcAny *a, int64_t *kind, uint64_t *value) {
     if (!a->data) { *kind = 5; return; }
     if (t->kind == K_STRUCT) {
         /* passed as the C struct it boxes (§11.6) */
-        *kind = 8;
-        store_slot(8, (uint64_t)(uintptr_t)a->data, value);
+        *kind = 11;
+        store_slot(11, (uint64_t)(uintptr_t)a->data, value);
         return;
     }
     if (t->kind == K_INT && t->bits > 64) {
@@ -3267,7 +3579,7 @@ static void promote(const OcAny *a, int64_t *kind, uint64_t *value) {
         if (bits < 64) raw &= ((uint64_t)1 << bits) - 1;
         int sign = (t->flags & 1) && bits < 64 && ((raw >> (bits - 1)) & 1);
         if (sign) raw |= ~(((uint64_t)1 << bits) - 1);
-        *kind = bits <= 32 ? 1 : 2;
+        *kind = (t->kind == K_INT && !(t->flags & 1) && bits == 32) ? 10 : (bits <= 32 ? 1 : 2);
         store_slot(*kind, raw, value);
         return;
     }
@@ -3292,8 +3604,8 @@ static void promote(const OcAny *a, int64_t *kind, uint64_t *value) {
 }
 /* fn: target; ret: slot kind of the result; n fixed+explicit slots in kinds/values,
  * nfixed of them declared; extras: dynamic array of OcAny appended. A struct
- * slot (kind 8) holds the struct's address and descs[i] its type; a struct
- * result (ret 8) of type rdesc is stored at rslot. */
+ * slot (kind 11) holds the struct's address and descs[i] its type; a struct
+ * result (ret 11) of type rdesc is stored at rslot. */
 uint64_t oc_cvar_call(void *fn, int64_t ret, int64_t nfixed, int64_t n, const int64_t *kinds, const uint64_t *values, OcArr *extras,
                       const OcType *const *descs, const OcType *rdesc, void *rslot) {
     if (n < 0 || nfixed < 0) __builtin_trap();
@@ -3310,7 +3622,7 @@ uint64_t oc_cvar_call(void *fn, int64_t ret, int64_t nfixed, int64_t n, const in
     for (int64_t i = 0; i < n; i++) { k[i] = kinds[i]; store_slot(k[i], values[i], &store[i]); }
     for (int64_t i = 0; i < nextra; i++) promote(&((OcAny *)extras->data)[i], &k[n + i], &store[n + i]);
     for (int64_t i = 0; i < total; i++) {
-        if (k[i] == 8) {
+        if (k[i] == 11) {
             const OcType *st = i < n ? descs[i] : ((OcAny *)extras->data)[i - n].t;
             types[i] = struct_type(st, &pool, 0);
             args[i] = (void *)(uintptr_t)store[i];   /* the struct's own storage */
@@ -3319,11 +3631,11 @@ uint64_t oc_cvar_call(void *fn, int64_t ret, int64_t nfixed, int64_t n, const in
             args[i] = &store[i];
         }
     }
-    ffi_type *rtype = ret == 8 ? struct_type(rdesc, &pool, 0) : slot_type(ret);
+    ffi_type *rtype = ret == 11 ? struct_type(rdesc, &pool, 0) : slot_type(ret);
     ffi_cif cif;
     if (ffi_prep_cif_var(&cif, FFI_DEFAULT_ABI, (unsigned)nfixed, (unsigned)total, rtype, types) != FFI_OK) abort();
     uint64_t out = 0;
-    if (ret == 8) {
+    if (ret == 11) {
         /* libffi may store whole registers: give it room, then copy the struct */
         size_t room = rtype->size < 32 ? 32 : rtype->size;
         void *tmp = ffi_calloc(1, room);
@@ -3350,6 +3662,9 @@ uint64_t oc_cvar_call(void *fn, int64_t ret, int64_t nfixed, int64_t n, const in
         if (ret == 6) out = (uint64_t)(int64_t)(int8_t)ares;
         else if (ret == 7) out = (uint64_t)(int64_t)(int16_t)ares;
         else if (ret == 1) out = (uint64_t)(int64_t)(int32_t)ares;
+        else if (ret == 8) out = (uint64_t)(uint8_t)ares;
+        else if (ret == 9) out = (uint64_t)(uint16_t)ares;
+        else if (ret == 10) out = (uint64_t)(uint32_t)ares;
         else out = (uint64_t)ares;
     }
     pool_free(&pool);
@@ -3450,77 +3765,177 @@ char *strchr(const char *s, int c) {
     for (;; s++) { if (*s == (char)c) return (char *)s; if (!*s) return NULL; }
 }
 
-/* A first-fit free list over linear memory; each block carries a 16-byte
- * header holding its usable size (keeps 16-byte alignment). */
+/* Address-ordered, coalescing 16-byte aligned free-list allocator over linear memory. */
 typedef struct OcBlock { size_t size; struct OcBlock *next; } OcBlock;
 #define OC_HEADER 16
+#define OC_ALIGN 16
 extern unsigned char __heap_base;
 static uintptr_t heap_next;
 /* The exclusive end can reach 4 GiB even though the cursor must fit uintptr_t. */
 static uint64_t heap_end;
 static OcBlock *free_blocks;
 
-static void *carve(size_t n) {
-    if (!heap_next) {
-        uintptr_t base = (uintptr_t)&__heap_base;
-        if (base > UINTPTR_MAX - 15) return NULL;
-        heap_next = (base + 15) & ~(uintptr_t)15;
-        heap_end = (uint64_t)__builtin_wasm_memory_size(0) * 65536;
+static size_t align_alloc_size(size_t n) {
+    if (n > SIZE_MAX - (OC_ALIGN - 1) - OC_HEADER) return 0;
+    size_t aligned = (n + (OC_ALIGN - 1)) & ~(size_t)(OC_ALIGN - 1);
+    return aligned ? aligned : OC_ALIGN;
+}
+static int init_heap(void) {
+    if (heap_next) return 1;
+    uintptr_t base = (uintptr_t)&__heap_base;
+    if (base > UINTPTR_MAX - (OC_ALIGN - 1)) return 0;
+    heap_next = (base + (OC_ALIGN - 1)) & ~(uintptr_t)(OC_ALIGN - 1);
+    if (!heap_next) heap_next = OC_ALIGN;
+    heap_end = (uint64_t)__builtin_wasm_memory_size(0) * 65536u;
+    return 1;
+}
+static int grow_heap_to(uint64_t target) {
+    if (target > (uint64_t)UINTPTR_MAX) return 0;
+    if (target <= heap_end) return 1;
+    uint64_t shortfall = target - heap_end;
+    uint64_t pages64 = (shortfall + 65535u) / 65536u;
+    if (pages64 > (uint64_t)SIZE_MAX) return 0;
+    size_t pages = (size_t)pages64;
+    if (__builtin_wasm_memory_grow(0, pages) == (size_t)-1) return 0;
+    heap_end += pages64 * 65536u;
+    return 1;
+}
+static void insert_free_block(OcBlock *b) {
+    OcBlock **prev_link = &free_blocks;
+    OcBlock *prev = NULL;
+    OcBlock *cur = free_blocks;
+    while (cur && (uintptr_t)cur < (uintptr_t)b) {
+        prev_link = prev ? &prev->next : &free_blocks;
+        prev = cur;
+        cur = cur->next;
     }
+    if (cur == b) return;
+
+    if (cur && (unsigned char *)b + OC_HEADER + b->size == (unsigned char *)cur) {
+        b->size += OC_HEADER + cur->size;
+        b->next = cur->next;
+    } else {
+        b->next = cur;
+    }
+
+    OcBlock **merged_link;
+    OcBlock *merged;
+    if (prev && (unsigned char *)prev + OC_HEADER + prev->size == (unsigned char *)b) {
+        prev->size += OC_HEADER + b->size;
+        prev->next = b->next;
+        merged = prev;
+        merged_link = prev_link;
+    } else {
+        merged = b;
+        merged_link = prev ? &prev->next : &free_blocks;
+        *merged_link = b;
+    }
+
+    if (heap_next && (unsigned char *)merged + OC_HEADER + merged->size == (unsigned char *)heap_next) {
+        *merged_link = merged->next;
+        heap_next = (uintptr_t)merged;
+    }
+}
+static void *carve(size_t n) {
+    if (!init_heap()) return NULL;
     if (n > SIZE_MAX - OC_HEADER) return NULL;
     size_t need = OC_HEADER + n;
-    if (need > UINTPTR_MAX - heap_next) return NULL;
-    uintptr_t next = heap_next + need;
-    if (next > heap_end) {
-        size_t shortfall = (size_t)(next - heap_end);
-        size_t pages = shortfall / 65536 + (shortfall % 65536 != 0);
-        if (__builtin_wasm_memory_grow(0, pages) == (size_t)-1) return NULL;
-        heap_end += (uint64_t)pages * 65536;
-    }
+    uint64_t next64 = (uint64_t)heap_next + (uint64_t)need;
+    if (!grow_heap_to(next64)) return NULL;
     OcBlock *b = (OcBlock *)heap_next;
     b->size = n;
-    heap_next = next;
+    b->next = NULL;
+    heap_next = (uintptr_t)next64;
     return (unsigned char *)b + OC_HEADER;
 }
 void *malloc(size_t n) {
-    if (n > SIZE_MAX - 15 - OC_HEADER) return NULL;
-    n = (n + 15) & ~(size_t)15;
-    if (!n) n = 16;
+    size_t req = align_alloc_size(n);
+    if (!req) return NULL;
     for (OcBlock **link = &free_blocks; *link; link = &(*link)->next) {
         OcBlock *b = *link;
-        if (b->size >= n) {
-            *link = b->next;
-            if (b->size >= n + OC_HEADER + 16) {
-                OcBlock *rem = (OcBlock *)((unsigned char *)b + OC_HEADER + n);
-                rem->size = b->size - n - OC_HEADER;
-                rem->next = free_blocks;
-                free_blocks = rem;
-                b->size = n;
+        if (b->size >= req) {
+            if (b->size - req >= OC_HEADER + OC_ALIGN) {
+                OcBlock *rem = (OcBlock *)((unsigned char *)b + OC_HEADER + req);
+                rem->size = b->size - req - OC_HEADER;
+                rem->next = b->next;
+                *link = rem;
+                b->size = req;
+            } else {
+                *link = b->next;
             }
+            b->next = NULL;
             return (unsigned char *)b + OC_HEADER;
         }
     }
-    return carve(n);
+    return carve(req);
 }
 void free(void *p) {
     if (!p) return;
     OcBlock *b = (OcBlock *)((unsigned char *)p - OC_HEADER);
-    b->next = free_blocks;
-    free_blocks = b;
+    insert_free_block(b);
 }
 void *calloc(size_t count, size_t size) {
+    if (size && count > SIZE_MAX / size) return NULL;
     size_t n = count * size;
-    if (size && n / size != count) return NULL;
     void *p = malloc(n);
     if (p) memset(p, 0, n);
     return p;
 }
 void *realloc(void *p, size_t n) {
     if (!p) return malloc(n);
+    size_t req = align_alloc_size(n);
+    if (!req) return NULL;
     OcBlock *b = (OcBlock *)((unsigned char *)p - OC_HEADER);
-    if (b->size >= n) return p;
+    if (b->size >= req) {
+        if (b->size - req >= OC_HEADER + OC_ALIGN) {
+            if ((unsigned char *)b + OC_HEADER + b->size == (unsigned char *)heap_next) {
+                heap_next = (uintptr_t)((unsigned char *)b + OC_HEADER + req);
+                b->size = req;
+            } else {
+                OcBlock *rem = (OcBlock *)((unsigned char *)b + OC_HEADER + req);
+                rem->size = b->size - req - OC_HEADER;
+                b->size = req;
+                insert_free_block(rem);
+            }
+        }
+        return p;
+    }
+    if ((unsigned char *)b + OC_HEADER + b->size == (unsigned char *)heap_next) {
+        size_t extra = req - b->size;
+        uint64_t next64 = (uint64_t)heap_next + (uint64_t)extra;
+        if (grow_heap_to(next64)) {
+            heap_next = (uintptr_t)next64;
+            b->size = req;
+            return p;
+        }
+    }
+    unsigned char *next_addr = (unsigned char *)b + OC_HEADER + b->size;
+    for (OcBlock **link = &free_blocks; *link; link = &(*link)->next) {
+        OcBlock *cur = *link;
+        if ((unsigned char *)cur == next_addr) {
+            size_t combined = b->size + OC_HEADER + cur->size;
+            if (combined >= req) {
+                *link = cur->next;
+                if (combined - req >= OC_HEADER + OC_ALIGN) {
+                    OcBlock *rem = (OcBlock *)((unsigned char *)b + OC_HEADER + req);
+                    rem->size = combined - req - OC_HEADER;
+                    rem->next = *link;
+                    *link = rem;
+                    b->size = req;
+                } else {
+                    b->size = combined;
+                }
+                return p;
+            }
+            break;
+        }
+        if ((uintptr_t)cur > (uintptr_t)next_addr) break;
+    }
     void *q = malloc(n);
-    if (q) { memcpy(q, p, b->size); free(p); }
+    if (q) {
+        memcpy(q, p, b->size < n ? b->size : n);
+        free(p);
+    }
     return q;
 }
 
@@ -3540,27 +3955,336 @@ ssize_t write(int fd, const void *data, size_t n) {
     return (ssize_t)done;
 }
 
+enum {
+    FL_LEFT  = 1 << 0,
+    FL_PLUS  = 1 << 1,
+    FL_SPACE = 1 << 2,
+    FL_ALT   = 1 << 3,
+    FL_ZERO  = 1 << 4
+};
 static void put_char(char *out, size_t size, size_t *len, char c) {
-    if (*len + 1 < size) out[*len] = c;
-    (*len)++;
+    if (size && *len < size - 1) out[*len] = c;
+    if (*len <= (size_t)INT32_MAX) (*len)++;
+}
+static void put_repeat(char *out, size_t size, size_t *len, char c, int count) {
+    if (count <= 0) return;
+    size_t available = size && *len < size - 1 ? size - 1 - *len : 0;
+    size_t written = available < (size_t)count ? available : (size_t)count;
+    if (written) memset(out + *len, c, written);
+    size_t max = (size_t)INT32_MAX + 1;
+    *len = (size_t)count > max - *len ? max : *len + (size_t)count;
+}
+static void put_str(char *out, size_t size, size_t *len, const char *s, int n) {
+    for (int i = 0; i < n; i++) put_char(out, size, len, s[i]);
+}
+static int emit_padded_num(char *out, size_t size, size_t *len,
+                            char sign, const char *alt, int alt_len,
+                            int prec_zeros, const char *body, int body_len,
+                            int width, int flags, int zero_pad) {
+    int prefix_len = (sign ? 1 : 0) + alt_len;
+    int64_t total = (int64_t)prefix_len + prec_zeros + body_len;
+    if (total > INT32_MAX) return -1;
+    int total_len = (int)total;
+    int pad = width > total_len ? width - total_len : 0;
+    if (!(flags & FL_LEFT) && !zero_pad) put_repeat(out, size, len, ' ', pad);
+    if (sign) put_char(out, size, len, sign);
+    if (alt_len) put_str(out, size, len, alt, alt_len);
+    if (!(flags & FL_LEFT) && zero_pad) put_repeat(out, size, len, '0', pad);
+    put_repeat(out, size, len, '0', prec_zeros);
+    put_str(out, size, len, body, body_len);
+    if (flags & FL_LEFT) put_repeat(out, size, len, ' ', pad);
+    return 0;
+}
+static int extract_double_digits(uint64_t m, int shift, char *sig, int *out_exp10) {
+    while (shift < 0 && !(m & 1)) { m >>= 1; shift++; }
+    int nsig = 0;
+    if (shift >= 0) {
+        uint32_t limbs[36];
+        limbs[0] = (uint32_t)(m % 1000000000ULL);
+        limbs[1] = (uint32_t)(m / 1000000000ULL);
+        int nlimbs = limbs[1] ? 2 : 1;
+        int rem_shift = shift;
+        while (rem_shift > 0) {
+            int step = rem_shift > 29 ? 29 : rem_shift;
+            uint64_t carry = 0;
+            for (int i = 0; i < nlimbs; i++) {
+                uint64_t v = ((uint64_t)limbs[i] << step) + carry;
+                limbs[i] = (uint32_t)(v % 1000000000ULL);
+                carry = v / 1000000000ULL;
+            }
+            while (carry) {
+                limbs[nlimbs++] = (uint32_t)(carry % 1000000000ULL);
+                carry /= 1000000000ULL;
+            }
+            rem_shift -= step;
+        }
+        uint32_t top = limbs[nlimbs - 1];
+        char tmp[12]; int tk = 0;
+        do { tmp[tk++] = (char)('0' + (top % 10)); top /= 10; } while (top);
+        while (tk) sig[nsig++] = tmp[--tk];
+        for (int i = nlimbs - 2; i >= 0; i--) {
+            uint32_t v = limbs[i];
+            for (int d = 8; d >= 0; d--) { tmp[d] = (char)('0' + (v % 10)); v /= 10; }
+            for (int d = 0; d < 9; d++) sig[nsig++] = tmp[d];
+        }
+        *out_exp10 = nsig - 1;
+    } else {
+        int k = -shift;
+        uint64_t ip = k < 53 ? (m >> k) : 0;
+        uint64_t rem64 = k < 53 ? (m & ((1ULL << k) - 1)) : m;
+        int started = 0;
+        int exp10 = 0;
+        if (ip > 0) {
+            char tmp[24]; int tk = 0;
+            while (ip) { tmp[tk++] = (char)('0' + (ip % 10)); ip /= 10; }
+            while (tk) sig[nsig++] = tmp[--tk];
+            started = 1;
+            exp10 = nsig - 1;
+        }
+        uint32_t rem[36];
+        memset(rem, 0, sizeof rem);
+        rem[0] = (uint32_t)rem64;
+        rem[1] = (uint32_t)(rem64 >> 32);
+        int top_word = k / 32;
+        int top_bit = k % 32;
+        int nwords = top_bit ? top_word + 1 : top_word;
+        while (nsig < 780) {
+            int nz = 0;
+            for (int i = 0; i < nwords; i++) if (rem[i]) { nz = 1; break; }
+            if (!nz) break;
+            uint64_t carry = 0;
+            for (int i = 0; i < top_word; i++) {
+                uint64_t acc = (uint64_t)rem[i] * 1000000000ULL + carry;
+                rem[i] = (uint32_t)acc;
+                carry = acc >> 32;
+            }
+            uint32_t chunk;
+            if (top_bit == 0) {
+                chunk = (uint32_t)carry;
+            } else {
+                uint64_t acc = (uint64_t)rem[top_word] * 1000000000ULL + carry;
+                chunk = (uint32_t)(acc >> top_bit);
+                rem[top_word] = (uint32_t)(acc & ((1ULL << top_bit) - 1));
+            }
+            uint32_t div = 100000000u;
+            for (int d = 0; d < 9; d++) {
+                uint32_t digit = chunk / div;
+                chunk %= div;
+                div /= 10u;
+                if (!started) {
+                    exp10--;
+                    if (digit != 0) {
+                        started = 1;
+                        sig[nsig++] = (char)('0' + digit);
+                    }
+                } else if (nsig < 780) {
+                    sig[nsig++] = (char)('0' + digit);
+                }
+            }
+        }
+        *out_exp10 = exp10;
+    }
+    while (nsig > 0 && sig[nsig - 1] == '0') nsig--;
+    return nsig;
+}
+static int round_digits(char *sig, int nsig, int *exp10, int keep) {
+    if (nsig == 0 || keep < 0) return 0;
+    if (keep >= nsig) return nsig;
+    char rd = sig[keep];
+    int sticky = 0;
+    for (int i = keep + 1; i < nsig; i++) {
+        if (sig[i] != '0') { sticky = 1; break; }
+    }
+    int odd = keep > 0 ? ((sig[keep - 1] - '0') & 1) : 0;
+    int up = (rd > '5') || (rd == '5' && (sticky || odd));
+    nsig = keep;
+    if (up) {
+        int i = keep - 1;
+        while (i >= 0 && sig[i] == '9') {
+            sig[i] = '0';
+            i--;
+        }
+        if (i < 0) {
+            sig[0] = '1';
+            nsig = 1;
+            (*exp10)++;
+        } else {
+            sig[i]++;
+        }
+    }
+    while (nsig > 0 && sig[nsig - 1] == '0') nsig--;
+    return nsig;
+}
+static int format_float(char *out, size_t size, size_t *len,
+                         double val, char spec, int width, int precision, int flags) {
+    uint64_t bits;
+    memcpy(&bits, &val, 8);
+    int neg = (int)(bits >> 63);
+    int exp = (int)((bits >> 52) & 0x7ff);
+    uint64_t frac = bits & ((1ULL << 52) - 1);
+    int upper = (spec == 'F' || spec == 'E' || spec == 'G');
+    char sign = neg ? '-' : ((flags & FL_PLUS) ? '+' : ((flags & FL_SPACE) ? ' ' : 0));
+
+    if (exp == 0x7ff) {
+        const char *word = frac ? (upper ? "NAN" : "nan") : (upper ? "INF" : "inf");
+        return emit_padded_num(out, size, len, sign, "", 0, 0, word, 3, width, flags, 0);
+    }
+
+    int prec = precision < 0 ? 6 : precision;
+    char sig[800];
+    int nsig = 0;
+    int exp10 = 0;
+    if (exp != 0 || frac != 0) {
+        uint64_t m = exp == 0 ? frac : (frac | (1ULL << 52));
+        int shift = exp == 0 ? -1074 : (exp - 1075);
+        nsig = extract_double_digits(m, shift, sig, &exp10);
+    }
+
+    int use_exp = 0;
+    int64_t frac_digits = prec;
+    if (spec == 'g' || spec == 'G') {
+        int p = prec == 0 ? 1 : prec;
+        if (nsig > 0) nsig = round_digits(sig, nsig, &exp10, p);
+        int eff_exp = nsig > 0 ? exp10 : 0;
+        if (eff_exp < -4 || eff_exp >= p) {
+            use_exp = 1;
+            frac_digits = (flags & FL_ALT) ? (p - 1) : (nsig > 1 ? nsig - 1 : 0);
+        } else {
+            use_exp = 0;
+            if (flags & FL_ALT) {
+                frac_digits = (int64_t)p - 1 - eff_exp;
+            } else if (nsig == 0) {
+                frac_digits = 0;
+            } else if (eff_exp >= 0) {
+                frac_digits = nsig > eff_exp + 1 ? nsig - (eff_exp + 1) : 0;
+            } else {
+                frac_digits = (-eff_exp - 1) + nsig;
+            }
+        }
+    } else if (spec == 'e' || spec == 'E') {
+        use_exp = 1;
+        if (nsig > 0 && prec < nsig) nsig = round_digits(sig, nsig, &exp10, prec + 1);
+    } else {
+        use_exp = 0;
+        if (nsig > 0) {
+            int keep = (exp10 >= 0 && prec > INT32_MAX - (exp10 + 1)) ? INT32_MAX : (exp10 + 1 + prec);
+            nsig = round_digits(sig, nsig, &exp10, keep);
+        }
+    }
+
+    if (frac_digits > INT32_MAX) return -1;
+    int frac_prec = (int)frac_digits;
+    int eff_exp = nsig > 0 ? exp10 : 0;
+    int zero_pad = (flags & FL_ZERO) && !(flags & FL_LEFT);
+    int dot = (frac_prec > 0 || (flags & FL_ALT)) ? 1 : 0;
+
+    if (use_exp) {
+        int ae = eff_exp < 0 ? -eff_exp : eff_exp;
+        char edigits[12]; int ek = 0;
+        do { edigits[ek++] = (char)('0' + (ae % 10)); ae /= 10; } while (ae);
+        if (ek < 2) edigits[ek++] = '0';
+        int64_t total = 1 + dot + frac_digits + 2 + ek + (sign != 0);
+        if (total > INT32_MAX) return -1;
+        int total_len = (int)total;
+        int pad = width > total_len ? width - total_len : 0;
+        if (!(flags & FL_LEFT) && !zero_pad) put_repeat(out, size, len, ' ', pad);
+        if (sign) put_char(out, size, len, sign);
+        if (!(flags & FL_LEFT) && zero_pad) put_repeat(out, size, len, '0', pad);
+        put_char(out, size, len, nsig > 0 ? sig[0] : '0');
+        if (dot) put_char(out, size, len, '.');
+        int frac_take = nsig > 1 ? (nsig - 1 < frac_prec ? nsig - 1 : frac_prec) : 0;
+        put_str(out, size, len, sig + 1, frac_take);
+        put_repeat(out, size, len, '0', frac_prec - frac_take);
+        put_char(out, size, len, upper ? 'E' : 'e');
+        put_char(out, size, len, eff_exp >= 0 ? '+' : '-');
+        while (ek) put_char(out, size, len, edigits[--ek]);
+        if (flags & FL_LEFT) put_repeat(out, size, len, ' ', pad);
+    } else {
+        int int_len = (nsig > 0 && eff_exp >= 0) ? (eff_exp + 1) : 1;
+        int64_t total = int_len + dot + frac_digits + (sign != 0);
+        if (total > INT32_MAX) return -1;
+        int total_len = (int)total;
+        int pad = width > total_len ? width - total_len : 0;
+        if (!(flags & FL_LEFT) && !zero_pad) put_repeat(out, size, len, ' ', pad);
+        if (sign) put_char(out, size, len, sign);
+        if (!(flags & FL_LEFT) && zero_pad) put_repeat(out, size, len, '0', pad);
+        if (nsig == 0) {
+            put_char(out, size, len, '0');
+            if (dot) put_char(out, size, len, '.');
+            put_repeat(out, size, len, '0', frac_prec);
+        } else if (eff_exp >= 0) {
+            int int_take = eff_exp + 1 < nsig ? eff_exp + 1 : nsig;
+            put_str(out, size, len, sig, int_take);
+            put_repeat(out, size, len, '0', eff_exp + 1 - int_take);
+            if (dot) put_char(out, size, len, '.');
+            int avail = nsig > eff_exp + 1 ? nsig - (eff_exp + 1) : 0;
+            int take = avail < frac_prec ? avail : frac_prec;
+            put_str(out, size, len, sig + eff_exp + 1, take);
+            put_repeat(out, size, len, '0', frac_prec - take);
+        } else {
+            put_char(out, size, len, '0');
+            if (dot) put_char(out, size, len, '.');
+            int lead_zeros = -eff_exp - 1;
+            if (lead_zeros > frac_prec) lead_zeros = frac_prec;
+            put_repeat(out, size, len, '0', lead_zeros);
+            int rem_prec = frac_prec - lead_zeros;
+            int take = nsig < rem_prec ? nsig : rem_prec;
+            put_str(out, size, len, sig, take);
+            put_repeat(out, size, len, '0', rem_prec - take);
+        }
+        if (flags & FL_LEFT) put_repeat(out, size, len, ' ', pad);
+    }
+    return 0;
 }
 int vsnprintf(char *out, size_t size, const char *f, va_list args) {
     size_t len = 0;
-    for (; *f; f++) {
+    for (; *f && len <= (size_t)INT32_MAX; f++) {
         if (*f != '%') { put_char(out, size, &len, *f); continue; }
         f++;
-        while (*f == '-' || *f == '+' || *f == ' ' || *f == '#' || *f == '0') f++;
-        if (*f == '*') { (void)va_arg(args, int); f++; }
-        else while (*f >= '0' && *f <= '9') f++;
-        int precision = -1;
+        int flags = 0;
+        for (;; f++) {
+            if (*f == '-') flags |= FL_LEFT;
+            else if (*f == '+') flags |= FL_PLUS;
+            else if (*f == ' ') flags |= FL_SPACE;
+            else if (*f == '#') flags |= FL_ALT;
+            else if (*f == '0') flags |= FL_ZERO;
+            else break;
+        }
+        int width = 0;
+        if (*f == '*') {
+            int w = va_arg(args, int);
+            if (w < 0) {
+                flags |= FL_LEFT;
+                if (w == INT32_MIN) goto overflow;
+                width = -w;
+            } else {
+                width = w;
+            }
+            f++;
+        } else {
+            while (*f >= '0' && *f <= '9') {
+                int digit = *f++ - '0';
+                if (width > (INT32_MAX - digit) / 10) goto overflow;
+                width = width * 10 + digit;
+            }
+        }
+        int precision = -1, precision_overflow = 0;
         if (*f == '.') {
             f++;
-            if (*f == '*') { precision = va_arg(args, int); f++; }
-            else {
+            if (*f == '*') {
+                int p = va_arg(args, int);
+                precision = p < 0 ? -1 : p;
+                f++;
+            } else {
                 precision = 0;
                 while (*f >= '0' && *f <= '9') {
                     int digit = *f++ - '0';
-                    precision = precision > (INT32_MAX - digit) / 10 ? INT32_MAX : precision * 10 + digit;
+                    if (precision > (INT32_MAX - digit) / 10) {
+                        precision_overflow = 1;
+                        precision = INT32_MAX;
+                    } else {
+                        precision = precision * 10 + digit;
+                    }
                 }
             }
         }
@@ -3570,19 +4294,45 @@ int vsnprintf(char *out, size_t size, const char *f, va_list args) {
         else if (*f == 'j') { length = INTMAX; f++; }
         else if (*f == 'z') { length = SIZE; f++; }
         else if (*f == 't') { length = PTRDIFF; f++; }
-        if (*f == '%') { put_char(out, size, &len, '%'); continue; }
-        if (*f == 's') {
+        if (!*f) break;
+        char spec = *f;
+        if (spec == '%') { put_char(out, size, &len, '%'); continue; }
+        if (spec == 's') {
             const char *s = va_arg(args, const char *);
             if (!s) s = "(null)";
-            for (size_t i = 0; (precision < 0 || i < (size_t)precision) && s[i]; i++)
-                put_char(out, size, &len, s[i]);
+            size_t scanned = 0;
+            size_t limit = precision < 0 ? (size_t)INT32_MAX + 1 : (size_t)precision;
+            while (scanned < limit && s[scanned]) scanned++;
+            if (scanned > (size_t)INT32_MAX) goto overflow;
+            int slen = (int)scanned;
+            int pad = width > slen ? width - slen : 0;
+            if (!(flags & FL_LEFT)) put_repeat(out, size, &len, ' ', pad);
+            put_str(out, size, &len, s, slen);
+            if (flags & FL_LEFT) put_repeat(out, size, &len, ' ', pad);
             continue;
         }
-        if (*f == 'c') { put_char(out, size, &len, (char)va_arg(args, int)); continue; }
-        if (*f == 'd' || *f == 'i' || *f == 'u' || *f == 'x' || *f == 'X' || *f == 'o' || *f == 'p') {
-            unsigned long long v; int neg = 0;
-            if (*f == 'p') v = (uintptr_t)va_arg(args, void *);
-            else if (*f == 'd' || *f == 'i') {
+        if (spec == 'c') {
+            char ch = (char)va_arg(args, int);
+            int pad = width > 1 ? width - 1 : 0;
+            if (!(flags & FL_LEFT)) put_repeat(out, size, &len, ' ', pad);
+            put_char(out, size, &len, ch);
+            if (flags & FL_LEFT) put_repeat(out, size, &len, ' ', pad);
+            continue;
+        }
+        if (spec == 'f' || spec == 'F' || spec == 'e' || spec == 'E' || spec == 'g' || spec == 'G') {
+            double val = va_arg(args, double);
+            if (format_float(out, size, &len, val, spec, width, precision, flags) < 0) goto overflow;
+            continue;
+        }
+        if (spec == 'd' || spec == 'i' || spec == 'u' || spec == 'x' || spec == 'X' || spec == 'o' || spec == 'p') {
+            if (precision_overflow) goto overflow;
+            unsigned long long v;
+            char sign = 0;
+            int nonzero = 0;
+            if (spec == 'p') {
+                v = (uintptr_t)va_arg(args, void *);
+                nonzero = v != 0;
+            } else if (spec == 'd' || spec == 'i') {
                 long long s;
                 switch (length) {
                 case CHAR: s = (signed char)va_arg(args, int); break;
@@ -3590,10 +4340,17 @@ int vsnprintf(char *out, size_t size, const char *f, va_list args) {
                 case LONG: s = va_arg(args, long); break;
                 case LONG_LONG: s = va_arg(args, long long); break;
                 case INTMAX: s = va_arg(args, intmax_t); break;
-                case SIZE: case PTRDIFF: s = va_arg(args, ptrdiff_t); break;
+                case SIZE: s = va_arg(args, ssize_t); break;
+                case PTRDIFF: s = va_arg(args, ptrdiff_t); break;
                 default: s = va_arg(args, int); break;
                 }
-                if (s < 0) { neg = 1; v = 0ull - (unsigned long long)s; } else v = (unsigned long long)s;
+                if (s < 0) { sign = '-'; v = 0ull - (unsigned long long)s; }
+                else {
+                    v = (unsigned long long)s;
+                    if (flags & FL_PLUS) sign = '+';
+                    else if (flags & FL_SPACE) sign = ' ';
+                }
+                nonzero = v != 0;
             } else {
                 switch (length) {
                 case CHAR: v = (unsigned char)va_arg(args, int); break;
@@ -3604,19 +4361,37 @@ int vsnprintf(char *out, size_t size, const char *f, va_list args) {
                 case SIZE: case PTRDIFF: v = va_arg(args, size_t); break;
                 default: v = va_arg(args, unsigned); break;
                 }
+                nonzero = v != 0;
             }
-            unsigned base = (*f == 'x' || *f == 'X' || *f == 'p') ? 16 : (*f == 'o' ? 8 : 10);
-            const char *digits_hex = *f == 'X' ? "0123456789ABCDEF" : "0123456789abcdef";
-            char digits[24]; int k = 0;
-            do { digits[k++] = digits_hex[v % base]; v /= base; } while (v);
-            if (neg) put_char(out, size, &len, '-');
-            while (k) put_char(out, size, &len, digits[--k]);
+            unsigned base = (spec == 'x' || spec == 'X' || spec == 'p') ? 16u : (spec == 'o' ? 8u : 10u);
+            const char *digits_hex = spec == 'X' ? "0123456789ABCDEF" : "0123456789abcdef";
+            char rev[24]; int k = 0;
+            if (v || precision != 0) {
+                do { rev[k++] = digits_hex[v % base]; v /= base; } while (v);
+            }
+            char digits[24];
+            for (int i = 0; i < k; i++) digits[i] = rev[k - 1 - i];
+            int prec_zeros = precision > k ? precision - k : 0;
+            const char *alt = ""; int alt_len = 0;
+            if (spec == 'p' || ((spec == 'x' || spec == 'X') && (flags & FL_ALT) && nonzero)) {
+                alt = spec == 'X' ? "0X" : "0x";
+                alt_len = 2;
+            } else if (spec == 'o' && (flags & FL_ALT) && prec_zeros == 0 && (k == 0 || digits[0] != '0')) {
+                prec_zeros = 1;
+            }
+            int zero_pad = (flags & FL_ZERO) && !(flags & FL_LEFT) && precision < 0;
+            if (emit_padded_num(out, size, &len, sign, alt, alt_len, prec_zeros, digits, k, width, flags, zero_pad) < 0) goto overflow;
             continue;
         }
-        break;
+        put_char(out, size, &len, '%');
+        put_char(out, size, &len, spec);
     }
+    if (len > (size_t)INT32_MAX) goto overflow;
     if (size) out[len < size ? len : size - 1] = 0;
     return (int)len;
+overflow:
+    if (size) out[len < size ? len : size - 1] = 0;
+    return -1;
 }
 int snprintf(char *out, size_t size, const char *format, ...) {
     va_list args; va_start(args, format);
@@ -3624,14 +4399,42 @@ int snprintf(char *out, size_t size, const char *format, ...) {
     va_end(args);
     return n;
 }
-int fputs(const char *s, FILE *f) { write(f->fd, s, strlen(s)); return 0; }
+static int write_all(int fd, const char *buf, size_t total) {
+    size_t off = 0;
+    while (off < total) {
+        size_t remaining = total - off;
+        size_t chunk = remaining > (size_t)INT32_MAX ? (size_t)INT32_MAX : remaining;
+        ssize_t w = write(fd, buf + off, chunk);
+        if (w <= 0) return -1;
+        off += (size_t)w;
+    }
+    return 0;
+}
+int fputs(const char *s, FILE *f) {
+    if (!f || !s) return EOF;
+    return write_all(f->fd, s, strlen(s)) < 0 ? EOF : 0;
+}
 int fprintf(FILE *f, const char *format, ...) {
-    char buffer[512];
-    va_list args; va_start(args, format);
-    int n = vsnprintf(buffer, sizeof buffer, format, args);
+    if (!f || !format) return -1;
+    char stack_buf[512];
+    va_list args, copy;
+    va_start(args, format);
+    va_copy(copy, args);
+    int n = vsnprintf(stack_buf, sizeof stack_buf, format, args);
     va_end(args);
-    write(f->fd, buffer, strlen(buffer));
-    return n;
+    if (n < 0) { va_end(copy); return -1; }
+    char *buf = stack_buf;
+    if ((size_t)n >= sizeof stack_buf) {
+        buf = malloc((size_t)n + 1);
+        if (!buf) { va_end(copy); return -1; }
+        int m = vsnprintf(buf, (size_t)n + 1, format, copy);
+        if (m < 0) { free(buf); va_end(copy); return -1; }
+        n = m;
+    }
+    va_end(copy);
+    int rc = write_all(f->fd, buf, (size_t)n);
+    if (buf != stack_buf) free(buf);
+    return rc < 0 ? -1 : n;
 }
 int fflush(FILE *f) { (void)f; return 0; }
 
