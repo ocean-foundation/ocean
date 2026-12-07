@@ -1191,7 +1191,11 @@ pass by value too), with `pack`, `align(n)` and blank `_` padding as C's
 attributes and padding. Bitfields, empty structs, `f80`/`f128` fields (except
 in `complex<T>`), strings, dynamic arrays, maps, interfaces, functions and
 enums are rejected with the offending field named; pass a pointer instead.
-Variadic externs may take and return structs, as C passes them.
+Variadic externs may take and return structs, as C passes them. A call that
+expands its arguments at run time (an `any` extra, or `xs...`) goes through
+libffi, which cannot pass a struct with packed, aligned or padded fields, a
+union, an empty struct, or a 16-bit float, `f80` or `f128` field: such a call
+panics; pass a pointer for these structs there.
 
 C global variables are declared `extern T name;` and used as `extern.name`
 (read, assign, `&extern.name`):
