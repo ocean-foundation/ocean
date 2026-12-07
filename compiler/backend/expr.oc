@@ -35,12 +35,13 @@ func numConv(g *Gen, val string, from *ast.Type, to *ast.Type) string {
     }
     if (f.kind == ast.TK.Float && t.kind == ast.TK.Float) {
         if (f.bits == t.bits && f.bfloat == t.bfloat) return val;
-        // LLVM cannot convert directly between bfloat and fp128 on AArch64 or
-        // WebAssembly, and elsewhere calls helpers some C runtimes lack: go
-        // through float, which holds every 16-bit value exactly, rounding to
-        // odd on the way down so that the result is rounded only once
-        if (t.bits == 16 && f.bits >= 64) return narrow16(g, roundOddF32(g, val, f), t);
-        if (f.bits == 16 && t.bits >= 64) return numConv(g, widen16(g, val, f), check.TF32(), t);
+        // 16-bit floats convert through float, which holds every 16-bit value
+        // exactly: LLVM cannot convert bfloat at all on WebAssembly, nor to or
+        // from fp128 on AArch64, and elsewhere calls helpers some C runtimes
+        // lack. A wider float rounds to odd in float first, so the 16-bit
+        // result is still rounded once.
+        if (t.bits == 16) return narrow16(g, f.bits == 32 ? val : roundOddF32(g, val, f), t);
+        if (f.bits == 16) return numConv(g, widen16(g, val, f), check.TF32(), t);
         emit(g, r + " = " + (f.bits < t.bits ? "fpext " : "fptrunc ") + ll(f) + " " + val + " to " + ll(t));
         return r;
     }
@@ -264,7 +265,19 @@ func hex16(bits uint) string {
 // widen16 extends a 16-bit float to f32, where 16-bit arithmetic and
 // comparisons are done (each result rounds back: exact for f16 and bf16).
 func widen16(g *Gen, val string, t *ast.Type) string {
+    if (under(t).bfloat) return bfloatBits(g, val);
     r := tmp(g); emit(g, r + " = fpext " + ll(t) + " " + val + " to float");
+    return r;
+}
+
+// bfloatBits widens bfloat val to float through its bits: a bfloat is the top
+// half of a float. LLVM cannot select bfloat conversions on WebAssembly, and
+// would fold an fpext chain into a bfloat-to-fp128 one AArch64 lacks.
+func bfloatBits(g *Gen, val string) string {
+    b := tmp(g); emit(g, b + " = bitcast bfloat " + val + " to i16");
+    w := tmp(g); emit(g, w + " = zext i16 " + b + " to i32");
+    s := tmp(g); emit(g, s + " = shl i32 " + w + ", 16");
+    r := tmp(g); emit(g, r + " = bitcast i32 " + s + " to float");
     return r;
 }
 
@@ -292,7 +305,26 @@ func roundOddF32(g *Gen, val string, f *ast.Type) string {
 
 // narrow16 rounds an f32 result back to a 16-bit float type.
 func narrow16(g *Gen, val string, t *ast.Type) string {
+    if (under(t).bfloat) return bfloatRound(g, val);
     r := tmp(g); emit(g, r + " = fptrunc float " + val + " to " + ll(t));
+    return r;
+}
+
+// bfloatRound rounds float val to bfloat, to nearest even, in integer
+// arithmetic on its bits: the bfloat is the top half, plus a carry from the
+// bottom half; a NaN keeps its top half, made quiet.
+func bfloatRound(g *Gen, val string) string {
+    b := tmp(g); emit(g, b + " = bitcast float " + val + " to i32");
+    top := tmp(g); emit(g, top + " = lshr i32 " + b + ", 16");
+    lsb := tmp(g); emit(g, lsb + " = and i32 " + top + ", 1");
+    bias := tmp(g); emit(g, bias + " = add i32 " + lsb + ", 32767");
+    sum := tmp(g); emit(g, sum + " = add i32 " + b + ", " + bias);
+    near := tmp(g); emit(g, near + " = lshr i32 " + sum + ", 16");
+    quiet := tmp(g); emit(g, quiet + " = or i32 " + top + ", 64");
+    nan := tmp(g); emit(g, nan + " = fcmp uno float " + val + ", " + val);
+    sel := tmp(g); emit(g, sel + " = select i1 " + nan + ", i32 " + quiet + ", i32 " + near);
+    h := tmp(g); emit(g, h + " = trunc i32 " + sel + " to i16");
+    r := tmp(g); emit(g, r + " = bitcast i16 " + h + " to bfloat");
     return r;
 }
 
@@ -801,7 +833,7 @@ func genInc(g *Gen, n *ast.Node, target *ast.Node, post bool) V {
         emit(g, nv + " = getelementptr inbounds i8, ptr " + old.r + ", i64 " + (up ? "" : "-") + itoa(sizeOf(g, u.elem)));
     } else if (is16(t)) {
         w := tmp(g); emit(g, w + " = " + (up ? "fadd " : "fsub ") + "float " + widen16(g, old.r, t) + ", 1.0");
-        emit(g, nv + " = fptrunc float " + w + " to " + ll(t));
+        nv = narrow16(g, w, t);
     } else if (u.kind == ast.TK.Float) emit(g, nv + " = " + (up ? "fadd " : "fsub ") + ll(t) + " " + old.r + ", " + floatLit(t, true));
     else emit(g, nv + " = " + (up ? "add " : "sub ") + ll(t) + " " + old.r + ", 1");
     store(g, t, p, mkV(nv, t));
@@ -959,7 +991,7 @@ func unionUnary(g *Gen, v V, t *ast.Type, op int) V {
             w := tmp(g);
             if (op == 0) emit(g, w + " = fneg float " + widen16(g, xv.r, x));
             else emit(g, w + " = " + (op == 1 ? "fadd " : "fsub ") + "float " + widen16(g, xv.r, x) + ", 1.0");
-            emit(g, r + " = fptrunc float " + w + " to " + ll(x));
+            r = narrow16(g, w, x);
         }
         else if (op == 0) emit(g, r + (isF ? " = fneg " + ll(x) + " " + xv.r : " = sub " + ll(x) + " 0, " + xv.r));
         else if (op == 3) emit(g, r + " = xor " + ll(x) + " " + xv.r + ", -1");
