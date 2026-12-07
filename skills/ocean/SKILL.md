@@ -550,7 +550,11 @@ anonymous type is then generic over them); anonymous types have no methods.
 4096; `pack align(n)` makes it exactly `n`; alignments above 16 align every
 heap block of the program). `pack struct Name { ... }`, `pack union`, and
 `pack struct { ... }` pack every field. These match C's `packed`/`aligned(n)`,
-and such structs pass by value through `extern` functions as C passes them.
+and such structs pass by value through `extern` functions as C passes them,
+except that on AArch64 Linux a struct of at most 16 bytes that `align(n)`
+makes 16-aligned cannot be a by-value parameter or variadic argument (C
+passes it differently depending on where its `aligned` attribute is); it may
+still be a result.
 A packed field may have any type (strings, arrays, maps, interfaces, type
 parameters); a field placed below its natural alignment cannot have its
 address taken (no `&`, no pointer-receiver calls, no sized buffer to
@@ -802,8 +806,9 @@ Choose the collection explicitly; these types have different storage and APIs:
 fixed: [3]int = {1, 2, 3};
 counted := [...]int{4, 5};       // [2]int
 inferred := {6, 7};             // [2]int, not a dynamic array
-total := sum({1, 2, 3});        // untyped {...} takes a known destination type:
-                                // arguments, returns, cases, map keys, p == {1, 2}
+total := sumAll({1, 2, 3});     // with func sumAll(xs []int) int: untyped {...} takes
+                                // a known destination type: arguments, returns,
+                                // cases, map keys, p == {1, 2}
 n := 4;
 runtime: [n]int;
 items := make([]int);
@@ -1176,8 +1181,10 @@ back to a typed pointer requires a cast. C variadic forwarding uses libffi;
 manually linking saved IR/objects using it requires `-lffi`.
 
 C-compatible structs pass and return by value, lowered exactly as the target's
-C compiler passes the same struct (registers, stack, or pointer to a copy).
-Every field must be `bool`, a float, an 8/16/32/64-bit integer, a pointer, an
+C compiler passes the same struct (registers, stack, or pointer to a copy);
+on AArch64 Linux, a struct of at most 16 bytes made 16-aligned by `align(n)`
+cannot be a parameter or variadic argument this way (results are fine).
+Every field must be `bool`, a float, an 8/16/32/64/128-bit integer, a pointer, an
 unsized `buffer<T>`, a `buffer<T, N>` of those (C's `T[N]`; Ocean `[N]T` has a
 header and is rejected), or another such struct or union (C-compatible unions
 pass by value too), with `pack`, `align(n)` and blank `_` padding as C's
@@ -1196,7 +1203,9 @@ extern extern func(i32) i32 hook;
 func quiet() { extern.opterr = 0; }
 ```
 
-`errno` is a macro, not a variable; thread-local C globals are not supported.
+`extern thread_local T name;` declares a C thread-local variable (each thread
+reads and writes its own). `errno` is a macro, not a variable: `ocean cgen`
+translates it as an accessor (`Errno_ptr()`).
 
 ```ocean
 struct DivT { quot, rem i32; }
