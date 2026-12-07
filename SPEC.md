@@ -2773,7 +2773,11 @@ files Clang evaluates, so no C is parsed by hand.
   blocks keep (AArch64 `x9`–`x15`, RISC-V `t3`–`t6`), and aligns the stack
   (with Win64's shadow space). Variadic ones, and all of them on
   WebAssembly, are listed in the trailing comment. A function-local
-  `static` keeps one instance per Ocean program. `__int128` becomes `varint(128)` (`varuint(128)` unsigned),
+  `static` keeps one instance per Ocean program. Each block carries its own
+  copy of the static data it uses, so functions that share writable static
+  storage (`static int count;` read by one and written by another) are
+  listed instead, as is a function whose code calls a static function
+  Clang did not inline into it, which no block would carry. `__int128` becomes `varint(128)` (`varuint(128)` unsigned),
   `_Float16` and `__fp16` become `f16`, and `__bf16` becomes `bf16`.
   `float _Complex`, `double _Complex` and `long double _Complex` become
   `complex64`, `complex128` and `complex<T>` of the target's long double

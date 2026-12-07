@@ -26,7 +26,7 @@ import "strconv";
 // cannot run such blocks, so there the function is not translated.
 
 // An Inline is an own static inline function with a body.
-struct Inline { name string; node *J; params []string; code string; why string; }
+struct Inline { name string; node *J; params []string; code string; why string; writes []string; }
 
 // wrapperName is the C name of f's wrapper.
 func wrapperName(name string) string { return "__oc_w_" + name; }
@@ -72,12 +72,34 @@ func probeInlines(g *Gen, o *Options, dir string, base []string) {
             one.Add(includes(o)).Add(inlineWrapper(f, inlineType(f.node)));
             t1, ok1 := compileAsm(g, dir, base, one.String());
             if (!ok1) { f.why = "its C wrapper did not compile for " + g.target.Name(); continue; }
-            f.code, f.why = extractWrapper(g, t1, f.name);
+            f.code, f.why, f.writes = extractWrapper(g, t1, f.name);
         }
+        unshared(ready);
         return;
     }
-    for (_, f := range ready) f.code, f.why = extractWrapper(g, text, f.name);
+    for (_, f := range ready) f.code, f.why, f.writes = extractWrapper(g, text, f.name);
+    unshared(ready);
 }
+
+// unshared leaves out the wrappers that use writable static storage another
+// wrapper uses too: each wrapper's assembly carries its own copy, so a value
+// one stores would not be the one another reads.
+func unshared(fs []*Inline) {
+    users := make(map[string]int);
+    for (_, f := range fs) { if (f.why == "") { for (_, s := range f.writes) users[s] = isSet2(users, s) + 1; } }
+    for (_, f := range fs) {
+        if (f.why != "") continue;
+        for (_, s := range f.writes) {
+            if (users[s] > 1) {
+                f.code = "";
+                f.why = "it shares static storage (" + s + ") with another static inline function, and each translation would have its own copy";
+                break;
+            }
+        }
+    }
+}
+
+func isSet2(m map[string]int, k string) int { v, ok := m[k]; return ok ? v : 0; }
 
 func inlineType(f *J) *CT {
     ft := parseCType(f.qualType());
@@ -155,12 +177,13 @@ func (g *Gen) sectionOf(d string) string {
 }
 
 // extractWrapper returns the asm block body for f's wrapper in the compiled
-// file, or why it cannot be used.
-func extractWrapper(g *Gen, text string, name string) (string, string) {
+// file, or why it cannot be used, and the writable data symbols it uses.
+func extractWrapper(g *Gen, text string, name string) (string, string, []string) {
     sym := (g.macho() ? "_" : "") + wrapperName(name);
     body := make([]string);
     datas := make([]*AsmData);
     locals := make(map[string]bool);
+    code := make(map[string]bool);   // functions the file defines besides this wrapper
     section := "text";
     align := "";
     inFn := false; found := false;
@@ -194,6 +217,7 @@ func extractWrapper(g *Gen, text string, name string) (string, string) {
             if (l == sym) { inFn = true; found = true; continue; }
             if (strings.HasPrefix(l, ".Lfunc_end")) { inFn = false; continue; }
             if (inFn) { body.append(line); locals[l] = true; continue; }
+            if (section == "text" && !temporaryLabel(g, l)) code[l] = true;
             if (section != "text") {
                 cur = new(AsmData);
                 cur.name = l; cur.section = section; cur.align = align; align = "";
@@ -203,7 +227,14 @@ func extractWrapper(g *Gen, text string, name string) (string, string) {
         }
         if (inFn) body.append(line);
     }
-    if (!found) return "", "Clang emitted no code for its wrapper on " + g.target.Name();
+    if (!found) return "", "Clang emitted no code for its wrapper on " + g.target.Name(), make([]string);
+    // a static function Clang did not inline (static int helper(int)
+    // __attribute__((noinline))) is code the wrapper would call but not carry
+    for (_, line := range body) {
+        for (_, s := range symbolsIn(line, code)) {
+            if (!isSet(locals, s)) return "", "it calls " + s + ", a static function Clang did not inline", make([]string);
+        }
+    }
     for (_, d := range datas) locals[d.name] = true;
     // the data the code needs, and the data that data needs
     need := make(map[string]bool);
@@ -255,7 +286,24 @@ func extractWrapper(g *Gen, text string, name string) (string, string) {
         if (!g.macho()) out.Add(".popsection\n");
     }
     if (usedData && g.macho()) out.Add(".section __TEXT,__text,regular,pure_instructions\n");
-    return out.String(), "";
+    writes := make([]string);
+    for (_, d := range datas) { if (isSet(need, d.name) && (d.fill != "" || writableSection(d.section))) writes.append(d.name); }
+    return out.String(), "", writes;
+}
+
+// temporaryLabel reports an assembler-local label (a branch target or the
+// like), as opposed to a function's name.
+func temporaryLabel(g *Gen, l string) bool {
+    if (strings.HasPrefix(l, ".")) return true;
+    return g.macho() && (strings.HasPrefix(l, "L") || strings.HasPrefix(l, "l"));
+}
+
+// writableSection reports a section of writable data (not constants).
+func writableSection(s string) bool {
+    for (_, p := range []string{".data", ".bss", ".tdata", ".tbss", "__DATA,__data", "__DATA,__bss", "__DATA,__common", "__DATA,__thread"}) {
+        if (strings.HasPrefix(s, p)) return true;
+    }
+    return false;
 }
 
 func nilAD(d *AsmData) bool { return (d -> int) == 0; }
