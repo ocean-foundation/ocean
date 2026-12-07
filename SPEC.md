@@ -2909,8 +2909,18 @@ executable. File paths are relative to the compiler's working directory.
   value or through a pointer. Pointers to types C cannot spell are `void *`.
   A struct keeps its Ocean layout (§6.7.4): `pack` and `align(n)` become
   GCC/Clang member attributes (`__attribute__((packed))`,
-  `__attribute__((aligned(n)))`, both for `pack align(n)`), and a blank field
-  becomes a member named `_ocean_padN` (N its field index). Names become C
+  `__attribute__((aligned(n)))`, both for `pack align(n)`). Blank fields are
+  padding to the calling convention (§11.6), but C has no unnamed members, so
+  the header writes none for bytes C pads by itself (the next field's
+  alignment, or tail padding to the struct's), and otherwise padding members
+  named `_ocean_padN` of a type the target passes as padding: bytes, or on
+  x86-64 float types inside an eightbyte of floats (raising the first
+  member's alignment when a blank field set the struct's). When no such
+  member is passed as Ocean passes the struct (on RISC-V a padding member is
+  a field of its own; on x86-64 an eightbyte of padding alone takes no
+  register), the struct keeps byte padding for use through pointers, and an
+  `extern func` taking or returning it by value is left out with a comment
+  saying why. Names become C
   identifiers: a non-ASCII byte becomes `_`, a field named with a C or C++
   keyword (including C23's and C++'s alternative operator names such as
   `and` and `not`) gets `_` appended, and a parameter named with one is left

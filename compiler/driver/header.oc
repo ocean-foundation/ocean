@@ -1,5 +1,6 @@
 package driver;
 import "github.com/ocean-foundation/ocean/compiler/ast";
+import "github.com/ocean-foundation/ocean/compiler/backend";
 import "github.com/ocean-foundation/ocean/compiler/check";
 import "github.com/ocean-foundation/ocean/compiler/util";
 import "path" as filepath;
@@ -14,6 +15,7 @@ struct header {
     tags map[string]string;      // struct type key -> C tag
     owners map[string]string;    // C tag -> struct type key
     defined map[string]bool;     // struct type key -> definition emitted
+    views map[string]*view;      // struct type key -> how it is written for C
     structs util.Buf;            // struct definitions, dependencies first
 }
 
@@ -190,13 +192,12 @@ func (h *header) body(u *ast.Type) string {
     b: util.Buf;
     b.Add("{");
     used := make(map[string]bool);
-    for (i, f := range h.c.FieldsOf(u)) {
-        name := "";
-        if (check.IsBlankField(f)) name = "_ocean_pad" + strconv.Itoa(i);
-        else if (f.name != "") name = fieldName(f.name);
+    for (_, m := range h.view(u).members) {
+        name := m.name;
+        if (name != "" && !m.pad) name = fieldName(name);
         if (name != "") name = uniqueName(&used, name);
-        b.Add(" ").Add(h.declarator(f.ty, name));
-        if (name != "") b.Add(memberAttrs(f));
+        b.Add(" ").Add(h.declarator(m.ty, name));
+        if (name != "") b.Add(memberAttrs(m.pack, m.align));
         b.Add(";");
     }
     b.Add(" }");
@@ -205,10 +206,214 @@ func (h *header) body(u *ast.Type) string {
 
 // memberAttrs spells a field's pack and align(n) as C member attributes:
 // packed gives alignment 1, which aligned(n) then raises to exactly n.
-func memberAttrs(f *ast.FieldInfo) string {
-    if (f.pack && f.align > 0) return " __attribute__((packed, aligned(" + strconv.Itoa(f.align) + ")))";
-    if (f.pack) return " __attribute__((packed))";
-    if (f.align > 0) return " __attribute__((aligned(" + strconv.Itoa(f.align) + ")))";
+func memberAttrs(pack bool, align int) string {
+    if (pack && align > 0) return " __attribute__((packed, aligned(" + strconv.Itoa(align) + ")))";
+    if (pack) return " __attribute__((packed))";
+    if (align > 0) return " __attribute__((aligned(" + strconv.Itoa(align) + ")))";
+    return "";
+}
+
+// ---- blank fields ----
+//
+// A blank field is padding to Ocean, which the C convention ignores when it
+// passes a struct, but C has no unnamed members: a padding member would be
+// passed as data. So the header writes a struct's blank fields as nothing
+// when C pads the same bytes by itself, and otherwise as padding members of
+// types the target passes as Ocean passes the padding: bytes, or on x86-64
+// float types, which keep an eightbyte of floats SSE. Each way is checked by laying out
+// and lowering the C struct (check.SyntheticStruct, backend.CFootprint); when
+// none passes the struct as Ocean does, its definition keeps bytes (for use
+// through pointers) and extern funcs passing it by value are left out.
+
+// member is one member the header writes for a struct: an Ocean field, or
+// padding standing for blank fields.
+struct member {
+    name string;
+    ty *ast.Type;    // the type written
+    syn *ast.Type;   // its C view: nested structs as the header writes them
+    pack bool;
+    align int;
+    off int;         // the Ocean offset (a field's)
+    pad bool;
+}
+
+// view is how the header writes a struct: its members, a synthetic type laid
+// out and passed as C will, and whether C passes it by value differently.
+struct view { members []*member; ty *ast.Type; mismatch bool; }
+
+func sameType(a *ast.Type, b *ast.Type) bool { return (a -> int) == (b -> int); }
+
+func (h *header) view(u *ast.Type) *view {
+    key := check.TypeKey(u);
+    if (v, ok := h.views[key]; ok) return v;
+    v := new(view);
+    h.views[key] = v;
+    fields := h.c.FieldsOf(u);
+    places := h.c.StructLayoutOf(u).places;
+    isUnion := u.sym.isUnion;
+    real := make([]*member);
+    blanks := false; changed := false;
+    for (i, f := range fields) {
+        if (check.IsBlankField(f)) { blanks = true; continue; }
+        m := new(member);
+        m.name = f.name; m.ty = f.ty; m.pack = f.pack; m.align = f.align;
+        m.off = i < len(places) ? places[i].offset : 0;
+        m.syn = h.synType(f.ty);
+        if (!sameType(m.syn, f.ty)) changed = true;
+        real.append(m);
+    }
+    v.members = real; v.ty = u;
+    if (!blanks && !changed) return v;
+    size := h.c.SizeOf(u); align := h.c.AlignOf(u);
+    tg := util.BuildTarget();
+    // the plainest first: no padding, bytes, then (x86-64 only) float types
+    ways := []string{"natural", "bytes"};
+    if (!isUnion && tg.arch == "x86_64" && tg.system != "windows") ways.append("float");
+    found := false;
+    for (_, way := range ways) {
+        ms := h.padded(real, way, isUnion, size, align);
+        syn, ok := h.synthesize(u, ms, isUnion, size, align);
+        if (!ok) continue;
+        same := backend.CFootprint(h.c, u, false) == backend.CFootprint(h.c, syn, false) &&
+            backend.CFootprint(h.c, u, true) == backend.CFootprint(h.c, syn, true);
+        if (same || !found) { v.members = ms; v.ty = syn; v.mismatch = !same; found = true; }
+        if (same) return v;
+    }
+    return v;
+}
+
+// synType is t as the header writes it: a struct (or a buffer of them) holding
+// blank fields becomes its C view; pointers and scalars stay.
+func (h *header) synType(t *ast.Type) *ast.Type {
+    u := check.Underlying(t);
+    if (u.kind == ast.TK.Struct && !check.IsComplex(u)) return h.view(u).ty;
+    if (u.kind == ast.TK.Buffer && u.len > 0) {
+        e := h.synType(u.elem);
+        if (sameType(e, u.elem)) return t;
+        return check.BufferOf(e, u.len);
+    }
+    return t;
+}
+
+// padded lists the members for one way of writing the blank fields:
+// "natural" leaves them out, "float" pads with float types where they fit and
+// bytes elsewhere, "bytes" pads with bytes.
+func (h *header) padded(real []*member, way string, isUnion bool, size int, align int) []*member {
+    ms := make([]*member);
+    k := 0;
+    if (isUnion) {
+        for (_, m := range real) ms.append(cloneMember(m));
+        if (way != "natural") ms.append(padMember(&k, check.BufferOf(check.TU8(), size), 0));
+        return ms;
+    }
+    // pad only what C does not: a gap the next field's alignment explains,
+    // or tail padding to the struct's alignment, is left to C
+    cur := 0;
+    for (_, m := range real) {
+        if (way != "natural" && m.off > cur && roundUp(cur, h.cFieldAlign(m)) != m.off) ms.append(padRun(&k, cur, m.off, way, align)...);
+        ms.append(cloneMember(m));
+        if (m.off + h.c.SizeOf(m.ty) > cur) cur = m.off + h.c.SizeOf(m.ty);
+    }
+    if (way != "natural" && roundUp(cur, align) != size) ms.append(padRun(&k, cur, size, way, align)...);
+    return ms;
+}
+
+// cFieldAlign is the alignment C gives a member with its attributes: its
+// type's, 1 when packed, raised (or set, when packed) by aligned(n).
+func (h *header) cFieldAlign(m *member) int {
+    a := m.pack ? 1 : h.c.AlignOf(m.syn);
+    if (m.align > 0 && (m.pack || m.align > a)) a = m.align;
+    return a;
+}
+
+func roundUp(n int, a int) int { return a <= 1 ? n : (n + a - 1) / a * a; }
+
+func cloneMember(m *member) *member {
+    n := new(member);
+    n.name = m.name; n.ty = m.ty; n.syn = m.syn; n.pack = m.pack; n.align = m.align; n.off = m.off; n.pad = m.pad;
+    return n;
+}
+
+func padMember(k *int, t *ast.Type, off int) *member {
+    m := new(member);
+    m.name = "_ocean_pad" + strconv.Itoa(*k);
+    *k = *k + 1;
+    m.ty = t; m.syn = t; m.off = off; m.pad = true;
+    return m;
+}
+
+// padRun pads bytes [from, to): with "float", doubles, floats and 16-bit
+// floats where their alignment (within the struct's) fits, which an x86-64
+// eightbyte of floats keeps SSE; bytes elsewhere.
+func padRun(k *int, from int, to int, way string, align int) []*member {
+    out := make([]*member);
+    p := from; run := -1;
+    for (p < to) {
+        t := zero(*ast.Type); n := 0;
+        if (way == "float") {
+            if (p % 8 == 0 && to - p >= 8 && align >= 8) { t = check.TFloat(); n = 8; }
+            else if (p % 4 == 0 && to - p >= 4 && align >= 4) { t = check.TF32(); n = 4; }
+            else if (p % 2 == 0 && to - p >= 2 && align >= 2) { t = check.TF16(); n = 2; }
+        }
+        if (n == 0) { if (run < 0) run = p; p++; continue; }
+        if (run >= 0) { out.append(bytePad(k, run, p)); run = -1; }
+        out.append(padMember(k, t, p));
+        p += n;
+    }
+    if (run >= 0) out.append(bytePad(k, run, p));
+    return out;
+}
+
+func bytePad(k *int, from int, to int) *member {
+    if (to - from == 1) return padMember(k, check.TU8(), from);
+    return padMember(k, check.BufferOf(check.TU8(), to - from), from);
+}
+
+// synthesize makes the C view of members and checks that C lays it out as
+// Ocean lays out the struct: the same size and alignment (raising the first
+// member's alignment when blank fields set the struct's), and every field at
+// its Ocean offset.
+func (h *header) synthesize(u *ast.Type, ms []*member, isUnion bool, size int, align int) (*ast.Type, bool) {
+    if (len(ms) == 0) return u, false;
+    syn := h.synStruct(u, ms, isUnion);
+    if (h.c.AlignOf(syn) < align) {
+        f := ms[0];
+        if (f.pack || f.align < align) f.align = align;
+        syn = h.synStruct(u, ms, isUnion);
+    }
+    if (h.c.SizeOf(syn) != size || h.c.AlignOf(syn) != align) return syn, false;
+    places := h.c.StructLayoutOf(syn).places;
+    for (i, m := range ms) {
+        if (i >= len(places) || (!isUnion && places[i].offset != m.off)) return syn, false;
+    }
+    return syn, true;
+}
+
+func (h *header) synStruct(u *ast.Type, ms []*member, isUnion bool) *ast.Type {
+    fs := make([]*ast.FieldInfo);
+    for (_, m := range ms) {
+        f := new(ast.FieldInfo);
+        f.name = m.name == "" ? "_ocean_anon" : m.name;
+        f.ty = m.syn; f.pack = m.pack; f.align = m.align;
+        fs.append(f);
+    }
+    return h.c.SyntheticStruct(u.sym.name + "_c", isUnion, fs);
+}
+
+// byValueProblem explains why C callers using the header would pass a struct
+// parameter or result of ft differently from Ocean (also through extern func
+// types it takes or returns), or returns "".
+func (h *header) byValueProblem(ft *ast.Type, depth int) string {
+    if (depth > 8) return "";
+    all := make([]*ast.Type);
+    all.append(ft.params...);
+    all.append(ft.results...);
+    for (_, t := range all) {
+        u := check.Underlying(t);
+        if (u.kind == ast.TK.Struct && !check.IsComplex(u) && h.view(u).mismatch)
+            return "C would pass " + check.TypeString(t) + " by value differently from Ocean on this target, since no C spelling of the padding its blank fields stand for is passed as padding here; pass a pointer";
+        if (check.IsCFunc(u)) { if (why := h.byValueProblem(check.Underlying(u.elem), depth + 1); why != "") return why; }
+    }
     return "";
 }
 
@@ -235,6 +440,7 @@ func CHeader(p *Program, path string) string {
     h.tags = make(map[string]string);
     h.owners = make(map[string]string);
     h.defined = make(map[string]bool);
+    h.views = make(map[string]*view);
     decls: util.Buf;
     // the built package first, so its structs keep their own names
     for (i := len(p.order) - 1; i >= 0; i--) {
@@ -242,6 +448,7 @@ func CHeader(p *Program, path string) string {
         if (pkg.std) continue;
         for (_, s := range pkg.syms) {
             if (s.kind != ast.SK.Func || !s.cexport || s.ty.kind != ast.TK.Func) continue;
+            if (why := h.byValueProblem(s.ty, 0); why != "") { decls.Add("/* ").Add(s.name).Add(" is left out: ").Add(why).Add(". */\n"); continue; }
             decls.Add(h.result(s.ty, s.name + "(" + h.params(s.ty, s.node.list) + ")")).Add(";\n");
         }
     }
