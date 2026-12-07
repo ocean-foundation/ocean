@@ -477,7 +477,9 @@ module). A module whose packages sit on both sides of another module in the
 import graph (one of its packages imports that module, which imports another
 of its packages, or two of its packages are imported at different depths)
 therefore has its libraries listed more than once, around that module's. A
-library repeated with nothing in between is listed once, and an object file
+library a module's `link` directives name again is listed again there
+(`link support consumer support`, for a `consumer` that needs `support`).
+A library repeated with nothing in between is listed once, and an object file
 (`.o`, `.obj`, `.bc`, `.ll`), which the linker includes whole wherever it is
 listed, appears only at its first position. Library builds (§4.6) ignore `link`: the program that
 links the library links them.
