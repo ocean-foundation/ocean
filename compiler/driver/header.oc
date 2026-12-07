@@ -17,6 +17,9 @@ struct header {
     defined map[string]bool;     // struct type key -> definition emitted
     views map[string]*view;      // struct type key -> how it is written for C
     structs util.Buf;            // struct definitions, dependencies first
+    ptrDepth int;                // > 0 while spelling a pointee: a declaration suffices
+    forward map[string]bool;     // struct type key -> forward declaration emitted
+    pending []*ast.Type;         // structs declared forward, still to define
 }
 
 // cKeywords are C and C++ keywords that cannot name a parameter or field.
@@ -101,13 +104,28 @@ func join(base string, inner string) string { return inner == "" ? base : base +
 // A read-only pointee (*const T, buffer<const T>) is const: const T *, or
 // T *const * when it is itself a pointer.
 func (h *header) pointer(elem *ast.Type, inner string, ro bool) string {
+    // a struct behind a pointer needs only a declaration (struct B;), so
+    // its definition can follow the structs that hold this one by value
+    h.ptrDepth++;
+    defer func() { h.ptrDepth--; }();
     if (check.IsCFunc(elem)) return h.funcPointer(check.Underlying(elem).elem, (ro ? "*const " : "*") + inner);
     e := check.Underlying(elem);
     c := ro ? "const " : "";
     if (!h.spellable(e, 0)) return c + join("void", "*" + inner);
-    if (e.kind == ast.TK.Buffer && e.len > 0) return c + h.declarator(e, "(*" + inner + ")");
+    // read-only array elements are const at their own level: int32_t
+    // *const (*p)[2] for pointers, const int32_t (*p)[2] for scalars
+    if (e.kind == ast.TK.Buffer && e.len > 0) return ro ? h.roDeclarator(e, "(*" + inner + ")") : h.declarator(e, "(*" + inner + ")");
     if (ro && (e.kind == ast.TK.Ptr || (e.kind == ast.TK.Buffer && e.len == -2))) return h.declarator(e, "const *" + inner);
     return c + h.declarator(e, "*" + inner);
+}
+
+// roDeclarator spells read-only storage of type t around inner: const goes
+// on the elements of arrays, and after the * of a pointer.
+func (h *header) roDeclarator(t *ast.Type, inner string) string {
+    u := check.Underlying(t);
+    if (u.kind == ast.TK.Buffer && u.len > 0) return h.roDeclarator(u.elem, inner + "[" + strconv.Itoa(u.len) + "]");
+    if (u.kind == ast.TK.Ptr || (u.kind == ast.TK.Buffer && u.len == -2)) return h.declarator(t, "const " + inner);
+    return "const " + h.declarator(t, inner);
 }
 
 // spellable reports whether C has a type with t's layout.
@@ -172,11 +190,33 @@ func (h *header) structRef(u *ast.Type) string {
         h.owners[tag] = key;
     }
     if (!isSetBool(h.defined, key)) {
+        if (h.ptrDepth > 0 && !u.sym.anon) {
+            if (!isSetBool(h.forward, key)) {
+                h.forward[key] = true;
+                h.structs.Add(kw).Add(tag).Add(";\n\n");
+                h.pending.append(u);
+            }
+            return kw + tag;
+        }
         h.defined[key] = true;
+        saved := h.ptrDepth;
+        h.ptrDepth = 0;   // its fields are held by value
         body := h.body(u);
+        h.ptrDepth = saved;
         h.structs.Add(kw).Add(tag).Add(" ").Add(body).Add(";\n\n");
     }
     return kw + tag;
+}
+
+// definePending defines the structs declared forward, and those they lead to.
+func (h *header) definePending() {
+    for (i := 0; i < len(h.pending); i++) {
+        saved := h.ptrDepth;
+        h.ptrDepth = 0;
+        h.structRef(h.pending[i]);
+        h.ptrDepth = saved;
+    }
+    h.pending = make([]*ast.Type);
 }
 
 func isSetBool(m map[string]bool, k string) bool { v, ok := m[k]; return ok && v; }
@@ -458,6 +498,8 @@ func CHeader(p *Program, path string) string {
     h.owners = make(map[string]string);
     h.defined = make(map[string]bool);
     h.views = make(map[string]*view);
+    h.forward = make(map[string]bool);
+    h.pending = make([]*ast.Type);
     decls: util.Buf;
     declared := make(map[string]bool);   // the C names of the functions declared
     // the built package first, so its structs keep their own names
@@ -476,6 +518,7 @@ func CHeader(p *Program, path string) string {
             if (ident != s.name || s.cname != "") label = " __asm__(\"" + check.CSymbolKey(s) + "\")";
             ident = uniqueName(&declared, ident);
             decls.Add(h.result(s.ty, ident + "(" + h.params(s.ty, s.node.list) + ")")).Add(label).Add(";\n");
+            h.definePending();
         }
     }
     guard := guardName(path);
