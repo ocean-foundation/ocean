@@ -466,13 +466,17 @@ Linker options (anything beginning with `-`) are rejected, so a dependency can
 add libraries and its own files but cannot otherwise change how the program is
 linked; options for one build go on the command line (`-ldflags "-lname -Ldir"`,
 §15).
-Inputs are passed after the program's object, dependents before their
-dependencies, each once. A module's inputs are placed by its first-loaded
-package (the deepest one in the import graph), so when one of its packages
-imports another module that imports another of its packages, its inputs come
-after that module's. An input that several modules list is passed once, at
-its last position, so a library that both a dependent and its dependency link
-follows the dependency's inputs. Library builds (§4.6) ignore `link`: the program that
+Inputs are passed after the program's object, so that every package's
+libraries come before those of each package it depends on, as a one-pass
+static link requires: walking the packages from dependents to dependencies,
+each places its module's inputs (once for consecutive packages of one
+module). A module whose packages sit on both sides of another module in the
+import graph (one of its packages imports that module, which imports another
+of its packages, or two of its packages are imported at different depths)
+therefore has its libraries listed more than once, around that module's. A
+library repeated with nothing in between is listed once, and an object file
+(`.o`, `.obj`, `.bc`, `.ll`), which the linker includes whole wherever it is
+listed, appears only at its first position. Library builds (§4.6) ignore `link`: the program that
 links the library links them.
 
 ### 4.3 Import resolution
