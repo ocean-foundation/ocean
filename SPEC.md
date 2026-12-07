@@ -2956,9 +2956,17 @@ executable. File paths are relative to the compiler's working directory.
   `and` and `not`) gets `_` appended, and a parameter named with one is left
   unnamed. A field or parameter whose C name repeats an earlier one in the
   same struct or parameter list gets `_2`, `_3`, ... appended (`class` and
-  `class_` become `class_` and `class__2`). A struct is tagged with
-  its Ocean name, prefixed with its package name (`pkg_Name`) when another
-  package's struct already took it; the built package names its structs first.
+  `class_` become `class_` and `class__2`). The keywords include C's
+  reserved spellings (`_Bool`, `_Atomic`, ...) and GNU's (`__int128`, ...).
+  A function whose name C cannot spell (`double`, or one with non-ASCII
+  letters) is declared under the C identifier (`double_`) with an assembler
+  label naming its symbol (`__asm__("double")`, `"_double"` on macOS). A
+  struct is tagged with its Ocean name (with `_` appended to a keyword),
+  prefixed with its package name (`pkg_Name`) when another package's struct
+  already took it; the built package names its structs first. An anonymous
+  struct is defined in place as a field's type, and tagged `ocean_anon`
+  (`ocean_anon_2`, ...) elsewhere, such as in a parameter, where C++ allows no
+  definition and two C spellings of it would be different types.
 - `ocean check --all-targets` runs the checker and IR generation (but not
   Clang, so no target toolchains are needed) for the package and its tests once
   per supported target, selecting each target's target blocks (§4.8), and
