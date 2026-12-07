@@ -24,6 +24,7 @@ func generate(p *Program) (string, bool) {
     res := backend.GenerateOutput(p.checker, p.checker.Packages(), p.build.Root(), opts);
     p.usesFFI = res.UsesFFI;
     p.usesCurl = res.UsesCurl;
+    p.usesF128 = strings.Contains(res.IR, "fp128");
     return res.IR, res.Ok;
 }
 
@@ -33,8 +34,61 @@ func optLevel() string {
     return "-O1";
 }
 
-// runtimeSources writes the runtime C files needed by a program into dir.
-func runtimeSources(p *Program, dir string) []string {
+// softFloatTarget reports a target whose C runtime lacks compiler-rt's
+// binary128 routines (__addtf3 and the rest), which LLVM calls for fp128:
+// Apple's, and LLVM-MinGW's for ARM64, where long double is double.
+func softFloatTarget(t util.Target) bool { return t.system == "macos" || (t.system == "windows" && t.arch == "aarch64"); }
+
+// forceSoftFloat makes every target link the binary128 routines, for tests.
+forceSoftFloat: bool;
+
+// usesSoftFloat reports a program that links the binary128 routines.
+func usesSoftFloat(p *Program) bool { return p.usesF128 && (forceSoftFloat || softFloatTarget(util.BuildTarget())); }
+
+// softFloatSources writes compiler-rt's binary128 routines into dir as LLVM
+// IR. C has no binary128 type on these targets, so the C is compiled for
+// Linux on the same architecture, where it has one, and the IR is stripped of
+// that target: the routines take fp128 in IR, so they pass it as LLVM's own
+// libcalls do on the target.
+func softFloatSources(dir string, target util.Target) ([]string, bool) {
+    sub := dir + "/softfp";
+    if (!util.MkdirAll(sub)) { util.Stderr("ocean: cannot create " + sub + "\n"); return make([]string), false; }
+    files := runtime.SoftFloat();
+    for (i := 0; i + 1 < len(files); i += 2) {
+        if (!util.WriteFile(sub + "/" + files[i], files[i + 1])) { util.Stderr("ocean: cannot write " + files[i] + "\n"); return make([]string), false; }
+    }
+    out := make([]string);
+    clang := clangTargetArgs(target)[0];
+    for (i := 0; i + 1 < len(files); i += 2) {
+        name := files[i];
+        if (!strings.HasPrefix(name, "tf") || !strings.HasSuffix(name, ".c")) continue;   // tf*.c group the routines
+        if (strings.HasSuffix(name, "_x86.c") && target.arch != "x86_64") continue;      // f80 and bfloat ones
+        ll := sub + "/" + name[:len(name) - 2] + ".ll";
+        args := make([]string);
+        args.append(clang, "--target=" + target.arch + "-unknown-linux-gnu", "-ffreestanding", "-DCOMPILER_RT_HAS_FLOAT16",
+            optLevel(), "-w", "-S", "-emit-llvm", sub + "/" + name, "-o", ll);
+        st, msg := util.RunCapture(args.array());
+        if (st.Failed || st.Code != 0) {
+            if (msg != "") util.Stderr(msg);
+            util.Stderr("backend error: could not compile the binary128 routines with " + clang + "\n");
+            return make([]string), false;
+        }
+        text, ok := util.ReadFile(ll);
+        if (!ok) { util.Stderr("ocean: cannot read " + ll + "\n"); return make([]string), false; }
+        kept: util.Buf;
+        for (_, line := range strings.Split(text, "\n")) {
+            if (strings.HasPrefix(line, "target datalayout") || strings.HasPrefix(line, "target triple")) continue;
+            kept.Add(line).Add("\n");
+        }
+        if (!util.WriteFile(ll, kept.String())) { util.Stderr("ocean: cannot write " + ll + "\n"); return make([]string), false; }
+        out.append(ll);
+    }
+    return out, true;
+}
+
+// runtimeSources writes the runtime files needed by a program into dir: C,
+// and LLVM IR (.ll) for the binary128 routines where the target lacks them.
+func runtimeSources(p *Program, dir string) ([]string, bool) {
     files := make([]string);
     core := dir + "/ocean_core.c";
     util.WriteFile(core, runtime.Core());
@@ -46,7 +100,7 @@ func runtimeSources(p *Program, dir string) []string {
         libc := dir + "/ocean_wasm.c";
         util.WriteFile(libc, "#define OCEAN_WASM_IMPL\n#include \"ocean_wasm.h\"\n");
         files.append(libc);
-        return files;
+        return files, true;
     }
     if (p.checker.UsesThreads()) {
         th := dir + "/ocean_threads.c";
@@ -63,7 +117,12 @@ func runtimeSources(p *Program, dir string) []string {
         util.WriteFile(pr, runtime.Process());
         files.append(pr);
     }
-    return files;
+    if (usesSoftFloat(p)) {
+        soft, ok := softFloatSources(dir, util.BuildTarget());
+        if (!ok) return files, false;
+        files.append(soft...);
+    }
+    return files, true;
 }
 
 // clangArgs applies the same target and sysroot to IR, runtime C, and linking.
@@ -169,7 +228,9 @@ func compileProgram(p *Program, ir string, output string, staticLink bool) bool 
         parts := make([]string);
         all := make([]string);
         all.append(irPath);
-        all.append(runtimeSources(p, dir)...);
+        rts, rok := runtimeSources(p, dir);
+        if (!rok) { util.RemoveAll(dir); return false; }
+        all.append(rts...);
         for (i, f := range all) {
             o := dir + "/part" + strconv.Itoa(i) + ".o";
             cargs := clangArgs([]string{optLevel(), "-w", "-Wno-override-module", "-c"});
@@ -268,7 +329,8 @@ func compileUncached(p *Program, ir string, output string, staticLink bool) bool
         util.Stderr(p.checker.UsesThreads() ? "backend error: threads and sync are unavailable on WebAssembly\n" : p.usesFFI ? "backend error: C variadic calls are unavailable on WebAssembly\n" : "backend error: native processes are unavailable on WebAssembly\n");
         util.RemoveAll(dir); return false;
     }
-    rts := runtimeSources(p, dir);
+    rts, rok := runtimeSources(p, dir);
+    if (!rok) { util.RemoveAll(dir); return false; }
     target := util.BuildTarget();
     staged, sok := util.CreateStagingPath(output, p.isLibrary || target.Wasm() ? 420 : 493,
         p.isLibrary ? "" : target.ExeSuffix());
@@ -310,8 +372,8 @@ func compileUncached(p *Program, ir string, output string, staticLink bool) bool
         if (!localizeELF(p, staged, target))
             util.Stderr("note: " + output + " keeps the Ocean runtime's symbols global (llvm-link and opt were not found), so it cannot share a C program with another Ocean library\n");
     } else {
-        args.append("-x", "ir", irPath, "-x", "c");
-        args.append(rts...);
+        args.append("-x", "ir", irPath);
+        for (_, f := range rts) args.append("-x", strings.HasSuffix(f, ".ll") ? "ir" : "c", f);
         args.append("-x", "none", "-o", staged);
         if (targetWasm()) appendLinkInputs(p, &args);
         else if (!appendLinkFlags(p, &args, staticLink)) { util.RemoveAll(dir); util.Remove(staged); return false; }
@@ -352,11 +414,13 @@ func selfContainedIR(p *Program, ir string) (string, bool) {
     out: util.Buf;
     out.Add(ir);
     if (!strings.HasSuffix(ir, "\n")) out.Add("\n");
-    for (i, f := range runtimeSources(p, dir)) {
+    rts, rok := runtimeSources(p, dir);
+    if (!rok) { util.RemoveAll(dir); return "", false; }
+    for (i, f := range rts) {
         asmPath := dir + "/rt" + strconv.Itoa(i) + ".s";
-        cargs := clangArgs([]string{optLevel(), "-w", "-S", "-g0", "-fno-asynchronous-unwind-tables"});
+        cargs := clangArgs([]string{optLevel(), "-w", "-Wno-override-module", "-S", "-g0", "-fno-asynchronous-unwind-tables"});
         if (p.isLibrary) cargs.append("-DOC_LIBRARY");
-        cargs.append("-x", "c", f, "-o", asmPath);
+        cargs.append("-x", strings.HasSuffix(f, ".ll") ? "ir" : "c", f, "-o", asmPath);
         if (!clangRun(p, cargs)) { util.RemoveAll(dir); return "", false; }
         text, rok := util.ReadFile(asmPath);
         if (!rok) { util.Stderr("ocean: could not read runtime assembly\n"); util.RemoveAll(dir); return "", false; }
