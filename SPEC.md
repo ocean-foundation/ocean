@@ -2309,7 +2309,10 @@ AsmLabel    = 'asm' '(' string ')' .
   variadic arguments, where they are not promoted. libffi has no 16-bit
   floats, so they cannot be passed in calls whose arguments are expanded at
   run time (a compile error for a parameter or result, a panic for an
-  expanded element). C has neither type on WebAssembly.
+  expanded element). C has neither type on WebAssembly, so there they cannot
+  appear in an extern declaration, an `extern func`, an extern func type or
+  an extern variable (an error), nor can `f128` (or `complex<f128>`) on macOS
+  and Windows on ARM64, where C has no binary128 type.
 - Passing an integer wider than 64 bits to an extern, other than to a 128-bit
   parameter, including as a variadic argument, is an error ("integers wider
   than 64 bits require an explicit narrowing cast for C interoperability"),
