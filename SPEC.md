@@ -955,8 +955,9 @@ FieldName   = identifier | '_' .
   zeroed with its struct, copied bytewise with it, and ignored by equality,
   hashing, printing, and reflection. Positional literals skip blank fields
   (`S{1, 2}` sets the first two named fields), and a keyed literal cannot
-  name one. A blank bitfield is padding bits (§6.7.4). A blank field must be plain data (§6.7.2: scalars, pointers,
-  buffers, and structs or unions of them) and cannot be a bitfield.
+  name one. A blank bitfield is padding bits (§6.7.4). A blank field that is
+  not a bitfield must be plain data (§6.7.2: scalars, pointers, buffers, and
+  structs or unions of them).
 - **Value parameters** `struct Config(size int, tag string) { value int; }`
   declare immutable fields placed **before** the body fields, in parameter
   order. The full field order is value parameters then body fields. Value
@@ -1091,7 +1092,8 @@ struct Outer { tag int; val union { i i32; f f32; }; }
   package). They are never identical to a named struct.
 - Fields follow the rules of named structs and unions (§6.7, §6.7.2), except
   that anonymous types have no type or value parameters of their own, and
-  array lengths in their fields must be integer literals.
+  array lengths in their fields must be constant lengths (§8): `[1 + 1]int`
+  is allowed, a runtime length is not.
 - Fields may mention type parameters of an enclosing generic declaration:
   `func pair<T>(a, b T) struct { first T; second T; }`. Each instantiation
   gives the anonymous type of the substituted fields, so `pair<int>` returns
@@ -1357,8 +1359,9 @@ and ignored for identity. A final `...T` marks a variadic parameter.
     globals), and from `->` conversion of a raw pointer, buffer, or integer.
   - For `->` it is a raw pointer (§7.5): it converts to and from any pointer
     type, unsized buffer, or integer, reinterpreting the code address as a C
-    cast does (`f -> *u8` to read code bytes, `p -> extern func(i32) i32`).
-    Using the result as a pointer of another type is unchecked: `f -> *[]int`
+    cast does (`f -> (*u8)` to read code bytes, `p -> (extern func(i32) i32)`;
+    a multi-token cast type is parenthesized). Using the result as a pointer
+    of another type is unchecked: `f -> (*[]int)`
     compiles, and using it reads code as an array.
   - Calling one, `f(args)`, passes the arguments exactly as for an extern call
     (§11.6). Calling a null value panics like an uninitialized function value.
@@ -1591,7 +1594,7 @@ are `string`.
 - both are raw pointers or buffers (`*T ↔ *U`, `buffer<T> ↔ buffer<U>`):
   reinterpretation of address (except between `*string` and mutable
   pointers/buffers such as `*[]i8` or `buffer<i8>`). Extern func types
-  (§6.13) count as raw pointers, so `f -> *T` and `p -> extern func(P) R`
+  (§6.13) count as raw pointers, so `f -> (*T)` and `p -> (extern func(P) R)`
   convert directly, without going through `*void`;
 - both are fixed arrays (`[M]T → [N]U`, e.g. `[8]i32 → [4]i64`): permitted only
   when both element types are **unowned** and total payload byte sizes are equal
@@ -1647,7 +1650,7 @@ whose initializer is a constant length (`N`, or `pkg.N` from another
 package), `sizeof(T)` or `sizeof(expr)` of a type with a fixed layout and no
 type parameters (`buffer<u8, sizeof(Header)>`), a cast of a constant length
 to an integer type, which wraps to that type (`[2 -> I]T`; `(300 -> u8)` is
-44), or unary `-`/`+`/`~` and binary `+ - * / % << >> & | ^` on constant
+44), or unary `-`/`~` and binary `+ - * / % << >> & | ^` on constant
 lengths (`[N * 2 + 1]T`); it is a
 compile-time length (`[0]T` is allowed; `buffer<T, 0>` is an error). A type
 cannot contain its own size: `struct S { b buffer<u8, sizeof(S)>; }` is an
@@ -2254,7 +2257,8 @@ AsmLabel    = 'asm' '(' string ')' .
 - **Extern variables.** `extern T name;` declares a C global variable, used
   as `extern.name`: read, assigned, and addressed (`&extern.name` is `*T`)
   like an Ocean variable, with no ownership. `extern const T name;` declares
-  one Ocean cannot assign or take the address of. `T` must be a C type: a C ABI
+  one Ocean cannot assign or take a mutable address of: `&extern.name` is a
+  `*const T` (§6.4). `T` must be a C type: a C ABI
   scalar, pointer (including an unsized `buffer<T>`, C's `T *`), extern func
   type, sized `buffer<T, N>` (C's `T name[N]`), or C-compatible struct.
   Since a variable shares C's storage rather than passing a copy, its struct
