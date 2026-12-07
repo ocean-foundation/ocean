@@ -689,6 +689,22 @@ static int wide_scaled_equal(const OcType *t, const void *v, int fneg, unsigned 
 static void to_wide(const OcType *t, int neg, uint64_t m, int64_t e2, unsigned char out[16]) {
     memset(out, 0, 16);
     int lead = 63; while (!(m >> lead)) lead--;
+    if (e2 + lead + 16383 <= 0) {
+        /* below the normal range: a subnormal with exponent field 0, its
+           significand the value in units of the smallest subnormal (2^-16445
+           in f80, 2^-16494 in f128); exact for every f80 and binary64 value */
+        uint16_t sign = neg ? 0x8000u : 0;
+        if (t->bits == 80) {
+            uint64_t mant = e2 + 16445 >= 0 ? m << (e2 + 16445) : m >> -(e2 + 16445);
+            memcpy(out, &mant, 8); memcpy(out + 8, &sign, 2);
+            return;
+        }
+        unsigned __int128 v = e2 + 16494 >= 0 ? (unsigned __int128)m << (e2 + 16494) : (unsigned __int128)(m >> -(e2 + 16494));
+        v |= (unsigned __int128)sign << 112;
+        uint64_t lo = (uint64_t)v, hi = (uint64_t)(v >> 64);
+        memcpy(out, &lo, 8); memcpy(out + 8, &hi, 8);
+        return;
+    }
     uint64_t exp = (uint64_t)(e2 + lead + 16383);
     uint64_t se = (neg ? 0x8000u : 0) | exp;
     if (t->bits == 80) {
