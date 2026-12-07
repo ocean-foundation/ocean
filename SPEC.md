@@ -2625,7 +2625,9 @@ files Clang evaluates, so no C is parsed by hand.
   translated as needed: structs used only through pointers become opaque
   handles, and other typedefs resolve to their underlying types.
 - **Types.** C integer and float types map by size on each target (`long` is
-  `i32` on Windows and Wasm); `char *` becomes `buffer<i8>`, `void *`
+  `i32` on Windows and Wasm), plain `char` as `i8`, except that a `char`
+  passed or returned by value on RISC-V, where it is unsigned and
+  zero-extended, is `u8`; `char *` becomes `buffer<i8>`, `void *`
   `*void`, and a pointer to a const type (`const char *`, `const void *`,
   `const T *`, or through a typedef of a const type) the read-only
   `buffer<const i8>`, `*const void`, or `*const T` (§6.4), while a const
