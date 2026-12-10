@@ -244,8 +244,9 @@ func compileProgram(p *Program, ir string, output string, staticLink bool) bool 
     if (p.isLibrary) {
         key := cacheKey(p, ir, staticLink);
         if (cacheLookup(key, output, 420)) return true;
-        if (!compileUncached(p, ir, output, staticLink)) return false;
-        cacheStore(key, output);
+        ok2, cacheable := compileUncachedChecked(p, ir, output, staticLink);
+        if (!ok2) return false;
+        if (cacheable) cacheStore(key, output);
         return true;
     }
     if (root == "") return compileUncached(p, ir, output, staticLink);
@@ -366,29 +367,36 @@ func appendDependencyLinkFlags(target util.Target, args *[]string, ffi bool, cur
 }
 
 func compileUncached(p *Program, ir string, output string, staticLink bool) bool {
+    ok, _ := compileUncachedChecked(p, ir, output, staticLink);
+    return ok;
+}
+
+func compileUncachedChecked(p *Program, ir string, output string, staticLink bool) (bool, bool) {
     dir, ok := util.MakeTempDir("ocean-build-");
-    if (!ok) { util.Stderr("ocean: cannot create temporary directory\n"); return false; }
+    if (!ok) { util.Stderr("ocean: cannot create temporary directory\n"); return false, false; }
     irPath := dir + "/program.ll";
-    if (!util.WriteFile(irPath, ir)) { util.Stderr("ocean: could not create IR file\n"); util.RemoveAll(dir); return false; }
+    if (!util.WriteFile(irPath, ir)) { util.Stderr("ocean: could not create IR file\n"); util.RemoveAll(dir); return false, false; }
     if (targetWasm() && (p.checker.UsesThreads() || p.usesFFI || usesPackage(p, "os/exec"))) {
         util.Stderr(p.checker.UsesThreads() ? "backend error: threads and sync are unavailable on WebAssembly\n" : p.usesFFI ? "backend error: C variadic calls are unavailable on WebAssembly\n" : "backend error: native processes are unavailable on WebAssembly\n");
-        util.RemoveAll(dir); return false;
+        util.RemoveAll(dir); return false, false;
     }
     rts, rok := runtimeSources(p, dir);
-    if (!rok) { util.RemoveAll(dir); return false; }
+    if (!rok) { util.RemoveAll(dir); return false, false; }
     target := util.BuildTarget();
     staged, sok := util.CreateStagingPath(output, p.isLibrary || target.Wasm() ? 420 : 493,
         p.isLibrary ? "" : target.ExeSuffix());
-    if (!sok) { util.Stderr("could not create output: " + util.OutputError(output, false) + "\n"); util.RemoveAll(dir); return false; }
+    if (!sok) { util.Stderr("could not create output: " + util.OutputError(output, false) + "\n"); util.RemoveAll(dir); return false, false; }
     args := clangArgs([]string{optLevel(), "-w", "-Wno-override-module"});
     if (targetWasm()) {
         args = clangArgs([]string{"-O1", "-w", "-Wno-override-module"});
         args.append(wasmCompileFlags(dir)...);
         if (!p.isLibrary) args.append("-nostdlib", "-Wl,--no-entry", "-Wl,--export=main", "-Wl,--allow-undefined", "-Wl,--gc-sections");
     }
+    cacheable := true;
     if (p.isLibrary && privateLibrary(p, dir, irPath, rts, staged, target)) {
         // one object whose only global symbols are the extern funcs
     } else if (p.isLibrary) {
+        if (libraryPrivateMode(target) == "bitcode") cacheable = false;
         objs := make([]string);
         all := make([]string);
         all.append(irPath);
@@ -400,7 +408,7 @@ func compileUncached(p *Program, ir string, output string, staticLink bool) bool
             if (strings.HasSuffix(f, ".ll")) cargs.append("-x", "ir");
             else cargs.append("-x", "c");
             cargs.append(f, "-o", obj);
-            if (!clangRun(p, cargs)) { util.RemoveAll(dir); util.Remove(staged); return false; }
+            if (!clangRun(p, cargs)) { util.RemoveAll(dir); util.Remove(staged); return false, false; }
             objs.append(obj);
         }
         // Seed the reserved path with an empty archive for llvm-ar.
@@ -408,25 +416,33 @@ func compileUncached(p *Program, ir string, output string, staticLink bool) bool
             util.Stderr("could not initialize staged archive: " + util.OutputError(staged, false) + "\n");
             util.RemoveAll(dir);
             util.Remove(staged);
-            return false;
+            return false, false;
         }
         largs := objectLinkArgs(staged);
         largs.append(objs...);
-        if (!clangRun(p, largs)) { util.RemoveAll(dir); util.Remove(staged); return false; }
+        if (!clangRun(p, largs)) { util.RemoveAll(dir); util.Remove(staged); return false, false; }
         // without llvm-link and opt, an ELF object can still have its other symbols made local
-        if (!localizeELF(p, staged, target))
+        if (!localizeELF(p, staged, target)) {
+            if (libraryPrivateMode(target) == "objcopy") cacheable = false;
             util.Stderr("note: " + output + " keeps the Ocean runtime's symbols global (llvm-link and opt were not found), so it cannot share a C program with another Ocean library\n");
+        }
     } else {
         args.append("-x", "ir", irPath);
         for (_, f := range rts) args.append("-x", strings.HasSuffix(f, ".ll") ? "ir" : "c", f);
         args.append("-x", "none", "-o", staged);
         if (targetWasm()) appendLinkInputs(p, &args);
-        else if (!appendLinkFlags(p, dir, &args, staticLink)) { util.RemoveAll(dir); util.Remove(staged); return false; }
-        if (!clangRun(p, args)) { util.RemoveAll(dir); util.Remove(staged); return false; }
+        else if (!appendLinkFlags(p, dir, &args, staticLink)) { util.RemoveAll(dir); util.Remove(staged); return false, false; }
+        if (!clangRun(p, args)) { util.RemoveAll(dir); util.Remove(staged); return false, false; }
     }
     util.RemoveAll(dir);
-    if (!util.Rename(staged, output)) { util.Stderr("could not save output: " + util.OutputError(output, true) + "\n"); util.Remove(staged); return false; }
-    return true;
+    if (!util.Rename(staged, output)) { util.Stderr("could not save output: " + util.OutputError(output, true) + "\n"); util.Remove(staged); return false, false; }
+    return true, cacheable;
+}
+
+func libraryPrivateMode(target util.Target) string {
+    if (llvmTool(target, "llvm-link") != "" && llvmTool(target, "opt") != "") return "bitcode";
+    if (target.system == "linux" && (llvmTool(target, "llvm-objcopy") != "" || target.IsHost())) return "objcopy";
+    return "global";
 }
 
 func emitAsmByte(out *util.Buf, ch i8) {
