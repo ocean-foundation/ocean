@@ -1661,9 +1661,8 @@ parameter) is evaluated at runtime (once, at the declaration) and must have
 integer type; only local variables and the fields of structs with value
 parameters may have runtime lengths. Globals, other struct fields, and type
 declarations require constant lengths. Negative constant counts are
-compile-time errors for arrays; `buffer<T, -1>` is treated as a runtime-sized
-buffer. A negative runtime length stops the program with a runtime error
-naming the length.
+compile-time errors for arrays and buffers. A negative runtime length stops
+the program with a runtime error naming the length.
 
 `zero` is evaluated at compile time where applicable, but is not accepted
 as a constant length.
