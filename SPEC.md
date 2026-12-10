@@ -2248,9 +2248,11 @@ AsmLabel    = 'asm' '(' string ')' .
   assembler-level name, used exactly: the target's C symbol prefix is not
   added, so on macOS `asm("_fopen$UNIX2003")` names the symbol that C's
   `fopen` there binds. It is a non-empty string of letters, digits, `_`,
-  `$`, `.` and `@`. Every redeclaration of the name in its package must give
-  the same label (or none). Agreement between declarations (below) is by C
-  symbol: two declarations of different names that bind one symbol must
+  `$`, `.` and `@`. Every redeclaration of the name in its package must bind
+  the same C symbol: an omitted label and a label naming the symbol the
+  bare name binds on the target (`extern i32 abs(i32);` and
+  `extern i32 abs(i32) asm("abs");` on Linux) are the same declaration.
+  Agreement between declarations (below) is by C symbol: two declarations of different names that bind one symbol must
   agree, and `extern T f();` and `extern T g() asm("f");` (`asm("_f")` on
   macOS) are declarations of one symbol.
 
