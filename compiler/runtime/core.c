@@ -839,41 +839,94 @@ static uint64_t hash_twos_comp(const unsigned char *b, int64_t n, int neg) {
     for (int64_t i = 0; i < used; i++) { h ^= b[i]; h *= 1099511628211ULL; }
     return mix(h);
 }
+static uint64_t hash_float_exact(int neg, unsigned __int128 m, int64_t shift) {
+    uint64_t mlo = (uint64_t)m, mhi = (uint64_t)(m >> 64);
+    int tz = mlo ? __builtin_ctzll(mlo) : 64 + __builtin_ctzll(mhi);
+    m >>= tz;
+    shift += tz;
+    mlo = (uint64_t)m; mhi = (uint64_t)(m >> 64);
+    if (shift >= 0) {
+        int blen = mhi ? 128 - __builtin_clzll(mhi) : 64 - __builtin_clzll(mlo);
+        int64_t tot = shift + blen;
+        if (!neg && tot <= 64) return mix(mlo << shift);
+        if (neg && (tot <= 63 || (m == 1 && shift == 63))) {
+            uint64_t mag = mlo << shift;
+            return mix((uint64_t)0 - mag);
+        }
+        int64_t nbytes = (tot + 7) / 8 + 1;
+        unsigned char stack_buf[256];
+        size_t buf_sz = checked_i64_size(nbytes);
+        unsigned char *buf = buf_sz <= sizeof(stack_buf) ? stack_buf : xmalloc(buf_sz);
+        memset(buf, 0, buf_sz);
+        for (int64_t i = 0; i < nbytes; i++) {
+            int64_t bit = i * 8 - shift;
+            unsigned char b = 0;
+            if (bit >= 0 && bit < 128) b = (unsigned char)(m >> bit);
+            else if (bit < 0 && bit > -8) b = (unsigned char)(m << (-bit));
+            buf[i] = b;
+        }
+        if (neg) {
+            int carry = 1;
+            for (int64_t i = 0; i < nbytes; i++) {
+                int x = (unsigned char)~buf[i] + carry;
+                buf[i] = (unsigned char)x;
+                carry = x >> 8;
+            }
+        }
+        uint64_t h = hash_twos_comp(buf, nbytes, neg);
+        if (buf != stack_buf) free(buf);
+        return h;
+    }
+    uint64_t h = 0x9e3779b97f4a7c15ULL ^ (uint64_t)(neg ? 1 : 0);
+    h = mix(h ^ mlo);
+    h = mix(h ^ mhi);
+    h = mix(h ^ (uint64_t)shift);
+    return h;
+}
+static uint64_t hash_float(const OcType *t, const void *p) {
+    if (t->bits == 80) {
+        unsigned char b[16]; memcpy(b, p, 16);
+        uint64_t lo, hi; memcpy(&lo, b, 8); memcpy(&hi, b + 8, 8);
+        uint16_t se = (uint16_t)hi;
+        int neg = se >> 15, exp = se & 0x7fff;
+        if (exp == 0x7fff) {
+            if ((lo & 0x7fffffffffffffffULL) != 0) return mix(0x7ff8000000000001ULL ^ 0x9e3779b97f4a7c15ULL);
+            return mix((neg ? 0xfff0000000000000ULL : 0x7ff0000000000000ULL) ^ 0x9e3779b97f4a7c15ULL);
+        }
+        if (lo == 0) return mix(0);
+        int64_t shift = (exp ? exp - 16383 : 1 - 16383) - 63;
+        return hash_float_exact(neg, (unsigned __int128)lo, shift);
+    }
+    if (t->bits == 128) {
+        unsigned char b[16]; memcpy(b, p, 16);
+        uint64_t lo, hi; memcpy(&lo, b, 8); memcpy(&hi, b + 8, 8);
+        int neg = (int)(hi >> 63), exp = (int)((hi >> 48) & 0x7fff);
+        uint64_t fhi = hi & 0xffffffffffffULL;
+        if (exp == 0x7fff) {
+            if (fhi || lo) return mix(0x7ff8000000000001ULL ^ 0x9e3779b97f4a7c15ULL);
+            return mix((neg ? 0xfff0000000000000ULL : 0x7ff0000000000000ULL) ^ 0x9e3779b97f4a7c15ULL);
+        }
+        unsigned __int128 m = ((unsigned __int128)fhi << 64) | lo;
+        if (exp) m |= (unsigned __int128)1 << 112;
+        if (m == 0) return mix(0);
+        int64_t shift = (exp ? exp - 16383 : 1 - 16383) - 112;
+        return hash_float_exact(neg, m, shift);
+    }
+    double fv = oc_load_float(t, p);
+    if (fv != fv) return mix(0x7ff8000000000001ULL ^ 0x9e3779b97f4a7c15ULL);
+    if (fv == 0) return mix(0);
+    uint64_t bits; memcpy(&bits, &fv, 8);
+    int neg = (int)(bits >> 63), exp = (int)((bits >> 52) & 0x7ff);
+    if (exp == 0x7ff) return mix((neg ? 0xfff0000000000000ULL : 0x7ff0000000000000ULL) ^ 0x9e3779b97f4a7c15ULL);
+    unsigned __int128 m = bits & ((1ULL << 52) - 1);
+    int64_t shift = exp ? exp - 1075 : -1074;
+    if (exp) m |= (unsigned __int128)1 << 52;
+    return hash_float_exact(neg, m, shift);
+}
 static uint64_t hash_number(const OcType *t, const void *p) {
+    if (t->kind == K_FLOAT) return hash_float(t, p);
     int64_t iv = 0; uint64_t uv = 0; double fv = 0; int us = 0;
     int k = num_of(t, p, &iv, &uv, &fv, &us);
-    if (k == 2) {
-        if (fv == 0) return mix(0);
-        if (integral(fv)) {
-            if (fv >= -9223372036854775808.0 && fv < 9223372036854775808.0) return mix((uint64_t)(int64_t)fv);
-            if (fv >= 0 && fv < 18446744073709551616.0) return mix((uint64_t)fv);
-            int neg = fv < 0;
-            double af = neg ? -fv : fv;
-            uint64_t bits; memcpy(&bits, &af, 8);
-            int exp = (int)((bits >> 52) & 0x7ff);
-            uint64_t m = (bits & ((1ull << 52) - 1)) | (1ull << 52);
-            int shift = exp - 1075;
-            int nbytes = (shift + 53 + 7) / 8 + 1;
-            unsigned char buf[136] = {0};
-            for (int i = 0; i < nbytes; i++) {
-                int bit = i * 8 - shift;
-                unsigned char b = 0;
-                if (bit >= 0 && bit < 64) b = (unsigned char)(m >> bit);
-                else if (bit < 0 && bit > -8) b = (unsigned char)(m << (-bit));
-                buf[i] = b;
-            }
-            if (neg) {
-                int carry = 1;
-                for (int i = 0; i < nbytes; i++) {
-                    int x = (unsigned char)~buf[i] + carry;
-                    buf[i] = (unsigned char)x;
-                    carry = x >> 8;
-                }
-            }
-            return hash_twos_comp(buf, nbytes, neg);
-        }
-        uint64_t bits; memcpy(&bits, &fv, 8); return mix(bits ^ 0x9e3779b97f4a7c15ULL);
-    }
     if (k == 1) return mix(us ? uv : (uint64_t)iv);
     if (k == 3) {
         int64_t n = (t->bits + 7) / 8;
@@ -1112,7 +1165,7 @@ void oc_destroy(void *slot, const OcType *t) {
     case K_STRUCT:
         for (int64_t i = 0; i < t->nfields; i++) {
             const OcField *f = &t->fields[i];
-            if (f->bits) continue;
+            if (f->bits || !owned(f->type)) continue;
             OcAligned al; char *q = aligned_in(&al, (char *)slot + f->offset, f->type);
             oc_destroy(q, f->type);
             aligned_out(&al, (char *)slot + f->offset, f->type, 1);
@@ -1123,6 +1176,7 @@ void oc_destroy(void *slot, const OcType *t) {
         if (tag < 0 || tag >= t->nvariants) break;
         const OcVariant *v = &t->variants[tag];
         for (int64_t i = 0; i < v->nfields; i++) {
+            if (!owned(v->fields[i].type)) continue;
             char *fp = (char *)slot + t->payloadOffset + v->fields[i].offset;
             OcAligned al; char *q = aligned_in(&al, fp, v->fields[i].type);
             oc_destroy(q, v->fields[i].type);
@@ -1702,7 +1756,11 @@ void *oc_reflect_fields(const OcType *t, const void *data) {
                 oc_copy(&out[i].value, q, f->type);
                 aligned_out(&al, NULL, f->type, 0);
             }
-            else out[i].value.data = oc_box(f->type, (const char *)data + f->offset);
+            else {
+                OcAligned al; void *q = aligned_in(&al, (const char *)data + f->offset, f->type);
+                out[i].value.data = oc_box(f->type, q);
+                aligned_out(&al, NULL, f->type, 0);
+            }
         }
         return (char *)out - 8;
     }
@@ -1715,8 +1773,10 @@ void *oc_reflect_fields(const OcType *t, const void *data) {
             const OcField *f = &v->fields[i];
             out[i].name = f->name && f->name[0] && !(f->name[0] >= '0' && f->name[0] <= '9') ? oc_str_c(f->name) : NULL;
             const char *p = (const char *)data + t->payloadOffset + f->offset;
-            if (f->type->kind == K_IFACE) oc_copy(&out[i].value, p, f->type);
-            else { out[i].value.t = f->type; out[i].value.data = oc_box(f->type, p); }
+            OcAligned al; void *q = aligned_in(&al, p, f->type);
+            if (f->type->kind == K_IFACE) oc_copy(&out[i].value, q, f->type);
+            else { out[i].value.t = f->type; out[i].value.data = oc_box(f->type, q); }
+            aligned_out(&al, NULL, f->type, 0);
         }
         return (char *)out - 8;
     }
@@ -1857,6 +1917,24 @@ static void clear_panics_for_frame(OcFrame *f, int all) {
     }
 }
 
+typedef struct OcCopyBack { OcDefer base; void *dst; const void *src; size_t n; } OcCopyBack;
+static void oc_copyback_thunk(OcDefer *d, int32_t invoke) {
+    if (invoke) { OcCopyBack *c = (OcCopyBack *)d; if (c->dst) memcpy(c->dst, c->src, c->n); }
+}
+OcDefer *oc_copyback_push(OcFrame *f, void *dst, const void *src, int64_t n) {
+    OcCopyBack *c = (OcCopyBack *)oc_alloc(sizeof(OcCopyBack));
+    c->base.next = f->defers;
+    c->base.thunk = oc_copyback_thunk;
+    c->dst = dst; c->src = src; c->n = (size_t)n;
+    f->defers = &c->base;
+    return &c->base;
+}
+void oc_copyback_pop(OcFrame *f, OcDefer *d) {
+    if (f->defers == d) f->defers = d->next;
+    OcCopyBack *c = (OcCopyBack *)d;
+    if (c->dst) memcpy(c->dst, c->src, c->n);
+    oc_free(d);
+}
 static void release_defer(OcDefer *d) {
     d->thunk(d, 0);
     oc_free(d);
@@ -2088,6 +2166,13 @@ int oc_start(void) {
     return (int)status;
 }
 #else
+static int32_t oc_lib_args_set;
+static void oc_pass_lib_args(int argc, char **argv) {
+    if (argc > 0 && argv) {
+        oc_pass_args(argc, argv);
+        __atomic_store_n(&oc_lib_args_set, 1, __ATOMIC_RELEASE);
+    }
+}
 /* glibc passes argc and argv to constructors. For early calls and other
  * platforms, obtain the host arguments before initializing globals. */
 #if defined(__APPLE__)
@@ -2119,7 +2204,7 @@ static void oc_proc_args(void) {
     char **argv = xmalloc(checked_add((size_t)argc, 1) * sizeof(char *));
     size_t at = 0;
     for (int i = 0; i < argc; i++) { argv[i] = buf + at; at += strlen(buf + at) + 1; }
-    oc_pass_args(argc, argv);
+    oc_pass_lib_args(argc, argv);
     free(argv);
     free(buf);
 }
@@ -2127,12 +2212,12 @@ static void oc_proc_args(void) {
 static void oc_library_args(int argc, char **argv) {
 #if defined(__APPLE__)
     (void)argc; (void)argv;
-    oc_pass_args(*_NSGetArgc(), *_NSGetArgv());
+    oc_pass_lib_args(*_NSGetArgc(), *_NSGetArgv());
 #elif defined(_WIN32)
     (void)argc; (void)argv;
-    oc_pass_args(__argc, __argv);
+    oc_pass_lib_args(__argc, __argv);
 #elif defined(__linux__) && defined(__GLIBC__)
-    if (argc > 0 && argv) oc_pass_args(argc, argv);
+    if (argc > 0 && argv) oc_pass_lib_args(argc, argv);
     else oc_proc_args();
 #elif defined(__linux__)
     (void)argc; (void)argv;
@@ -2151,7 +2236,15 @@ static void oc_library_args(int argc, char **argv) {
 int32_t oc_lib_state; /* 0 not started, 1 running, 2 done */
 static __thread int oc_lib_initializing;
 static void oc_lib_ensure_args(void (*init)(void), int argc, char **argv) {
-    if (__atomic_load_n(&oc_lib_state, __ATOMIC_ACQUIRE) == 2 || oc_lib_initializing) return;
+    if (__atomic_load_n(&oc_lib_state, __ATOMIC_ACQUIRE) == 2) {
+        if (argc > 0 && argv && !__atomic_load_n(&oc_lib_args_set, __ATOMIC_ACQUIRE)) {
+            int32_t exp = 0;
+            if (__atomic_compare_exchange_n(&oc_lib_args_set, &exp, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                oc_pass_args(argc, argv);
+        }
+        return;
+    }
+    if (oc_lib_initializing) return;
     int32_t expected = 0;
     if (__atomic_compare_exchange_n(&oc_lib_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         oc_lib_initializing = 1;
