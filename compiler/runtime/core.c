@@ -2316,45 +2316,52 @@ static void oc_library_args(int argc, char **argv) {
  * once: from its load-time constructor, or from the first extern func C calls
  * before that constructor ran (a C constructor that runs first). Every extern
  * func checks oc_lib_state (2 once initialized) with an acquire load first;
- * oc_lib_ensure runs init exactly once and makes other threads wait for it,
- * while the initializing thread itself may call extern funcs during init. */
+ * oc_lib_ensure runs init exactly once and aborts if another thread enters
+ * before initialization finishes, while the initializing thread itself may
+ * call extern funcs during init. */
 int32_t oc_lib_state; /* 0 not started, 1 running, 2 done */
 static __thread int oc_lib_initializing;
 static void oc_lib_ensure_args(void (*init)(void), int argc, char **argv) {
-    if (__atomic_load_n(&oc_lib_state, __ATOMIC_ACQUIRE) == 2) {
-        if (argc > 0 && argv && !__atomic_load_n(&oc_lib_args_set, __ATOMIC_ACQUIRE)) {
-            int32_t exp = 0;
-            if (__atomic_compare_exchange_n(&oc_lib_args_set, &exp, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-                oc_pass_args(argc, argv);
+    int32_t state = __atomic_load_n(&oc_lib_state, __ATOMIC_ACQUIRE);
+    if (state != 2) {
+        if (oc_lib_initializing) return;
+        int32_t expected = 0;
+        if (__atomic_compare_exchange_n(&oc_lib_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            oc_lib_initializing = 1;
+            oc_library_args(argc, argv);
+            init();
+            oc_lib_initializing = 0;
+            __atomic_store_n(&oc_lib_state, 2, __ATOMIC_RELEASE);
+            return;
         }
-        return;
+        if (expected != 2) {
+            fprintf(stderr, "Fatal: extern func called from another thread during library initialization\n");
+            die();
+        }
     }
-    if (oc_lib_initializing) return;
-    int32_t expected = 0;
-    if (__atomic_compare_exchange_n(&oc_lib_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        oc_lib_initializing = 1;
-        oc_library_args(argc, argv);
-        init();
-        oc_lib_initializing = 0;
-        __atomic_store_n(&oc_lib_state, 2, __ATOMIC_RELEASE);
-        return;
+#if defined(__linux__) && defined(__GLIBC__)
+    if (argc > 0 && argv && !__atomic_load_n(&oc_lib_args_set, __ATOMIC_ACQUIRE)) {
+        int32_t exp = 0;
+        if (__atomic_compare_exchange_n(&oc_lib_args_set, &exp, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            oc_pass_args(argc, argv);
     }
-    fprintf(stderr, "Fatal: extern func called from another thread during library initialization\n");
-    die();
+#else
+    (void)argc; (void)argv;
+#endif
 }
 
 void oc_lib_ensure(void (*init)(void)) {
     oc_lib_ensure_args(init, 0, NULL);
 }
 
-#if defined(__wasm__)
-void oc_library_start(void) {
-    oc_lib_ensure(oc_init_globals);
-}
-#else
+#if defined(__linux__) && defined(__GLIBC__)
 void oc_library_start(int argc, char **argv, char **envp) {
     (void)envp;
     oc_lib_ensure_args(oc_init_globals, argc, argv);
+}
+#else
+void oc_library_start(void) {
+    oc_lib_ensure(oc_init_globals);
 }
 #endif
 #endif
