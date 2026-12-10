@@ -147,12 +147,15 @@ func (g *Gen) macroAlias(m *FMacro) {
         if (why != "") { g.skip(what, "argument " + strconv.Itoa(i + 1) + " (" + a + "): " + why); return; }
         out.append(e);
     }
+    for (_, p := range m.params) {
+        _, typed := types[p];
+        if (!typed) { g.skip(what, "parameter " + p + " is not passed straight to " + callee + ", so it has no type"); return; }
+    }
     b: util.Buf;
     name := g.nameFor("fm:" + m.name, m.name);
     b.Add("func ").Add(name).Add("(");
     for (i, p := range m.params) {
-        t, typed := types[p];
-        if (!typed) { g.skip(what, "parameter " + p + " is not passed straight to " + callee + ", so it has no type"); return; }
+        t := types[p];
         if (i > 0) b.Add(", ");
         b.Add(names[p]).Add(" ").Add(t);
     }
@@ -163,11 +166,89 @@ func (g *Gen) macroAlias(m *FMacro) {
     g.emit("fm:" + m.name, 4, 0, b.String());
 }
 
+func castTarget(t string) string { return isIdent(t) ? t : "(" + t + ")"; }
+
+func (g *Gen) underOcean(t string) string {
+    for (depth := 0; depth < 32; depth++) {
+        next, ok := g.aliasTypes[t];
+        if (!ok || next == t) break;
+        t = next;
+    }
+    return t;
+}
+
+func isIntOcean(t string) bool {
+    return t == "i8" || t == "i16" || t == "i32" || t == "i64" || t == "int" ||
+        t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "uint" ||
+        t == "varint(128)" || t == "varuint(128)";
+}
+
+func isFloatOcean(t string) bool {
+    return t == "f16" || t == "bf16" || t == "f32" || t == "f64" || t == "float" || t == "f80" || t == "f128";
+}
+
+func floatLitFormat(g *Gen, s string) string {
+    t := strings.TrimSpace(s);
+    if (len(t) == 0) return "f64";
+    c := t[len(t) - 1];
+    if (c == 'f' || c == 'F') return "f32";
+    if (c == 'l' || c == 'L') return g.longDouble();
+    return "f64";
+}
+
+func isFloatSpelling(s string) bool {
+    t := strings.TrimSpace(s);
+    if (len(t) > 0 && (t[0] == '-' || t[0] == '+')) t = strings.TrimSpace(t[1:]);
+    if (t == "" || strings.HasPrefix(t, "0x") || strings.HasPrefix(t, "0X")) return false;
+    if (!((t[0] >= '0' && t[0] <= '9') || t[0] == '.')) return false;
+    return strings.IndexAny(t, ".eE") >= 0;
+}
+
+func parseU64Lit(s string) (uint, bool) {
+    base: uint = 10;
+    i := 0;
+    if (strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X")) { base = 16; i = 2; }
+    else if (strings.HasPrefix(s, "0o")) { base = 8; i = 2; }
+    if (i >= len(s)) return 0->uint, false;
+    max: uint = 0xffffffffffffffff->uint;
+    v: uint = 0;
+    for (; i < len(s); i++) {
+        d: uint = 0;
+        c := s[i];
+        if (c >= '0' && c <= '9') d = (c - '0') -> uint;
+        else if (c >= 'a' && c <= 'f') d = (c - 'a' + 10) -> uint;
+        else if (c >= 'A' && c <= 'F') d = (c - 'A' + 10) -> uint;
+        else return 0->uint, false;
+        if (d >= base || v > (max - d) / base) return 0->uint, false;
+        v = v * base + d;
+    }
+    return v, true;
+}
+
+func intFitsOcean(lit string, t string) bool {
+    if (t == "varint(128)" || t == "varuint(128)") return len(lit) > 0 && !(t == "varuint(128)" && lit[0] == '-');
+    neg := len(lit) > 0 && lit[0] == '-';
+    mag, ok := parseU64Lit(neg ? lit[1:] : lit);
+    if (!ok) return false;
+    switch (t) {
+    case "i8": return neg ? mag <= 128->uint : mag <= 127->uint;
+    case "i16": return neg ? mag <= 32768->uint : mag <= 32767->uint;
+    case "i32": return neg ? mag <= 2147483648->uint : mag <= 2147483647->uint;
+    case "i64", "int": return neg ? mag <= 9223372036854775808->uint : mag <= 9223372036854775807->uint;
+    case "u8": return !neg && mag <= 255->uint;
+    case "u16": return !neg && mag <= 65535->uint;
+    case "u32": return !neg && mag <= 4294967295->uint;
+    case "u64", "uint": return !neg;
+    }
+    return false;
+}
+
 // macroArg translates one argument of an alias call passed as a parameter of
 // Ocean type want.
 func (g *Gen) macroArg(a string, want string, m *FMacro, names *map[string]string, types *map[string]string) (string, string) {
     s := stripParens(a);
     if (s == "") return "", "empty";
+    uw := g.underOcean(want);
     // a macro parameter takes the type of the parameter it is passed to
     for (_, p := range m.params) {
         if (s != p) continue;
@@ -176,7 +257,7 @@ func (g *Gen) macroArg(a string, want string, m *FMacro, names *map[string]strin
         (*types)[p] = want;
         return (*names)[p], "";
     }
-    pointer := want[0] == '*' || strings.HasPrefix(want, "buffer<") || strings.HasPrefix(want, "extern func");
+    pointer := uw[0] == '*' || strings.HasPrefix(uw, "buffer<") || strings.HasPrefix(uw, "extern func");
     if (s == "NULL" || s == "(void *)0" || s == "(void*)0" || (s == "0" && pointer)) {
         if (!pointer) return "", "NULL passed as " + want;
         return "zero(" + want + ")", "";
@@ -184,20 +265,39 @@ func (g *Gen) macroArg(a string, want string, m *FMacro, names *map[string]strin
     if (s[0] == '"') {
         lit := stringLiteral(s);
         if (lit == "") return "", "a string that is not a plain literal";
-        if (!strings.HasPrefix(want, "buffer<")) return "", "a string passed as " + want;
+        if (uw != "buffer<const i8>") return "", "a string passed as " + want;
         return lit + ".data", "";
     }
-    n := numberLiteral(s);
-    if (n != "") return n, "";
+    if (isFloatSpelling(s)) {
+        litFmt := floatLitFormat(g, s);
+        lit := floatLiteralIn(s, litFmt);
+        if (lit == "") return "", "float literal " + s + " is not in range for " + litFmt;
+        if (isFloatOcean(uw)) {
+            if (litFmt == uw) return lit, "";
+            return "(" + lit + " -> " + litFmt + ") -> " + castTarget(want), "";
+        }
+        if (isIntOcean(uw)) return "(" + lit + " -> " + litFmt + ") -> " + castTarget(want), "";
+        return "", "a float literal passed as " + want;
+    }
+    n := intLiteral(s);
+    if (n != "") {
+        if (isIntOcean(uw)) {
+            if (!intFitsOcean(n, uw)) return "", "integer literal " + s + " does not fit in " + want;
+            return n, "";
+        }
+        if (isFloatOcean(uw)) return n, "";
+        return "", "a number passed as " + want;
+    }
     // sizeof of a C type, and casts to a C scalar type
-    if (strings.HasPrefix(s, "sizeof")) {
+    if (strings.HasPrefix(s, "sizeof") && (len(s) == 6 || !isIdentByte(s[6]))) {
         r := strings.TrimSpace(s[6:]);
         if (len(r) < 2 || r[0] != '(' || closingParen(r, 0) != len(r) - 1) return "", "sizeof of an expression";
         ct := parseCType(r[1:len(r) - 1]);
         if (ct.kind == '?') return "", "sizeof of an unknown type";
         t, why := g.oType(ct, "", true);
         if (why != "" || t == "void") return "", "sizeof of a type with no Ocean equivalent";
-        return want == "int" ? "sizeof(" + t + ")" : "sizeof(" + t + ") -> " + want, "";
+        if (!isIntOcean(uw) && !isFloatOcean(uw)) return "", "sizeof passed as " + want;
+        return want == "int" ? "sizeof(" + t + ")" : "sizeof(" + t + ") -> " + castTarget(want), "";
     }
     if (s[0] == '(') {
         close := closingParen(s, 0);
@@ -206,12 +306,7 @@ func (g *Gen) macroArg(a string, want string, m *FMacro, names *map[string]strin
             if (ct.kind == 'b' || ct.kind == 'n') {
                 t, why := g.oType(ct, "", true);
                 if (why != "" || t == "void") return "", "a cast to a type with no Ocean equivalent";
-                inner, iw := g.macroArg(s[close + 1:], t, m, names, types);
-                if (iw != "") return "", iw;
-                if (t == want) return inner, "";
-                // C converts to the cast's type first: (unsigned char)256 is 0
-                // even when the callee takes an int
-                return "((" + inner + ") -> " + t + ") -> " + want, "";
+                return g.macroCastArg(s[close + 1:], t, want, m, names, types);
             }
         }
     }
@@ -219,26 +314,77 @@ func (g *Gen) macroArg(a string, want string, m *FMacro, names *map[string]strin
     if (isIdent(s)) {
         v, isConst := g.names["v:" + s];
         if (isConst) {
-            for (_, mc := range g.macros) {
-                if (mc.name == s && mc.kind == 14) {
-                    if (!strings.HasPrefix(want, "buffer<")) return "", "a string passed as " + want;
-                    return v + ".data", "";
-                }
+            cty, hasTy := g.ctypes[s];
+            if (hasTy && cty == "string") {
+                if (uw != "buffer<const i8>") return "", "a string passed as " + want;
+                return v + ".data", "";
             }
+            if (hasTy && g.underOcean(cty) != uw) return "", "constant " + s + " has type " + cty + ", not " + want;
             return v, "";
         }
     }
     return "", "not a parameter, number, string, NULL, constant, cast or sizeof";
 }
 
-// numberLiteral copies a C integer or decimal float literal (with an
-// optional sign), dropping suffixes and converting octal, or returns "".
-func numberLiteral(s string) string {
+// macroCastArg translates `(t)raw` passed to a parameter of Ocean type want,
+// preserving C's explicit conversion to t even when t == want.
+func (g *Gen) macroCastArg(raw string, t string, want string, m *FMacro, names *map[string]string, types *map[string]string) (string, string) {
+    ut := g.underOcean(t);
+    uw := g.underOcean(want);
+    if (!isIntOcean(ut) && !isFloatOcean(ut) && ut != uw) return "", "a cast to non-scalar type " + t;
+    if (t != want && !isIntOcean(uw) && !isFloatOcean(uw) && ut != uw) return "", "a cast from " + t + " to " + want;
+    s := stripParens(raw);
+    if (s == "") return "", "empty";
+    for (_, p := range m.params) {
+        if (s != p) continue;
+        pt, had := (*types)[p];
+        if (had && pt != t) return "", "parameter " + p + " is passed as both " + pt + " and " + t;
+        (*types)[p] = t;
+        if (t == want) return (*names)[p], "";
+        return "((" + (*names)[p] + ") -> " + castTarget(t) + ") -> " + castTarget(want), "";
+    }
+    if (isFloatSpelling(s)) {
+        litFmt := floatLitFormat(g, s);
+        lit := floatLiteralIn(s, litFmt);
+        if (lit == "") return "", "float literal " + s + " is not in range for " + litFmt;
+        step := litFmt == ut ? lit : "(" + lit + " -> " + litFmt + ") -> " + castTarget(t);
+        if (t == want) return step, "";
+        return "(" + step + ") -> " + castTarget(want), "";
+    }
+    if (n := intLiteral(s); n != "") {
+        if (t == want) {
+            if (isIntOcean(ut) && intFitsOcean(n, ut)) return n, "";
+            if (isFloatOcean(ut)) return n, "";
+            return "(" + n + ") -> " + castTarget(t), "";
+        }
+        return "((" + n + ") -> " + castTarget(t) + ") -> " + castTarget(want), "";
+    }
+    if (isIdent(s)) {
+        v, isConst := g.names["v:" + s];
+        if (isConst) {
+            cty, hasTy := g.ctypes[s];
+            ucty := hasTy ? g.underOcean(cty) : "";
+            if (!hasTy || (!isIntOcean(ucty) && !isFloatOcean(ucty) && ucty != ut)) return "", "cannot cast constant " + s + " to " + t;
+            step := ucty == ut ? v : "(" + v + ") -> " + castTarget(t);
+            if (t == want) return step, "";
+            return "(" + step + ") -> " + castTarget(want), "";
+        }
+    }
+    inner, iw := g.macroArg(raw, t, m, names, types);
+    if (iw != "") return "", iw;
+    if (t == want) return inner, "";
+    // C converts to the cast's type first: (unsigned char)256 is 0
+    // even when the callee takes an int
+    return "((" + inner + ") -> " + castTarget(t) + ") -> " + castTarget(want), "";
+}
+
+// intLiteral copies a C integer literal (with an optional sign), dropping
+// suffixes and converting octal, or returns "".
+func intLiteral(s string) string {
     neg := "";
-    if (s[0] == '-') { neg = "-"; s = strings.TrimSpace(s[1:]); }
+    if (s[0] == '-' || s[0] == '+') { if (s[0] == '-') neg = "-"; s = strings.TrimSpace(s[1:]); }
     if (s == "" || s[0] < '0' || s[0] > '9') return "";
-    f := floatLiteral(s);
-    if (strings.IndexAny(s, ".eE") >= 0 && !strings.HasPrefix(s, "0x") && !strings.HasPrefix(s, "0X")) return f == "" ? "" : neg + f;
+    if (strings.IndexAny(s, ".eE") >= 0 && !strings.HasPrefix(s, "0x") && !strings.HasPrefix(s, "0X")) return "";
     for (len(s) > 0 && (s[len(s) - 1] == 'u' || s[len(s) - 1] == 'U' || s[len(s) - 1] == 'l' || s[len(s) - 1] == 'L')) s = s[0:len(s) - 1];
     if (s == "") return "";
     if (strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X")) {
@@ -279,7 +425,6 @@ func accessorBody(body string) string {
 func (g *Gen) macroAccessor(m *Macro) {
     target := accessorBody(m.body);
     what := "macro " + m.name;
-    name := g.nameFor("mp:" + m.name, m.name + "_ptr");
     s := stripParens(m.body);
     if (isIdent(s)) {
         if (target == m.name) return;   // #define stdin stdin
@@ -287,11 +432,13 @@ func (g *Gen) macroAccessor(m *Macro) {
         if (!ok) { g.skip(what, "it names " + target + ", which is not a translated variable"); return; }
         oname, _ := g.symbolName(target);
         ptr := g.vconst[target] ? "*const " : "*";   // a const global's address is read-only
+        name := g.nameFor("mp:" + m.name, m.name + "_ptr");
         g.emit("mp:" + m.name, 4, 0, "func " + name + "() " + ptr + t + " { return &extern." + oname + "; }");
         return;
     }
     sig, found := g.fsigs[target];
     if (!found) { g.skip(what, "it dereferences a call of " + target + ", which is not a translated function"); return; }
     if (len(sig.params) != 0 || sig.variadic || sig.ret[0] != '*') { g.skip(what, "it dereferences " + target + ", which does not return a pointer without arguments"); return; }
+    name := g.nameFor("mp:" + m.name, m.name + "_ptr");
     g.emit("mp:" + m.name, 4, 0, "func " + name + "() " + sig.ret + " { return " + sig.callee + "(); }");
 }
