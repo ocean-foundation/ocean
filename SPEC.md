@@ -1147,15 +1147,16 @@ or `align`.
   reflection reach a field below its alignment through an aligned copy, as do
   `append` and the other dynamic-array methods, map writes, `delete` and
   `free` on it, so the runtime never touches a misaligned owned value. A
-  deferred `delete`, `free`, dynamic-array method, or call passing a packed
-  sized buffer to a sized buffer parameter is an error (the deferred call
-  would keep its misaligned address); copy the value to a local first.
+  deferred `delete`, `free`, or dynamic-array method on it is an error (the
+  deferred call would keep its misaligned address); copy the value to a
+  local first.
 - A field placed below its type's natural alignment, and everything stored in
   it, is **not addressable**. These are compile errors:
   - `&s.field`, or `&` of anything stored in such a field;
   - calling a pointer-receiver method on such a field;
-  - converting a sized buffer stored in it to `buffer<T>` or a pointer, or
-    taking the `.data` view of a fixed array stored in it (direct indexing
+  - passing a sized buffer stored in it to a sized buffer parameter (which
+    borrows its storage, below), converting it to `buffer<T>` or a pointer,
+    or taking the `.data` view of a fixed array stored in it (direct indexing
     `s.arr.data[i]` and `.data = ...` copy assignment remain allowed).
 
   Reading, writing, compound assignment, and `++`/`--` work directly. A
