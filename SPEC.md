@@ -783,9 +783,10 @@ w := b -> complex128;            // part by part; also from a real number
   parts as floats (a NaN part is unequal; `-0.0` equals `0.0`); complex
   numbers are not ordered, and `%` and bit operators do not apply.
 - Arithmetic is done part by part in `T` (in `f32` for `complex<f16>`, each
-  result rounded back): the textbook product, and Smith's quotient, which
-  avoids overflow in the divisor. Unlike C's Annex G, a NaN result is not
-  recovered as an infinity.
+  result rounded back): the textbook product, and power-of-two prescaled Smith's
+  quotient, which avoids overflow and subnormal underflow on finite quotients
+  without extra rounding on ordinary values. Unlike C's Annex G, a NaN result is
+  not recovered as an infinity.
 - `x -> complex<U>` converts a complex number part by part, or a real number
   with a zero imaginary part; a typed real value is not converted implicitly.
 - Through extern functions (§11.6) `complex<T>` is C's `T _Complex`

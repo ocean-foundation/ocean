@@ -8,8 +8,9 @@ import "github.com/ocean-foundation/ocean/compiler/scanner";
 // complex<T> is the builtin struct { re T; im T; }, so it is stored, copied,
 // compared and passed to C as a struct of two floats. Its arithmetic is done
 // part by part in T, or in f32 for complex<f16> (rounded back, as f16 is):
-// the textbook product, and Smith's quotient, which avoids overflow in the
-// denominator. NaN results are not recovered as C's Annex G does.
+// the textbook product, and power-of-two prescaled Smith's quotient, which
+// avoids overflow and subnormal underflow without extra rounding on normal
+// inputs. NaN results are not recovered as C's Annex G does.
 
 // complexWork is the float type complex<T>'s arithmetic is done in.
 func complexWork(e *ast.Type) *ast.Type { return is16(e) ? check.TF32() : e; }
@@ -64,6 +65,48 @@ func fabsOf(g *Gen, w *ast.Type, x string) string {
     return r;
 }
 
+// pow2Lit returns the exact LLVM IR floating-point literal for 2^exp in work type w.
+func pow2Lit(w *ast.Type, exp int) string {
+    t := ll(w);
+    if (t == "float" || t == "double") {
+        bits := ((exp + 1023) -> uint) << 52;
+        return "0x" + hex16(bits);
+    }
+    hex4 := func(v int) string {
+        out := make([]i8);
+        for (i := 3; i >= 0; i--) out.append("0123456789ABCDEF"[(v >> (i * 4)) & 15]);
+        return out -> string;
+    };
+    biased := exp + 16383;
+    if (t == "x86_fp80") return "0xK" + hex4(biased) + "8000000000000000";
+    return "0xL0000000000000000" + hex4(biased) + "000000000000";
+}
+
+// complexPrescale scales (x, y) by an exact power of two when max(|x|, |y|)
+// approaches overflow or subnormal underflow, leaving normal values untouched
+// (scale = 1.0). Returns (scaledX, scaledY, scale, 1/scale).
+func complexPrescale(g *Gen, w *ast.Type, x string, y string) (string, string, string, string) {
+    hiExp := 1021; loExp := -960; upExp := 64;
+    if (w.bits == 32) { hiExp = 125; loExp = -100; upExp = 32; }
+    else if (w.bits == 80) { hiExp = 16381; loExp = -16300; upExp = 80; }
+    else if (w.bits == 128) { hiExp = 16381; loExp = -16250; upExp = 128; }
+    ty := ll(w);
+    ax := fabsOf(g, w, x);
+    ay := fabsOf(g, w, y);
+    gt := tmp(g); emit(g, gt + " = fcmp ogt " + ty + " " + ax + ", " + ay);
+    mx := tmp(g); emit(g, mx + " = select i1 " + gt + ", " + ty + " " + ax + ", " + ty + " " + ay);
+    isHi := tmp(g); emit(g, isHi + " = fcmp ogt " + ty + " " + mx + ", " + pow2Lit(w, hiExp));
+    isPos := tmp(g); emit(g, isPos + " = fcmp ogt " + ty + " " + mx + ", " + floatLit(w, false));
+    isLt := tmp(g); emit(g, isLt + " = fcmp olt " + ty + " " + mx + ", " + pow2Lit(w, loExp));
+    isLo := tmp(g); emit(g, isLo + " = and i1 " + isPos + ", " + isLt);
+    one := pow2Lit(w, 0);
+    s1 := tmp(g); emit(g, s1 + " = select i1 " + isHi + ", " + ty + " " + pow2Lit(w, -2) + ", " + ty + " " + one);
+    sc := tmp(g); emit(g, sc + " = select i1 " + isLo + ", " + ty + " " + pow2Lit(w, upExp) + ", " + ty + " " + s1);
+    i1 := tmp(g); emit(g, i1 + " = select i1 " + isHi + ", " + ty + " " + pow2Lit(w, 2) + ", " + ty + " " + one);
+    inv := tmp(g); emit(g, inv + " = select i1 " + isLo + ", " + ty + " " + pow2Lit(w, -upExp) + ", " + ty + " " + i1);
+    return fop(g, "fmul", w, x, sc), fop(g, "fmul", w, y, sc), sc, inv;
+}
+
 // complexArith computes a op b (+ - * /) for complex result type ct.
 func complexArith(g *Gen, op scanner.Kind, a V, b V, ct *ast.Type) V {
     w := complexWork(check.ComplexElem(ct));
@@ -78,21 +121,25 @@ func complexArith(g *Gen, op scanner.Kind, a V, b V, ct *ast.Type) V {
         im := fop(g, "fadd", w, fop(g, "fmul", w, ar, bi), fop(g, "fmul", w, ai, br));
         return complexMake(g, ct, re, im);
     }
-    // Smith's algorithm: divide through by the larger part of the divisor
-    ge := tmp(g); emit(g, ge + " = fcmp oge " + ll(w) + " " + fabsOf(g, w, br) + ", " + fabsOf(g, w, bi));
+    // Power-of-two prescaled Smith's algorithm: exact scaling avoids overflow
+    // and subnormal underflow while keeping ordinary inputs unscaled.
+    sar, sai, _, invNum := complexPrescale(g, w, ar, ai);
+    sbr, sbi, sDen, _ := complexPrescale(g, w, br, bi);
+    ge := tmp(g); emit(g, ge + " = fcmp oge " + ll(w) + " " + fabsOf(g, w, sbr) + ", " + fabsOf(g, w, sbi));
     // |c| >= |d|: r = d/c, den = c + d*r, ((a + b*r) + (b - a*r)i) / den
-    r1 := fop(g, "fdiv", w, bi, br);
-    den1 := fop(g, "fadd", w, br, fop(g, "fmul", w, bi, r1));
-    re1 := fop(g, "fdiv", w, fop(g, "fadd", w, ar, fop(g, "fmul", w, ai, r1)), den1);
-    im1 := fop(g, "fdiv", w, fop(g, "fsub", w, ai, fop(g, "fmul", w, ar, r1)), den1);
+    r1 := fop(g, "fdiv", w, sbi, sbr);
+    den1 := fop(g, "fadd", w, sbr, fop(g, "fmul", w, sbi, r1));
+    re1 := fop(g, "fdiv", w, fop(g, "fadd", w, sar, fop(g, "fmul", w, sai, r1)), den1);
+    im1 := fop(g, "fdiv", w, fop(g, "fsub", w, sai, fop(g, "fmul", w, sar, r1)), den1);
     // otherwise: r = c/d, den = c*r + d, ((a*r + b) + (b*r - a)i) / den
-    r2 := fop(g, "fdiv", w, br, bi);
-    den2 := fop(g, "fadd", w, fop(g, "fmul", w, br, r2), bi);
-    re2 := fop(g, "fdiv", w, fop(g, "fadd", w, fop(g, "fmul", w, ar, r2), ai), den2);
-    im2 := fop(g, "fdiv", w, fop(g, "fsub", w, fop(g, "fmul", w, ai, r2), ar), den2);
-    re := tmp(g); emit(g, re + " = select i1 " + ge + ", " + ll(w) + " " + re1 + ", " + ll(w) + " " + re2);
-    im := tmp(g); emit(g, im + " = select i1 " + ge + ", " + ll(w) + " " + im1 + ", " + ll(w) + " " + im2);
-    return complexMake(g, ct, re, im);
+    r2 := fop(g, "fdiv", w, sbr, sbi);
+    den2 := fop(g, "fadd", w, fop(g, "fmul", w, sbr, r2), sbi);
+    re2 := fop(g, "fdiv", w, fop(g, "fadd", w, fop(g, "fmul", w, sar, r2), sai), den2);
+    im2 := fop(g, "fdiv", w, fop(g, "fsub", w, fop(g, "fmul", w, sai, r2), sar), den2);
+    re0 := tmp(g); emit(g, re0 + " = select i1 " + ge + ", " + ll(w) + " " + re1 + ", " + ll(w) + " " + re2);
+    im0 := tmp(g); emit(g, im0 + " = select i1 " + ge + ", " + ll(w) + " " + im1 + ", " + ll(w) + " " + im2);
+    scaleOut := fop(g, "fmul", w, sDen, invNum);
+    return complexMake(g, ct, fop(g, "fmul", w, re0, scaleOut), fop(g, "fmul", w, im0, scaleOut));
 }
 
 // complexNeg negates both parts.
