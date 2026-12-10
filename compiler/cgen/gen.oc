@@ -270,7 +270,8 @@ func (g *Gen) fieldIdent(p *Plan, name string) string {
 // builtinTypeName reports predeclared Ocean type names, which a generated
 // package-level name must not take (it would hide the type in the package).
 func builtinTypeName(n string) bool {
-    for (_, b := range []string{"string", "bool", "int", "uint", "float", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f16", "bf16", "f32", "f64", "void", "buffer", "array"}) {
+    for (_, b := range []string{"string", "bool", "int", "uint", "float", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
+        "f16", "bf16", "f32", "f64", "f80", "f128", "complex", "complex64", "complex128", "any", "void", "buffer", "array", "varint", "varuint"}) {
         if (n == b) return true;
     }
     return false;
@@ -580,11 +581,15 @@ func (g *Gen) namesRec(r *Rec) bool { return r.tag == "" || (!r.own && reservedN
 func (g *Gen) aliasable(td *Tdef) bool {
     if (td.recId != "") {
         r, ok := g.recs[td.recId];
-        return ok && r.tag != "" && r.tag != td.name && !g.namesRec(r);
+        if (!ok) return false;
+        if (g.namesRec(r)) return r.alias != "" && r.alias != td.name;
+        return r.tag != "" && r.tag != td.name;
     }
     if (td.enumId != "") {
         e, ok := g.enums[td.enumId];
-        return ok && e.tag != "" && e.tag != td.name;
+        if (!ok) return false;
+        if (e.tag == "") return e.alias != "" && e.alias != td.name;
+        return e.tag != td.name;
     }
     return true;
 }
@@ -1098,16 +1103,35 @@ func (g *Gen) claimTypedefs() []string {
     for (_, r := range g.recTags) { r.needed = false; r.full = false; }
     for (_, e := range g.enums) e.needed = false;
     // exported externs keep their C names in the package scope, so generated
-    // type and constant names avoid them
+    // type and constant names avoid them (static/inline functions do not emit
+    // extern declarations under their raw C name)
     if (!g.raw) {
-        for (_, f := range g.funcs) g.taken[f.str("name")] = true;
-        for (_, v := range g.vars) g.taken[v.str("name")] = true;
+        for (_, f := range g.funcs) {
+            if (f.str("storageClass") != "static" && !(f.flag("inline") && hasBody(f))) g.taken[f.str("name")] = true;
+        }
+        for (_, v := range g.vars) {
+            if (v.str("storageClass") != "static") g.taken[v.str("name")] = true;
+        }
         if (!noneNaming(g.shared)) { for (n, _ := range g.shared.externs) g.taken[n] = true; }
     }
     tdNames := make([]string);
     for (n, td := range g.tdefs) { if (td.own) tdNames.append(n); }
     sort.Strings(&tdNames);
     sortTdefs(g, &tdNames);
+    // assign the primary typedef name to untagged/reserved records and untagged
+    // enums first, so secondary typedefs (`typedef struct { ... } A, B;`) are
+    // recognized as aliasable
+    for (_, n := range tdNames) {
+        td := g.tdefs[n];
+        if (td.recId != "") {
+            r, ok := g.recs[td.recId];
+            if (ok && g.namesRec(r) && r.alias == "") r.alias = td.name;
+        }
+        if (td.enumId != "") {
+            e, ok := g.enums[td.enumId];
+            if (ok && e.tag == "" && e.alias == "") e.alias = td.name;
+        }
+    }
     for (_, n := range tdNames) {
         td := g.tdefs[n];
         q := parseCType(td.qual);
@@ -1216,7 +1240,8 @@ func (g *Gen) generate() {
     }
     for (_, e := range g.sortedEnums()) {
         if (!e.needed) continue;
-        g.emit("e:" + (e.tag != "" ? e.tag : e.alias), 1, e.order, "type " + g.enumName(e) + " = " + g.enumBase(e) + ";");
+        ekey := e.alias != "" ? "ea:" + e.alias : "e:" + e.tag;
+        g.emit(ekey, 1, e.order, "type " + g.enumName(e) + " = " + g.enumBase(e) + ";");
     }
 }
 
@@ -1389,8 +1414,19 @@ func (g *Gen) function(f *J) {
         t, w := g.cValue(pt, false);
         if (w != "") { g.skip(what, "parameter " + strconv.Itoa(i + 1) + ": " + w); return; }
         types.append(t);
+    }
+    used := make(map[string]bool);
+    for (i, _ := range types) {
         pn := i < len(params) ? params[i].str("name") : "";
-        if (pn == "" || scanner.IsKeyword(pn) || pn == "_" || builtinName(pn)) pn = "a" + strconv.Itoa(i);
+        if (!(pn == "" || scanner.IsKeyword(pn) || pn == "_" || builtinName(pn))) used[pn] = true;
+    }
+    for (i, _ := range types) {
+        pn := i < len(params) ? params[i].str("name") : "";
+        if (pn == "" || scanner.IsKeyword(pn) || pn == "_" || builtinName(pn)) {
+            pn = "a" + strconv.Itoa(i);
+            for (k := 0; isSet(used, pn); k++) pn = "a" + strconv.Itoa(i) + "_" + strconv.Itoa(k);
+            used[pn] = true;
+        }
         names.append(pn);
     }
     if (ft.variadic && len(types) == 0) { g.skip(what, "variadic without a fixed parameter"); return; }
@@ -1408,8 +1444,10 @@ func (g *Gen) function(f *J) {
 
 // builtinName reports predeclared Ocean names a parameter must not shadow.
 func builtinName(n string) bool {
-    for (_, b := range []string{"string", "bool", "int", "uint", "float", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f16", "bf16", "f32", "f64",
-        "void", "buffer", "array", "map", "len", "new", "make", "zero", "sizeof", "true", "false", "free", "delete", "recover", "Result", "Optional"}) {
+    for (_, b := range []string{"string", "bool", "int", "uint", "float", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
+        "f16", "bf16", "f32", "f64", "f80", "f128", "complex", "complex64", "complex128", "any", "varint", "varuint",
+        "void", "buffer", "array", "map", "len", "new", "make", "zero", "sizeof", "true", "false", "free", "delete", "recover",
+        "real", "imag", "panic", "print", "println", "Result", "Optional"}) {
         if (n == b) return true;
     }
     return false;
