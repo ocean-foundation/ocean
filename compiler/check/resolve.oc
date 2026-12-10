@@ -994,9 +994,15 @@ func resolveTypeOrFamily(c *Checker, n *ast.Node) *ast.Type {
             return ArrayOf(e, v);
         }
         if (n.b.kind == ast.NK.Unary && n.b.op == scanner.Kind.Minus && n.b.a.kind == ast.NK.IntLit) { err(c, n, "array length must be nonnegative"); return tInvalid; }
-        cv, cok := constLength(c, n.b, 0);
-        if (cok && !checkConstLen(c, n.b)) return tInvalid;
-        if (cok) { v2, ok2 := constLength(c, n.b, 0); cv = v2; cok = ok2; }   // again, wrapping at the checked operand types
+        cv := 0; cok := false;
+        if (isConstLenExpr(c, n.b, 0)) {
+            if (!checkConstLen(c, n.b)) return tInvalid;
+            cv, cok = constLength(c, n.b, 0);
+        } else {
+            cv, cok = constLength(c, n.b, 0);
+            if (cok && !checkConstLen(c, n.b)) return tInvalid;
+            if (cok) { v2, ok2 := constLength(c, n.b, 0); cv = v2; cok = ok2; }   // again, wrapping at the checked operand types
+        }
         if (cok) {
             if (cv < 0) { err(c, n, "array length must be nonnegative"); return tInvalid; }
             if (cv > maxStaticSize(c)) { err(c, n, "type size exceeds maximum addressable size"); return tInvalid; }
@@ -1037,9 +1043,15 @@ func resolveTypeOrFamily(c *Checker, n *ast.Node) *ast.Type {
             return BufferOf(e, v);
         }
         if (n.b.kind == ast.NK.Unary && n.b.op == scanner.Kind.Minus && n.b.a.kind == ast.NK.IntLit) { err(c, n, "expected buffer<T, size> with a positive size, or buffer<T>"); return tInvalid; }
-        cv, cok := constLength(c, n.b, 0);
-        if (cok && !checkConstLen(c, n.b)) return tInvalid;
-        if (cok) { v2, ok2 := constLength(c, n.b, 0); cv = v2; cok = ok2; }
+        cv := 0; cok := false;
+        if (isConstLenExpr(c, n.b, 0)) {
+            if (!checkConstLen(c, n.b)) return tInvalid;
+            cv, cok = constLength(c, n.b, 0);
+        } else {
+            cv, cok = constLength(c, n.b, 0);
+            if (cok && !checkConstLen(c, n.b)) return tInvalid;
+            if (cok) { v2, ok2 := constLength(c, n.b, 0); cv = v2; cok = ok2; }
+        }
         if (cok && cv >= 0) {   // a negative size is a runtime-sized buffer, like buffer<T, -1>
             if (cv > maxStaticSize(c)) { err(c, n, "type size exceeds maximum addressable size"); return tInvalid; }
             if (cv == 0) { err(c, n, "expected buffer<T, size> with a positive size, or buffer<T>"); return tInvalid; }
@@ -1140,8 +1152,14 @@ func collectParams(t *ast.Type, out *[]*ast.Symbol, depth int) {
     case ast.TK.Func, ast.TK.Tuple:
         for (_, p := range t.params) collectParams(p, out, depth + 1);
         for (_, r := range t.results) collectParams(r, out, depth + 1);
-    case ast.TK.Struct, ast.TK.Enum, ast.TK.Interface:
+    case ast.TK.Struct, ast.TK.Enum:
         for (_, a := range t.args) collectParams(a, out, depth + 1);
+    case ast.TK.Interface:
+        for (_, a := range t.args) collectParams(a, out, depth + 1);
+        if (nilS(t.sym)) {
+            for (_, m := range t.methods) collectParams(m.ty, out, depth + 1);
+            for (_, term := range t.terms) collectParams(term, out, depth + 1);
+        }
     case ast.TK.Union:
         for (_, a := range t.terms) collectParams(a, out, depth + 1);
     }
@@ -1224,8 +1242,39 @@ func diagPkg(c *Checker, n *ast.Node, msg string) {
 func shiftWidth(t *ast.Type) int {
     if (nilT(t)) return 64;
     u := Underlying(t);
-    if (u.kind == ast.TK.Int && u.bits > 0 && u.bits < 64) return u.bits;
+    if (u.kind == ast.TK.Int && u.bits > 0) return u.bits;
     return 64;
+}
+
+// isConstLenExpr reports whether n is syntactically a constant-length
+// candidate (literals, const integer globals, arithmetic/shifts, casts)
+// that should be type-checked before evaluating its constant value.
+func isConstLenExpr(c *Checker, n *ast.Node, depth int) bool {
+    if (nilN(n) || depth > 256) return false;
+    switch (n.kind) {
+    case ast.NK.IntLit: return !n.flag;
+    case ast.NK.Unary:
+        return (n.op == scanner.Kind.Minus || n.op == scanner.Kind.Plus || n.op == scanner.Kind.Caret || n.op == scanner.Kind.Tilde) && isConstLenExpr(c, n.a, depth + 1);
+    case ast.NK.Binary:
+        switch (n.op) {
+        case scanner.Kind.Plus, scanner.Kind.Minus, scanner.Kind.Star, scanner.Kind.Slash, scanner.Kind.Percent,
+            scanner.Kind.Shl, scanner.Kind.Shr, scanner.Kind.Amp, scanner.Kind.Pipe, scanner.Kind.Caret:
+            return isConstLenExpr(c, n.a, depth + 1) && isConstLenExpr(c, n.b, depth + 1);
+        }
+        return false;
+    case ast.NK.Cast: return isConstLenExpr(c, n.a, depth + 1);
+    case ast.NK.Ident:
+        for (_, h := range c.lenHidden) { if (h == n.name) return false; }
+        s := lookup(c, n.name);
+        return !nilS(s) && s.kind == ast.SK.Var && s.global && !nilN(s.decl) && constTop(s.decl.a) && s.lenState != 3;
+    case ast.NK.Member:
+        if (nilN(n.a) || n.a.kind != ast.NK.Ident) return false;
+        ps := lookup(c, n.a.name);
+        if (nilS(ps) || ps.kind != ast.SK.Package) return false;
+        s := ps.importPkg.scope.LookupLocal(n.name);
+        return !nilS(s) && s.exported && s.kind == ast.SK.Var && s.global && !nilN(s.decl) && constTop(s.decl.a) && s.lenState != 3;
+    }
+    return false;
 }
 
 // constLength evaluates an array or buffer length known at compile time:
@@ -1276,8 +1325,15 @@ func constLength(c *Checker, n *ast.Node, depth int) (int, bool) {
             r = a << b;
         case scanner.Kind.Shr:
             if (b < 0) return 0, false;
-            if (b >= shiftWidth(n.ty)) return wrapLen(0, n.ty);   // SPEC 9.2: 0, even for a negative operand
-            r = a >> b;
+            sw := shiftWidth(n.ty);
+            if (b >= sw) return wrapLen(0, n.ty);   // SPEC 9.2: 0, even for a negative operand
+            if (b >= 64) {
+                u := nilT(n.ty) ? zero(*ast.Type) : Underlying(n.ty);
+                if (!nilT(u) && u.kind == ast.TK.Int && !u.signed && a < 0) return 0, false;
+                r = a < 0 ? -1 : 0;
+            } else {
+                r = a >> b;
+            }
         case scanner.Kind.Amp: r = a & b;
         case scanner.Kind.Pipe: r = a | b;
         case scanner.Kind.Caret: r = a ^ b;
@@ -1364,7 +1420,8 @@ func sizeofCycle(c *Checker, n *ast.Node, depth int) bool {
         if (s.kind == ast.SK.Var && !nilN(s.decl)) return sizeofCycle(c, s.decl.a, depth + 1);   // sizeof(global) of a declared type
         return (s.kind == ast.SK.Struct || s.kind == ast.SK.Enum || s.kind == ast.SK.TypeDef || s.kind == ast.SK.Alias) && s.state == 1;
     case ast.NK.Inst: return sizeofCycle(c, n.a, depth + 1);
-    case ast.NK.TArray, ast.NK.TBuffer: return sizeofCycle(c, n.a, depth + 1);
+    case ast.NK.TArray: return sizeofCycle(c, n.a, depth + 1);
+    case ast.NK.TBuffer: return !nilN(n.b) && sizeofCycle(c, n.a, depth + 1);
     case ast.NK.TStruct:
         for (_, f := range n.list) { if (sizeofCycle(c, f.a, depth + 1)) return true; }
     }
@@ -1435,7 +1492,13 @@ func constGlobalValue(c *Checker, s *ast.Symbol, depth int) (int, bool) {
     if (IsInteger(t)) {
         for (i, id := range d.list) {
             if (id.name == s.name) {
-                r, rok := constLength(c, d.list2[i], depth + 1);
+                init := d.list2[i];
+                if (isConstLenExpr(c, init, depth + 1) && !checkConstLen(c, init)) break;
+                r, rok := constLength(c, init, depth + 1);
+                if (rok && nilT(init.ty)) {
+                    if (checkConstLen(c, init)) { r, rok = constLength(c, init, depth + 1); }
+                    else rok = false;
+                }
                 if (rok) { w, wok := wrapLen(r, t); r = w; rok = wok; }
                 v = r; ok = rok;
                 break;
