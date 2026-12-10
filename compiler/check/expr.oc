@@ -1123,19 +1123,36 @@ func constPath(n *ast.Node) bool {
         if (n.sem == ast.Sem.PkgMember) return !nilS(n.sym) && n.sym.constVar;
         if (n.sem == ast.Sem.Field || n.sem == ast.Sem.BitField || n.sem == ast.Sem.ArrayData) {
             if (nilT(n.a.ty)) return false;
-            if (n.a.ty.kind == ast.TK.Ptr) return IsReadOnly(memberPtr(n.a.ty));
+            if (Underlying(paramBound(n.a.ty)).kind == ast.TK.Ptr) return IsReadOnly(memberPtr(n.a.ty));
             return constPath(n.a);
         }
         return false;
     case ast.NK.Index:
         if (nilT(n.a.ty)) return false;
-        u := Underlying(n.a.ty);
+        u := Underlying(paramBound(n.a.ty));
         if (u.kind == ast.TK.Ptr) return u.ro;
         // an unsized buffer is a pointer, except array.data indexed directly
         if (u.kind == ast.TK.Buffer && u.len == -2) return u.ro || (n.a.kind == ast.NK.Member && n.a.sem == ast.Sem.ArrayData && constPath(n.a));
+        if (u.kind == ast.TK.Param && constraintHasReadOnly(u, 0)) return true;
         return constPath(n.a);
     case ast.NK.Unary:
-        return n.op == scanner.Kind.Star && !nilT(n.a.ty) && IsReadOnly(n.a.ty);
+        return n.op == scanner.Kind.Star && !nilT(n.a.ty) && IsReadOnly(Underlying(paramBound(n.a.ty)));
+    }
+    return false;
+}
+
+func constraintHasReadOnly(t *ast.Type, depth int) bool {
+    if (nilT(t) || depth > 16) return false;
+    u := Underlying(t);
+    if (IsReadOnly(u)) return true;
+    if (u.kind == ast.TK.Param && !nilS(u.sym) && !nilT(u.sym.constraint)) return constraintHasReadOnly(u.sym.constraint, depth + 1);
+    if (u.kind == ast.TK.Union) {
+        for (_, term := range u.terms) { if (constraintHasReadOnly(term, depth + 1)) return true; }
+    }
+    if (u.kind == ast.TK.Interface) {
+        terms := u.terms;
+        if (len(terms) == 0 && !nilS(u.sym) && !nilT(u.sym.self)) terms = u.sym.self.terms;
+        for (_, term := range terms) { if (constraintHasReadOnly(term, depth + 1)) return true; }
     }
     return false;
 }
@@ -1143,8 +1160,9 @@ func constPath(n *ast.Node) bool {
 // memberPtr is the pointer a member access goes through: the last of a
 // chain of pointers (p.x with p a **T goes through the inner *T).
 func memberPtr(t *ast.Type) *ast.Type {
-    for (t.kind == ast.TK.Ptr && !nilT(t.elem) && t.elem.kind == ast.TK.Ptr) t = t.elem;
-    return t;
+    u := Underlying(paramBound(t));
+    for (u.kind == ast.TK.Ptr && !nilT(u.elem) && Underlying(u.elem).kind == ast.TK.Ptr) u = Underlying(u.elem);
+    return u;
 }
 
 // lowField names a packed field below its type's alignment that holds the
@@ -1156,7 +1174,7 @@ func lowField(c *Checker, n *ast.Node) string {
     case ast.NK.Member:
         if (n.sem != ast.Sem.Field && n.sem != ast.Sem.ArrayData) return "";
         if (nilT(n.a.ty)) return "";
-        bu := Underlying(n.a.ty);
+        bu := Underlying(paramBound(n.a.ty));
         viaPtr := bu.kind == ast.TK.Ptr;
         if (n.sem == ast.Sem.Field) {
             // member access follows every pointer (p.x on a **S reaches S)
@@ -1173,7 +1191,7 @@ func lowField(c *Checker, n *ast.Node) string {
         return lowField(c, n.a);
     case ast.NK.Index:
         if (nilT(n.a.ty)) return "";
-        u := Underlying(n.a.ty);
+        u := Underlying(paramBound(n.a.ty));
         if ((u.kind == ast.TK.Array && u.len >= 0) || (u.kind == ast.TK.Buffer && u.len > 0)) return lowField(c, n.a);
         if (u.kind == ast.TK.Buffer && u.len == -2 && n.a.kind == ast.NK.Member && n.a.sem == ast.Sem.ArrayData) return lowField(c, n.a);
     }
@@ -1195,11 +1213,17 @@ func constRoot(n *ast.Node) string {
         through := n.kind == ast.NK.Member || n.kind == ast.NK.Index || (n.kind == ast.NK.Unary && n.op == scanner.Kind.Star);
         if (!through) break;
         if (!nilN(n.a) && !nilT(n.a.ty)) {
-            pt := n.a.ty.kind == ast.TK.Ptr && n.kind == ast.NK.Member ? memberPtr(n.a.ty) : n.a.ty;
+            bu := Underlying(paramBound(n.a.ty));
+            pt := bu.kind == ast.TK.Ptr && n.kind == ast.NK.Member ? memberPtr(n.a.ty) : bu;
             if (IsReadOnly(pt)) {
                 what := n.kind == ast.NK.Index && Underlying(pt).kind == ast.TK.Buffer ? "an element of " : "the pointee of ";
                 if (n.a.kind == ast.NK.Ident) return what + n.a.name + " (a " + TypeString(pt) + ")";
                 return what + "a " + TypeString(pt);
+            }
+            if (pt.kind == ast.TK.Param && constraintHasReadOnly(pt, 0)) {
+                what := n.kind == ast.NK.Index ? "an element of " : "the pointee of ";
+                if (n.a.kind == ast.NK.Ident) return what + n.a.name + " (a " + TypeString(n.a.ty) + ")";
+                return what + "a " + TypeString(n.a.ty);
             }
         }
         n = n.a;
@@ -1229,7 +1253,7 @@ func checkWritable(c *Checker, n *ast.Node, msg string) bool {
     case ast.NK.Member:
         if (n.sem == ast.Sem.PkgMember && !nilS(n.sym) && n.sym.kind == ast.SK.Var) return true;
         if (n.sem == ast.Sem.Field || n.sem == ast.Sem.BitField) {
-            bt := n.a.ty;
+            bt := paramBound(n.a.ty);
             deref := false;
             for (!nilT(bt) && Underlying(bt).kind == ast.TK.Ptr) { bt = Underlying(bt).elem; deref = true; }
             if (!nilT(bt)) {
@@ -1244,13 +1268,13 @@ func checkWritable(c *Checker, n *ast.Node, msg string) bool {
             return checkWritable(c, n.a, msg);
         }
         if (n.sem == ast.Sem.ArrayData) {
-            if (!nilT(n.a.ty) && Underlying(n.a.ty).kind == ast.TK.Ptr) return true;
+            if (!nilT(n.a.ty) && Underlying(paramBound(n.a.ty)).kind == ast.TK.Ptr) return true;
             return checkWritable(c, n.a, msg);
         }
         if (n.sem == ast.Sem.ArrayLength || n.sem == ast.Sem.ArrayCapacity || n.sem == ast.Sem.ArraySize) { err(c, n, "cannot modify immutable struct parameter or field"); return false; }
         err(c, n, msg); return false;
     case ast.NK.Index:
-        at := n.a.ty;
+        at := paramBound(n.a.ty);
         if (!nilT(at)) {
             u := Underlying(at);
             if (u.kind == ast.TK.String) { err(c, n, "strings are immutable; reassign the string instead"); return false; }
