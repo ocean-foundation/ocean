@@ -15,6 +15,7 @@ struct header {
     tags map[string]string;      // struct type key -> C tag
     owners map[string]string;    // C tag -> struct type key
     defined map[string]bool;     // struct type key -> definition emitted
+    defining map[string]bool;    // struct type key -> definition currently being built
     views map[string]*view;      // struct type key -> how it is written for C
     structs util.Buf;            // struct definitions, dependencies first
     ptrDepth int;                // > 0 while spelling a pointee: a declaration suffices
@@ -108,15 +109,38 @@ func (h *header) pointer(elem *ast.Type, inner string, ro bool) string {
     // its definition can follow the structs that hold this one by value
     h.ptrDepth++;
     defer func() { h.ptrDepth--; }();
-    if (check.IsCFunc(elem)) return h.funcPointer(check.Underlying(elem).elem, (ro ? "*const " : "*") + inner);
+    if (check.IsCFunc(elem)) return h.funcPointer(check.Underlying(elem).elem, (ro ? "const *" : "*") + inner);
     e := check.Underlying(elem);
     c := ro ? "const " : "";
     if (!h.spellable(e, 0)) return c + join("void", "*" + inner);
     // read-only array elements are const at their own level: int32_t
-    // *const (*p)[2] for pointers, const int32_t (*p)[2] for scalars
-    if (e.kind == ast.TK.Buffer && e.len > 0) return ro ? h.roDeclarator(e, "(*" + inner + ")") : h.declarator(e, "(*" + inner + ")");
+    // *const (*p)[2] for pointers, const int32_t (*p)[2] for scalars.
+    // C requires an array's element type to be complete even behind a pointer.
+    if (e.kind == ast.TK.Buffer && e.len > 0) {
+        if (h.incompleteArrayElem(e, 0)) return c + join("void", "*" + inner);
+        saved := h.ptrDepth;
+        h.ptrDepth = 0;
+        res := ro ? h.roDeclarator(e, "(*" + inner + ")") : h.declarator(e, "(*" + inner + ")");
+        h.ptrDepth = saved;
+        return res;
+    }
     if (ro && (e.kind == ast.TK.Ptr || (e.kind == ast.TK.Buffer && e.len == -2))) return h.declarator(e, "const *" + inner);
     return c + h.declarator(e, "*" + inner);
+}
+
+func (h *header) incompleteArrayElem(t *ast.Type, depth int) bool {
+    if (depth > 64) return false;
+    u := check.Underlying(t);
+    for (u.kind == ast.TK.Buffer && u.len > 0) u = check.Underlying(u.elem);
+    if (u.kind != ast.TK.Struct || check.IsComplex(u)) return false;
+    key := check.TypeKey(u);
+    if (isSetBool(h.defining, key)) return true;
+    for (_, f := range h.c.FieldsOf(u)) {
+        fu := check.Underlying(f.ty);
+        if (fu.kind == ast.TK.Struct && h.incompleteArrayElem(fu, depth + 1)) return true;
+        if (fu.kind == ast.TK.Buffer && fu.len > 0 && h.incompleteArrayElem(fu, depth + 1)) return true;
+    }
+    return false;
 }
 
 // roDeclarator spells read-only storage of type t around inner: const goes
@@ -132,7 +156,8 @@ func (h *header) roDeclarator(t *ast.Type, inner string) string {
 func (h *header) spellable(t *ast.Type, depth int) bool {
     u := check.Underlying(t);
     switch (u.kind) {
-    case ast.TK.Bool, ast.TK.Float, ast.TK.Ptr: return true;
+    case ast.TK.Bool, ast.TK.Ptr: return true;
+    case ast.TK.Float: return check.CFloatProblem(u) == "";
     case ast.TK.Int: return check.CIntWidth(u.bits);
     case ast.TK.Buffer: return u.len == -2 || (u.len > 0 && depth < 64 && h.spellable(u.elem, depth + 1));
     case ast.TK.Struct: return check.CStructProblem(h.c, u) == "";
@@ -142,6 +167,8 @@ func (h *header) spellable(t *ast.Type, depth int) bool {
 
 // funcPointer spells a C function pointer of signature ft.
 func (h *header) funcPointer(ft *ast.Type, inner string) string {
+    h.ptrDepth++;
+    defer func() { h.ptrDepth--; }();
     return h.result(ft, "(*" + inner + ")(" + h.params(ft, make([]*ast.Node)) + ")");
 }
 
@@ -181,16 +208,24 @@ func (h *header) structRef(u *ast.Type) string {
         if (cKeyword(tag)) tag = tag + "_";   // struct class is not C++
         _, taken := h.owners[tag];
         if (taken && !u.sym.anon && !strings.HasPrefix(tag, cIdent(u.sym.pkg.name) + "_")) tag = cIdent(u.sym.pkg.name) + "_" + tag;
+        base := tag;
         for (n := 2; ; n++) {
             _, clash := h.owners[tag];
             if (!clash) break;
-            tag = tag + "_" + strconv.Itoa(n);
+            tag = base + "_" + strconv.Itoa(n);
         }
         h.tags[key] = tag;
         h.owners[tag] = key;
     }
+    if (isSetBool(h.defining, key)) {
+        if (!isSetBool(h.forward, key)) {
+            h.forward[key] = true;
+            h.structs.Add(kw).Add(tag).Add(";\n\n");
+        }
+        return kw + tag;
+    }
     if (!isSetBool(h.defined, key)) {
-        if (h.ptrDepth > 0 && !u.sym.anon) {
+        if (h.ptrDepth > 0) {
             if (!isSetBool(h.forward, key)) {
                 h.forward[key] = true;
                 h.structs.Add(kw).Add(tag).Add(";\n\n");
@@ -199,10 +234,12 @@ func (h *header) structRef(u *ast.Type) string {
             return kw + tag;
         }
         h.defined[key] = true;
+        h.defining[key] = true;
         saved := h.ptrDepth;
         h.ptrDepth = 0;   // its fields are held by value
         body := h.body(u);
         h.ptrDepth = saved;
+        delete(h.defining, key);
         h.structs.Add(kw).Add(tag).Add(" ").Add(body).Add(";\n\n");
     }
     return kw + tag;
@@ -467,8 +504,8 @@ func (h *header) byValueProblem(ft *ast.Type, depth int) string {
         u := check.Underlying(t);
         if (u.kind == ast.TK.Struct && !check.IsComplex(u) && h.view(u).mismatch)
             return "C would pass " + check.TypeString(t) + " by value differently from Ocean on this target, since no C spelling of the padding its blank fields stand for is passed as padding here; pass a pointer";
-        // a callback, also behind pointers (*extern func(F) F): C calls it with F by value
-        for (k := 0; k < 8 && u.kind == ast.TK.Ptr && !check.IsCFunc(u) && (u.elem -> int) != 0; k++) u = check.Underlying(u.elem);
+        // a callback, also behind pointers or unsized buffers (*extern func(F) F): C calls it with F by value
+        for (k := 0; k < 8 && ((u.kind == ast.TK.Ptr && !check.IsCFunc(u)) || (u.kind == ast.TK.Buffer && u.len == -2)) && (u.elem -> int) != 0; k++) u = check.Underlying(u.elem);
         if (check.IsCFunc(u)) { if (why := h.byValueProblem(check.Underlying(u.elem), depth + 1); why != "") return why; }
     }
     return "";
@@ -497,6 +534,7 @@ func CHeader(p *Program, path string) string {
     h.tags = make(map[string]string);
     h.owners = make(map[string]string);
     h.defined = make(map[string]bool);
+    h.defining = make(map[string]bool);
     h.views = make(map[string]*view);
     h.forward = make(map[string]bool);
     h.pending = make([]*ast.Type);
@@ -515,8 +553,8 @@ func CHeader(p *Program, path string) string {
             label := "";
             ident := cIdent(s.name);
             if (cKeyword(ident)) ident = ident + "_";
-            if (ident != s.name || s.cname != "") label = " __asm__(\"" + check.CSymbolKey(s) + "\")";
             ident = uniqueName(&declared, ident);
+            if (ident != s.name || s.cname != "") label = " __asm__(\"" + check.CSymbolKey(s) + "\")";
             decls.Add(h.result(s.ty, ident + "(" + h.params(s.ty, s.node.list) + ")")).Add(label).Add(";\n");
             h.definePending();
         }
