@@ -1,5 +1,6 @@
 package cgen;
 import "strconv";
+import "strings";
 
 // CT is a parsed C type, from the type spellings ("qualType") in Clang's AST.
 struct CT {
@@ -63,12 +64,20 @@ func parseCType(s string) *CT {
 }
 
 func (p *ctParser) typeName() *CT {
-    start := p.pos;
     base := p.specifiers();
     if (p.failed) return base;
-    // const among the specifiers (const char, char const) qualifies the base
-    for (k := start; k < p.pos; k++) { if (p.toks[k] == "const") base.cnst = true; }
     return p.declarator(base);
+}
+
+func stripAttrUnderscores(s string) string {
+    for (strings.HasPrefix(s, "__") && strings.HasSuffix(s, "__") && len(s) > 4) s = s[2:len(s) - 2];
+    return s;
+}
+
+func unsupportedTypeAttr(name string) bool {
+    return name == "vector_size" || name == "ext_vector_type" || name == "neon_vector_type" ||
+        name == "neon_polyvector_type" || name == "sve_vector_type" || name == "matrix_type" ||
+        name == "arm_sve_vector_bits" || name == "riscv_rvv_vector_bits";
 }
 
 // callingConventions are the attributes Clang prints in a function type's
@@ -83,25 +92,44 @@ func callingConvention(name string) bool {
 }
 
 func (p *ctParser) skipAttribute() {
-    // __attribute__((...)); a calling convention is kept in p.cc
+    // __attribute__((...)); a calling convention is kept in p.cc, and
+    // layout-changing vector/matrix attributes fail parsing.
     p.next();
-    if (p.pos + 2 < len(p.toks) && p.toks[p.pos] == "(" && p.toks[p.pos + 1] == "(" && callingConvention(p.toks[p.pos + 2])) p.cc = p.toks[p.pos + 2];
     depth := 0;
     for (p.pos < len(p.toks)) {
         t := p.next();
-        if (t == "(") depth++;
-        else if (t == ")") { depth--; if (depth == 0) return; }
+        if (t == "(") { depth++; continue; }
+        if (t == ")") { depth--; if (depth == 0) return; continue; }
+        if (depth == 2 && t != ",") {
+            an := stripAttrUnderscores(t);
+            if (callingConvention(an)) p.cc = an;
+            if (unsupportedTypeAttr(an)) p.failed = true;
+        }
     }
+    p.failed = true;
 }
 
 func (p *ctParser) specifiers() *CT {
     signed := false; unsigned := false; short := false; longs := 0;
     word := "";
     cplx := false;
+    cnst := false;
     for (p.pos < len(p.toks)) {
         t := p.peek();
-        if (qualifier(t)) { p.pos++; continue; }
-        if (t == "__attribute__") { p.skipAttribute(); continue; }
+        if (t == "_Atomic" && p.pos + 1 < len(p.toks) && p.toks[p.pos + 1] == "(") {
+            if (word != "" || signed || unsigned || short || longs > 0 || cplx) { p.failed = true; return mk('?', ""); }
+            p.pos += 2;
+            r := p.typeName();
+            if (p.failed || !p.accept(")")) { p.failed = true; return mk('?', ""); }
+            for (qualifier(p.peek()) || p.peek() == "__attribute__") {
+                if (p.peek() == "__attribute__") { p.skipAttribute(); if (p.failed) return mk('?', ""); }
+                else { if (p.peek() == "const") cnst = true; p.pos++; }
+            }
+            if (cnst) r.cnst = true;
+            return r;
+        }
+        if (qualifier(t)) { if (t == "const") cnst = true; p.pos++; continue; }
+        if (t == "__attribute__") { p.skipAttribute(); if (p.failed) return mk('?', ""); continue; }
         if (t == "signed" || t == "__signed__") { signed = true; p.pos++; continue; }
         if (t == "unsigned") { unsigned = true; p.pos++; continue; }
         if (t == "short") { short = true; p.pos++; continue; }
@@ -134,35 +162,49 @@ func (p *ctParser) specifiers() *CT {
                 break;
             }
             r := mk(kind, name);
-            for (qualifier(p.peek())) p.pos++;
+            for (qualifier(p.peek()) || p.peek() == "__attribute__") {
+                if (p.peek() == "__attribute__") { p.skipAttribute(); if (p.failed) return mk('?', ""); }
+                else { if (p.peek() == "const") cnst = true; p.pos++; }
+            }
+            r.cnst = cnst;
             return r;
         }
-        if (word == "" && !signed && !unsigned && !short && longs == 0 && isIdentByte(t[0]) && !(t[0] >= '0' && t[0] <= '9')) {
+        if (word == "" && !signed && !unsigned && !short && longs == 0 && !cplx && isIdentByte(t[0]) && !(t[0] >= '0' && t[0] <= '9')) {
             p.pos++;
-            for (qualifier(p.peek())) p.pos++;
+            for (qualifier(p.peek()) || p.peek() == "__attribute__") {
+                if (p.peek() == "__attribute__") { p.skipAttribute(); if (p.failed) return mk('?', ""); }
+                else { if (p.peek() == "const") cnst = true; p.pos++; }
+            }
             // the target's va_list; the typedef name va_list resolves to it through stdarg.h
-            if (t == "__builtin_va_list" || t == "__va_list_tag") return mk('b', "va_list");
-            return mk('n', t);
+            r := (t == "__builtin_va_list" || t == "__va_list_tag") ? mk('b', "va_list") : mk('n', t);
+            r.cnst = cnst;
+            return r;
         }
         break;
     }
     if (cplx) {
         // T _Complex: "complex " and the part type (plain _Complex is double's)
         base := word == "" || word == "double" ? (longs > 0 ? "ldouble" : "double") : word;
-        return mk('b', "complex " + base);
+        r := mk('b', "complex " + base);
+        r.cnst = cnst;
+        return r;
     }
+    if (word == "" && !signed && !unsigned && !short && longs == 0) { p.failed = true; return mk('?', ""); }
     if (word == "") word = "int";
-    if (word == "char") return mk('b', unsigned ? "uchar" : signed ? "schar" : "char");
-    if (word == "int") {
-        if (short) return mk('b', unsigned ? "ushort" : "short");
-        if (longs == 1) return mk('b', unsigned ? "ulong" : "long");
-        if (longs >= 2) return mk('b', unsigned ? "ullong" : "llong");
-        return mk('b', unsigned ? "uint" : "int");
+    r := zero(*CT);
+    if (word == "char") r = mk('b', unsigned ? "uchar" : signed ? "schar" : "char");
+    else if (word == "int") {
+        if (short) r = mk('b', unsigned ? "ushort" : "short");
+        else if (longs == 1) r = mk('b', unsigned ? "ulong" : "long");
+        else if (longs >= 2) r = mk('b', unsigned ? "ullong" : "llong");
+        else r = mk('b', unsigned ? "uint" : "int");
     }
-    if (word == "__int128") return mk('b', unsigned ? "uint128" : "int128");
-    if (word == "double" && longs > 0) return mk('b', "ldouble");
-    if (word == "_Bool") return mk('b', "bool");
-    return mk('b', word);
+    else if (word == "__int128") r = mk('b', unsigned ? "uint128" : "int128");
+    else if (word == "double" && longs > 0) r = mk('b', "ldouble");
+    else if (word == "_Bool") r = mk('b', "bool");
+    else r = mk('b', word);
+    r.cnst = cnst;
+    return r;
 }
 
 // declarator parses an abstract declarator applied to base.
@@ -176,7 +218,7 @@ func (p *ctParser) declarator(base *CT) *CT {
         p.pos++;
         t = ptrTo(block ? mk('b', "void") : t);
         // char *const: the pointer itself is const
-        for (qualifier(p.peek()) || p.peek() == "__attribute__") { if (p.peek() == "__attribute__") p.skipAttribute(); else { if (p.peek() == "const") t.cnst = true; p.pos++; } }
+        for (qualifier(p.peek()) || p.peek() == "__attribute__") { if (p.peek() == "__attribute__") { p.skipAttribute(); if (p.failed) return t; } else { if (p.peek() == "const") t.cnst = true; p.pos++; } }
     }
     // A parenthesis that starts with '*', '^', '(' or '[' groups a nested declarator.
     if (p.peek() == "(" && p.pos + 1 < len(p.toks)) {
@@ -239,7 +281,7 @@ func (p *ctParser) suffixes(t *CT) *CT {
         }
         if (!p.accept(")")) { p.failed = true; return t; }
         p.cc = "";
-        for (p.peek() == "__attribute__") p.skipAttribute();
+        for (p.peek() == "__attribute__") { p.skipAttribute(); if (p.failed) return t; }
         f.cc = p.cc != "" ? p.cc : pre;
         p.cc = "";
         f.elem = p.suffixes(t);
