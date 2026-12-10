@@ -292,7 +292,7 @@ func compileProgram(p *Program, ir string, output string, staticLink bool) bool 
 
 // appendLinkFlags adds the system libraries and static flags of a final link.
 func appendLinkFlags(p *Program, dir string, args *[]string, staticLink bool) bool {
-    appendLinkInputs(p, args);
+    if (!appendLinkInputs(p, args)) return false;
     target := util.BuildTarget();
     windows := target.system == "windows";
     if (p.checker.UsesThreads() && !windows) (*args).append("-pthread");
@@ -335,12 +335,57 @@ func appendExternExports(p *Program, dir string, args *[]string) bool {
 
 // appendLinkInputs adds the modules' `link` inputs (SPEC §4.2) to a final
 // link. "-x none" ends any preceding "-x c" so files are typed by extension.
-func appendLinkInputs(p *Program, args *[]string) {
-    inputs := p.build.LinkInputs();
-    inputs.append(loader.LinkFlags()...);
-    if (len(inputs) == 0) return;
+// Binary module file inputs are verified by header so plain-text GNU ld linker
+// scripts cannot sneak through under a .so/.a/.o suffix.
+func appendLinkInputs(p *Program, args *[]string) bool {
+    modInputs := p.build.LinkInputs();
+    flags := loader.LinkFlags();
+    if (len(modInputs) == 0 && len(flags) == 0) return true;
     (*args).append("-x", "none");
-    (*args).append(inputs...);
+    for (_, in := range modInputs) {
+        if (!strings.HasPrefix(in, "-")) {
+            if (strings.HasSuffix(in, ".ll")) {
+                (*args).append("-x", "ir", in, "-x", "none");
+                continue;
+            }
+            if (!validBinaryLinkInput(in)) {
+                util.Stderr("backend error: link input " + in + " is not a recognized binary object, archive, shared library, or LLVM bitcode file (linker scripts are not allowed)\n");
+                return false;
+            }
+        }
+        (*args).append(in);
+    }
+    (*args).append(flags...);
+    return true;
+}
+
+func validBinaryLinkInput(path string) bool {
+    data, ok := util.ReadFile(path);
+    if (!ok || len(data) < 4) return false;
+    b0 := (data[0] -> int) & 255;
+    b1 := (data[1] -> int) & 255;
+    b2 := (data[2] -> int) & 255;
+    b3 := (data[3] -> int) & 255;
+    // ELF (\x7fELF)
+    if (b0 == 0x7f && b1 == 'E' && b2 == 'L' && b3 == 'F') return true;
+    // Standard ar archive (!<arch>\n; intentionally excludes thin archives !<thin>\n)
+    if (len(data) >= 8 && strings.HasPrefix(data, "!<arch>\n")) return true;
+    // Mach-O 32/64 and fat/universal binaries
+    if ((b0 == 0xfe && b1 == 0xed && b2 == 0xfa && (b3 == 0xce || b3 == 0xcf)) ||
+        ((b0 == 0xce || b0 == 0xcf) && b1 == 0xfa && b2 == 0xed && b3 == 0xfe) ||
+        (b0 == 0xca && b1 == 0xfe && b2 == 0xba && (b3 == 0xbe || b3 == 0xbf)) ||
+        ((b0 == 0xbe || b0 == 0xbf) && b1 == 0xba && b2 == 0xfe && b3 == 0xca)) return true;
+    // LLVM bitcode (BC\xc0\xde) or Darwin bitcode wrapper (0x0B17C0DE LE)
+    if ((b0 == 'B' && b1 == 'C' && b2 == 0xc0 && b3 == 0xde) ||
+        (b0 == 0xde && b1 == 0xc0 && b2 == 0x17 && b3 == 0x0b)) return true;
+    // WebAssembly binary (\x00asm)
+    if (b0 == 0x00 && b1 == 'a' && b2 == 's' && b3 == 'm') return true;
+    // PE/COFF DLL/EXE (MZ) or COFF object machine headers / BigObj (0x0000 0xffff)
+    if (b0 == 'M' && b1 == 'Z') return true;
+    mach := b0 | (b1 << 8);
+    if (mach == 0x8664 || mach == 0x014c || mach == 0xaa64 || mach == 0x01c4 || mach == 0x5064 ||
+        (mach == 0x0000 && b2 == 0xff && b3 == 0xff)) return true;
+    return false;
 }
 
 func appendDependencyLinkFlags(target util.Target, args *[]string, ffi bool, curl bool, staticLink bool) bool {
@@ -430,7 +475,7 @@ func compileUncachedChecked(p *Program, ir string, output string, staticLink boo
         args.append("-x", "ir", irPath);
         for (_, f := range rts) args.append("-x", strings.HasSuffix(f, ".ll") ? "ir" : "c", f);
         args.append("-x", "none", "-o", staged);
-        if (targetWasm()) appendLinkInputs(p, &args);
+        if (targetWasm()) { if (!appendLinkInputs(p, &args)) { util.RemoveAll(dir); util.Remove(staged); return false, false; } }
         else if (!appendLinkFlags(p, dir, &args, staticLink)) { util.RemoveAll(dir); util.Remove(staged); return false, false; }
         if (!clangRun(p, args)) { util.RemoveAll(dir); util.Remove(staged); return false, false; }
     }
