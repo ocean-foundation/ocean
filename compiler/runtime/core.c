@@ -2239,6 +2239,19 @@ void ocean_runtime_thread_invoke(void *code, void *environment) {
 }
 
 /* ---------------- startup ---------------- */
+/* os.Args lock. A library can publish the host arguments from its load-time
+ * constructor after an earlier extern func call already started Ocean code
+ * on other threads (SPEC §11.9), so os.setArgs and os.Args take this lock
+ * around publishing and copying the arguments. It lives in core, not the
+ * threads runtime, so programs using os stay free of threads (and build for
+ * WebAssembly); the critical sections are a pointer swap and one copy. */
+static int32_t oc_args_spin;
+void ocean_args_lock(void) {
+    while (__atomic_exchange_n(&oc_args_spin, 1, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(&oc_args_spin, __ATOMIC_RELAXED)) {}
+    }
+}
+void ocean_args_unlock(void) { __atomic_store_n(&oc_args_spin, 0, __ATOMIC_RELEASE); }
 extern void oc_init_globals(void);
 extern void oc_set_args(char *stream, int64_t argc);
 /* oc_pass_args hands argv to os.Args as one stream of NUL-terminated strings. */
