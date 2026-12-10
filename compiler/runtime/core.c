@@ -2017,26 +2017,6 @@ static void clear_panics_for_frame(OcFrame *f, int all) {
     }
 }
 
-typedef struct OcCopyBack { OcDefer base; void *dst; const void *src; size_t n; } OcCopyBack;
-static void oc_copyback_thunk(OcDefer *d, int32_t invoke) {
-    (void)invoke;
-    OcCopyBack *c = (OcCopyBack *)d;
-    if (c->dst) { memcpy(c->dst, c->src, c->n); c->dst = NULL; }
-}
-OcDefer *oc_copyback_push(OcFrame *f, void *dst, const void *src, int64_t n) {
-    OcCopyBack *c = (OcCopyBack *)oc_alloc(sizeof(OcCopyBack));
-    c->base.next = f->defers;
-    c->base.thunk = oc_copyback_thunk;
-    c->dst = dst; c->src = src; c->n = (size_t)n;
-    f->defers = &c->base;
-    return &c->base;
-}
-void oc_copyback_pop(OcFrame *f, OcDefer *d) {
-    if (f->defers == d) f->defers = d->next;
-    OcCopyBack *c = (OcCopyBack *)d;
-    if (c->dst) memcpy(c->dst, c->src, c->n);
-    oc_free(d);
-}
 static void release_defer(OcDefer *d) {
     d->thunk(d, 0);
     oc_free(d);
