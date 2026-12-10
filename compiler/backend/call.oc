@@ -29,7 +29,19 @@ func argValues(g *Gen, n *ast.Node, ft *ast.Type) []V {
         }
         return out;
     }
-    for (i := 0; i < fixed && i < len(n.list); i++) out.append(argValue(g, n.list[i], params[i]));
+    for (i := 0; i < fixed && i < len(n.list); i++) {
+        v := argValue(g, n.list[i], params[i]);
+        if (v.back != "") {
+            for (j := 0; j < len(out); j++) {
+                if (out[j].back == "" || sizeOf(g, out[j].t) != sizeOf(g, v.t)) continue;
+                eq := tmp(g); emit(g, eq + " = icmp eq ptr " + v.back + ", " + out[j].back);
+                nr := tmp(g); emit(g, nr + " = select i1 " + eq + ", ptr " + out[j].r + ", ptr " + v.r);
+                nb := tmp(g); emit(g, nb + " = select i1 " + eq + ", ptr null, ptr " + v.back);
+                v.r = nr; v.back = nb;
+            }
+        }
+        out.append(v);
+    }
     if (ft.variadic) {
         vt := params[len(params) - 1];
         extra := make([]V);
@@ -154,11 +166,35 @@ func emitCall(g *Gen, n *ast.Node, callee string, ft *ast.Type, lead string, rec
         if (!v.borrowed) consume(g, v);
     }
     call += ")";
+    backs := make([]string);
+    if (g.fn.frame != "") {
+        for (_, v := range args) {
+            if (v.back == "") continue;
+            declare(g, "@oc_copyback_push", "declare ptr @oc_copyback_push(ptr, ptr, ptr, i64)");
+            declare(g, "@oc_copyback_pop", "declare void @oc_copyback_pop(ptr, ptr)");
+            h := tmp(g);
+            emit(g, h + " = call ptr @oc_copyback_push(ptr " + g.fn.frame + ", ptr " + v.back + ", ptr " + v.r + ", i64 " + itoa(sizeOf(g, v.t)) + ")");
+            backs.append(h);
+        }
+    }
     rl := retLL(g, results);
     if (rl == "void") { emit(g, "call void " + callee + call); if (!resultAgg(g, results)) { res.r = ""; res.t = check.TVoid(); } }
     else { r := tmp(g); emit(g, r + " = call " + rl + " " + callee + call); res.r = r; res.fresh = true; res.t = results[0]; }
     // write sized buffers passed from packed fields back (argValue)
-    for (_, v := range args) { if (v.back != "") memcpy(g, v.back, v.r, sizeOf(g, v.t)); }
+    if (len(backs) > 0) {
+        for (i := len(backs) - 1; i >= 0; i--) emit(g, "call void @oc_copyback_pop(ptr " + g.fn.frame + ", ptr " + backs[i] + ")");
+    } else {
+        for (_, v := range args) {
+            if (v.back == "") continue;
+            has := tmp(g); emit(g, has + " = icmp ne ptr " + v.back + ", null");
+            doCopy := newLabel(g, "cb.do"); doneCopy := newLabel(g, "cb.done");
+            condBr(g, has, doCopy, doneCopy);
+            label(g, doCopy);
+            memcpy(g, v.back, v.r, sizeOf(g, v.t));
+            br(g, doneCopy);
+            label(g, doneCopy);
+        }
+    }
     // the caller owns the results
     if (res.r != "" && !nilT(res.t)) { k := res.t; if (len(results) > 1) k = resultStorage(g, results); w := freshV(g, res.r, k); res.tmp = w.tmp; }
     return res;
@@ -538,8 +574,12 @@ func ffiCapture(g *Gen, n *ast.Node, deferred bool) ([]V, *CDups) {
             continue;
         }
         ev: V;
-        if (stringData(g, a) && !deferred) ev = mkV(cdupPush(g, dups, genExpr(g, a.a)), typeOf(g, a));   // a scratch copy
-        else ev = genExpr(g, a);
+        if (stringData(g, a)) {
+            sv := genExpr(g, a.a);
+            for (sv.t.kind == ast.TK.Ptr) sv = load(g, sv.t.elem, sv.r);
+            if (deferred) ev = sv;   // copy the string when the defer runs
+            else ev = mkV(cdupPush(g, dups, sv), typeOf(g, a));   // a scratch copy
+        } else ev = genExpr(g, a);
         bv := copyV(g, conv(g, ev, anyT));
         slot := tmp(g);
         emit(g, slot + " = call ptr @oc_arr_push(ptr " + extras + ", i64 16)");
@@ -557,13 +597,29 @@ func ffiCapture(g *Gen, n *ast.Node, deferred bool) ([]V, *CDups) {
 // arguments to scratch copies for C, in d, released after the call.
 func ffiStringData(g *Gen, n *ast.Node, vals []V, d *CDups) []V {
     ft := n.sym.ty;
+    nfixed := len(ft.params);
     out := make([]V);
     for (i, v := range vals) {
-        if (i < len(ft.params) && stringData(g, n.list[i])) {
+        if (i < nfixed && stringData(g, n.list[i])) {
             out.append(mkV(cdupPush(g, d, v), ft.params[i]));
             continue;
         }
         out.append(v);
+    }
+    if (nfixed < len(vals)) {
+        anyT := check.TAny();
+        extras := vals[nfixed];
+        for (i := nfixed; i < len(n.list); i++) {
+            if (n.flag && i == len(n.list) - 1) break;
+            if (!stringData(g, n.list[i])) continue;
+            slot := gep(g, arrayDataPtr(g, extras), (i - nfixed) * 16);
+            boxData := tmp(g); emit(g, boxData + " = load ptr, ptr " + gep(g, slot, 8));
+            sv := load(g, check.TString(), boxData);
+            dup := cdupPush(g, d, sv);
+            emit(g, "call void @oc_drop(ptr " + slot + ", ptr " + desc(g, anyT) + ")");
+            bv := copyV(g, conv(g, mkV(dup, typeOf(g, n.list[i])), anyT));
+            store(g, anyT, slot, bv);
+        }
     }
     return out;
 }
@@ -658,7 +714,7 @@ func promoteVariadic(g *Gen, v V) V {
     u := under(v.t);
     if (u.kind == ast.TK.Bool) { r := tmp(g); emit(g, r + " = zext i1 " + v.r + " to i32"); return mkV(r, check.TI32()); }
     if (u.kind == ast.TK.Int && u.bits < 32) { return mkV(intConv(g, v.r, u, u.signed ? check.TI32() : uintT(32)), check.TI32()); }
-    if (u.kind == ast.TK.Int && u.bits != 32 && u.bits != 64) {
+    if (u.kind == ast.TK.Int && u.bits != 32 && u.bits != 64 && u.bits != 128) {
         w := u.bits < 32 ? 32 : 64;
         nt := ast.NewType(ast.TK.Int); nt.bits = w; nt.signed = u.signed;
         return mkV(intConv(g, v.r, u, nt), nt);
