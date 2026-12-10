@@ -22,6 +22,7 @@ struct Rec {
     full bool;          // its fields are needed (by value, or declared in an own header)
     offs map[string]int;   // probed C offset of each named, non-bitfield field
     bitOffs []int;      // a record with bitfields: each FieldDecl's C offset in bits (Clang's layout dump)
+    fieldOffs []int;    // a record with anonymous members: each FieldDecl's C offset in bits (Clang's layout dump)
     member bool;        // an unnamed record declared in a field: emitted inline as struct { ... }
     cexpr string;       // a member record's C type, through its parent (__typeof__(((P *)0)->field)), for probes
     qual string;        // an anonymous member's C type, "S::(anonymous at file:line:col)"
@@ -825,13 +826,13 @@ func (g *Gen) plan(r *Rec, depth int) *Plan {
         if (k != "FieldDecl") continue;
         fieldIndex++;
         if (f.flag("isBitfield")) {
-            why := g.planBitfield(p, f, r.bitOffs[fieldIndex], &bs, &cur);
+            why := g.planBitfield(p, f, pending, r.bitOffs[fieldIndex], &bs, &cur);
             if (why != "") { p.why = why; break; }
             continue;
         }
         if (bs.active) { cur = bs.end(); bs.active = false; }
         ct := parseCType(f.qualType());
-        if (ct.kind == 'a' && ct.n < 0) { p.lines.append("// flexible array member " + f.str("name") + " follows"); p.mods.append(""); p.nats.append(0); continue; }
+        if (ct.kind == 'a' && ct.n < 0) { p.lines.append("// flexible array member " + f.str("name") + " follows"); p.mods.append(""); p.nats.append(-2); continue; }
         cname := f.str("name");
         fname := cname;
         if (fname == "" || f.flag("isImplicit")) {
@@ -875,6 +876,10 @@ func (g *Gen) plan(r *Rec, depth int) *Plan {
                     if (key != "" && mhas) {
                         o = mo - nested.lead;
                         if (!nested.probed && !g.naturalWithin(r, nested, o)) { p.why = "field " + fname + " (an anonymous member) has a packed or aligned layout"; break; }
+                    } else if (len(r.fieldOffs) == nfields && r.fieldOffs[fieldIndex] % 8 == 0) {
+                        o = r.fieldOffs[fieldIndex] / 8;
+                    } else {
+                        p.why = "field " + fname + " (an anonymous member) has no known offset"; break;
                     }
                 } else {
                     fo, has := r.offs[cname];
@@ -884,11 +889,10 @@ func (g *Gen) plan(r *Rec, depth int) *Plan {
                 e = placeAlign(cur, o, a, r.align);
                 if (e == 0) {
                     // no alignment up to 4096 lands the field there: pad up to it
-                    if (o % a != 0) { p.why = "field " + fname + " cannot be placed at its C offset"; break; }
                     p.lines.append("_ buffer<u8, " + strconv.Itoa(o - cur) + ">;");
                     p.mods.append(""); p.nats.append(0);
                     p.padded = true;
-                    e = 1;
+                    e = o % a == 0 && a <= r.align ? a : 1;
                 }
                 cur = o + s;
             }
@@ -900,13 +904,15 @@ func (g *Gen) plan(r *Rec, depth int) *Plan {
     }
     if (bs.active) { cur = bs.end(); bs.active = false; }
     // a stricter C alignment (an aligned attribute on the record, or a
-    // bitfield's declared type) goes on the first line, at offset 0, where
-    // raising it moves nothing: a later field would move to the alignment
-    if (p.why == "" && r.probed && p.align < r.align && r.align <= 4096 && len(p.nats) > 0) {
-        fa := p.nats[0];
+    // bitfield's declared type) goes on the first non-comment line, at offset 0,
+    // where raising it moves nothing: a later field would move to the alignment
+    first := -1;
+    for (i, na := range p.nats) { if (na != -2) { first = i; break; } }
+    if (p.why == "" && r.probed && p.align < r.align && r.align <= 4096 && first >= 0) {
+        fa := p.nats[first];
         al := strconv.Itoa(r.align);
         // a packed bitfield unit takes exactly that alignment, and so does padding
-        p.mods[0] = fa < 0 ? "pack align(" + al + ") " : fa == 0 ? "align(" + al + ") " : fieldMods(r.align, fa);
+        p.mods[first] = fa < 0 ? "pack align(" + al + ") " : fa == 0 ? "align(" + al + ") " : fieldMods(r.align, fa);
         p.align = r.align;
         p.modified = true;
     }
@@ -916,10 +922,20 @@ func (g *Gen) plan(r *Rec, depth int) *Plan {
             // trailing padding from aligned or packed attributes on the record
             n := r.isUnion ? r.size : r.size - cur;
             p.lines.append("_ buffer<u8, " + strconv.Itoa(n) + ">;");
-            p.mods.append(""); p.nats.append(0);
+            padMod := "";
+            if (first < 0) {
+                first = len(p.mods);
+                if (p.align < r.align && r.align <= 4096 && r.size % r.align == 0) {
+                    padMod = "align(" + strconv.Itoa(r.align) + ") ";
+                    p.align = r.align;
+                    p.modified = true;
+                }
+            }
+            p.mods.append(padMod); p.nats.append(0);
             p.padded = true;
         }
     }
+    if (p.why == "" && first < 0 && len(p.lines) > 0) p.why = "it has no fixed fields";
     if (p.why != "") {
         p.lines = make([]string);
         s, a := r.size, r.align;
@@ -952,22 +968,27 @@ func (b *BitState) place(w int) int {
 // bitfield, with blank padding bitfields for the bits C skips, and checks
 // that Ocean puts it where C does. cur is the byte offset after the fields
 // before the unit.
-func (g *Gen) planBitfield(p *Plan, f *J, at int, bs *BitState, cur *int) string {
+func (g *Gen) planBitfield(p *Plan, f *J, hint string, at int, bs *BitState, cur *int) string {
     width := 0;
     for (_, c := range f.inner()) { if (c.str("kind") == "ConstantExpr") { r := strconv.Atoi(c.str("value")); if (!r.hasError()) width = r.unwrap(); } }
     name := f.str("name");
     if (width == 0 || name == "") return "";   // unnamed: padding (filled below), or :0 (a boundary C already applied)
+    if (width < 1 || width > 64) return "bitfield " + name + " has unsupported width " + strconv.Itoa(width);
     ct := parseCType(f.qualType());
-    t, w := g.oType(ct, "", true);
+    t, w := g.oType(ct, hint, true);
     if (w != "") return "bitfield " + name + ": " + w;
+    if (t == "bool" && width > 1) return "bitfield " + name + " exceeds bool width";
+    if (s, _, sok := g.sizeAlign(ct, hint, 0); sok && width > s * 8) return "bitfield " + name + " exceeds its type width";
     if (!bs.active) {
         // a unit starts where the fields before it end; C may start it later
         if (at < *cur * 8) return "bitfield " + name + " overlaps the previous field";
         if (at - *cur * 8 + width > 64) {
             gap := at / 8 - *cur;
-            p.lines.append("_ buffer<u8, " + strconv.Itoa(gap) + ">;"); p.mods.append(""); p.nats.append(0);
-            p.padded = true;
-            *cur = at / 8;
+            if (gap > 0) {
+                p.lines.append("_ buffer<u8, " + strconv.Itoa(gap) + ">;"); p.mods.append(""); p.nats.append(0);
+                p.padded = true;
+                *cur = at / 8;
+            }
         }
         bs.active = true; bs.start = *cur; bs.bits = 0;
     }
@@ -1030,8 +1051,9 @@ func firstLeaf(g *Gen, r *Rec, depth int) string {
         if (k != "FieldDecl" || f.flag("isBitfield")) continue;
         if (f.str("name") != "" && !f.flag("isImplicit")) return f.str("name");
         n, ok := g.recs[pending];
-        if (ok) return firstLeaf(g, n, depth + 1);
-        return "";
+        if (ok) {
+            if (s := firstLeaf(g, n, depth + 1); s != "") return s;
+        }
     }
     return "";
 }
