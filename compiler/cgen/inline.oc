@@ -1,6 +1,7 @@
 package cgen;
 import "github.com/ocean-foundation/ocean/compiler/scanner";
 import "github.com/ocean-foundation/ocean/compiler/util";
+import "sort";
 import "strings";
 import "strconv";
 
@@ -197,7 +198,7 @@ func extractWrapper(g *Gen, text string, name string) (string, string, []string)
             sp := strings.IndexAny(line, " \t");
             if (sp > 0) word = line[0:sp];
             s := g.sectionOf(line);
-            if (s != "") { section = s; align = ""; cur = zero(*AsmData); if (inFn && s != "text") inFn = false; continue; }
+            if (s != "") { section = s; align = sectionAlign(s); cur = zero(*AsmData); if (inFn && s != "text") inFn = false; continue; }
             if (word == ".globl" || word == ".def" || word == ".cfi_endproc") { inFn = false; cur = zero(*AsmData); continue; }
             if (word == ".p2align" || word == ".align" || word == ".balign") { align = line; continue; }
             if (word == ".local") { locals[strings.TrimSpace(line[sp:])] = true; continue; }
@@ -216,11 +217,14 @@ func extractWrapper(g *Gen, text string, name string) (string, string, []string)
         if (l != "") {
             if (l == sym) { inFn = true; found = true; continue; }
             if (strings.HasPrefix(l, ".Lfunc_end")) { inFn = false; continue; }
-            if (inFn) { body.append(line); locals[l] = true; continue; }
+            if (inFn) {
+                if (!temporaryLabel(g, l)) { inFn = false; code[l] = true; continue; }
+                body.append(line); locals[l] = true; continue;
+            }
             if (section == "text" && !temporaryLabel(g, l)) code[l] = true;
             if (section != "text") {
                 cur = new(AsmData);
-                cur.name = l; cur.section = section; cur.align = align; align = "";
+                cur.name = l; cur.section = section; cur.align = align;
                 datas.append(cur);
             }
             continue;
@@ -248,19 +252,24 @@ func extractWrapper(g *Gen, text string, name string) (string, string, []string)
             for (_, line := range d.lines) { for (_, t := range symbolsIn(line, locals)) { if (!isSet(need, t)) { need[t] = true; queue.append(t); } } }
         }
     }
-    // unique names for every local symbol
+    // unique names for every local symbol (qualified by package so distinct
+    // generated packages do not collide in a combined LLVM module)
     names := make(map[string]string);
     k := 0;
     prefix := g.macho() ? "Locw_" : ".Locw_";
+    scope := g.pkg != "" ? g.pkg + "_" + name : name;
     zerofilled := make(map[string]bool);
     for (_, d := range datas) { if (d.fill == ".zerofill") zerofilled[d.name] = true; }
-    for (s, _ := range locals) {
+    localKeys := make([]string);
+    for (s, _ := range locals) localKeys.append(s);
+    sort.Strings(&localKeys);
+    for (_, s := range localKeys) {
         // a Mach-O zero-filled symbol must not be assembler-temporary
-        names[s] = (isSet(zerofilled, s) ? "_ocw_" : prefix) + name + "_" + strconv.Itoa(k);
+        names[s] = (isSet(zerofilled, s) ? "_ocw_" : prefix) + scope + "_" + strconv.Itoa(k);
         k++;
     }
     out: util.Buf;
-    bodyL := prefix + name + "_body"; endL := prefix + name + "_end";
+    bodyL := prefix + scope + "_body"; endL := prefix + scope + "_end";
     for (_, line := range g.trampoline(bodyL, endL)) out.Add(line).Add("\n");
     out.Add(bodyL).Add(":\n");
     for (_, line := range body) out.Add(renameSyms(line, names)).Add("\n");
@@ -298,10 +307,37 @@ func temporaryLabel(g *Gen, l string) bool {
     return g.macho() && (strings.HasPrefix(l, "L") || strings.HasPrefix(l, "l"));
 }
 
+// sectionAlign returns the implicit alignment directive for fixed-size literal sections.
+func sectionAlign(s string) string {
+    if (strings.HasPrefix(s, ".rodata.cst32")) return ".p2align 5";
+    if (strings.HasPrefix(s, ".rodata.cst16") || strings.Contains(s, "__literal16")) return ".p2align 4";
+    if (strings.HasPrefix(s, ".rodata.cst8") || strings.Contains(s, "__literal8")) return ".p2align 3";
+    if (strings.HasPrefix(s, ".rodata.cst4") || strings.Contains(s, "__literal4")) return ".p2align 2";
+    return "";
+}
+
 // writableSection reports a section of writable data (not constants).
 func writableSection(s string) bool {
-    for (_, p := range []string{".data", ".bss", ".tdata", ".tbss", "__DATA,__data", "__DATA,__bss", "__DATA,__common", "__DATA,__thread"}) {
+    for (_, p := range []string{".data", ".bss", ".tdata", ".tbss", "__DATA,"}) {
         if (strings.HasPrefix(s, p)) return true;
+    }
+    // ELF/COFF section flags: `name,"aw",@progbits` or `name,"dw"`
+    i := 0;
+    if (len(s) > 0 && s[0] == '"') {
+        i = 1;
+        for (i < len(s) && s[i] != '"') { if (s[i] == '\\') i++; i++; }
+        if (i < len(s)) i++;
+    }
+    c := strings.IndexByte(s[i:], ',');
+    if (c >= 0) {
+        rest := strings.TrimSpace(s[i + c + 1:]);
+        if (len(rest) >= 2 && rest[0] == '"') {
+            end := strings.IndexByte(rest[1:], '"');
+            if (end >= 0) {
+                flags := rest[1:1 + end];
+                if (strings.IndexByte(flags, 'w') >= 0 || strings.IndexByte(flags, 'W') >= 0) return true;
+            }
+        }
     }
     return false;
 }
