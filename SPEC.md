@@ -1125,12 +1125,10 @@ or `align`.
   allocation of the struct. These match GCC and Clang's `packed` and
   `aligned(n)` attributes on members and structs.
 - Heap allocations (`new`, dynamic arrays, maps, boxed values, closure
-  environments) are aligned to 16, or to the strictest struct or union
-  alignment in the program when that is larger. A program with an alignment
-  above 16 pays for it on every allocation (up to that many bytes each, and
-  about twice that for a string or dynamic array, whose header grows to the
-  alignment), so `align(4096)` anywhere costs about 8 KB per string; keep
-  large alignments to the types that need them.
+  environments) are aligned to 16, or to the allocated type's alignment when
+  that is larger. Only allocations that actually hold over-aligned types pay
+  for the larger alignment; ordinary strings and structs remain 16-byte
+  aligned, and Ocean's `free` is compatible with C's `free`.
 - The modifiers apply to every name in a grouped declaration
   (`pack a, b u16;`). Value parameters cannot be packed or aligned.
 - **Bitfields.** `pack` and `align(n)` on a bitfield apply to its storage
@@ -1155,7 +1153,9 @@ or `align`.
   it, is **not addressable**. These are compile errors:
   - `&s.field`, or `&` of anything stored in such a field;
   - calling a pointer-receiver method on such a field;
-  - converting a sized buffer stored in it to `buffer<T>` or a pointer.
+  - converting a sized buffer stored in it to `buffer<T>` or a pointer, or
+    taking the `.data` view of a fixed array stored in it (direct indexing
+    `s.arr.data[i]` and `.data = ...` copy assignment remain allowed).
 
   Reading, writing, compound assignment, and `++`/`--` work directly. A
   pointer to the whole struct is fine.
@@ -2589,10 +2589,11 @@ through the C ABI.
   before `dlopen` returns for a shared object, or earlier from the first
   `extern func` that C calls before that constructor ran (from C's own
   load-time constructors). Each `extern func` of a library checks first
-  whether initialization has finished (one atomic load); other threads that
-  call in while it runs wait for it, and package initialization itself may
-  call into the library's `extern func`s (they see the globals initialized so
-  far). Executables are unaffected: `main` runs after initialization. A panic
+  whether initialization has finished (one atomic load); package initialization
+  itself may call into the library's `extern func`s (they see the globals
+  initialized so far), while a call from another thread that arrives before
+  initialization finishes terminates the process with a fatal error.
+  Executables are unaffected: `main` runs after initialization. A panic
   that reaches the outermost Ocean frame of a C call terminates the process
   as in `main`.
 - On WebAssembly each `extern func` is also exported from the module under its

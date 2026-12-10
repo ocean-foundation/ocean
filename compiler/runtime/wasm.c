@@ -19,6 +19,7 @@ extern FILE *stdout, *stderr;
 #define EOF (-1)
 
 void *malloc(size_t n);
+int posix_memalign(void **memptr, size_t alignment, size_t size);
 void *calloc(size_t count, size_t size);
 void *realloc(void *p, size_t n);
 void free(void *p);
@@ -191,6 +192,39 @@ void *malloc(size_t n) {
         }
     }
     return carve(req);
+}
+int posix_memalign(void **memptr, size_t alignment, size_t size) {
+    if (!memptr || alignment < sizeof(void *) || (alignment & (alignment - 1)) != 0) return 22;
+    if (alignment <= OC_ALIGN) {
+        void *p = malloc(size);
+        if (!p) return 12;
+        *memptr = p;
+        return 0;
+    }
+    size_t req = align_alloc_size(size);
+    if (!req || !init_heap()) return 12;
+    uint64_t base = (uint64_t)heap_next + OC_HEADER;
+    uint64_t aligned = (base + (uint64_t)alignment - 1u) & ~((uint64_t)alignment - 1u);
+    if (aligned - (uint64_t)heap_next < OC_HEADER) aligned += (uint64_t)alignment;
+    uint64_t pad = (aligned - OC_HEADER) - (uint64_t)heap_next;
+    if (pad > 0 && pad < OC_HEADER + OC_ALIGN) {
+        aligned += (uint64_t)alignment;
+        pad = (aligned - OC_HEADER) - (uint64_t)heap_next;
+    }
+    uint64_t next64 = aligned + (uint64_t)req;
+    if (!grow_heap_to(next64)) return 12;
+    if (pad >= OC_HEADER + OC_ALIGN) {
+        OcBlock *gap = (OcBlock *)heap_next;
+        gap->size = (size_t)pad - OC_HEADER;
+        gap->next = NULL;
+        insert_free_block(gap);
+    }
+    OcBlock *b = (OcBlock *)(uintptr_t)(aligned - OC_HEADER);
+    b->size = req;
+    b->next = NULL;
+    heap_next = (uintptr_t)next64;
+    *memptr = (void *)(uintptr_t)aligned;
+    return 0;
 }
 void free(void *p) {
     if (!p) return;
