@@ -146,10 +146,53 @@ func cStructLeaves(g *Gen, t *ast.Type, size int, abi string) []CLeaf {
     return leaves;
 }
 
+// cIRAlign is the LLVM ABI alignment of Clang's lowered IR type for t, which
+// ignores C's aligned(n) attribute (padded in IR with trailing bytes) and drops
+// to 1 when a struct's fields are packed below their IR alignment.
+func cIRAlign(g *Gen, t *ast.Type, depth int) int {
+    if (depth > 64) return 1;
+    u := under(t);
+    switch (u.kind) {
+    case ast.TK.Struct:
+        fields := g.c.FieldsOf(u);
+        if (check.IsUnion(u)) {
+            st := cUnionStorage(g, fields, depth);
+            return st >= 0 ? cIRAlign(g, fields[st].ty, depth + 1) : 1;
+        }
+        places := g.c.StructLayoutOf(u).places;
+        al := 1;
+        for (i, f := range fields) {
+            if (check.IsBlankField(f) || i >= len(places)) continue;
+            fa := cIRAlign(g, f.ty, depth + 1);
+            if (places[i].offset % fa != 0) return 1;
+            if (fa > al) al = fa;
+        }
+        return al;
+    case ast.TK.Buffer:
+        if (u.len > 0) return cIRAlign(g, u.elem, depth + 1);
+    }
+    return alignOf(g, u);
+}
+
+func cUnionStorage(g *Gen, fields []*ast.FieldInfo, depth int) int {
+    st := -1;
+    bestA := 0;
+    bestS := 0;
+    for (i, f := range fields) {
+        if (check.IsBlankField(f)) continue;
+        fa := cIRAlign(g, f.ty, depth + 1);
+        fs := sizeOf(g, f.ty);
+        if (st < 0 || fa > bestA || (fa == bestA && fs > bestS)) {
+            st = i; bestA = fa; bestS = fs;
+        }
+    }
+    return st;
+}
+
 // cIRLeaves appends the scalars of Clang's IR type for t at byte offset base:
 // like cLeaves, except that a union is its storage member alone (the member of
-// largest alignment, then largest size, as CGRecordLowering picks it), the
-// rest of the union being padding bytes. x86-64 picks each eightbyte's IR
+// largest lowered IR alignment, then largest size, as CGRecordLowering picks it),
+// the rest of the union being padding bytes. x86-64 picks each eightbyte's IR
 // type from these, while classifying it from every member (cLeaves).
 func cIRLeaves(g *Gen, t *ast.Type, base int, out *[]CLeaf) {
     u := under(t);
@@ -157,13 +200,7 @@ func cIRLeaves(g *Gen, t *ast.Type, base int, out *[]CLeaf) {
     case ast.TK.Struct:
         fields := g.c.FieldsOf(u);
         if (check.IsUnion(u)) {
-            st := -1;
-            for (i, f := range fields) {
-                if (check.IsBlankField(f)) continue;
-                if (st < 0) { st = i; continue; }
-                fa := alignOf(g, f.ty); sa := alignOf(g, fields[st].ty);
-                if (fa > sa || (fa == sa && sizeOf(g, f.ty) > sizeOf(g, fields[st].ty))) st = i;
-            }
+            st := cUnionStorage(g, fields, 0);
             if (st >= 0) cIRLeaves(g, fields[st].ty, base, out);
             return;
         }
@@ -444,7 +481,15 @@ func sysvPieces(g *Gen, t *ast.Type, a *CArg, leaves []CLeaf) bool {
         first := -1;
         for (k, l := range ir) { if (l.off == o) { first = k; break; } }
         ty := "i" + itoa((end - o) * 8);
-        if (cls[i] == 2) ty = sseTypeAt(ir, o, a.size);
+        if (cls[i] == 2) {
+            ty = sseTypeAt(ir, o, a.size);
+            if (cTySize(ty) < 8 && cUserData(leaves, o + cTySize(ty), o + 8)) {
+                ty = sseTypeAt(leaves, o, a.size);
+                if (cTySize(ty) < 8 && cUserData(leaves, o + cTySize(ty), o + 8)) {
+                    ty = cUserData(leaves, o + 4, o + 8) ? "double" : (cIs16(ty) ? "<2 x " + ty + ">" : "float");
+                }
+            }
+        }
         else if (first >= 0) {
             l := ir[first];
             alone := !cUserData(leaves, o + l.size, o + 8);
@@ -497,7 +542,7 @@ func sseTypeAt(leaves []CLeaf, o int, size int) string {
     t1 := rest > s0 ? leafAt(leaves, o + s0) : "";
     if (t1 == "") {
         if (cIs16(t0) && rest > 4) t1 = leafAt(leaves, o + 4);
-        if (cIs16(t0) && t1 == "" && rest > 6) t1 = leafAt(leaves, o + 6);
+        if ((cIs16(t0) || t0 == "float") && t1 == "" && rest > 6) t1 = leafAt(leaves, o + 6);
         if (t1 == "") return t0;
     }
     if (t0 == "float" && t1 == "float") return "<2 x float>";
