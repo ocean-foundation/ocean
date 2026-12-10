@@ -2268,12 +2268,8 @@ int oc_start(void) {
     return (int)status;
 }
 #else
-static int32_t oc_lib_args_set;
 static void oc_pass_lib_args(int argc, char **argv) {
-    if (argc > 0 && argv) {
-        oc_pass_args(argc, argv);
-        __atomic_store_n(&oc_lib_args_set, 1, __ATOMIC_RELEASE);
-    }
+    if (argc > 0 && argv) oc_pass_args(argc, argv);
 }
 /* glibc passes argc and argv to constructors. For early calls and other
  * platforms, obtain the host arguments before initializing globals. */
@@ -2356,15 +2352,7 @@ static void oc_lib_ensure_args(void (*init)(void), int argc, char **argv) {
             die();
         }
     }
-#if defined(__linux__) && defined(__GLIBC__)
-    if (argc > 0 && argv && !__atomic_load_n(&oc_lib_args_set, __ATOMIC_ACQUIRE)) {
-        int32_t exp = 0;
-        if (__atomic_compare_exchange_n(&oc_lib_args_set, &exp, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            oc_pass_args(argc, argv);
-    }
-#else
     (void)argc; (void)argv;
-#endif
 }
 
 void oc_lib_ensure(void (*init)(void)) {
