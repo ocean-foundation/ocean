@@ -2019,7 +2019,9 @@ static void clear_panics_for_frame(OcFrame *f, int all) {
 
 typedef struct OcCopyBack { OcDefer base; void *dst; const void *src; size_t n; } OcCopyBack;
 static void oc_copyback_thunk(OcDefer *d, int32_t invoke) {
-    if (invoke) { OcCopyBack *c = (OcCopyBack *)d; if (c->dst) memcpy(c->dst, c->src, c->n); }
+    (void)invoke;
+    OcCopyBack *c = (OcCopyBack *)d;
+    if (c->dst) { memcpy(c->dst, c->src, c->n); c->dst = NULL; }
 }
 OcDefer *oc_copyback_push(OcFrame *f, void *dst, const void *src, int64_t n) {
     OcCopyBack *c = (OcCopyBack *)oc_alloc(sizeof(OcCopyBack));
