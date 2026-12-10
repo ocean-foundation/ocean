@@ -118,17 +118,42 @@ func fselect(g *Gen, w *ast.Type, cond string, a string, b string) string {
     return r;
 }
 
+// isSubnormalOrZero tests for magnitudes below the minimum normal value.
+func isSubnormalOrZero(g *Gen, w *ast.Type, value string) string {
+    exp := -16382;
+    if (w.bits == 32) exp = -126;
+    else if (w.bits == 64) exp = -1022;
+    r := tmp(g);
+    emit(g, r + " = fcmp olt " + ll(w) + " " + fabsOf(g, w, value) + ", " + pow2Lit(w, exp));
+    return r;
+}
+
+// smithPart evaluates (a ± b*r)/den. If b*r loses precision to underflow
+// and |den| < 1, divide the ratio first so that the product keeps its bits.
+func smithPart(g *Gen, w *ast.Type, op string, a string, b string, r string, den string, ratioOverDen string, smallDen string) string {
+    product := fop(g, "fmul", w, b, r);
+    normal := fop(g, "fdiv", w, fop(g, op, w, a, product), den);
+    recoverProduct := tmp(g);
+    emit(g, recoverProduct + " = and i1 " + smallDen + ", " + isSubnormalOrZero(g, w, product));
+    scaled := fop(g, op, w, fop(g, "fdiv", w, a, den), fop(g, "fmul", w, b, ratioOverDen));
+    return fselect(g, w, recoverProduct, scaled, normal);
+}
+
 // complexDivOrdered computes (a + bi) / (c + di) assuming |d| <= |c|,
-// handling real divisors, ratio underflow (d/c == 0 with d != 0), and huge
-// numerators without downscaling a tiny partner component.
+// handling real divisors, subnormal ratios and products, and huge numerators
+// without downscaling a tiny partner component.
 func complexDivOrdered(g *Gen, w *ast.Type, a string, b string, c string, d string, numHi string) (string, string) {
     ty := ll(w);
     z := floatLit(w, false);
     r := fop(g, "fdiv", w, d, c);
     den := fop(g, "fadd", w, c, fop(g, "fmul", w, d, r));
-    // Normal Smith: ((a + b*r) + (b - a*r)i) / den
-    reN := fop(g, "fdiv", w, fop(g, "fadd", w, a, fop(g, "fmul", w, b, r)), den);
-    imN := fop(g, "fdiv", w, fop(g, "fsub", w, b, fop(g, "fmul", w, a, r)), den);
+    denAbs := fabsOf(g, w, den);
+    one := pow2Lit(w, 0);
+    smallDen := tmp(g);
+    emit(g, smallDen + " = fcmp olt " + ty + " " + denAbs + ", " + one);
+    ratioOverDen := fop(g, "fdiv", w, r, den);
+    reN := smithPart(g, w, "fadd", a, b, r, den, ratioOverDen, smallDen);
+    imN := smithPart(g, w, "fsub", b, a, r, den, ratioOverDen, smallDen);
     // Huge numerator: divide by den first to prevent a + b*r overflow
     aDiv := fop(g, "fdiv", w, a, den);
     bDiv := fop(g, "fdiv", w, b, den);
@@ -137,12 +162,12 @@ func complexDivOrdered(g *Gen, w *ast.Type, a string, b string, c string, d stri
     // Dividing first can overflow when |den| < 1, even if the two
     // terms cancel enough to make their quotient finite.
     largeDen := tmp(g);
-    emit(g, largeDen + " = fcmp oge " + ty + " " + fabsOf(g, w, den) + ", " + pow2Lit(w, 0));
+    emit(g, largeDen + " = fcmp oge " + ty + " " + denAbs + ", " + one);
     divideFirst := tmp(g);
     emit(g, divideFirst + " = and i1 " + numHi + ", " + largeDen);
     reMain := fselect(g, w, divideFirst, reH, reN);
     imMain := fselect(g, w, divideFirst, imH, imN);
-    // Real divisor (d == 0) and ratio underflow (d != 0, d/c == 0)
+    // Real divisor (d == 0) and a ratio that lost bits to underflow.
     aC := fop(g, "fdiv", w, a, c);
     bC := fop(g, "fdiv", w, b, c);
     dbC := fop(g, "fmul", w, d, bC);
@@ -154,9 +179,9 @@ func complexDivOrdered(g *Gen, w *ast.Type, a string, b string, c string, d stri
     reU := fselect(g, w, numHi, reUH, reUN);
     imU := fselect(g, w, numHi, imUH, imUN);
     dZero := tmp(g); emit(g, dZero + " = fcmp oeq " + ty + " " + d + ", " + z);
-    rZero := tmp(g); emit(g, rZero + " = fcmp oeq " + ty + " " + r + ", " + z);
-    re := fselect(g, w, dZero, aC, fselect(g, w, rZero, reU, reMain));
-    im := fselect(g, w, dZero, bC, fselect(g, w, rZero, imU, imMain));
+    rTiny := isSubnormalOrZero(g, w, r);
+    re := fselect(g, w, dZero, aC, fselect(g, w, rTiny, reU, reMain));
+    im := fselect(g, w, dZero, bC, fselect(g, w, rTiny, imU, imMain));
     return re, im;
 }
 
@@ -176,8 +201,7 @@ func complexArith(g *Gen, op scanner.Kind, a V, b V, ct *ast.Type) V {
     }
     // Power-of-two prescaled Baudin-Smith division: prescale subnormal
     // numerators up only (preserving tiny partner components alongside huge
-    // ones), prescale divisors against overflow/underflow, and recover ratio
-    // underflow when d/c rounds to zero.
+    // ones), and prescale divisors against overflow/underflow.
     sar, sai, _, invNum, numHi := complexPrescale(g, w, ar, ai, false);
     sbr, sbi, sDen, _, _ := complexPrescale(g, w, br, bi, true);
     ge := tmp(g); emit(g, ge + " = fcmp oge " + ll(w) + " " + fabsOf(g, w, sbr) + ", " + fabsOf(g, w, sbi));
