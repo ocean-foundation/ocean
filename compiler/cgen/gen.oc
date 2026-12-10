@@ -207,8 +207,10 @@ func (g *Gen) collectDecl(d *J, own bool) {
         t.name = d.str("name"); t.qual = d.qualType(); t.node = d; t.own = own; t.order = g.order;
         decl := findDecl(d);
         // only a typedef of the tag itself names it (not of a pointer to it)
-        tk := parseCType(t.qual).kind;
-        if (!none(decl) && (tk == 's' || tk == 'u' || tk == 'e')) {
+        // (an _Atomic one keeps its qualifier: Clang may widen it)
+        tq := parseCType(t.qual);
+        tk := tq.kind;
+        if (!none(decl) && !tq.atomic && (tk == 's' || tk == 'u' || tk == 'e')) {
             k := decl.str("kind");
             if (k == "RecordDecl") t.recId = decl.str("id");
             if (k == "EnumDecl") t.enumId = decl.str("id");
@@ -440,6 +442,16 @@ func (g *Gen) recordFor(t *CT, hint string) *Rec {
 // oType maps a C type to Ocean. byValue marks records whose layout is needed.
 // hint names the record or enum id of an unnamed tag in t.
 func (g *Gen) oType(t *CT, hint string, byValue bool) (string, string) {
+    if (t.atomic) {
+        plain := *t;
+        plain.atomic = false;
+        s, why := g.oType(&plain, hint, byValue);
+        if (why != "") return s, why;
+        ps, pa, pok := g.sizeAlign(&plain, hint, 0);
+        ws, wa, wok := g.sizeAlign(t, hint, 0);
+        if (!pok || !wok || ps != ws || pa != wa) return "", "an _Atomic type Clang lays out wider or more aligned than " + s;
+        return s, "";
+    }
     switch (t.kind) {
     case '?': return "", "cannot parse C type " + t.name;
     case 'b': return g.builtin(t.name);
@@ -623,6 +635,17 @@ func roundUp(n int, a int) int { return a <= 1 ? n : (n + a - 1) / a * a; }
 
 func (g *Gen) sizeAlign(t *CT, hint string, depth int) (int, int, bool) {
     if (depth > 64) return 0, 0, false;
+    if (t.atomic) {
+        // Clang rounds an atomic object up to a power-of-two size and aligns
+        // it to that size, up to the target's MaxAtomicPromoteWidth
+        plain := *t;
+        plain.atomic = false;
+        s, a, ok := g.sizeAlign(&plain, hint, depth + 1);
+        if (!ok || s == 0 || s > (g.target.Wasm() ? 8 : 16)) return s, a, ok;
+        p := 1;
+        for (p < s) p *= 2;
+        return p, p > a ? p : a, true;
+    }
     switch (t.kind) {
     case 'b':
         switch (t.name) {
@@ -854,17 +877,21 @@ func (g *Gen) plan(r *Rec, depth int) *Plan {
         }
         // a field of unknown size makes the record opaque before its type is
         // used, so an anonymous member is not emitted as an unused named type
+        // a lone _Atomic field is its plain type: C's offsets place it, and
+        // the padding after it fills the widened slot
+        vt := ct;
+        if (ct.atomic) { plain := *ct; plain.atomic = false; vt = &plain; }
         s := 0;
         if (r.probed) {
-            s2, _, sok := g.sizeAlign(ct, hint, depth + 1);
+            s2, _, sok := g.sizeAlign(vt, hint, depth + 1);
             if (!sok) { p.why = "field " + fname + " has no known size"; break; }
             s = s2;
             // a GNU empty struct has size 0 in C, but an Ocean struct takes a byte
             if (s == 0 && !noneRec(g.recordOf(ct, hint))) { p.why = "field " + fname + " is an empty struct (size 0 in C, which Ocean has no struct for)"; break; }
         }
-        t, w := g.oType(ct, hint, true);
+        t, w := g.oType(vt, hint, true);
         if (w != "") { p.why = "field " + fname + ": " + w; break; }
-        a := g.oceanAlign(ct, hint, depth);
+        a := g.oceanAlign(vt, hint, depth);
         e := a;
         if (r.probed) {
             if (r.isUnion) {
