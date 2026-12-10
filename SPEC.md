@@ -2325,9 +2325,13 @@ AsmLabel    = 'asm' '(' string ')' .
   `_Float128` (`__float128`): directly on x86-64 Linux and macOS, AArch64,
   RISC-V and WebAssembly, and through a pointer to a copy (results through
   sret) on Windows x86-64, as MinGW passes them; as variadic arguments they
-  are not promoted (`printf("%Lf", x)` takes an `f80` on x86-64). A struct
-  holding either cannot cross a C boundary by value (pass a pointer), and
-  neither can be passed in a call whose arguments are expanded at run time.
+  are not promoted (`printf("%Lf", x)` takes an `f80` on x86-64). Structs
+  and unions holding either (or `complex<f80>`/`complex<f128>`) pass by value
+  as Clang passes the same C aggregates of `long double` or `__float128` on
+  the target, on every target that has the C type (`f80` on x86-64; `f128`
+  everywhere but macOS and Windows on ARM64, where they are errors). Neither
+  can be passed, alone or in a struct, in a call whose arguments are
+  expanded at run time (libffi has no such types).
 - `f16` and `bf16` are passed like C's `_Float16` and `__bf16`, also as
   variadic arguments, where they are not promoted. libffi has no 16-bit
   floats, so they cannot be passed in calls whose arguments are expanded at
