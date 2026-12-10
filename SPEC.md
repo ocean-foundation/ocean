@@ -1146,9 +1146,9 @@ or `align`.
   reflection reach a field below its alignment through an aligned copy, as do
   `append` and the other dynamic-array methods, map writes, `delete` and
   `free` on it, so the runtime never touches a misaligned owned value. A
-  deferred `delete`, `free` or dynamic-array method on a packed field is an
-  error (the deferred call would keep its misaligned address); copy the
-  value to a local first.
+  deferred `delete`, `free`, dynamic-array method, or call passing a packed
+  sized buffer to a sized buffer parameter is an error (the deferred call
+  would keep its misaligned address); copy the value to a local first.
 - A field placed below its type's natural alignment, and everything stored in
   it, is **not addressable**. These are compile errors:
   - `&s.field`, or `&` of anything stored in such a field;
