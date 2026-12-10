@@ -83,9 +83,10 @@ func pow2Lit(w *ast.Type, exp int) string {
 }
 
 // complexPrescale scales (x, y) by an exact power of two when max(|x|, |y|)
-// approaches overflow or subnormal underflow, leaving normal values untouched
-// (scale = 1.0). Returns (scaledX, scaledY, scale, 1/scale).
-func complexPrescale(g *Gen, w *ast.Type, x string, y string) (string, string, string, string) {
+// approaches subnormal underflow, and (when allowDown is true) overflow,
+// leaving normal values untouched (scale = 1.0). Returns (scaledX, scaledY,
+// scale, 1/scale, isHi).
+func complexPrescale(g *Gen, w *ast.Type, x string, y string, allowDown bool) (string, string, string, string, string) {
     hiExp := 1021; loExp := -960; upExp := 64;
     if (w.bits == 32) { hiExp = 125; loExp = -100; upExp = 32; }
     else if (w.bits == 80) { hiExp = 16381; loExp = -16300; upExp = 80; }
@@ -100,11 +101,57 @@ func complexPrescale(g *Gen, w *ast.Type, x string, y string) (string, string, s
     isLt := tmp(g); emit(g, isLt + " = fcmp olt " + ty + " " + mx + ", " + pow2Lit(w, loExp));
     isLo := tmp(g); emit(g, isLo + " = and i1 " + isPos + ", " + isLt);
     one := pow2Lit(w, 0);
-    s1 := tmp(g); emit(g, s1 + " = select i1 " + isHi + ", " + ty + " " + pow2Lit(w, -2) + ", " + ty + " " + one);
+    s1 := one;
+    i1 := one;
+    if (allowDown) {
+        s1 = tmp(g); emit(g, s1 + " = select i1 " + isHi + ", " + ty + " " + pow2Lit(w, -2) + ", " + ty + " " + one);
+        i1 = tmp(g); emit(g, i1 + " = select i1 " + isHi + ", " + ty + " " + pow2Lit(w, 2) + ", " + ty + " " + one);
+    }
     sc := tmp(g); emit(g, sc + " = select i1 " + isLo + ", " + ty + " " + pow2Lit(w, upExp) + ", " + ty + " " + s1);
-    i1 := tmp(g); emit(g, i1 + " = select i1 " + isHi + ", " + ty + " " + pow2Lit(w, 2) + ", " + ty + " " + one);
     inv := tmp(g); emit(g, inv + " = select i1 " + isLo + ", " + ty + " " + pow2Lit(w, -upExp) + ", " + ty + " " + i1);
-    return fop(g, "fmul", w, x, sc), fop(g, "fmul", w, y, sc), sc, inv;
+    return fop(g, "fmul", w, x, sc), fop(g, "fmul", w, y, sc), sc, inv, isHi;
+}
+
+func fselect(g *Gen, w *ast.Type, cond string, a string, b string) string {
+    r := tmp(g);
+    emit(g, r + " = select i1 " + cond + ", " + ll(w) + " " + a + ", " + ll(w) + " " + b);
+    return r;
+}
+
+// complexDivOrdered computes (a + bi) / (c + di) assuming |d| <= |c|,
+// handling real divisors, ratio underflow (d/c == 0 with d != 0), and huge
+// numerators without downscaling a tiny partner component.
+func complexDivOrdered(g *Gen, w *ast.Type, a string, b string, c string, d string, numHi string) (string, string) {
+    ty := ll(w);
+    z := floatLit(w, false);
+    r := fop(g, "fdiv", w, d, c);
+    den := fop(g, "fadd", w, c, fop(g, "fmul", w, d, r));
+    // Normal Smith: ((a + b*r) + (b - a*r)i) / den
+    reN := fop(g, "fdiv", w, fop(g, "fadd", w, a, fop(g, "fmul", w, b, r)), den);
+    imN := fop(g, "fdiv", w, fop(g, "fsub", w, b, fop(g, "fmul", w, a, r)), den);
+    // Huge numerator: divide by den first to prevent a + b*r overflow
+    aDiv := fop(g, "fdiv", w, a, den);
+    bDiv := fop(g, "fdiv", w, b, den);
+    reH := fop(g, "fadd", w, aDiv, fop(g, "fmul", w, bDiv, r));
+    imH := fop(g, "fsub", w, bDiv, fop(g, "fmul", w, aDiv, r));
+    reMain := fselect(g, w, numHi, reH, reN);
+    imMain := fselect(g, w, numHi, imH, imN);
+    // Real divisor (d == 0) and ratio underflow (d != 0, d/c == 0)
+    aC := fop(g, "fdiv", w, a, c);
+    bC := fop(g, "fdiv", w, b, c);
+    dbC := fop(g, "fmul", w, d, bC);
+    daC := fop(g, "fmul", w, d, aC);
+    reUN := fop(g, "fdiv", w, fop(g, "fadd", w, a, dbC), c);
+    imUN := fop(g, "fdiv", w, fop(g, "fsub", w, b, daC), c);
+    reUH := fop(g, "fadd", w, aC, fop(g, "fdiv", w, dbC, c));
+    imUH := fop(g, "fsub", w, bC, fop(g, "fdiv", w, daC, c));
+    reU := fselect(g, w, numHi, reUH, reUN);
+    imU := fselect(g, w, numHi, imUH, imUN);
+    dZero := tmp(g); emit(g, dZero + " = fcmp oeq " + ty + " " + d + ", " + z);
+    rZero := tmp(g); emit(g, rZero + " = fcmp oeq " + ty + " " + r + ", " + z);
+    re := fselect(g, w, dZero, aC, fselect(g, w, rZero, reU, reMain));
+    im := fselect(g, w, dZero, bC, fselect(g, w, rZero, imU, imMain));
+    return re, im;
 }
 
 // complexArith computes a op b (+ - * /) for complex result type ct.
@@ -121,23 +168,19 @@ func complexArith(g *Gen, op scanner.Kind, a V, b V, ct *ast.Type) V {
         im := fop(g, "fadd", w, fop(g, "fmul", w, ar, bi), fop(g, "fmul", w, ai, br));
         return complexMake(g, ct, re, im);
     }
-    // Power-of-two prescaled Smith's algorithm: exact scaling avoids overflow
-    // and subnormal underflow while keeping ordinary inputs unscaled.
-    sar, sai, _, invNum := complexPrescale(g, w, ar, ai);
-    sbr, sbi, sDen, _ := complexPrescale(g, w, br, bi);
+    // Power-of-two prescaled Baudin-Smith division: prescale subnormal
+    // numerators up only (preserving tiny partner components alongside huge
+    // ones), prescale divisors against overflow/underflow, and recover ratio
+    // underflow when d/c rounds to zero.
+    sar, sai, _, invNum, numHi := complexPrescale(g, w, ar, ai, false);
+    sbr, sbi, sDen, _, _ := complexPrescale(g, w, br, bi, true);
     ge := tmp(g); emit(g, ge + " = fcmp oge " + ll(w) + " " + fabsOf(g, w, sbr) + ", " + fabsOf(g, w, sbi));
-    // |c| >= |d|: r = d/c, den = c + d*r, ((a + b*r) + (b - a*r)i) / den
-    r1 := fop(g, "fdiv", w, sbi, sbr);
-    den1 := fop(g, "fadd", w, sbr, fop(g, "fmul", w, sbi, r1));
-    re1 := fop(g, "fdiv", w, fop(g, "fadd", w, sar, fop(g, "fmul", w, sai, r1)), den1);
-    im1 := fop(g, "fdiv", w, fop(g, "fsub", w, sai, fop(g, "fmul", w, sar, r1)), den1);
-    // otherwise: r = c/d, den = c*r + d, ((a*r + b) + (b*r - a)i) / den
-    r2 := fop(g, "fdiv", w, sbr, sbi);
-    den2 := fop(g, "fadd", w, fop(g, "fmul", w, sbr, r2), sbi);
-    re2 := fop(g, "fdiv", w, fop(g, "fadd", w, fop(g, "fmul", w, sar, r2), sai), den2);
-    im2 := fop(g, "fdiv", w, fop(g, "fsub", w, fop(g, "fmul", w, sai, r2), sar), den2);
-    re0 := tmp(g); emit(g, re0 + " = select i1 " + ge + ", " + ll(w) + " " + re1 + ", " + ll(w) + " " + re2);
-    im0 := tmp(g); emit(g, im0 + " = select i1 " + ge + ", " + ll(w) + " " + im1 + ", " + ll(w) + " " + im2);
+    re1, im1 := complexDivOrdered(g, w, sar, sai, sbr, sbi, numHi);
+    nsar := tmp(g); emit(g, nsar + " = fneg " + ll(w) + " " + sar);
+    nsbr := tmp(g); emit(g, nsbr + " = fneg " + ll(w) + " " + sbr);
+    re2, im2 := complexDivOrdered(g, w, sai, nsar, sbi, nsbr, numHi);
+    re0 := fselect(g, w, ge, re1, re2);
+    im0 := fselect(g, w, ge, im1, im2);
     scaleOut := fop(g, "fmul", w, sDen, invNum);
     return complexMake(g, ct, fop(g, "fmul", w, re0, scaleOut), fop(g, "fmul", w, im0, scaleOut));
 }
