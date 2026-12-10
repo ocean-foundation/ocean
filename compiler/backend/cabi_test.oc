@@ -583,22 +583,50 @@ func TestCBufAndWin64IndirectAlignment(t *testing.T) {
     if (!strings.Contains(ir4, "oc_copyback_push")) t.Error("same-type cast bypassed packed buffer staging:\n", ir4);
 }
 
+// paramResultFootprint checks source for the target and returns the CFootprint
+// of type S as a parameter and as a result. Aggregates holding f80 or f128
+// never cross an extern signature by value, but --header compares their
+// footprints when it writes a C view of a struct with blank fields.
+func paramResultFootprint(t *testing.T, system string, arch string, source string) (string, string) {
+    oldOS, _ := util.Getenv("OCOS");
+    oldArch, _ := util.Getenv("OCARCH");
+    util.Setenv("OCOS", system);
+    util.Setenv("OCARCH", arch);
+    defer util.Setenv("OCOS", oldOS);
+    defer util.Setenv("OCARCH", oldArch);
+    dir, ok := util.MakeTempDir("ocean-backend-fixture-");
+    if (!ok) t.Fatal("create fixture directory");
+    defer util.RemoveAll(dir);
+    d := diag.NewList(); d.live = false;
+    b := loader.NewBuild(d);
+    if (!util.WriteFile(dir + "/lib.oc", source) || !b.LoadPackage(dir)) t.Fatal("load backend fixture");
+    c := check.NewChecker(d);
+    c.SetBuiltin(builtinPackage(d));
+    c.Check(b.Order(), b.StandardSource());
+    if (d.errors != 0) { t.Error("fixture has errors: " + d.items[0].message); return "", ""; }
+    s := c.Packages()[len(c.Packages()) - 1].scope.LookupLocal("S").ty;
+    return CFootprint(c, s, false), CFootprint(c, s, true);
+}
+
 func TestSysVWideFloatUnionAndF80Returns(t *testing.T) {
-    // union { f128; varint(128) } in either field order lowers as i128
-    ir1 := targetIR(t, "linux", "x86_64", "package p; union U { q f128; i varint(128); } extern func echo(x U) U { return x; }");
-    if (!strings.Contains(ir1, "define i128 @\"echo\"(i128")) t.Error("union { f128; varint(128) } wrong ABI:\n", ir1);
-    // union { f128; f64 } lowers as fp128 (XMM0)
-    ir2 := targetIR(t, "linux", "x86_64", "package p; union U { q f128; d f64; } extern func echo(x U) U { return x; }");
-    if (!strings.Contains(ir2, "define fp128 @\"echo\"(fp128")) t.Error("union { f128; f64 } wrong ABI:\n", ir2);
-    // union { f128; i64 } lowers as { i64, double } / (i64, double)
-    ir3 := targetIR(t, "linux", "x86_64", "package p; union U { q f128; i i64; } extern func echo(x U) U { return x; }");
-    if (!strings.Contains(ir3, "define { i64, double } @\"echo\"(i64") || !strings.Contains(ir3, ", double")) t.Error("union { f128; i64 } wrong ABI:\n", ir3);
-    // union { f80; buffer<i64, 2> } lowers as { i64, i64 } / (i64, i64)
-    ir4 := targetIR(t, "linux", "x86_64", "package p; union U { f f80; a buffer<i64, 2>; } extern func echo(x U) U { return x; }");
-    if (!strings.Contains(ir4, "define { i64, i64 } @\"echo\"(i64")) t.Error("union { f80; buffer<i64, 2> } wrong ABI:\n", ir4);
-    // struct { x f80 } passes byval and returns x86_fp80 in st(0)
-    ir5 := targetIR(t, "linux", "x86_64", "package p; struct LD { x f80; } extern func echo(x LD) LD { return x; }");
-    if (!strings.Contains(ir5, "define x86_fp80 @\"echo\"(ptr byval")) t.Error("struct { f80 } return wrong ABI:\n", ir5);
+    // {source, param footprint, result footprint} per the SysV AMD64 psABI
+    cases := [][]string{
+        // union { __float128; __int128 }: SSE/SSEUP merged with INTEGER is INTEGER
+        {"package p; union S { q f128; i varint(128); }", "1:16:16;0=i128", "1:16:16;0=i128"},
+        // union { __float128; double }: SSE + SSEUP, one fp128
+        {"package p; union S { q f128; d f64; }", "1:16:16;0=fp", "1:16:16;0=fp"},
+        // union { __float128; int64_t }: INTEGER, then SSEUP alone becomes SSE
+        {"package p; union S { q f128; i i64; }", "1:16:16;0=gpr;8=fp", "1:16:16;0=gpr;8=fp"},
+        // union { long double; int64_t[2] }: INTEGER wins over X87 and X87UP
+        {"package p; union S { f f80; a buffer<i64, 2>; }", "1:16:16;0=gpr;8=gpr", "1:16:16;0=gpr;8=gpr"},
+    };
+    for (_, cs := range cases) {
+        p, r := paramResultFootprint(t, "linux", "x86_64", cs[0]);
+        if (p != cs[1] || r != cs[2]) t.Error(cs[0], ": param ", p, " (want ", cs[1], "), result ", r, " (want ", cs[2], ")");
+    }
+    // struct { long double }: X87 is MEMORY as a parameter, st(0) as a result
+    p, r := paramResultFootprint(t, "linux", "x86_64", "package p; struct S { x f80; }");
+    if (!strings.Contains(p, ":byval") || r != "1:16:16;0=x86_fp80") t.Error("struct { f80 }: param ", p, ", result ", r);
     // blank f16 padding field must not be rejected by libffi precheck
     ir6 := targetIR(t, "linux", "x86_64", "package p; struct S { a u16; _ f16; b i32; } extern i32 get(S s, ...); func F(s S, x any) i32 { return extern.get(s, x); }");
     if (!strings.Contains(ir6, "oc_ffi_call")) t.Error("libffi precheck rejected blank f16 padding:\n", ir6);
