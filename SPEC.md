@@ -2336,7 +2336,11 @@ AsmLabel    = 'asm' '(' string ')' .
   and unions holding either (or `complex<f80>`/`complex<f128>`) pass by value
   as Clang passes the same C aggregates of `long double` or `__float128` on
   the target, on every target that has the C type (`f80` on x86-64; `f128`
-  everywhere but macOS and Windows on ARM64, where they are errors). Neither
+  everywhere but macOS and Windows on ARM64, where they are errors). Where
+  GCC differs, Ocean matches Clang: an x86-64 SysV union of an `f128` and
+  members that make both eightbytes SSE (`union { q f128; d buffer<f64, 2>; }`)
+  has its low eightbyte in an integer register, as Clang passes it, where GCC
+  uses two SSE registers. Neither
   can be passed, alone or in a struct, in a call whose arguments are
   expanded at run time (libffi has no such types).
 - `f16` and `bf16` are passed like C's `_Float16` and `__bf16`, also as
