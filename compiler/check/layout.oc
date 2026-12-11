@@ -3,7 +3,17 @@ import "github.com/ocean-foundation/ocean/compiler/ast";
 
 // Field placement within a struct: byte offset of its storage unit, and for
 // bitfields the bit offset/width and backing unit byte size within that unit.
-struct FieldPlace { offset int; unitBits int; bitOffset int; bits int; unit int; unitSize int; }
+// low marks a field placed below its type's natural alignment (packed).
+struct FieldPlace { offset int; unitBits int; bitOffset int; bits int; unit int; unitSize int; low bool; }
+
+// fieldAlign gives a field's alignment within its struct: its type's, raised
+// by align(n), or 1 (or exactly n) when packed.
+func fieldAlign(c *Checker, f *ast.FieldInfo) int {
+    a := c.AlignOf(f.ty);
+    if (f.pack) a = 1;
+    if (f.align > 0 && (f.pack || f.align > a)) a = f.align;
+    return a;
+}
 
 struct StructLayout { size int; align int; places []*FieldPlace; units []int; unitOffsets []int; overflow bool; }
 
@@ -60,6 +70,13 @@ func structLayout(c *Checker, fields []*ast.FieldInfo) *StructLayout {
             start := i;
             for (i < len(fields) && fields[i].bits > 0 && fields[i].bits <= maxBitfieldWidth - total) { total += fields[i].bits; i++; }
             a := intAlign(total); sz := intSize(total);
+            // pack and align(n) on any of the run's bitfields apply to its unit:
+            // packed, it takes whole bytes and alignment 1 (exactly n with align(n))
+            packed := false; an := 0;
+            for (j := start; j < i; j++) { if (fields[j].pack) packed = true; if (fields[j].align > an) an = fields[j].align; }
+            natural := intAlign(sz * 8);
+            if (packed) { a = 1; sz = (total + 7) / 8; natural = intAlign(sz * 8); }
+            if (an > 0 && (packed || an > a)) a = an;
             noff, ov1 := alignCap(off, a, cap);
             if (ov1) ov = true;
             off = noff;
@@ -68,7 +85,7 @@ func structLayout(c *Checker, fields []*ast.FieldInfo) *StructLayout {
             unit := len(l.units);
             for (j := start; j < i; j++) {
                 p := new(FieldPlace);
-                p.offset = off; p.unitBits = total; p.bitOffset = bitPos; p.bits = fields[j].bits; p.unit = unit; p.unitSize = sz;
+                p.offset = off; p.unitBits = total; p.bitOffset = bitPos; p.bits = fields[j].bits; p.unit = unit; p.unitSize = sz; p.low = a < natural;
                 bitPos += fields[j].bits;
                 l.places.append(p);
             }
@@ -79,14 +96,14 @@ func structLayout(c *Checker, fields []*ast.FieldInfo) *StructLayout {
             off = noff2;
             continue;
         }
-        a := c.AlignOf(f.ty); sz := c.SizeOf(f.ty);
+        a := fieldAlign(c, f); sz := c.SizeOf(f.ty);
         if (c.hasLayoutOverflow(f.ty)) ov = true;
         noff, ov1 := alignCap(off, a, cap);
         if (ov1) ov = true;
         off = noff;
         if (a > maxAlign) maxAlign = a;
         p := new(FieldPlace);
-        p.offset = off; p.unit = -1;
+        p.offset = off; p.unit = -1; p.low = a < c.AlignOf(f.ty);
         l.places.append(p);
         noff2, ov2 := addCap(off, sz, cap);
         if (ov2) ov = true;
@@ -99,29 +116,55 @@ func structLayout(c *Checker, fields []*ast.FieldInfo) *StructLayout {
     l.size = lsz;
     l.align = maxAlign;
     l.overflow = ov;
+    if (maxAlign > c.heapAlign) c.heapAlign = maxAlign;
     return l;
 }
 
-func typeReady(t *ast.Type) bool {
+// unionLayout places every field at offset 0: the size is the largest field's,
+// rounded up to the strictest field alignment, as in C.
+func unionLayout(c *Checker, fields []*ast.FieldInfo) *StructLayout {
+    l := new(StructLayout);
+    cap := maxStaticSize(c);
+    size := 0; maxAlign := 1;
+    for (_, f := range fields) {
+        a := fieldAlign(c, f); sz := c.SizeOf(f.ty);
+        if (c.hasLayoutOverflow(f.ty)) l.overflow = true;
+        if (a > maxAlign) maxAlign = a;
+        if (sz > size) size = sz;
+        p := new(FieldPlace);
+        p.offset = 0; p.unit = -1; p.low = a < c.AlignOf(f.ty);
+        l.places.append(p);
+    }
+    if (size == 0) size = 1;
+    lsz, ov := alignCap(size, maxAlign, cap);
+    if (ov) l.overflow = true;
+    l.size = lsz;
+    l.align = maxAlign;
+    if (maxAlign > c.heapAlign) c.heapAlign = maxAlign;
+    return l;
+}
+
+func typeReady(c *Checker, t *ast.Type) bool {
     if (nilT(t)) return true;
+    if (c.resolvingDecls && embedsResolving(c, t, 0)) return false;
     switch (t.kind) {
     case ast.TK.Struct, ast.TK.Enum, ast.TK.Named: return nilS(t.sym) || t.sym.state == 2;
-    case ast.TK.Array, ast.TK.Buffer: return nilT(t.elem) || typeReady(t.elem);
+    case ast.TK.Array, ast.TK.Buffer: return nilT(t.elem) || typeReady(c, t.elem);
     case ast.TK.Tuple:
-        for (_, r := range t.results) { if (!typeReady(r)) return false; }
+        for (_, r := range t.results) { if (!typeReady(c, r)) return false; }
         return true;
     }
     return true;
 }
 
 func (c *Checker) StructLayoutOf(t *ast.Type) *StructLayout {
-    if (!typeReady(t)) return structLayout(c, c.FieldsOf(t));
+    if (!typeReady(c, t)) return IsUnion(t) ? unionLayout(c, c.FieldsOf(t)) : structLayout(c, c.FieldsOf(t));
     key := TypeKey(t);
     l, ok := c.layoutMemo[key];
     if (ok) return l;
     stub := new(StructLayout); stub.size = 1; stub.align = 1;
     c.layoutMemo[key] = stub;
-    res := structLayout(c, c.FieldsOf(t));
+    res := IsUnion(t) ? unionLayout(c, c.FieldsOf(t)) : structLayout(c, c.FieldsOf(t));
     copyStructLayout(stub, res);
     if (stub.overflow) c.layoutOverflow[key] = true;
     return stub;
@@ -165,7 +208,7 @@ func (c *Checker) TupleLayout(results []*ast.Type) *StructLayout {
 }
 // VariantLayout gives the payload layout of variant idx of enum t.
 func (c *Checker) VariantLayout(t *ast.Type, idx int) *StructLayout {
-    if (!typeReady(t)) {
+    if (!typeReady(c, t)) {
         vs := c.VariantsOf(t);
         return structLayout(c, c.VariantFields(vs[idx]));
     }
@@ -206,7 +249,7 @@ func (c *Checker) EnumPayloadOffset(t *ast.Type) int {
 func (c *Checker) ArrayDataOffset(elem *ast.Type) int { return align(8, c.AlignOf(elem)); }
 
 func (c *Checker) SizeOf(t *ast.Type) int {
-    if (typeReady(t) && (t.kind == ast.TK.Struct || t.kind == ast.TK.Enum || t.kind == ast.TK.Array || t.kind == ast.TK.Tuple || t.kind == ast.TK.Named || t.kind == ast.TK.Buffer)) {
+    if (typeReady(c, t) && (t.kind == ast.TK.Struct || t.kind == ast.TK.Enum || t.kind == ast.TK.Array || t.kind == ast.TK.Tuple || t.kind == ast.TK.Named || t.kind == ast.TK.Buffer)) {
         key := TypeKey(t);
         v, ok := c.sizeMemo[key];
         if (ok) return v;
@@ -224,7 +267,7 @@ func sizeOf1Cap(c *Checker, t *ast.Type) (int, bool) {
     switch (t.kind) {
     case ast.TK.Bool: return 1, false;
     case ast.TK.Int: return intSize(t.bits), false;
-    case ast.TK.Float: return t.bits / 8, false;
+    case ast.TK.Float: return t.bits == 80 ? 16 : t.bits / 8, false;   // f80 is stored in 16 bytes
     case ast.TK.String, ast.TK.Ptr, ast.TK.Dyn, ast.TK.Map: return c.PtrSize(), false;
     case ast.TK.Interface, ast.TK.Func, ast.TK.Union, ast.TK.Family: return 2 * c.PtrSize(), false;
     case ast.TK.Named:
@@ -269,7 +312,7 @@ func sizeOf1Cap(c *Checker, t *ast.Type) (int, bool) {
 }
 
 func (c *Checker) AlignOf(t *ast.Type) int {
-    if (typeReady(t) && (t.kind == ast.TK.Struct || t.kind == ast.TK.Enum || t.kind == ast.TK.Array || t.kind == ast.TK.Tuple || t.kind == ast.TK.Named || t.kind == ast.TK.Buffer)) {
+    if (typeReady(c, t) && (t.kind == ast.TK.Struct || t.kind == ast.TK.Enum || t.kind == ast.TK.Array || t.kind == ast.TK.Tuple || t.kind == ast.TK.Named || t.kind == ast.TK.Buffer)) {
         key := TypeKey(t);
         v, ok := c.alignMemo[key];
         if (ok) return v;
@@ -284,7 +327,7 @@ func alignOf1(c *Checker, t *ast.Type) int {
     switch (t.kind) {
     case ast.TK.Bool: return 1;
     case ast.TK.Int: return intAlign(t.bits);
-    case ast.TK.Float: return t.bits / 8;
+    case ast.TK.Float: return t.bits == 80 ? 16 : t.bits / 8;
     case ast.TK.Named:
         u := Underlying(t);
         if (u == t || u.kind == ast.TK.Invalid) return 1;

@@ -1,0 +1,746 @@
+package backend;
+import "github.com/ocean-foundation/ocean/compiler/ast";
+import "github.com/ocean-foundation/ocean/compiler/check";
+import "github.com/ocean-foundation/ocean/compiler/diag";
+import "github.com/ocean-foundation/ocean/compiler/loader";
+import "github.com/ocean-foundation/ocean/compiler/parser";
+import "github.com/ocean-foundation/ocean/compiler/scanner";
+import "github.com/ocean-foundation/ocean/compiler/util";
+import "strings";
+import "testing";
+
+// targetIR checks source as a library package and returns its LLVM IR for
+// the target system/arch, as `OCOS=system OCARCH=arch ocean build --emit-llvm`.
+func targetIR(t *testing.T, system string, arch string, source string) string {
+    oldOS, _ := util.Getenv("OCOS");
+    oldArch, _ := util.Getenv("OCARCH");
+    util.Setenv("OCOS", system);
+    util.Setenv("OCARCH", arch);
+    defer util.Setenv("OCOS", oldOS);
+    defer util.Setenv("OCARCH", oldArch);
+    dir, ok := util.MakeTempDir("ocean-backend-fixture-");
+    if (!ok) t.Fatal("create fixture directory");
+    defer util.RemoveAll(dir);
+    d := diag.NewList(); d.live = false;
+    b := loader.NewBuild(d);
+    if (!util.WriteFile(dir + "/lib.oc", source) || !b.LoadPackage(dir)) t.Fatal("load backend fixture");
+    c := check.NewChecker(d);
+    c.SetBuiltin(builtinPackage(d));   // complex, Optional and Result
+    wasm := system == "js" && arch == "wasm";
+    if (wasm) c.SetPtrSize(4);
+    c.Check(b.Order(), b.StandardSource());
+    if (d.errors != 0) { t.Error("fixture has errors: " + d.items[0].message); return ""; }
+    opts: Options;
+    opts.library = true;
+    opts.wasm = wasm;
+    ir, gok := Generate(c, c.Packages(), b.Root(), opts);
+    if (!gok) t.Error("generate failed");
+    return ir;
+}
+
+// builtinPackage parses the builtin package (complex<T>, Result, Optional)
+// for the build target, as the driver does.
+func builtinPackage(d *diag.List) *ast.Package {
+    p := new(ast.Package);
+    p.name = "builtin"; p.path = "builtin"; p.dir = "<builtin>"; p.id = -1;
+    src := new(ast.Source);
+    src.path = "<builtin>"; src.abs = "<builtin>"; src.text = check.BuiltinSource(); src.pkg = p;
+    toks, _ := scanner.Scan(src.path, src.text, d, false);
+    src.tokens = toks;
+    f, _ := parser.ParseFile(src, d, false);
+    src.file = f;
+    p.files.append(src);
+    return p;
+}
+
+// declLine returns the declaration of C function name in ir.
+func declLine(ir string, name string) string {
+    i := strings.Index(ir, "declare ");
+    for (i >= 0) {
+        end := strings.IndexByte(ir[i:], '\n');
+        line := end < 0 ? ir[i:] : ir[i:i + end];
+        if (strings.Contains(line, "@\"" + name + "\"(")) return line;
+        if (end < 0) break;
+        next := strings.Index(ir[i + end:], "declare ");
+        i = next < 0 ? -1 : i + end + next;
+    }
+    return "";
+}
+
+func expectDecl(t *testing.T, ir string, name string, want string) {
+    got := declLine(ir, name);
+    if (got != want) t.Error(name + ":\n  want " + want + "\n  got  " + got);
+}
+
+func TestSysVFloatsOnTheStackKeepIntegerRegisters(t *testing.T) {
+    // the ninth double goes on the stack, not in a GPR, so one GPR remains for
+    // the struct after five ints (as in Clang)
+    src := "package p; struct W { x i64; } " +
+        "extern i64 k(f64 a, f64 b, f64 c, f64 d, f64 e, f64 f, f64 g, f64 h, f64 i, i32 j, i32 k, i32 l, i32 m, i32 n, W s); " +
+        "func F() i64 { w: W; return extern.k(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, w); }";
+    ir := targetIR(t, "linux", "x86_64", src);
+    expectDecl(t, ir, "k", "declare i64 @\"k\"(double, double, double, double, double, double, double, double, double, i32, i32, i32, i32, i32, i64)");
+}
+
+func TestRISCVStructsWithPointersUseIntegerRegisters(t *testing.T) {
+    // a pointer is not an integer for the floating-point calling convention
+    src := "package p; struct DP { d f64; p *void; } struct PF { p buffer<i8>; f f32; } " +
+        "extern DP rdp(DP a); extern PF rpf(PF a); " +
+        "func F() { a: DP; b: PF; extern.rdp(a); extern.rpf(b); }";
+    ir := targetIR(t, "linux", "riscv64", src);
+    expectDecl(t, ir, "rdp", "declare [2 x i64] @\"rdp\"([2 x i64])");
+    expectDecl(t, ir, "rpf", "declare [2 x i64] @\"rpf\"([2 x i64])");
+}
+
+func TestBoolPiecesAreI1(t *testing.T) {
+    // Clang passes a bool that is its own piece as i1
+    src := "package p; struct DB { d f64; b bool; } struct B { b bool; } " +
+        "extern DB rdb(DB a); extern B bo(B a); " +
+        "func F() bool { a: DB; b: B; return extern.rdb(a).b && extern.bo(b).b; }";
+    expectDecl(t, targetIR(t, "linux", "riscv64", src), "rdb", "declare { double, i1 } @\"rdb\"(double, i1)");
+    expectDecl(t, targetIR(t, "js", "wasm", src), "bo", "declare i1 @\"bo\"(i1)");
+    // x86-64 keeps the byte
+    expectDecl(t, targetIR(t, "linux", "x86_64", src), "bo", "declare i8 @\"bo\"(i8)");
+}
+
+func TestRISCVVariadicI32IsSignExtended(t *testing.T) {
+    // RV64 sign-extends every 32-bit int, including C variadic arguments
+    src := "package p; extern i32 printf(buffer<i8> format, ...); " +
+        "func F(a i32, b u32) { extern.printf(\"%d %u\\0\".data, a, b); }";
+    ir := targetIR(t, "linux", "riscv64", src);
+    // both variadic operands of the printf call, the u32 too
+    call := "";
+    for (_, line := range strings.Split(ir, "\n")) { if (strings.Contains(line, "@\"printf\"(")) call = line; }
+    if (strings.Count(call, "i32 signext %") != 2) t.Error("variadic i32 arguments are not both sign-extended: ", call);
+    x := targetIR(t, "linux", "x86_64", src);
+    if (strings.Contains(x, "signext")) t.Error("x86-64 variadic i32 arguments gained signext");
+}
+
+func TestNarrowExtensionFollowsTheTargetABI(t *testing.T) {
+    // Clang extends bool and sub-32-bit integers on SysV and Apple ARM64, only
+    // bool on Win64, and nothing on AAPCS64 Linux/Windows
+    src := "package p; extern u8 getb(i16 x, bool b); func F() u8 { return extern.getb(1, true); }";
+    expectDecl(t, targetIR(t, "linux", "x86_64", src), "getb", "declare zeroext i8 @\"getb\"(i16 signext, i1 zeroext)");
+    expectDecl(t, targetIR(t, "macos", "aarch64", src), "getb", "declare zeroext i8 @\"getb\"(i16 signext, i1 zeroext)");
+    expectDecl(t, targetIR(t, "windows", "x86_64", src), "getb", "declare i8 @\"getb\"(i16, i1 zeroext)");
+    expectDecl(t, targetIR(t, "linux", "aarch64", src), "getb", "declare i8 @\"getb\"(i16, i1)");
+    expectDecl(t, targetIR(t, "windows", "aarch64", src), "getb", "declare i8 @\"getb\"(i16, i1)");
+    // a variadic call spells the function type: the extension goes before it
+    v := targetIR(t, "linux", "x86_64", "package p; extern u8 getv(i32 tag, ...); func F() u8 { return extern.getv(1, 2); }");
+    if (!strings.Contains(v, "call zeroext i8 (i32, ...) @\"getv\"(")) t.Error("a variadic call lost its return extension:\n", v);
+}
+
+func TestAsmLabelsNameTheSymbol(t *testing.T) {
+    src := "package p; extern i32 scan(buffer<i8> fmt, ...) asm(\"__isoc99_scanf\"); extern i32 cnt asm(\"real_count\"); " +
+        "extern i32 twice(i32 x) asm(\"twice$v2\"); " +
+        "func F(b buffer<i8>) i32 { f: extern func(i32) i32 = &extern.twice; return extern.scan(b, 1) + extern.cnt + f(1); }";
+    for (_, os := range []string{"linux", "macos"}) {
+        ir := targetIR(t, os, "x86_64", src);
+        for (_, want := range []string{
+            "declare i32 @\"\\01twice$v2\"(i32)",
+            "@\"\\01real_count\" = external global [4 x i8], align 4",
+            "call i32 (ptr, ...) @\"\\01__isoc99_scanf\"(",
+            "store ptr @\"\\01twice$v2\""} ) {
+            if (!strings.Contains(ir, want)) t.Error(os + ": missing " + want);
+        }
+    }
+    // asm alias of an ordinary extern global must share one LLVM global so BasicAA sees aliasing
+    aliasSrc := "package p; extern thread_local i32 counter; extern thread_local i32 counter_alias asm(\"counter\"); " +
+        "func F() i32 { extern.counter = 1; extern.counter_alias = 2; return extern.counter; }";
+    aliasIR := targetIR(t, "linux", "x86_64", aliasSrc);
+    if (strings.Contains(aliasIR, "@\"\\01counter\"")) t.Error("asm alias created a separate LLVM global:\n", aliasIR);
+}
+
+// Packed, aligned and padded structs pass as Clang passes the same C structs
+// (checked against clang -S -emit-llvm for every target).
+func TestPackedAndAlignedStructsFollowClang(t *testing.T) {
+    src := "package p; " +
+        "pack struct P1 { a u8; b i32; } " +                      // misaligned b
+        "struct A5 { align(16) a i64; } " +                       // 16-aligned, 8 bytes of data
+        "struct A12 { align(16) x u8; } " +
+        "struct G7 { x f32; align(8) y f32; } " +
+        "struct B11 { a u8; _ buffer<u8, 3>; b i32; } " +         // C's struct { char a; int b; }
+        "pack struct P3 { a u8; d f64; } " +
+        "struct W14 { d f64; align(16) e f64; } " +
+        "pack struct P15 { pack align(4) a u8; b i32; } " +
+        "extern void t1(P1 v); extern P1 r1(); extern void t5(A5 v); extern A5 r5(); extern void t12(A12 v); " +
+        "extern void t7(G7 v); extern void t11(B11 v); extern void t3(P3 v); extern P3 r3(); extern void t14(W14 v); extern W14 r14(); " +
+        "extern void t15(P15 v); " +
+        "func F() { a: P1; b: A5; c: A12; d: G7; e: B11; f: P3; g: W14; h: P15; " +
+        "  extern.t1(a); a = extern.r1(); extern.t5(b); b = extern.r5(); extern.t12(c); extern.t7(d); extern.t11(e); " +
+        "  extern.t3(f); f = extern.r3(); extern.t14(g); g = extern.r14(); extern.t15(h); }";
+    ir := targetIR(t, "linux", "x86_64", src);
+    expectDecl(t, ir, "t1", "declare void @\"t1\"(ptr byval([5 x i8]) align 8)");
+    expectDecl(t, ir, "r1", "declare void @\"r1\"(ptr sret([5 x i8]) align 1)");
+    expectDecl(t, ir, "t5", "declare void @\"t5\"(i64)");
+    expectDecl(t, ir, "r5", "declare i64 @\"r5\"()");
+    expectDecl(t, ir, "t12", "declare void @\"t12\"(i8)");
+    expectDecl(t, ir, "t7", "declare void @\"t7\"(double, float)");
+    expectDecl(t, ir, "t11", "declare void @\"t11\"(i64)");
+    expectDecl(t, ir, "t15", "declare void @\"t15\"(ptr byval([8 x i8]) align 8)");
+    // AArch64 Linux rejects A5 and A12 as parameters (SPEC 11.6), but not as results
+    a64 := src;
+    for (_, cut := range []string{"extern void t5(A5 v); ", "extern void t12(A12 v); ", "extern.t5(b); ", "extern.t12(c); "}) a64 = strings.ReplaceAll(a64, cut, "");
+    ir = targetIR(t, "linux", "aarch64", a64);
+    expectDecl(t, ir, "t1", "declare void @\"t1\"(i64)");
+    expectDecl(t, ir, "r1", "declare i40 @\"r1\"()");
+    expectDecl(t, ir, "r5", "declare i128 @\"r5\"()");
+    expectDecl(t, ir, "t3", "declare void @\"t3\"([2 x i64])");
+    ir = targetIR(t, "linux", "riscv64", src);
+    expectDecl(t, ir, "t5", "declare void @\"t5\"(i128)");
+    expectDecl(t, ir, "t3", "declare void @\"t3\"(i8, double)");
+    expectDecl(t, ir, "r3", "declare { i8, double } @\"r3\"()");
+    expectDecl(t, ir, "t14", "declare void @\"t14\"(double, double)");
+    expectDecl(t, ir, "r14", "declare { double, double } @\"r14\"()");
+    // the misaligned double piece is loaded with align 1, on that load itself
+    lowLoad := false;
+    for (_, line := range strings.Split(ir, "\n")) {
+        if (strings.Contains(line, "load double, ptr ") && strings.HasSuffix(line, ", align 1")) lowLoad = true;
+    }
+    if (!lowLoad) t.Error("riscv64: the misaligned double piece is not loaded with align 1");
+    ir = targetIR(t, "windows", "x86_64", src);
+    expectDecl(t, ir, "t15", "declare void @\"t15\"(i64)");
+    expectDecl(t, ir, "t5", "declare void @\"t5\"(ptr align 16)");
+}
+
+// Structs in variadic calls pass as Clang passes them (checked against clang).
+func TestVariadicStructsFollowClang(t *testing.T) {
+    src := "package p; struct P { a, b i32; } struct F2 { x, y f32; } struct D2 { x, y f64; } struct A16 { align(16) a i64; b i64; } " +
+        "extern i32 vf(i32 n, ...); extern i32 vs(D2 s, ...); " +
+        "func F() { p: P; f: F2; d: D2; a: A16; extern.vf(1, p, f, d, a); extern.vs(d, 1 -> i32, d); " +
+        "  extern.vf(1, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, d, 1 -> i32, 2 -> i32, 3 -> i32, 4 -> i32, 5 -> i32, p); }";
+    want := map[string][]string{
+        // x86-64: classified against the registers left; with none, a small struct is an integer
+        "linux/x86_64": {"(i32 1, i64 %", ", <2 x float> %", ", double %", ", i64 %",
+            "double 0x401C000000000000, ptr byval([16 x i8]) align 8 %", "i32 5, i64 %"},
+        // RISC-V: variadic structs use the integer convention, fixed ones the FP convention
+        "linux/riscv64": {"(i32 signext 1, i64 %", ", [2 x i64] %", ", i128 %", "@\"vs\"(double %"},
+        // Windows on ARM64: every struct of a variadic function as integers
+        "windows/aarch64": {"@\"vs\"([2 x i64] %"},
+        // (AArch64 Linux rejects A16 as an argument, SPEC 11.6)
+        "linux/aarch64": {", [2 x float] alignstack(8) %", ", [2 x double] alignstack(8) %"}};
+    for (target, wants := range want) {
+        slash := strings.IndexByte(target, '/');
+        s := target == "linux/aarch64" ? strings.ReplaceAll(src, "extern.vf(1, p, f, d, a);", "extern.vf(1, p, f, d);") : src;
+        ir := targetIR(t, target[0:slash], target[slash + 1:], s);
+        for (_, w := range wants) { if (!strings.Contains(ir, w)) t.Error(target + ": missing " + w); }
+    }
+}
+
+// 16-bit floats and 128-bit integers pass as Clang passes _Float16, __bf16
+// and __int128 (checked against clang for every target).
+func TestSixteenBitFloatsAndInt128FollowClang(t *testing.T) {
+    src := "package p; struct H2 { a, b f16; } struct H4 { a, b, c, d f16; } struct HF { a f16; b f32; } struct B2 { a, b bf16; } " +
+        "struct HI { a f16; b i32; } struct I1 { x varint(128); } " +
+        "extern varint(128) ti(varint(128) a, varuint(128) b); extern f16 th(f16 a, f16 b); extern bf16 tb(bf16 a); " +
+        "extern H2 sh2(H2 a); extern H4 sh4(H4 a); extern HF shf(HF a); extern B2 sb2(B2 a); extern HI shi(HI a); extern I1 si(I1 a); " +
+        "func F() { a: varint(128); b: varuint(128); h: f16; g: bf16; h2: H2; h4: H4; hf: HF; b2: B2; hi: HI; i1: I1; " +
+        "  extern.ti(a, b); extern.th(h, h); extern.tb(g); extern.sh2(h2); extern.sh4(h4); extern.shf(hf); extern.sb2(b2); extern.shi(hi); extern.si(i1); }";
+    ir := targetIR(t, "linux", "x86_64", src);
+    expectDecl(t, ir, "ti", "declare i128 @\"ti\"(i128, i128)");
+    expectDecl(t, ir, "th", "declare half @\"th\"(half, half)");
+    expectDecl(t, ir, "tb", "declare bfloat @\"tb\"(bfloat)");
+    expectDecl(t, ir, "sh2", "declare <2 x half> @\"sh2\"(<2 x half>)");
+    expectDecl(t, ir, "sh4", "declare <4 x half> @\"sh4\"(<4 x half>)");
+    expectDecl(t, ir, "shf", "declare <4 x half> @\"shf\"(<4 x half>)");
+    expectDecl(t, ir, "sb2", "declare <2 x bfloat> @\"sb2\"(<2 x bfloat>)");
+    expectDecl(t, ir, "shi", "declare i64 @\"shi\"(i64)");
+    expectDecl(t, ir, "si", "declare i128 @\"si\"(i128)");
+    ir = targetIR(t, "windows", "x86_64", src);
+    expectDecl(t, ir, "ti", "declare <2 x i64> @\"ti\"(ptr align 16, ptr align 16)");
+    expectDecl(t, ir, "si", "declare void @\"si\"(ptr sret([16 x i8]) align 16, ptr align 16)");
+    expectDecl(t, ir, "sh2", "declare i32 @\"sh2\"(i32)");
+    ir = targetIR(t, "linux", "aarch64", src);
+    expectDecl(t, ir, "sh2", "declare [2 x half] @\"sh2\"([2 x half] alignstack(8))");
+    expectDecl(t, ir, "si", "declare i128 @\"si\"(i128)");
+    ir = targetIR(t, "linux", "riscv64", src);
+    expectDecl(t, ir, "shf", "declare { half, float } @\"shf\"(half, float)");
+    expectDecl(t, ir, "shi", "declare { half, i32 } @\"shi\"(half, i32)");
+}
+
+// x86-64 types a union's eightbytes from its storage member (the most
+// aligned, then largest) as Clang does, while classifying them from every
+// member (checked against clang -S -emit-llvm).
+func TestSysVUnionPiecesFollowClang(t *testing.T) {
+    src := "package p; " +
+        "union U1 { f buffer<f32, 3>; d f64; } union U2 { f buffer<f32, 4>; d f64; } union U3 { d f64; f f32; } " +
+        "union U4 { a f32; b struct { x, y f32; }; } union U5 { i i32; f f32; } " +
+        "struct S6 { u union { d f64; f buffer<f32, 2>; }; g, h f32; } union U7 { s struct { x f32; }; t struct { p, q f32; }; } " +
+        "union U8 { c buffer<i8, 8>; f f32; } union U9 { f buffer<f32, 2>; l i64; } union U10 { s i16; f f32; } union U11 { f buffer<f32, 2>; d f64; } " +
+        "extern void t1(U1 v); extern void t2(U2 v); extern void t3(U3 v); extern void t4(U4 v); extern void t5(U5 v); extern void t6(S6 v); " +
+        "extern void t7(U7 v); extern void t8(U8 v); extern void t9(U9 v); extern void t10(U10 v); extern void t11(U11 v); extern U1 r1(); extern U2 r2(); " +
+        "func F() { a: U1; b: U2; c: U3; d: U4; e: U5; f: S6; g: U7; h: U8; i: U9; j: U10; k: U11; " +
+        "  extern.t1(a); extern.t2(b); extern.t3(c); extern.t4(d); extern.t5(e); extern.t6(f); extern.t7(g); extern.t8(h); extern.t9(i); " +
+        "  extern.t10(j); extern.t11(k); a = extern.r1(); b = extern.r2(); }";
+    ir := targetIR(t, "linux", "x86_64", src);
+    expectDecl(t, ir, "t1", "declare void @\"t1\"(double, double)");
+    expectDecl(t, ir, "t2", "declare void @\"t2\"(double, double)");
+    expectDecl(t, ir, "t3", "declare void @\"t3\"(double)");
+    expectDecl(t, ir, "t4", "declare void @\"t4\"(<2 x float>)");
+    expectDecl(t, ir, "t5", "declare void @\"t5\"(i32)");
+    expectDecl(t, ir, "t6", "declare void @\"t6\"(double, <2 x float>)");
+    expectDecl(t, ir, "t7", "declare void @\"t7\"(<2 x float>)");
+    expectDecl(t, ir, "t8", "declare void @\"t8\"(i64)");
+    expectDecl(t, ir, "t9", "declare void @\"t9\"(i64)");
+    expectDecl(t, ir, "t10", "declare void @\"t10\"(i32)");
+    expectDecl(t, ir, "t11", "declare void @\"t11\"(double)");
+    expectDecl(t, ir, "r1", "declare { double, double } @\"r1\"()");
+    expectDecl(t, ir, "r2", "declare { double, double } @\"r2\"()");
+}
+
+// Structs aligned above 16 pass as Clang passes _Alignas(32) and
+// _Alignas(64) structs (checked against clang for every target).
+func TestOverAlignedStructsFollowClang(t *testing.T) {
+    src := "package p; struct A32 { align(32) a i64; } struct A64 { align(64) a i32; b f32; } " +
+        "extern void t32(A32 v); extern void t64(A64 v); extern A32 r32(); extern A64 r64(); " +
+        "func F() { a: A32; b: A64; extern.t32(a); extern.t64(b); a = extern.r32(); b = extern.r64(); }";
+    want := map[string][]string{
+        "linux/x86_64": {"declare void @\"t32\"(ptr byval([32 x i8]) align 32)", "declare void @\"t64\"(ptr byval([64 x i8]) align 64)",
+            "declare void @\"r32\"(ptr sret([32 x i8]) align 32)", "declare void @\"r64\"(ptr sret([64 x i8]) align 64)"},
+        "linux/aarch64": {"declare void @\"t32\"(ptr align 32)", "declare void @\"t64\"(ptr align 64)", "declare void @\"r64\"(ptr sret([64 x i8]) align 64)"},
+        "linux/riscv64": {"declare void @\"t32\"(ptr align 32)", "declare void @\"t64\"(i32, float)", "declare { i32, float } @\"r64\"()"},
+        "windows/x86_64": {"declare void @\"t32\"(ptr align 32)", "declare void @\"r64\"(ptr sret([64 x i8]) align 64)"},
+        "js/wasm": {"declare void @\"t64\"(ptr byval([64 x i8]) align 64)", "declare void @\"r32\"(ptr sret([32 x i8]) align 32)"}};
+    for (target, wants := range want) {
+        slash := strings.IndexByte(target, '/');
+        ir := targetIR(t, target[0:slash], target[slash + 1:], src);
+        for (_, w := range wants) {
+            name := w[strings.Index(w, "@\"") + 2:];
+            name = name[0:strings.IndexByte(name, '"')];
+            got := declLine(ir, name);
+            if (got != w) t.Error(target + " " + name + ":\n  want " + w + "\n  got  " + got);
+        }
+    }
+    if (!strings.Contains(targetIR(t, "linux", "x86_64", "package p; struct Over { align(64) x i64; } func F() *Over { return new(Over); }"), "call ptr @oc_alloc_aligned(i64 64, i64 64)")) t.Error("over-aligned new() does not use per-type aligned allocation");
+}
+
+// long double and __float128 pass as Clang passes them (checked against
+// clang for every target): x87 values directly on x86-64 (by pointer and
+// sret on Windows), binary128 directly elsewhere.
+func TestWideFloatsFollowClang(t *testing.T) {
+    q := "package p; extern f128 q(f128 a); func F() f128 { x: f128 = 0.1; return extern.q(x) + 1.0; }";
+    x := "package p; extern f80 ld(f80 a); extern i32 pr(buffer<const i8> f, ...); func F() f80 { x: f80 = 0.1; extern.pr(\"\\0\".data, x); return extern.ld(x); }";
+    ir := targetIR(t, "linux", "x86_64", x);
+    expectDecl(t, ir, "ld", "declare x86_fp80 @\"ld\"(x86_fp80)");
+    if (!strings.Contains(ir, "x86_fp80 0xK3FFBCCCCCCCCCCCCCCCD")) t.Error("linux/x86_64: the f80 literal 0.1 is not the nearest x87 value");
+    if (!strings.Contains(ir, ", x86_fp80 %")) t.Error("linux/x86_64: an f80 variadic argument is not passed as itself");
+    ir = targetIR(t, "linux", "x86_64", q);
+    expectDecl(t, ir, "q", "declare fp128 @\"q\"(fp128)");
+    if (!strings.Contains(ir, "0xL999999999999999A3FFB999999999999")) t.Error("linux/x86_64: the f128 literal 0.1 is not the nearest binary128 value");
+    ir = targetIR(t, "windows", "x86_64", x);
+    expectDecl(t, ir, "ld", "declare void @\"ld\"(ptr sret([16 x i8]) align 16, ptr align 16)");
+    ir = targetIR(t, "windows", "x86_64", q);
+    expectDecl(t, ir, "q", "declare void @\"q\"(ptr sret([16 x i8]) align 16, ptr align 16)");
+    for (_, target := range []string{"linux/aarch64", "linux/riscv64", "js/wasm"}) {
+        slash := strings.IndexByte(target, '/');
+        ir = targetIR(t, target[0:slash], target[slash + 1:], q);
+        expectDecl(t, ir, "q", "declare fp128 @\"q\"(fp128)");
+    }
+}
+
+// complex<T> passes as Clang passes C's _Complex of the same float type
+// (checked against clang for every target).
+func TestComplexFollowsClang(t *testing.T) {
+    src := "package p; extern complex64 cf(complex64 a); extern complex128 cd(complex128 a); extern complex<f128> cq(complex<f128> a); " +
+        "func F() { a: complex64; b: complex128; q: complex<f128>; a = extern.cf(a); b = extern.cd(b); q = extern.cq(q); }";
+    x87 := "package p; extern complex<f80> cl(complex<f80> a); func F() { c: complex<f80>; c = extern.cl(c); }";
+    want := map[string][]string{
+        "linux/x86_64": {"declare <2 x float> @\"cf\"(<2 x float>)", "declare { double, double } @\"cd\"(double, double)"},
+        "windows/x86_64": {"declare i64 @\"cf\"(i64)", "declare void @\"cd\"(ptr sret([16 x i8]) align 8, ptr align 8)"},
+        "linux/aarch64": {"declare [2 x float] @\"cf\"([2 x float] alignstack(8))", "declare [2 x double] @\"cd\"([2 x double] alignstack(8))",
+            "declare [2 x fp128] @\"cq\"([2 x fp128] alignstack(16))"},
+        "linux/riscv64": {"declare { float, float } @\"cf\"(float, float)", "declare { double, double } @\"cd\"(double, double)",
+            "declare void @\"cq\"(ptr sret([32 x i8]) align 16, ptr align 16)"},
+        "js/wasm": {"declare void @\"cf\"(ptr sret([8 x i8]) align 4, ptr byval([8 x i8]) align 4)", "declare void @\"cq\"(ptr sret([32 x i8]) align 16, ptr byval([32 x i8]) align 16)"}};
+    for (target, wants := range want) {
+        slash := strings.IndexByte(target, '/');
+        ir := targetIR(t, target[0:slash], target[slash + 1:], src);
+        for (_, w := range wants) {
+            name := w[strings.Index(w, "@\"") + 2:];
+            name = name[0:strings.IndexByte(name, '"')];
+            got := declLine(ir, name);
+            if (got != w) t.Error(target + " " + name + ":\n  want " + w + "\n  got  " + got);
+        }
+    }
+    // long double _Complex on x86-64: in memory, returned in ST0 and ST1 (by pointer and sret on Windows)
+    expectDecl(t, targetIR(t, "linux", "x86_64", x87), "cl", "declare { x86_fp80, x86_fp80 } @\"cl\"(ptr byval([32 x i8]) align 16)");
+    expectDecl(t, targetIR(t, "windows", "x86_64", x87), "cl", "declare void @\"cl\"(ptr sret([32 x i8]) align 16, ptr align 16)");
+}
+
+func TestThreadLocalExternVariables(t *testing.T) {
+    ir := targetIR(t, "linux", "x86_64","package p; extern thread_local i32 count; extern i64 plain; func F() i64 { extern.count += 1; return extern.plain; }");
+    if (!strings.Contains(ir, "@\"count\" = external thread_local global [4 x i8], align 4")) t.Error("thread_local extern is not a thread_local global");
+    if (!strings.Contains(ir, "@\"plain\" = external global [8 x i8], align 8")) t.Error("plain extern changed");
+}
+
+func TestLibraryExternFuncsInitializeFirst(t *testing.T) {
+    // a library's extern funcs run package initialization if C calls them
+    // before the library's constructor ran
+    ir := targetIR(t, "linux", "x86_64", "package p; count: i32 = 41; extern func bump() i32 { count++; return count; }");
+    if (!strings.Contains(ir, "load atomic i32, ptr @oc_lib_state acquire")) t.Error("extern func does not check initialization");
+    if (!strings.Contains(ir, "call void @oc_lib_ensure(ptr @oc_init_globals)")) t.Error("extern func does not run initialization");
+    if (!strings.Contains(ir, "ptr @oc_library_start, ptr null")) t.Error("the constructor does not initialize once through oc_lib_ensure");
+}
+
+func TestInt128TakesTwoIntegerRegisters(t *testing.T) {
+    // an __int128 uses two GPRs, so after it and three longs one GPR remains,
+    // too few for a two-eightbyte struct, which goes to memory, and the last
+    // long still takes the free GPR (clang: byval Pair, then i64)
+    src := "package p; struct Pair { lo, hi i64; } " +
+        "extern i64 g(varint(128) a, i64 b, i64 c, i64 d, Pair p, i64 tail); " +
+        "extern i64 h(i64 a, i64 b, i64 c, i64 d, i64 e, varint(128) f, Pair p); " +
+        "func F() i64 { a: varint(128); p: Pair; return extern.g(a, 1, 2, 3, p, 4) + extern.h(1, 2, 3, 4, 5, a, p); }";
+    ir := targetIR(t, "linux", "x86_64", src);
+    expectDecl(t, ir, "g", "declare i64 @\"g\"(i128, i64, i64, i64, ptr byval([16 x i8]) align 8, i64)");
+    // with one GPR left the __int128 goes on the stack, and the struct still
+    // does not fit in the one remaining GPR
+    expectDecl(t, ir, "h", "declare i64 @\"h\"(i64, i64, i64, i64, i64, i128, ptr byval([16 x i8]) align 8)");
+}
+
+func TestSysVMisalignedNestedStructIsMemory(t *testing.T) {
+    // a struct of bytes aligned to 8, packed at offset 1: every scalar is
+    // aligned, but the nested struct is not, so Clang passes it in memory
+    src := "package p; struct Inner { align(8) value i8; } pack struct Outer { tag i8; inner Inner; } " +
+        "extern Outer oid(Outer x); func F() { o: Outer; extern.oid(o); }";
+    ir := targetIR(t, "linux", "x86_64", src);
+    expectDecl(t, ir, "oid", "declare void @\"oid\"(ptr sret([9 x i8]) align 1, ptr byval([9 x i8]) align 8)");
+}
+
+func TestAAPCSUnionHFAsHaveNoPadding(t *testing.T) {
+    // Pair has padding, so the union is not a homogeneous aggregate even
+    // though the array fills it with floats (clang: [2 x i64]); a union of
+    // padding-free float members still is one
+    src := "package p; struct Pair { a f32; align(8) b f32; } union U { p Pair; arr buffer<f32, 4>; } union V { a f32; b buffer<f32, 2>; } " +
+        "extern U uid(U x); extern V vid(V x); func F() { u: U; v: V; extern.uid(u); extern.vid(v); }";
+    ir := targetIR(t, "linux", "aarch64", src);
+    expectDecl(t, ir, "uid", "declare [2 x i64] @\"uid\"([2 x i64])");
+    expectDecl(t, ir, "vid", "declare [2 x float] @\"vid\"([2 x float] alignstack(8))");
+}
+
+func TestWin64Int128ExternFuncResult(t *testing.T) {
+    // an extern func returning __int128 returns <2 x i64> in XMM0, as Clang does
+    ir := targetIR(t, "windows", "x86_64", "package p; extern func echo(x varint(128)) varint(128) { return x; }");
+    i := strings.Index(ir, "define <2 x i64> @\"echo\"(ptr align 16 %p0)");
+    if (i < 0) { t.Error("echo is not defined returning <2 x i64>:\n", ir); return; }
+    body := ir[i:];
+    end := strings.Index(body, "\n}");
+    if (end > 0) body = body[:end];
+    if (strings.Contains(body, "ret i128") || !strings.Contains(body, "ret <2 x i64>")) t.Error("echo returns the wrong type:\n", body);
+    // with a defer, the result is read volatile, as other scalar results are
+    ir = targetIR(t, "windows", "x86_64", "package p; extern func held(x varint(128)) (r varint(128)) { defer func() { recover(); }(); r = x; return r; }");
+    i = strings.Index(ir, "define <2 x i64> @\"held\"(");
+    if (i < 0) { t.Error("held is not defined returning <2 x i64>:\n", ir); return; }
+    body = ir[i:];
+    end = strings.Index(body, "\n}");
+    if (end > 0) body = body[:end];
+    if (!strings.Contains(body, "load volatile i128")) t.Error("a deferred 128-bit result is not read volatile:\n", body);
+}
+
+func TestSysVUnionWithInt128(t *testing.T) {
+    // clang: union U { __int128 i; double d; } and union V { __int128 i; float f[4]; } are i128
+    src := "package p; union U { i varint(128); d f64; } union V { i varint(128); f buffer<f32, 4>; } " +
+        "extern U uecho(U x); extern V vecho(V x); func F() { u: U; v: V; extern.uecho(u); extern.vecho(v); }";
+    ir := targetIR(t, "linux", "x86_64", src);
+    expectDecl(t, ir, "uecho", "declare i128 @\"uecho\"(i128)");
+    expectDecl(t, ir, "vecho", "declare i128 @\"vecho\"(i128)");
+}
+
+func TestAAPCSQuadHFAs(t *testing.T) {
+    // clang: struct H { long double _Complex a, b; } is [4 x fp128] in q0-q3
+    src := "package p; struct H { a, b complex<f128>; } extern H hecho(H x); func F() { h: H; extern.hecho(h); }";
+    ir := targetIR(t, "linux", "aarch64", src);
+    expectDecl(t, ir, "hecho", "declare [4 x fp128] @\"hecho\"([4 x fp128] alignstack(16))");
+}
+
+// generates reports whether source checks and generates IR for the host.
+func generates(t *testing.T, src string) bool {
+    dir, ok := util.MakeTempDir("ocean-backend-fixture-");
+    if (!ok) t.Fatal("create fixture directory");
+    defer util.RemoveAll(dir);
+    d := diag.NewList(); d.live = false;
+    b := loader.NewBuild(d);
+    if (!util.WriteFile(dir + "/lib.oc", src) || !b.LoadPackage(dir)) t.Fatal("load backend fixture");
+    c := check.NewChecker(d);
+    c.SetBuiltin(builtinPackage(d));
+    c.Check(b.Order(), b.StandardSource());
+    if (d.errors != 0) { t.Error("fixture has errors: " + d.items[0].message); return true; }
+    opts: Options;
+    opts.library = true;
+    _, gok := Generate(c, c.Packages(), b.Root(), opts);
+    return gok;
+}
+
+func TestRunTimeExpansionRejectsInt128(t *testing.T) {
+    // libffi has 128-bit integers only in some versions (SPEC 11.6)
+    if (generates(t, "package p; extern varint(128) echo(varint(128) x, ...); func F(xs []i32) varint(128) { x: varint(128); return extern.echo(x, xs...); }"))
+        t.Error("a 128-bit integer was passed through libffi");
+    // nor 16-bit floats, so structs holding either, at any depth, are
+    // rejected when the call is lowered, not when it runs
+    for (_, src := range []string{
+        "package p; struct H { x f16; } extern void take(H h, ...); func F(xs []i32) { extern.take(zero(H), xs...); }",
+        "package p; struct H { x bf16; } struct O { h H; } extern void take(O o, ...); func F(xs []i32) { extern.take(zero(O), xs...); }",
+        "package p; struct H { b buffer<f16, 2>; } extern H make(i32 n, ...); func F(xs []i32) H { return extern.make(1, xs...); }",
+        "package p; struct W { x varint(128); } extern void take(W w, ...); func F(xs []i32) { extern.take(zero(W), xs...); }",
+        "package p; extern void take(complex<f16> z, ...); func F(xs []i32) { extern.take(zero(complex<f16>), xs...); }"}) {
+        if (generates(t, src)) t.Error("a type libffi cannot pass was lowered: ", src);
+    }
+    // Exercise the lowering rejection where the checker accepts binary128.
+    f128: ast.Type;
+    f128.kind = ast.TK.Float;
+    f128.bits = 128;
+    if (check.CFloatProblem(&f128) == "" &&
+        generates(t, "package p; extern void take(complex<f128> z, ...); func F(xs []i32) { extern.take(zero(complex<f128>), xs...); }"))
+        t.Error("a complex<f128> value was passed through libffi");
+    if (!generates(t, "package p; struct P { a, b i32; } extern void take(P p, ...); func F(xs []i32) { extern.take(zero(P), xs...); }"))
+        t.Error("a struct libffi can pass was rejected");
+}
+
+func TestRunTimeExpansionRejectsUnnaturalFixedAggregates(t *testing.T) {
+    // libffi lays a struct out naturally from its members, so a fixed
+    // parameter or result laid out otherwise is rejected when the call is
+    // lowered rather than panicking when it runs (SPEC 11.6)
+    for (_, src := range []string{
+        "package p; union U { i i32; f f32; } extern void take(U u, ...); func F(xs []i32) { extern.take(zero(U), xs...); }",
+        "package p; pack struct K { a u8; b i32; } extern void take(K k, ...); func F(xs []i32) { extern.take(zero(K), xs...); }",
+        "package p; struct A { align(16) x i64; y i64; } extern A make(i32 n, ...); func F(xs []i32) A { return extern.make(1, xs...); }",
+        "package p; struct B { a u8; _ buffer<u8, 7>; b i32; } extern void take(B b, ...); func F(xs []i32) { extern.take(zero(B), xs...); }",
+        "package p; union U { i i32; f f32; } struct O { u U; } extern void take(O o, ...); func F(xs []i32) { extern.take(zero(O), xs...); }",
+        "package p; pack struct K { a u8; b i32; } struct O { k buffer<K, 2>; } extern void take(O o, ...); func F(xs []i32) { extern.take(zero(O), xs...); }"}) {
+        if (generates(t, src)) t.Error("an unnaturally laid out aggregate was passed through libffi: ", src);
+    }
+    // the runtime counts each sized buffer as a level too, past 64 of which it panics
+    deep := "package p; struct S0 { x i32; } struct S1 { s buffer<S0, 1>; } ";
+    for (i := 2; i <= 64; i++) deep += "struct S" + itoa(i) + " { s S" + itoa(i - 1) + "; } ";
+    deep += "extern void take(S64 s, ...); func F(xs []i32) { extern.take(zero(S64), xs...); }";
+    if (generates(t, deep)) t.Error("a struct nested too deeply for libffi was passed through it");
+    for (_, src := range []string{
+        "package p; struct B { a u8; _ buffer<u8, 3>; b i32; } extern void take(B b, ...); func F(xs []i32) { extern.take(zero(B), xs...); }",
+        "package p; struct I { a u8; b buffer<i16, 3>; } struct O { c u8; i I; d f64; } extern O make(O o, ...); func F(xs []i32) O { return extern.make(zero(O), xs...); }"}) {
+        if (!generates(t, src)) t.Error("a natural struct was rejected: ", src);
+    }
+}
+
+// footprints checks source for the target and returns, for struct S, the
+// CFootprint of S and of synthetic structs with S's x and a padding member
+// of each given type (as --header writes blank fields).
+func footprints(t *testing.T, system string, arch string, source string, pads []*ast.Type) []string {
+    oldOS, _ := util.Getenv("OCOS");
+    oldArch, _ := util.Getenv("OCARCH");
+    util.Setenv("OCOS", system);
+    util.Setenv("OCARCH", arch);
+    defer util.Setenv("OCOS", oldOS);
+    defer util.Setenv("OCARCH", oldArch);
+    dir, ok := util.MakeTempDir("ocean-backend-fixture-");
+    if (!ok) t.Fatal("create fixture directory");
+    defer util.RemoveAll(dir);
+    d := diag.NewList(); d.live = false;
+    b := loader.NewBuild(d);
+    if (!util.WriteFile(dir + "/lib.oc", source) || !b.LoadPackage(dir)) t.Fatal("load backend fixture");
+    c := check.NewChecker(d);
+    c.SetBuiltin(builtinPackage(d));
+    c.Check(b.Order(), b.StandardSource());
+    out := make([]string);
+    if (d.errors != 0) { t.Error("fixture has errors: " + d.items[0].message); return out; }
+    s := c.Packages()[len(c.Packages()) - 1].scope.LookupLocal("S").ty;
+    out.append(CFootprint(c, s, false));
+    x := c.FieldsOf(s)[0];
+    for (_, pt := range pads) {
+        f := new(ast.FieldInfo); f.name = x.name; f.ty = x.ty;
+        p := new(ast.FieldInfo); p.name = "pad"; p.ty = pt;
+        out.append(CFootprint(c, c.SyntheticStruct("S_c", false, []*ast.FieldInfo{f, p}), false));
+    }
+    return out;
+}
+
+func TestCFootprintComparesRegisters(t *testing.T) {
+    // { x f32; _ u32; } (blank is padding) against { float x; float pad; } and
+    // { float x; uint8_t pad[4]; }: clang passes the float-padded one like
+    // Ocean on x86-64, the byte-padded one on AArch64, and neither on RISC-V
+    src := "package p; struct S { x f32; _ u32; }";
+    pads := []*ast.Type{check.TF32(), check.BufferOf(check.TU8(), 4)};
+    cases := []string{"linux x86_64 10", "linux aarch64 01", "linux riscv64 00", "windows x86_64 11"};
+    for (_, cs := range cases) {
+        parts := strings.Split(cs, " ");
+        fp := footprints(t, parts[0], parts[1], src, pads);
+        if (len(fp) != 3) continue;
+        for (i := 0; i < 2; i++) {
+            want := parts[2][i] == '1';
+            if ((fp[i + 1] == fp[0]) != want) t.Error(parts[0], "/", parts[1], " pad ", i, ": Ocean ", fp[0], ", C ", fp[i + 1]);
+        }
+    }
+}
+
+func TestSysVUnionAndSSEPieceCoverage(t *testing.T) {
+    // union with padded align(8) float member vs float[2]: Clang picks float[2] (<2 x float>)
+    src1 := "package p; struct Padded { align(8) x f32; } union U { values buffer<f32, 2>; padded Padded; } extern func echo(x U) U { return x; }";
+    ir1 := targetIR(t, "linux", "x86_64", src1);
+    if (!strings.Contains(ir1, "define <2 x float> @\"echo\"(<2 x float>")) t.Error("SysV union with align(8) f32 dropped second float:\n", ir1);
+    // struct with f32 at 0 and f16 at 6 (after 2-byte blank padding) must cover bytes 6..7
+    src2 := "package p; struct S { a f32; _ u16; b f16; } extern func echo(x S) S { return x; }";
+    ir2 := targetIR(t, "linux", "x86_64", src2);
+    if (!strings.Contains(ir2, "define <4 x half> @\"echo\"(<4 x half>")) t.Error("SysV SSE eightbyte dropped f16 at offset 6:\n", ir2);
+}
+
+func TestAArch64HFAEdgeCases(t *testing.T) {
+    // mixed f16 + bf16 is a 2-element HFA
+    ir1 := targetIR(t, "linux", "aarch64", "package p; struct Pair { x f16; y bf16; } extern func echo(x Pair) Pair { return x; }");
+    if (!strings.Contains(ir1, "define [2 x half] @\"echo\"([2 x half] alignstack(8)")) t.Error("mixed f16/bf16 HFA wrong:\n", ir1);
+    // align(16) HFA (>16 bytes) gets alignstack(16) on AArch64 Linux
+    ir2 := targetIR(t, "linux", "aarch64", "package p; struct H { align(16) a f64; b, c, d f64; } extern func echo(x H) H { return x; }");
+    if (!strings.Contains(ir2, "[4 x double] alignstack(16)")) t.Error("align(16) HFA missing alignstack(16):\n", ir2);
+    // packed complex<f128> gets alignstack(8), not alignstack(16)
+    ir3 := targetIR(t, "linux", "aarch64", "package p; pack struct P { c complex<f128>; } extern func echo(x P) P { return x; }");
+    if (!strings.Contains(ir3, "[2 x fp128] alignstack(8)")) t.Error("packed complex<f128> wrong alignstack:\n", ir3);
+    // union with blank float field is NOT an HFA
+    ir4 := targetIR(t, "linux", "aarch64", "package p; union U { a struct { x f32; _ f32; }; b buffer<f32, 2>; } extern func echo(x U) U { return x; }");
+    if (strings.Contains(ir4, "[2 x float]")) t.Error("union with blank float field misclassified as HFA:\n", ir4);
+    // union of f16 and bf16 IS a 1-element HFA ([1 x half])
+    ir5 := targetIR(t, "linux", "aarch64", "package p; union U { a f16; b bf16; } extern func echo(x U) U { return x; }");
+    if (!strings.Contains(ir5, "[1 x half]")) t.Error("mixed f16/bf16 union not lowered as [1 x half]:\n", ir5);
+}
+
+func TestCBufAndWin64IndirectAlignment(t *testing.T) {
+    // packed i128 struct lowered as i128 needs 16-byte aligned scratch buffer
+    ir1 := targetIR(t, "linux", "x86_64", "package p; pack struct P { x varint(128); } extern func echo(x P) P { return x; }");
+    if (!strings.Contains(ir1, "alloca [16 x i8], align 16")) t.Error("cBuf under-aligned for packed i128:\n", ir1);
+    // Win64 x86_64 indirect aggregate caller copy is at least 16-byte aligned
+    ir2 := targetIR(t, "windows", "x86_64", "package p; struct Triple { a, b, c i32; } extern void take(Triple x); func F(x Triple) { extern.take(x); }");
+    if (!strings.Contains(ir2, "alloca [12 x i8], align 16")) t.Error("Win64 x86_64 indirect copy under-aligned:\n", ir2);
+    // packed fixed array .size must emit align 1
+    ir3 := targetIR(t, "linux", "x86_64", "package p; pack struct P { tag u8; a [2]i64; } func F(p *P) int { return p.a.size; }");
+    if (!strings.Contains(ir3, "load i64, ptr") || !strings.Contains(ir3, ", align 1")) t.Error("packed fixed array .size missing align 1:\n", ir3);
+}
+
+// paramResultFootprint checks source for the target and returns the CFootprint
+// of type S as a parameter and as a result, as --header compares them when
+// it writes a C view of a struct with blank fields.
+func paramResultFootprint(t *testing.T, system string, arch string, source string) (string, string) {
+    oldOS, _ := util.Getenv("OCOS");
+    oldArch, _ := util.Getenv("OCARCH");
+    util.Setenv("OCOS", system);
+    util.Setenv("OCARCH", arch);
+    defer util.Setenv("OCOS", oldOS);
+    defer util.Setenv("OCARCH", oldArch);
+    dir, ok := util.MakeTempDir("ocean-backend-fixture-");
+    if (!ok) t.Fatal("create fixture directory");
+    defer util.RemoveAll(dir);
+    d := diag.NewList(); d.live = false;
+    b := loader.NewBuild(d);
+    if (!util.WriteFile(dir + "/lib.oc", source) || !b.LoadPackage(dir)) t.Fatal("load backend fixture");
+    c := check.NewChecker(d);
+    c.SetBuiltin(builtinPackage(d));
+    c.Check(b.Order(), b.StandardSource());
+    if (d.errors != 0) { t.Error("fixture has errors: " + d.items[0].message); return "", ""; }
+    s := c.Packages()[len(c.Packages()) - 1].scope.LookupLocal("S").ty;
+    return CFootprint(c, s, false), CFootprint(c, s, true);
+}
+
+func TestSysVWideFloatUnionAndF80Returns(t *testing.T) {
+    // {source, param footprint, result footprint} per the SysV AMD64 psABI
+    cases := [][]string{
+        // union { __float128; __int128 }: SSE/SSEUP merged with INTEGER is INTEGER
+        {"package p; union S { q f128; i varint(128); }", "1:16:16;0=i128", "1:16:16;0=i128"},
+        // union { __float128; double }: SSE + SSEUP, one fp128
+        {"package p; union S { q f128; d f64; }", "1:16:16;0=fp", "1:16:16;0=fp"},
+        // union { __float128; int64_t }: INTEGER, then SSEUP alone becomes SSE
+        {"package p; union S { q f128; i i64; }", "1:16:16;0=gpr;8=fp", "1:16:16;0=gpr;8=fp"},
+        // union { long double; int64_t[2] }: INTEGER wins over X87 and X87UP
+        {"package p; union S { f f80; a buffer<i64, 2>; }", "1:16:16;0=gpr;8=gpr", "1:16:16;0=gpr;8=gpr"},
+    };
+    for (_, cs := range cases) {
+        p, r := paramResultFootprint(t, "linux", "x86_64", cs[0]);
+        if (p != cs[1] || r != cs[2]) t.Error(cs[0], ": param ", p, " (want ", cs[1], "), result ", r, " (want ", cs[2], ")");
+    }
+    // union { long double; int64_t } on Darwin: X87UP after INTEGER is SSE
+    p0, r0 := paramResultFootprint(t, "macos", "x86_64", "package p; union S { f f80; i i64; }");
+    if (p0 != "1:16:16;0=gpr;8=fp" || r0 != "1:16:16;0=gpr;8=fp") t.Error("macos union { f80; i64 }: param ", p0, ", result ", r0);
+    // struct { long double }: X87 is MEMORY as a parameter, st(0) as a result
+    p, r := paramResultFootprint(t, "linux", "x86_64", "package p; struct S { x f80; }");
+    if (!strings.Contains(p, ":byval") || r != "1:16:16;0=x86_fp80") t.Error("struct { f80 }: param ", p, ", result ", r);
+    // In the high eightbyte, INTEGER before SSE absorbs X87UP. Reversing
+    // the two members gives MEMORY before the integer is seen.
+    base := "package p; struct Fields { a i8; b i32; c f32; } ";
+    p, r = paramResultFootprint(t, "linux", "x86_64", base + "union S { x f80; y buffer<i16, 5>; z Fields; }");
+    if (p != "1:16:16;0=gpr;8=gpr" || r != p) t.Error("integer member before SSE: param ", p, ", result ", r);
+    other := base + "union U { x f80; z Fields; y buffer<i16, 5>; } ";
+    p, r = paramResultFootprint(t, "linux", "x86_64", other + "struct S { v U; }");
+    if (p != "2:16:16:byval" || r != "2:16:16") t.Error("SSE before integer in a nested union: param ", p, ", result ", r);
+    // blank f16 padding field must not be rejected by libffi precheck
+    ir6 := targetIR(t, "linux", "x86_64", "package p; struct S { a u16; _ f16; b i32; } extern i32 get(S s, ...); func F(s S, x any) i32 { return extern.get(s, x); }");
+    if (!strings.Contains(ir6, "oc_cvar_call")) t.Error("libffi precheck rejected blank f16 padding:\n", ir6);
+}
+
+// Structs and unions holding f80 or f128 pass as Clang passes the same C
+// aggregates of long double or __float128 (checked against clang -S
+// -emit-llvm for every target that has the type; aarch64-macos and
+// aarch64-windows have no binary128 and reject it in the checker).
+func TestWideFloatAggregatesFollowClang(t *testing.T) {
+    src := "package p; struct A { x F; } struct B { x F; i i32; } struct D { x F; y F; } union U { x F; i i64; } " +
+        "extern func ea(v A) A { return v; } extern func eb(v B) B { return v; } extern func ed(v D) D { return v; } extern func eu(v U) U { return v; }";
+    // target, float type, then ea, eb, ed, eu as defined
+    sret32 := "void @\"NAME\"(ptr sret([32 x i8]) align 16 %sret, ptr byval([32 x i8]) align 16 %p0)";
+    ind32 := "void @\"NAME\"(ptr sret([32 x i8]) align 16 %sret, ptr align 16 %p0)";
+    cases := [][]string{
+        {"linux/x86_64", "f80", "x86_fp80 @\"ea\"(ptr byval([16 x i8]) align 16 %p0)", sret32, sret32,
+            "void @\"eu\"(ptr sret([16 x i8]) align 16 %sret, ptr byval([16 x i8]) align 16 %p0)"},
+        {"linux/x86_64", "f128", "fp128 @\"ea\"(fp128 %p0)", sret32, sret32, "{ i64, double } @\"eu\"(i64 %p0.0, double %p0.1)"},
+        // Darwin passes an X87UP eightbyte not preceded by X87 as SSE
+        {"macos/x86_64", "f80", "x86_fp80 @\"ea\"(ptr byval([16 x i8]) align 16 %p0)", sret32, sret32, "{ i64, double } @\"eu\"(i64 %p0.0, double %p0.1)"},
+        {"windows/x86_64", "f80", "void @\"ea\"(ptr sret([16 x i8]) align 16 %sret, ptr align 16 %p0)", ind32, ind32,
+            "void @\"eu\"(ptr sret([16 x i8]) align 16 %sret, ptr align 16 %p0)"},
+        {"linux/aarch64", "f128", "[1 x fp128] @\"ea\"([1 x fp128] alignstack(16) %p0)", ind32,
+            "[2 x fp128] @\"ed\"([2 x fp128] alignstack(16) %p0)", "i128 @\"eu\"(i128 %p0)"},
+        {"linux/riscv64", "f128", "i128 @\"ea\"(i128 %p0)", ind32, ind32, "i128 @\"eu\"(i128 %p0)"},
+        {"js/wasm", "f128", "fp128 @\"ea\"(fp128 %p0)", sret32, sret32,
+            "void @\"eu\"(ptr sret([16 x i8]) align 16 %sret, ptr byval([16 x i8]) align 16 %p0)"},
+    };
+    names := []string{"ea", "eb", "ed", "eu"};
+    for (_, cs := range cases) {
+        slash := strings.IndexByte(cs[0], '/');
+        ir := targetIR(t, cs[0][0:slash], cs[0][slash + 1:], strings.Replace(src, " F;", " " + cs[1] + ";", -1));
+        for (i, name := range names) {
+            want := "define " + strings.Replace(cs[2 + i], "NAME", name, 1);
+            if (!strings.Contains(ir, want)) t.Error(cs[0], " ", cs[1], ": ", name, " is not ", want, "\n", ir);
+        }
+    }
+}
+
+// A union of a binary128 float and doubles passes its low eightbyte in an
+// integer register, as Clang does (checked against clang -S -emit-llvm);
+// GCC passes both eightbytes in SSE registers. Ocean follows Clang (SPEC 11.6).
+func TestSysVBinary128UnionFollowsClang(t *testing.T) {
+    src := "package p; " +
+        "union U1 { q f128; z buffer<complex<f64>, 1>; } union U2 { z buffer<complex<f64>, 1>; q f128; } " +
+        "union U3 { q f128; d buffer<f64, 2>; } union U4 { q f128; z complex<f64>; } " +
+        "union U5 { q f128; s struct { a f64; b i64; }; } " +
+        "extern U1 f1(U1 u); extern U2 f2(U2 u); extern U3 f3(U3 u); extern U4 f4(U4 u); extern U5 f5(U5 u); " +
+        // Clang counts the widened i64 as an SSE register when registers run out
+        "extern void g7(f64 a, f64 b, f64 c, f64 d, f64 e, f64 f, f64 h, U3 u); extern void g6(i64 a, i64 b, i64 c, i64 d, i64 e, i64 f, U3 u, f64 z); " +
+        "func F() { a: U1; b: U2; c: U3; d: U4; e: U5; a = extern.f1(a); b = extern.f2(b); c = extern.f3(c); d = extern.f4(d); e = extern.f5(e); " +
+        "  extern.g7(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, c); extern.g6(1, 2, 3, 4, 5, 6, c, 1.0); }";
+    ir := targetIR(t, "linux", "x86_64", src);
+    expectDecl(t, ir, "f1", "declare { i64, double } @\"f1\"(i64, double)");
+    expectDecl(t, ir, "f2", "declare { i64, double } @\"f2\"(i64, double)");
+    expectDecl(t, ir, "f3", "declare { i64, double } @\"f3\"(i64, double)");
+    expectDecl(t, ir, "f4", "declare { i64, double } @\"f4\"(i64, double)");
+    expectDecl(t, ir, "f5", "declare { i64, i64 } @\"f5\"(i64, i64)");
+    expectDecl(t, ir, "g7", "declare void @\"g7\"(double, double, double, double, double, double, double, ptr byval([16 x i8]) align 16)");
+    expectDecl(t, ir, "g6", "declare void @\"g6\"(i64, i64, i64, i64, i64, i64, i64, double, double)");
+}
+
+// A low SysV piece that would move the high one off byte 8 widens to double
+// only when it is a half or float; Clang makes a bfloat or <2 x half> an i64,
+// still counting an SSE register for it (checked against clang -S -emit-llvm).
+func TestSysVSmallFloatLowPieceWidening(t *testing.T) {
+    src := "package p; struct H1 { a f16; b f16; align(8) c f32; } struct B1 { a bf16; align(8) c bf16; } " +
+        "struct F1 { a f32; align(8) c f32; } struct G1 { a f16; align(8) c f16; } " +
+        "extern H1 h1(H1 s); extern B1 b1(B1 s); extern F1 f1(F1 s); extern G1 g1(G1 s); " +
+        "extern void gh(i64 a, i64 b, i64 c, i64 d, i64 e, i64 f, H1 s); " +
+        "func F() { h: H1; b: B1; f: F1; g: G1; h = extern.h1(h); b = extern.b1(b); f = extern.f1(f); g = extern.g1(g); extern.gh(1, 2, 3, 4, 5, 6, h); }";
+    ir := targetIR(t, "linux", "x86_64", src);
+    expectDecl(t, ir, "h1", "declare { i64, float } @\"h1\"(i64, float)");
+    expectDecl(t, ir, "b1", "declare { i64, bfloat } @\"b1\"(i64, bfloat)");
+    expectDecl(t, ir, "f1", "declare { double, float } @\"f1\"(double, float)");
+    expectDecl(t, ir, "g1", "declare { double, half } @\"g1\"(double, half)");
+    expectDecl(t, ir, "gh", "declare void @\"gh\"(i64, i64, i64, i64, i64, i64, i64, float)");
+}

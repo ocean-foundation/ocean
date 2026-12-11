@@ -1,0 +1,160 @@
+package runtime;
+import "testing";
+
+// pack and align(n) fields, and pack struct / pack union (SPEC §6.7.4).
+
+struct paMixed { a u8; pack b i32; c u8; align(8) d i16; }   // b at 1, c at 5, d at 8
+pack struct paPacked { a u8; b i64; c i16; }                 // size 11, alignment 1
+struct paHolder { tag u8; p paPacked; pack q paMixed; }
+struct paAligned { align(16) x i32; y u8; }                  // size 16, alignment 16
+pack union paU { a u8; b i32; }
+struct paBuf { a u8; pack b buffer<i16, 3>; }
+paGlobal: paPacked;
+
+func paSum(p paPacked) i64 { return p.a -> i64 + p.b + p.c -> i64; }
+
+func TestPackAlignLayout(t *testing.T) {
+    if (sizeof(paMixed) != 16) t.Error("paMixed size ", sizeof(paMixed));
+    if (sizeof(paPacked) != 11) t.Error("paPacked size ", sizeof(paPacked));
+    if (sizeof(paAligned) != 16) t.Error("paAligned size ", sizeof(paAligned));
+    if (sizeof(paU) != 4) t.Error("paU size ", sizeof(paU));
+    if (sizeof(paBuf) != 7) t.Error("paBuf size ", sizeof(paBuf));
+    if (sizeof(paHolder) != 28) t.Error("paHolder size ", sizeof(paHolder));
+    a: buffer<paPacked, 3>;
+    if (sizeof(a) != 33) t.Error("array of packed structs ", sizeof(a));
+    s: struct { x u8; y paAligned; };
+    if (sizeof(s) != 32) t.Error("nested aligned ", sizeof(s));
+}
+
+func TestPackAlignValues(t *testing.T) {
+    m := paMixed{a: 1, b: -123456789, c: 3, d: 4};
+    m.b += 2;
+    m.b++;
+    if (m.a != 1 || m.b != -123456786 || m.c != 3 || m.d != 4) t.Error("paMixed values");
+    h: paHolder;
+    h.p = paPacked{a: 7, b: 1 << 40, c: -2};
+    h.q.b = 99;
+    h.p.b -= 1;
+    if (paSum(h.p) != 7 + (1 << 40) - 1 - 2 || h.q.b != 99) t.Error("nested packed values: ", paSum(h.p), " ", h.q.b);
+    arr: buffer<paPacked, 3>;
+    for (i := 0; i < 3; i++) { arr[i].b = i * 1000000000000; arr[i].c = (i -> i16); }
+    if (arr[2].b != 2000000000000 || arr[1].c != 1) t.Error("packed struct elements");
+    paGlobal.b = 77;
+    copy := paGlobal;
+    if (copy.b != 77) t.Error("global packed copy");
+    xs := []paPacked{};
+    xs.append(paPacked{a: 1, b: 5, c: 6});
+    xs.append(h.p);
+    if (xs[1].b != (1 << 40) - 1 || xs[0].c != 6) t.Error("dynamic array of packed structs");
+    b: paBuf;
+    b.b[2] = 300;
+    b.b[0] = b.b[2] + 1;
+    if (b.b[0] != 301) t.Error("packed buffer elements");
+    u := paU{b: 0x01020304};
+    if (u.a != 4) t.Error("packed union");
+    ap := new(paAligned);
+    if (((ap -> int) & 15) != 0) t.Error("heap paAligned misaligned");
+    var2: paAligned;
+    vp := &var2;
+    if (((vp -> int) & 15) != 0) t.Error("stack paAligned misaligned");
+}
+
+// The runtime reads misaligned packed fields through equality, hashing, and
+// boxing without assuming alignment (strict-alignment hardware would trap).
+pack struct paFloats { tag u8; f f32; d f64; p *int; v buffer<u8>; }
+
+func TestPackedFieldsInRuntime(t *testing.T) {
+    x := 5;
+    raw := buffer<u8>{1, 2, 3};
+    a := paFloats{1, 1.5, 2.5, &x, raw};
+    b := a;
+    if (a != b) t.Error("packed struct equality");
+    b.d = 3.5;
+    if (a == b) t.Error("packed struct inequality");
+    m := make(map[paFloats]int);
+    m[a] = 3;
+    if (m[a] != 3) t.Error("packed struct map key");
+    f: any = a.f;
+    d: any = a.d;
+    v: any = a.v;
+    rv: any = raw;
+    if (f != 1.5 || d != 2.5 || v != rv) t.Error("boxed packed fields");   // the buffer keeps raw's address
+    k := make(map[any]int);
+    k[a.d] = 1;
+    if (k[2.5] != 1) t.Error("packed float as an any key");
+}
+
+struct paVal { a i64; b i64; }
+func (v paVal) sum(out *i64) { *out = v.a + v.b; }
+pack struct paDeferHolder { tag u8; v paVal; }
+
+func paDeferValue(h *paDeferHolder, out *i64) {
+    // a value receiver is copied when the defer runs, so a packed field is fine
+    defer h.v.sum(out);
+    h.v.a = 100;
+}
+
+func TestDeferredValueMethodOnPackedField(t *testing.T) {
+    h: paDeferHolder;
+    h.v = paVal{a: 3, b: 4};
+    out: i64 = 0;
+    paDeferValue(&h, &out);
+    if (out != 7) t.Error("a deferred value method on a packed field saw ", out, ", not the receiver copied at the defer");
+}
+
+pack struct paArrHolder { tag u8; xs []int; }
+paArr: paArrHolder;
+
+func paReassign() int { paArr.xs = make([]int); paArr.xs.append(42); return 7; }
+
+func TestSnapshotOfPackedReceiverQueuesNoWriteBack(t *testing.T) {
+    // the append snapshots its packed receiver; reassigning it in an argument
+    // and calling a builtin in a later one must not write the old array back
+    for (round := 0; round < 3; round++) {
+        paArr.xs = make([]int);
+        paArr.xs.append(1);
+        paArr.xs.append(paReassign(), len(paArr.xs));
+        if (len(paArr.xs) != 3 || paArr.xs[0] != 1 || paArr.xs[1] != 7 || paArr.xs[2] != 1) t.Error("append to a packed receiver: ", len(paArr.xs));
+    }
+}
+
+func paGenericLocalLayout<T>(v T) (int, int, int) {
+    pack struct LP { tag u8; x T; }
+    struct LA { align(64) x T; }
+    union LU { a u32; b u64; }
+    p: LP; p.x = v;
+    a: LA; a.x = v;
+    u: LU; u.a = 7;
+    _ = p; _ = a; _ = u;
+    return sizeof(LP), sizeof(LA), sizeof(LU);
+}
+
+func TestLocalPackedAlignedUnionInGeneric(t *testing.T) {
+    sp, sa, su := paGenericLocalLayout<u32>(7);
+    if (sp != 5 || sa != 64 || su != 8) t.Error("generic local layout flags lost: ", sp, " ", sa, " ", su);
+}
+
+struct paOrderBox { xs []int; }
+paOrderBoxVar: paOrderBox;
+paOrderSeq: int;
+func paRecv() *paOrderBox { paOrderSeq = paOrderSeq * 10 + 1; return &paOrderBoxVar; }
+func paIdx() int { paOrderSeq = paOrderSeq * 10 + 2; return 0; }
+func TestRemoveEvaluatesReceiverBeforeIndex(t *testing.T) {
+    paOrderBoxVar.xs = []int{5};
+    paOrderSeq = 0;
+    _ = paRecv().xs.remove(paIdx());
+    if (paOrderSeq != 12) t.Error("remove evaluated index before receiver: order=", paOrderSeq);
+}
+
+
+struct paLead { pack a i32; buf buffer<i32, 2>; }
+func paFirst(b buffer<i32, 2>) i32 { return b[0]; }
+
+func TestPackedFirstFieldLeavesOthersAligned(t *testing.T) {
+    // reading a packed field at offset 0 must not make the struct's other,
+    // aligned fields count as packed
+    s: paLead;
+    s.buf[0] = 5;
+    s.a = 3;
+    if (s.a + paFirst(s.buf) != 8) t.Error("packed first field: ", s.a, " ", s.buf[0]);
+}

@@ -1,4 +1,5 @@
 package driver;
+import "github.com/ocean-foundation/ocean/compiler/diag";
 import "github.com/ocean-foundation/ocean/compiler/loader";
 import "github.com/ocean-foundation/ocean/compiler/util";
 import "strings";
@@ -12,8 +13,10 @@ struct BuildOptions {
     staticLink bool;
     hasOutput bool;
     output string;
+    header string;      // --header: write a C header of the extern funcs
     location string;
     programArgs []string;
+    allTargets bool;
 }
 
 func packageMain(args []string) int {
@@ -33,13 +36,21 @@ func packageMain(args []string) int {
             if (i >= len(args)) { util.Stderr("ocean: -o requires an output path\n"); return 1; }
             o.hasOutput = true;
             o.output = args[i];
+        } else if (!o.run && (a == "--header" || a == "-h")) {
+            i++;
+            if (i >= len(args)) { util.Stderr("ocean: " + a + " requires a header path\n"); return 1; }
+            o.header = args[i];
+        } else if (!o.run && strings.HasPrefix(a, "--header=")) {
+            o.header = a[len("--header="):];
+            if (o.header == "") { util.Stderr("ocean: --header requires a header path\n"); return 1; }
         } else if (a == "-ldflags" || a == "--ldflags") {
             i++;
             if (i >= len(args)) { util.Stderr("ocean: " + a + " requires a flag string\n"); return 1; }
-            if (!loader.SetLinkerFlags(args[i])) { util.Stderr("ocean: invalid -ldflags; expected -X importpath.name=value\n"); return 1; }
+            if (!loader.SetLinkerFlags(args[i])) { util.Stderr("ocean: invalid -ldflags; expected -X importpath.name=value, -l library, or -L directory\n"); return 1; }
         } else if (strings.HasPrefix(a, "-ldflags=") || strings.HasPrefix(a, "--ldflags=")) {
-            if (!loader.SetLinkerFlags(a[strings.IndexByte(a, '=') + 1:])) { util.Stderr("ocean: invalid -ldflags; expected -X importpath.name=value\n"); return 1; }
-        } else if (a == "--emit-llvm") o.emit = true;
+            if (!loader.SetLinkerFlags(a[strings.IndexByte(a, '=') + 1:])) { util.Stderr("ocean: invalid -ldflags; expected -X importpath.name=value, -l library, or -L directory\n"); return 1; }
+        } else if (a == "--all-targets" && o.check && args[1] == "check") o.allTargets = true;
+        else if (a == "--emit-llvm") o.emit = true;
         else if (a == "--check") o.check = true;
         else if (a == "--static" || a == "-s") o.staticLink = true;
         else if (len(a) > 0 && a[0] == '-') {
@@ -50,7 +61,8 @@ func packageMain(args []string) int {
         else { util.Stderr("ocean build accepts one package location\n"); return 1; }
     }
     if ((o.staticLink && (o.check || o.emit)) || (o.run && (o.hasOutput || o.emit || o.check)) ||
-        (o.check && (o.hasOutput || o.emit)) || (!o.run && argumentStart != len(args))) {
+        (o.check && (o.hasOutput || o.emit)) || (o.header != "" && (o.run || o.check || o.emit)) ||
+        (!o.run && argumentStart != len(args))) {
         util.Stderr("ocean: incompatible build/run options\n"); return 1;
     }
     if (o.location == "") o.location = ".";
@@ -58,6 +70,7 @@ func packageMain(args []string) int {
 }
 
 func buildPackage(o *BuildOptions) int {
+    if (o.allTargets) return checkAllTargets(o.location);
     if (!validateTarget()) return 1;
     if (o.run && !requireHostTarget("run")) return 1;
     diags := newDiags();
@@ -103,3 +116,41 @@ func requireHostTarget(command string) bool {
         target.system + "/" + target.arch + ".\n");
     return false;
 }
+
+// checkAllTargets checks a package, and its tests, once per supported target,
+// selecting each target's target blocks (SPEC §4.8) and generating its IR.
+// Clang is not run, so no target toolchains are needed.
+func checkAllTargets(location string) int {
+    system, hadSystem := util.Getenv("OCOS");
+    arch, hadArch := util.Getenv("OCARCH");
+    failed := 0;
+    for (_, t := range util.KnownTargets()) {
+        util.Setenv("OCOS", t.system);
+        util.Setenv("OCARCH", t.arch);
+        diags := newDiags();
+        diags.live = false;
+        ok := checkTargetFrontend(location, false, "", diags);
+        if (ok && hasTestSources(location)) {
+            harness, hok := util.MakeTempDir(".ocean-check-harness-");
+            if (!hok) { util.Stderr("ocean: temporary directory\n"); failed++; break; }
+            ok = checkTargetFrontend(location, true, harness, diags);
+            util.RemoveAll(harness);
+        }
+        if (ok && diags.errors == 0) { util.Stdout("ok   " + t.Name() + "\n"); continue; }
+        failed++;
+        util.Stdout("FAIL " + t.Name() + "\n");
+        for (_, d := range diags.items) util.Stderr(diags.Format(d));
+    }
+    if (hadSystem) util.Setenv("OCOS", system); else util.Unsetenv("OCOS");
+    if (hadArch) util.Setenv("OCARCH", arch); else util.Unsetenv("OCARCH");
+    return failed > 0 ? 1 : 0;
+}
+
+func checkTargetFrontend(location string, test bool, harness string, diags *diag.List) bool {
+    prog := Frontend(location, test, harness, diags);
+    if (prog.fatal || !prog.ok || prog.build.Errors() > 0) return false;
+    _, ok := generate(prog);
+    return ok;
+}
+
+func hasTestSources(location string) bool { return loader.NewBuild(newDiags()).HasTestSources(location); }

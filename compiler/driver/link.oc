@@ -1,6 +1,7 @@
 package driver;
 import "github.com/ocean-foundation/ocean/compiler/ast";
 import "github.com/ocean-foundation/ocean/compiler/diag";
+import "github.com/ocean-foundation/ocean/compiler/loader";
 import "github.com/ocean-foundation/ocean/compiler/backend";
 import "github.com/ocean-foundation/ocean/compiler/runtime";
 import "github.com/ocean-foundation/ocean/compiler/util";
@@ -23,6 +24,7 @@ func generate(p *Program) (string, bool) {
     res := backend.GenerateOutput(p.checker, p.checker.Packages(), p.build.Root(), opts);
     p.usesFFI = res.UsesFFI;
     p.usesCurl = res.UsesCurl;
+    p.usesF128 = strings.Contains(res.IR, "fp128");
     return res.IR, res.Ok;
 }
 
@@ -32,8 +34,92 @@ func optLevel() string {
     return "-O1";
 }
 
-// runtimeSources writes the runtime C files needed by a program into dir.
-func runtimeSources(p *Program, dir string) []string {
+// softFloatTarget reports a target whose C runtime lacks compiler-rt's
+// binary128 routines (__addtf3 and the rest), which LLVM calls for fp128:
+// Apple's, and LLVM-MinGW's for ARM64, where long double is double.
+func softFloatTarget(t util.Target) bool { return t.system == "macos" || (t.system == "windows" && t.arch == "aarch64"); }
+
+// forceSoftFloat makes every target link the binary128 routines, for tests.
+forceSoftFloat: bool;
+
+// usesSoftFloat reports a program that links the binary128 routines.
+func usesSoftFloat(p *Program) bool { return p.usesF128 && (forceSoftFloat || softFloatTarget(util.BuildTarget())); }
+
+// softFloatSources writes compiler-rt's binary128 routines into dir as LLVM
+// IR. C has no binary128 type on these targets, so the C is compiled for
+// Linux on the same architecture, where it has one, and the IR is stripped of
+// that target: the routines take fp128 in IR, so they pass it as LLVM's own
+// libcalls do on the target.
+func softFloatSources(dir string, target util.Target) ([]string, bool) {
+    sub := dir + "/softfp";
+    if (!util.MkdirAll(sub)) { util.Stderr("ocean: cannot create " + sub + "\n"); return make([]string), false; }
+    files := runtime.SoftFloat();
+    for (i := 0; i + 1 < len(files); i += 2) {
+        if (!util.WriteFile(sub + "/" + files[i], files[i + 1])) { util.Stderr("ocean: cannot write " + files[i] + "\n"); return make([]string), false; }
+    }
+    out := make([]string);
+    clang := clangTargetArgs(target)[0];
+    for (i := 0; i + 1 < len(files); i += 2) {
+        name := files[i];
+        if (!strings.HasPrefix(name, "tf") || !strings.HasSuffix(name, ".c")) continue;   // tf*.c group the routines
+        if (strings.HasSuffix(name, "_x86.c") && target.arch != "x86_64") continue;      // f80 and bfloat ones
+        ll := sub + "/" + name[:len(name) - 2] + ".ll";
+        args := make([]string);
+        args.append(clang, "--target=" + target.arch + "-unknown-linux-gnu", "-ffreestanding", "-DCOMPILER_RT_HAS_FLOAT16",
+            optLevel(), "-w", "-S", "-emit-llvm", sub + "/" + name, "-o", ll);
+        st, msg := util.RunCapture(args.array());
+        if (st.Failed || st.Code != 0) {
+            if (msg != "") util.Stderr(msg);
+            util.Stderr("backend error: could not compile the binary128 routines with " + clang + "\n");
+            return make([]string), false;
+        }
+        text, ok := util.ReadFile(ll);
+        if (!ok) { util.Stderr("ocean: cannot read " + ll + "\n"); return make([]string), false; }
+        kept: util.Buf;
+        syms := make([]string);
+        for (_, line := range strings.Split(text, "\n")) {
+            if (strings.HasPrefix(line, "target datalayout") || strings.HasPrefix(line, "target triple")) continue;
+            if (s := llDefinedSym(line); s != "") syms.append(s);
+            kept.Add(line).Add("\n");
+        }
+        if (len(syms) > 0) appendCompilerUsed(&kept, syms);
+        if (!util.WriteFile(ll, kept.String())) { util.Stderr("ocean: cannot write " + ll + "\n"); return make([]string), false; }
+        out.append(ll);
+    }
+    return out, true;
+}
+
+// llDefinedSym extracts a top-level defined function or alias name from an
+// LLVM IR line (`define ... @foo(` or `@foo = ... alias ...`), or "".
+func llDefinedSym(line string) string {
+    if (strings.HasPrefix(line, "define ")) {
+        at := strings.IndexByte(line, '@');
+        if (at < 0) return "";
+        rest := line[at + 1:];
+        end := strings.IndexByte(rest, '(');
+        if (end <= 0) return "";
+        return rest[:end];
+    }
+    if (strings.HasPrefix(line, "@") && strings.Contains(line, " alias ")) {
+        eq := strings.IndexByte(line, '=');
+        if (eq <= 1) return "";
+        return strings.TrimSpace(line[1:eq]);
+    }
+    return "";
+}
+
+func appendCompilerUsed(out *util.Buf, syms []string) {
+    (*out).Add("@llvm.compiler.used = appending global [").AddInt(len(syms)).Add(" x ptr] [");
+    for (i, s := range syms) {
+        if (i > 0) (*out).Add(", ");
+        (*out).Add("ptr @").Add(s);
+    }
+    (*out).Add("], section \"llvm.metadata\"\n");
+}
+
+// runtimeSources writes the runtime files needed by a program into dir: C,
+// and LLVM IR (.ll) for the binary128 routines where the target lacks them.
+func runtimeSources(p *Program, dir string) ([]string, bool) {
     files := make([]string);
     core := dir + "/ocean_core.c";
     util.WriteFile(core, runtime.Core());
@@ -45,7 +131,7 @@ func runtimeSources(p *Program, dir string) []string {
         libc := dir + "/ocean_wasm.c";
         util.WriteFile(libc, "#define OCEAN_WASM_IMPL\n#include \"ocean_wasm.h\"\n");
         files.append(libc);
-        return files;
+        return files, true;
     }
     if (p.checker.UsesThreads()) {
         th := dir + "/ocean_threads.c";
@@ -62,7 +148,12 @@ func runtimeSources(p *Program, dir string) []string {
         util.WriteFile(pr, runtime.Process());
         files.append(pr);
     }
-    return files;
+    if (usesSoftFloat(p)) {
+        soft, ok := softFloatSources(dir, util.BuildTarget());
+        if (!ok) return files, false;
+        files.append(soft...);
+    }
+    return files, true;
 }
 
 // clangArgs applies the same target and sysroot to IR, runtime C, and linking.
@@ -153,8 +244,9 @@ func compileProgram(p *Program, ir string, output string, staticLink bool) bool 
     if (p.isLibrary) {
         key := cacheKey(p, ir, staticLink);
         if (cacheLookup(key, output, 420)) return true;
-        if (!compileUncached(p, ir, output, staticLink)) return false;
-        cacheStore(key, output);
+        ok2, cacheable := compileUncachedChecked(p, ir, output, staticLink);
+        if (!ok2) return false;
+        if (cacheable) cacheStore(key, output);
         return true;
     }
     if (root == "") return compileUncached(p, ir, output, staticLink);
@@ -168,7 +260,9 @@ func compileProgram(p *Program, ir string, output string, staticLink bool) bool 
         parts := make([]string);
         all := make([]string);
         all.append(irPath);
-        all.append(runtimeSources(p, dir)...);
+        rts, rok := runtimeSources(p, dir);
+        if (!rok) { util.RemoveAll(dir); return false; }
+        all.append(rts...);
         for (i, f := range all) {
             o := dir + "/part" + strconv.Itoa(i) + ".o";
             cargs := clangArgs([]string{optLevel(), "-w", "-Wno-override-module", "-c"});
@@ -188,7 +282,7 @@ func compileProgram(p *Program, ir string, output string, staticLink bool) bool 
     staged, sok := util.CreateStagingPath(output, 493, target.ExeSuffix());
     if (!sok) { util.Stderr("could not create output: " + util.OutputError(output, false) + "\n"); util.RemoveAll(dir); return false; }
     args := clangArgs([]string{obj, "-o", staged});
-    if (!appendLinkFlags(p, &args, staticLink)) { util.RemoveAll(dir); util.Remove(staged); return false; }
+    if (!appendLinkFlags(p, dir, &args, staticLink)) { util.RemoveAll(dir); util.Remove(staged); return false; }
     ok2 := clangRun(p, args);
     util.RemoveAll(dir);
     if (!ok2) { util.Remove(staged); return false; }
@@ -197,7 +291,8 @@ func compileProgram(p *Program, ir string, output string, staticLink bool) bool 
 }
 
 // appendLinkFlags adds the system libraries and static flags of a final link.
-func appendLinkFlags(p *Program, args *[]string, staticLink bool) bool {
+func appendLinkFlags(p *Program, dir string, args *[]string, staticLink bool) bool {
+    if (!appendLinkInputs(p, args)) return false;
     target := util.BuildTarget();
     windows := target.system == "windows";
     if (p.checker.UsesThreads() && !windows) (*args).append("-pthread");
@@ -207,7 +302,96 @@ func appendLinkFlags(p *Program, args *[]string, staticLink bool) bool {
     }
     if (!appendDependencyLinkFlags(target, args, p.usesFFI, p.usesCurl, staticLink)) return false;
     if (staticLink) (*args).append("-static");
+    else if (!appendExternExports(p, dir, args)) return false;
     return true;
+}
+
+// appendExternExports puts an executable's extern funcs (SPEC §11.9) in its
+// dynamic/PE export table, so shared objects it loads and dlsym/GetProcAddress
+// find them. Mach-O executables already export their global symbols; static
+// links have no dynamic symbol table.
+func appendExternExports(p *Program, dir string, args *[]string) bool {
+    sys := util.BuildTarget().system;
+    if (sys == "linux") {
+        for (_, pkg := range p.order) {
+            for (_, s := range pkg.syms) {
+                if (s.kind == ast.SK.Func && s.cexport) (*args).append("-Wl,--export-dynamic-symbol=" + s.name);
+            }
+        }
+        return true;
+    }
+    if (sys == "windows") {
+        exports := libraryExports(p);
+        if (len(exports) == 0) return true;
+        defPath := dir + "/exports.def";
+        if (!util.WriteFile(defPath, exportsDef(exports))) { util.Stderr("ocean: could not create export list\n"); return false; }
+        (*args).append(defPath);
+    }
+    return true;
+}
+
+// exportsDef is a module-definition file exporting names. Each is quoted:
+// unquoted, a name such as DATA or EXPORTS is read as a keyword.
+func exportsDef(names []string) string {
+    def: util.Buf;
+    def.Add("EXPORTS\n");
+    for (_, name := range names) def.Add("  \"").Add(name).Add("\"\n");
+    return def.String();
+}
+
+// appendLinkInputs adds the modules' `link` inputs (SPEC §4.2) to a final
+// link. "-x none" ends any preceding "-x c" so files are typed by extension.
+// Binary module file inputs are verified by header so plain-text GNU ld linker
+// scripts cannot sneak through under a .so/.a/.o suffix.
+func appendLinkInputs(p *Program, args *[]string) bool {
+    modInputs := p.build.LinkInputs();
+    flags := loader.LinkFlags();
+    if (len(modInputs) == 0 && len(flags) == 0) return true;
+    (*args).append("-x", "none");
+    for (_, in := range modInputs) {
+        if (!strings.HasPrefix(in, "-")) {
+            if (strings.HasSuffix(in, ".ll")) {
+                (*args).append("-x", "ir", in, "-x", "none");
+                continue;
+            }
+            if (!validBinaryLinkInput(in)) {
+                util.Stderr("backend error: link input " + in + " is not a recognized binary object, archive, shared library, or LLVM bitcode file (linker scripts are not allowed)\n");
+                return false;
+            }
+        }
+        (*args).append(in);
+    }
+    (*args).append(flags...);
+    return true;
+}
+
+func validBinaryLinkInput(path string) bool {
+    data, ok := util.ReadFile(path);
+    if (!ok || len(data) < 4) return false;
+    b0 := (data[0] -> int) & 255;
+    b1 := (data[1] -> int) & 255;
+    b2 := (data[2] -> int) & 255;
+    b3 := (data[3] -> int) & 255;
+    // ELF (\x7fELF)
+    if (b0 == 0x7f && b1 == 'E' && b2 == 'L' && b3 == 'F') return true;
+    // Standard ar archive (!<arch>\n; intentionally excludes thin archives !<thin>\n)
+    if (len(data) >= 8 && strings.HasPrefix(data, "!<arch>\n")) return true;
+    // Mach-O 32/64 and fat/universal binaries
+    if ((b0 == 0xfe && b1 == 0xed && b2 == 0xfa && (b3 == 0xce || b3 == 0xcf)) ||
+        ((b0 == 0xce || b0 == 0xcf) && b1 == 0xfa && b2 == 0xed && b3 == 0xfe) ||
+        (b0 == 0xca && b1 == 0xfe && b2 == 0xba && (b3 == 0xbe || b3 == 0xbf)) ||
+        ((b0 == 0xbe || b0 == 0xbf) && b1 == 0xba && b2 == 0xfe && b3 == 0xca)) return true;
+    // LLVM bitcode (BC\xc0\xde) or Darwin bitcode wrapper (0x0B17C0DE LE)
+    if ((b0 == 'B' && b1 == 'C' && b2 == 0xc0 && b3 == 0xde) ||
+        (b0 == 0xde && b1 == 0xc0 && b2 == 0x17 && b3 == 0x0b)) return true;
+    // WebAssembly binary (\x00asm)
+    if (b0 == 0x00 && b1 == 'a' && b2 == 's' && b3 == 'm') return true;
+    // PE/COFF DLL/EXE (MZ) or COFF object machine headers / BigObj (0x0000 0xffff)
+    if (b0 == 'M' && b1 == 'Z') return true;
+    mach := b0 | (b1 << 8);
+    if (mach == 0x8664 || mach == 0x014c || mach == 0xaa64 || mach == 0x01c4 || mach == 0x5064 ||
+        (mach == 0x0000 && b2 == 0xff && b3 == 0xff)) return true;
+    return false;
 }
 
 func appendDependencyLinkFlags(target util.Target, args *[]string, ffi bool, curl bool, staticLink bool) bool {
@@ -234,26 +418,36 @@ func appendDependencyLinkFlags(target util.Target, args *[]string, ffi bool, cur
 }
 
 func compileUncached(p *Program, ir string, output string, staticLink bool) bool {
+    ok, _ := compileUncachedChecked(p, ir, output, staticLink);
+    return ok;
+}
+
+func compileUncachedChecked(p *Program, ir string, output string, staticLink bool) (bool, bool) {
     dir, ok := util.MakeTempDir("ocean-build-");
-    if (!ok) { util.Stderr("ocean: cannot create temporary directory\n"); return false; }
+    if (!ok) { util.Stderr("ocean: cannot create temporary directory\n"); return false, false; }
     irPath := dir + "/program.ll";
-    if (!util.WriteFile(irPath, ir)) { util.Stderr("ocean: could not create IR file\n"); util.RemoveAll(dir); return false; }
+    if (!util.WriteFile(irPath, ir)) { util.Stderr("ocean: could not create IR file\n"); util.RemoveAll(dir); return false, false; }
     if (targetWasm() && (p.checker.UsesThreads() || p.usesFFI || usesPackage(p, "os/exec"))) {
         util.Stderr(p.checker.UsesThreads() ? "backend error: threads and sync are unavailable on WebAssembly\n" : p.usesFFI ? "backend error: C variadic calls are unavailable on WebAssembly\n" : "backend error: native processes are unavailable on WebAssembly\n");
-        util.RemoveAll(dir); return false;
+        util.RemoveAll(dir); return false, false;
     }
-    rts := runtimeSources(p, dir);
+    rts, rok := runtimeSources(p, dir);
+    if (!rok) { util.RemoveAll(dir); return false, false; }
     target := util.BuildTarget();
     staged, sok := util.CreateStagingPath(output, p.isLibrary || target.Wasm() ? 420 : 493,
         p.isLibrary ? "" : target.ExeSuffix());
-    if (!sok) { util.Stderr("could not create output: " + util.OutputError(output, false) + "\n"); util.RemoveAll(dir); return false; }
+    if (!sok) { util.Stderr("could not create output: " + util.OutputError(output, false) + "\n"); util.RemoveAll(dir); return false, false; }
     args := clangArgs([]string{optLevel(), "-w", "-Wno-override-module"});
     if (targetWasm()) {
         args = clangArgs([]string{"-O1", "-w", "-Wno-override-module"});
         args.append(wasmCompileFlags(dir)...);
         if (!p.isLibrary) args.append("-nostdlib", "-Wl,--no-entry", "-Wl,--export=main", "-Wl,--allow-undefined", "-Wl,--gc-sections");
     }
-    if (p.isLibrary) {
+    cacheable := true;
+    if (p.isLibrary && privateLibrary(p, dir, irPath, rts, staged, target)) {
+        // one object whose only global symbols are the extern funcs
+    } else if (p.isLibrary) {
+        if (libraryPrivateMode(target) == "bitcode") cacheable = false;
         objs := make([]string);
         all := make([]string);
         all.append(irPath);
@@ -265,7 +459,7 @@ func compileUncached(p *Program, ir string, output string, staticLink bool) bool
             if (strings.HasSuffix(f, ".ll")) cargs.append("-x", "ir");
             else cargs.append("-x", "c");
             cargs.append(f, "-o", obj);
-            if (!clangRun(p, cargs)) { util.RemoveAll(dir); util.Remove(staged); return false; }
+            if (!clangRun(p, cargs)) { util.RemoveAll(dir); util.Remove(staged); return false, false; }
             objs.append(obj);
         }
         // Seed the reserved path with an empty archive for llvm-ar.
@@ -273,21 +467,33 @@ func compileUncached(p *Program, ir string, output string, staticLink bool) bool
             util.Stderr("could not initialize staged archive: " + util.OutputError(staged, false) + "\n");
             util.RemoveAll(dir);
             util.Remove(staged);
-            return false;
+            return false, false;
         }
         largs := objectLinkArgs(staged);
         largs.append(objs...);
-        if (!clangRun(p, largs)) { util.RemoveAll(dir); util.Remove(staged); return false; }
+        if (!clangRun(p, largs)) { util.RemoveAll(dir); util.Remove(staged); return false, false; }
+        // without llvm-link and opt, an ELF object can still have its other symbols made local
+        if (!localizeELF(p, staged, target)) {
+            if (libraryPrivateMode(target) == "objcopy") cacheable = false;
+            util.Stderr("note: " + output + " keeps the Ocean runtime's symbols global (llvm-link and opt were not found), so it cannot share a C program with another Ocean library\n");
+        }
     } else {
-        args.append("-x", "ir", irPath, "-x", "c");
-        args.append(rts...);
+        args.append("-x", "ir", irPath);
+        for (_, f := range rts) args.append("-x", strings.HasSuffix(f, ".ll") ? "ir" : "c", f);
         args.append("-x", "none", "-o", staged);
-        if (!targetWasm() && !appendLinkFlags(p, &args, staticLink)) { util.RemoveAll(dir); util.Remove(staged); return false; }
-        if (!clangRun(p, args)) { util.RemoveAll(dir); util.Remove(staged); return false; }
+        if (targetWasm()) { if (!appendLinkInputs(p, &args)) { util.RemoveAll(dir); util.Remove(staged); return false, false; } }
+        else if (!appendLinkFlags(p, dir, &args, staticLink)) { util.RemoveAll(dir); util.Remove(staged); return false, false; }
+        if (!clangRun(p, args)) { util.RemoveAll(dir); util.Remove(staged); return false, false; }
     }
     util.RemoveAll(dir);
-    if (!util.Rename(staged, output)) { util.Stderr("could not save output: " + util.OutputError(output, true) + "\n"); util.Remove(staged); return false; }
-    return true;
+    if (!util.Rename(staged, output)) { util.Stderr("could not save output: " + util.OutputError(output, true) + "\n"); util.Remove(staged); return false, false; }
+    return true, cacheable;
+}
+
+func libraryPrivateMode(target util.Target) string {
+    if (llvmTool(target, "llvm-link") != "" && llvmTool(target, "opt") != "") return "bitcode";
+    if (target.system == "linux" && (llvmTool(target, "llvm-objcopy") != "" || target.IsHost())) return "objcopy";
+    return "global";
 }
 
 func emitAsmByte(out *util.Buf, ch i8) {
@@ -320,11 +526,13 @@ func selfContainedIR(p *Program, ir string) (string, bool) {
     out: util.Buf;
     out.Add(ir);
     if (!strings.HasSuffix(ir, "\n")) out.Add("\n");
-    for (i, f := range runtimeSources(p, dir)) {
+    rts, rok := runtimeSources(p, dir);
+    if (!rok) { util.RemoveAll(dir); return "", false; }
+    for (i, f := range rts) {
         asmPath := dir + "/rt" + strconv.Itoa(i) + ".s";
-        cargs := clangArgs([]string{optLevel(), "-w", "-S", "-g0", "-fno-asynchronous-unwind-tables"});
+        cargs := clangArgs([]string{optLevel(), "-w", "-Wno-override-module", "-S", "-g0", "-fno-asynchronous-unwind-tables"});
         if (p.isLibrary) cargs.append("-DOC_LIBRARY");
-        cargs.append("-x", "c", f, "-o", asmPath);
+        cargs.append("-x", strings.HasSuffix(f, ".ll") ? "ir" : "c", f, "-o", asmPath);
         if (!clangRun(p, cargs)) { util.RemoveAll(dir); return "", false; }
         text, rok := util.ReadFile(asmPath);
         if (!rok) { util.Stderr("ocean: could not read runtime assembly\n"); util.RemoveAll(dir); return "", false; }
@@ -378,12 +586,30 @@ func checkBackend(p *Program) bool {
 }
 
 func overwritesInput(p *Program, out string) bool {
+    checked := make(map[string]bool);
     for (_, pk := range p.checker.Packages()) {
+        if (!loader.NilModule(pk.module)) {
+            root := pk.module.root;
+            if (_, had := checked[root]; !had) {
+                checked[root] = true;
+                sum := loader.SumPath(root);
+                if (sameFile(out, util.JoinPath(root, "ocean.mod")) || (util.Exists(sum) && sameFile(out, sum))) {
+                    util.Stderr("ocean: output would overwrite a module manifest or checksum file\n");
+                    return true;
+                }
+            }
+        }
         for (_, src := range pk.files) {
             if (src.abs != "" && sameFile(out, src.abs)) {
                 util.Stderr("ocean: output would overwrite an input file\n");
                 return true;
             }
+        }
+    }
+    for (_, input := range p.build.LinkInputs()) {
+        if (!strings.HasPrefix(input, "-") && sameFile(out, input)) {
+            util.Stderr("ocean: output would overwrite a link input file\n");
+            return true;
         }
     }
     return false;
@@ -418,8 +644,14 @@ func emitAndLink(p *Program, o *BuildOptions) int {
         if (p.isLibrary) out = p.name + ".o";
         else { b := filepath.Base(p.dir); out = (b == "" ? "main" : b) + util.BuildTarget().ExeSuffix(); }
     }
-    if (overwritesInput(p, out)) return 1;
-    return compileProgram(p, ir, out, o.staticLink) ? 0 : 1;
+    if (overwritesInput(p, out) || (o.header != "" && overwritesInput(p, o.header))) return 1;
+    if (o.header != "" && sameFile(o.header, out)) { util.Stderr("ocean: --header and -o name the same file\n"); return 1; }
+    if (!compileProgram(p, ir, out, o.staticLink)) return 1;
+    if (o.header != "" && !util.WriteFileAtomic(o.header, CHeader(p, o.header), 420)) {
+        util.Stderr("could not save header: " + util.OutputError(o.header, true) + "\n");
+        return 1;
+    }
+    return 0;
 }
 
 func canonicalPath(p string) (string, bool) {
@@ -437,7 +669,7 @@ func canonicalPath(p string) (string, bool) {
 func sameFile(a string, b string) bool {
     x, ok1 := canonicalPath(a);
     y, ok2 := canonicalPath(b);
-    return ok1 && ok2 && x == y;
+    return (ok1 && ok2 && x == y) || util.SameFile(a, b);
 }
 
 func unusedAst(p *ast.Package) bool { return (p -> int) == 0; }
@@ -449,7 +681,121 @@ func labelChar(ch i8) bool { return unicode.IsLetter(ch) || unicode.IsDigit(ch) 
 
 // wasmCompileFlags selects the freestanding runtime headers in dir.
 func wasmCompileFlags(dir string) []string {
-    return []string{"-I" + dir, "-D__thread=", "-ffunction-sections", "-fdata-sections"};
+    // freestanding: Clang must not turn calls into libc functions the subset
+    // lacks (fputs into fwrite)
+    return []string{"-I" + dir, "-D__thread=", "-ffreestanding", "-ffunction-sections", "-fdata-sections"};
+}
+
+// libraryExports lists the C symbols a library defines for C: its extern funcs.
+func libraryExports(p *Program) []string {
+    out := make([]string);
+    for (_, pkg := range p.order) {
+        for (_, s := range pkg.syms) { if (s.kind == ast.SK.Func && s.cexport) out.append(s.name); }
+    }
+    return out;
+}
+
+// llvmTool finds an LLVM tool matching the Clang in use: the managed
+// toolchain's, the one beside Clang, or one on PATH; "" if none runs.
+func llvmTool(target util.Target, name string) string {
+    root := managedTargetRoot(target);
+    if (root != "") { t := targetTool(root, name); if (t != name) return t; }
+    clang := clangTargetArgs(target)[0];
+    st, out := util.RunCapture([]string{clang, "-print-prog-name=" + name}.array());
+    path := strings.TrimSpace(out);
+    if (!st.Failed && st.Code == 0 && strings.IndexByte(path, '/') >= 0 && util.IsExecutable(path)) return path;
+    st2, _ := util.RunCapture([]string{name, "--version"}.array());
+    if (!st2.Failed && st2.Code == 0) return name;
+    return "";
+}
+
+// privateLibrary builds a library as one object in which every symbol but
+// its extern funcs is local: the program and the runtime are merged as LLVM
+// bitcode and internalized, so each Ocean library carries a private runtime
+// and several link into one C program (SPEC §11.9). It reports false, having
+// built nothing, when llvm-link or opt is missing or a step fails.
+func privateLibrary(p *Program, dir string, ir string, rts []string, staged string, target util.Target) bool {
+    link := llvmTool(target, "llvm-link");
+    opt := llvmTool(target, "opt");
+    if (link == "" || opt == "") return false;
+    parts := make([]string);
+    all := make([]string);
+    all.append(ir);
+    all.append(rts...);
+    for (i, f := range all) {
+        bc := dir + "/priv" + strconv.Itoa(i) + ".bc";
+        if (targetWasm() && strings.HasSuffix(f, "/ocean_wasm.c")) {
+            // Keep freestanding memcpy/memmove/memset through globaldce so
+            // CodeGen can still lower LLVM memory intrinsics to libcalls.
+            wll := dir + "/priv" + strconv.Itoa(i) + ".ll";
+            cargs := clangArgs([]string{optLevel(), "-w", "-Wno-override-module", "-DOC_LIBRARY", "-S", "-emit-llvm"});
+            cargs.append(wasmCompileFlags(dir)...);
+            cargs.append("-x", "c", f, "-o", wll);
+            if (!clangQuiet(cargs)) return false;
+            text, ok := util.ReadFile(wll);
+            if (!ok) return false;
+            kept: util.Buf;
+            kept.Add(text).Add("\n");
+            appendCompilerUsed(&kept, []string{"memcpy", "memmove", "memset"});
+            if (!util.WriteFile(wll, kept.String())) return false;
+            bargs := clangArgs([]string{optLevel(), "-w", "-Wno-override-module", "-c", "-emit-llvm", "-x", "ir", wll, "-o", bc});
+            if (!clangQuiet(bargs)) return false;
+            parts.append(bc);
+            continue;
+        }
+        cargs := clangArgs([]string{optLevel(), "-w", "-Wno-override-module", "-DOC_LIBRARY", "-c", "-emit-llvm"});
+        if (targetWasm()) cargs.append(wasmCompileFlags(dir)...);
+        if (strings.HasSuffix(f, ".ll")) cargs.append("-x", "ir"); else cargs.append("-x", "c");
+        // ffi.h may need libffi's include flags, as clangRun adds them
+        if (strings.HasSuffix(f, "/ocean_ffi.c")) cargs.append(ffiCompileFlags(target)...);
+        cargs.append(f, "-o", bc);
+        if (!clangQuiet(cargs)) return false;
+        parts.append(bc);
+    }
+    merged := dir + "/merged.bc";
+    largs := []string{link, "-o", merged};
+    largs.append(parts...);
+    if (st, _ := util.RunCapture(largs.array()); st.Failed || st.Code != 0) return false;
+    private := dir + "/private.bc";
+    oargs := []string{opt, "-passes=internalize,globaldce", "-o", private, merged};
+    exports := libraryExports(p);
+    if (len(exports) > 0) oargs.append("-internalize-public-api-list=" + strings.Join(exports, ","));
+    if (st, _ := util.RunCapture(oargs.array()); st.Failed || st.Code != 0) return false;
+    // COFF and cross Mach-O libraries are indexed archives (of this one
+    // object); others are the object itself, written in place (the temporary
+    // directory may be on another file system)
+    archive := archivesLibraries(target);
+    obj := archive ? dir + "/library.o" : staged;
+    cargs := clangArgs([]string{optLevel(), "-w", "-ffunction-sections", "-fdata-sections", "-c", "-x", "ir", private, "-o", obj});
+    if (targetWasm()) cargs.append(wasmCompileFlags(dir)...);
+    if (!clangQuiet(cargs)) return false;
+    if (!archive) return true;
+    if (!util.WriteFileAtomic(staged, "!<arch>\n", 420)) return false;
+    st, _ := util.RunCapture([]string{targetTool(managedTargetRoot(target), "llvm-ar"), "rcs", staged, obj}.array());
+    return !st.Failed && st.Code == 0;
+}
+
+// clangQuiet runs a Clang command, reporting only success.
+func clangQuiet(args []string) bool {
+    st, _ := util.RunCapture(args.array());
+    return !st.Failed && st.Code == 0;
+}
+
+// localizeELF makes every defined symbol of an ELF library object local except
+// its extern funcs (llvm-objcopy, or binutils objcopy for the host), reporting
+// whether it did.
+func localizeELF(p *Program, path string, target util.Target) bool {
+    if (target.system != "linux") return false;
+    tool := llvmTool(target, "llvm-objcopy");
+    if (tool == "" && target.IsHost()) tool = "objcopy";
+    if (tool == "") return false;
+    args := []string{tool};
+    for (_, e := range libraryExports(p)) args.append("--keep-global-symbol=" + e);
+    // without --wildcard, "*" would name only a symbol called "*"
+    if (len(args) == 1) args.append("--wildcard", "--localize-symbol=*");
+    args.append(path);
+    st, _ := util.RunCapture(args.array());
+    return !st.Failed && st.Code == 0;
 }
 
 // COFF libraries, and Mach-O libraries linked by ld64.lld (which has no -r),

@@ -1,5 +1,6 @@
 package parser;
 import "testing";
+import "os";
 import "github.com/ocean-foundation/ocean/compiler/ast";
 import "github.com/ocean-foundation/ocean/compiler/diag";
 import "github.com/ocean-foundation/ocean/compiler/scanner";
@@ -276,6 +277,117 @@ func TestBitfieldWidthLimit(t *testing.T) {
         "bitfield size must be an integer literal from 1 through 64");
 }
 
+func withTarget(system string, arch string) { os.Setenv("OCOS", system); os.Setenv("OCARCH", arch); }
+func hostTarget() { os.Unsetenv("OCOS"); os.Unsetenv("OCARCH"); }
+
+func topNames(f *ast.Node) string {
+    out := "";
+    for (i, d := range f.list) { if (i > 0) out += " "; out += d.name; }
+    return out;
+}
+
+func TestTargetBlocks(t *testing.T) {
+    src := "package p; func a() {} target linux { func b() {} target !aarch64 { func c() {} } } " +
+        "target macos, windows { func d() {} } target aarch64/linux { func e() {} } target native { func g() {} } target wasm { func h() {} }";
+    withTarget("linux", "aarch64");
+    f, d, ok := parse(src);
+    if (!ok) t.Error("parse failed: ", d.items[0].message);
+    else if (topNames(f) != "a b e g") t.Error("linux/aarch64 got ", topNames(f));
+    withTarget("linux", "x86_64");
+    f, _, _ = parse(src);
+    if (topNames(f) != "a b c g") t.Error("linux/x86_64 got ", topNames(f));
+    withTarget("windows", "x86_64");
+    f, _, _ = parse(src);
+    if (topNames(f) != "a d g") t.Error("windows got ", topNames(f));
+    withTarget("js", "wasm");
+    f, _, _ = parse(src);
+    if (topNames(f) != "a h") t.Error("wasm got ", topNames(f));
+    // positive selectors are any-of, negated ones exclude
+    withTarget("macos", "aarch64");
+    f, _, _ = parse("package p; target linux, macos, !aarch64 { func x() {} } target !windows { func y() {} }");
+    if (topNames(f) != "y") t.Error("negation got ", topNames(f));
+    // statement-level blocks open no scope
+    withTarget("linux", "x86_64");
+    expectBody(t, "target linux { x := 1; } target macos { x := 2; } y := x;",
+        "(var [(id x)] {(int 1)}) (var [(id y)] {(id x)})");
+    expectError(t, "package p; target linx { }", "Unknown target selector linx; expected x86_64, aarch64, riscv64, wasm, linux, macos, windows, js, or native");
+    expectError(t, "package p; target linux/aarch64 { }", "Target selector linux/aarch64 must be architecture/platform, such as aarch64/linux");
+    expectError(t, "package p; target riscv64/macos { }", "Unsupported target riscv64/macos");
+    expectError(t, "package p; target linux { func a() {}", "Expected '}' to close target block");
+    // recovery resumes at the next declaration inside the block
+    dr := diag.NewList(); dr.live = false;
+    rs := new(ast.Source); rs.path = "r.oc";
+    rs.text = "package p;\ntarget linux {\n    func a() {}\n    struct 5 { x int; }\n    func b() { if (x) { y(); } }\n    type = int;\n    struct S { y int; }\n}\nfunc e() {}\n";
+    rs.tokens, _ = scanner.Scan("r.oc", rs.text, dr, true);
+    rf, rok := ParseFile(rs, dr, true);
+    if (rok) t.Error("recovery inside a target block reported ok");
+    got := "";
+    for (_, d := range rf.list) { if (d.name != "") got += d.name + " "; }   // failed declarations may be kept unnamed
+    if (got != "a b S e ") t.Error("recovery inside a target block got ", got);
+    // `target` stays an ordinary identifier
+    expectBody(t, "target := 1; target = target + 1;", "(var [(id target)] {(int 1)}) (expr (assign = (id target) (bin + (id target) (int 1))))");
+    // inactive target statement blocks must not leak shadowed variable names
+    known := make(map[string]bool);
+    known["Box"] = true;
+    dShadow := diag.NewList(); dShadow.live = false;
+    sShadow := new(ast.Source); sShadow.path = "tshadow.oc";
+    sShadow.text = "package p; func f() { target windows { Box := [1]int{1}; _ = Box[0]; } _ = Box[2]{}; }";
+    sShadow.tokens, _ = scanner.Scan(sShadow.path, sShadow.text, dShadow, true);
+    rwTarget := ParseForFix(sShadow, dShadow, known);
+    if (len(rwTarget) != 1 || rwTarget[0].text != "[2]Box") t.Error("inactive target block leaked shadowed name");
+    hostTarget();
+}
+
+func TestUnionDecl(t *testing.T) {
+    f, _, ok := parse("package p; union U { i int; a, b float; } func g() { union L { x u8; } }");
+    if (!ok) { t.Error("union declarations rejected"); return; }
+    u := f.list[0];
+    if (u.kind != ast.NK.Struct || !u.flag || u.name != "U" || len(u.list) != 3) t.Error("union shape");
+    expectError(t, "package p; union U<T> { x T; }", "Unions cannot have type parameters");
+    expectError(t, "package p; union U(n int) { x int; }", "Unions cannot have value parameters");
+    expectError(t, "package p; union U { a u8 : 4; }", "Union fields cannot be bitfields");
+    expectError(t, "package p; func f() { union := 1; }", "Expected union name");
+}
+
+func TestExternAsmLabels(t *testing.T) {
+    f, d, ok := parse("package p; extern i32 scanf(buffer<i8> fmt, ...) asm(\"__isoc99_scanf\"); extern *void in_ asm(\"stdin\"); extern i32 plain();");
+    if (!ok) { t.Fatal("parse: ", d.items[0].message); }
+    if (f.list[0].text != "__isoc99_scanf" || !f.list[0].flag) t.Error("function label: ", f.list[0].text);
+    if (f.list[1].text != "stdin" || !f.list[1].flag3) t.Error("variable label: ", f.list[1].text);
+    if (f.list[2].text != "") t.Error("label on an unlabeled extern");
+    for (_, bad := range []string{
+        "package p; extern i32 f() asm(\"\");",
+        "package p; extern i32 f() asm(\"a b\");",
+        "package p; extern i32 f() asm(name);",
+        "package p; extern i32 f() asm(\"x\") asm(\"y\");",
+        "package p; extern i32 v asm \"x\";"}) {
+        _, _, bok := parse(bad);
+        if (bok) t.Error("accepted: ", bad);
+    }
+}
+
+func TestBlankFields(t *testing.T) {
+    f, d, ok := parse("package p; struct H { a u8; _ buffer<u8, 3>; pack _ u8; _, _ u16; b i32; }");
+    if (!ok) { t.Fatal("parse: ", d.items[0].message); }
+    s := f.list[0];
+    if (len(s.list) != 6 || s.list[1].name != "_" || !s.list[2].flag2 || s.list[3].name != "_" || s.list[4].name != "_") t.Error("blank field shapes");
+    _, _, ok2 := parse("package p; func f() { x := h._; }");
+    if (ok2) t.Error("a blank member name was accepted");
+}
+
+func TestExternThreadLocal(t *testing.T) {
+    f, d, ok := parse("package p; extern thread_local i32 count; extern thread_local *i32 p asm(\"q\"); extern thread_local x; extern thread_local.Word qual; extern thread_local<i32> gen; extern i32 plain;");
+    if (!ok) { t.Fatal("parse: ", d.items[0].message); }
+    if (!f.list[0].flag2 || !f.list[0].flag3 || f.list[0].name != "count") t.Error("thread_local variable");
+    if (!f.list[1].flag2 || f.list[1].text != "q") t.Error("labeled thread_local variable");
+    if (f.list[2].flag2 || f.list[2].name != "x") t.Error("a variable of a type named thread_local");
+    if (f.list[3].flag2 || f.list[3].name != "qual") t.Error("qualified type starting with thread_local");
+    if (f.list[4].flag2 || f.list[4].name != "gen") t.Error("generic type named thread_local");
+    if (f.list[5].flag2) t.Error("plain variable marked thread_local");
+    _, d2, ok2 := parse("package p; extern thread_local i32 f();");
+    if (ok2 || d2.items[0].message != "Only extern variables can be thread_local") t.Error("a thread_local function was accepted");
+}
+
 func TestFrontendParserAndLegacyFixes(t *testing.T) {
     // ++i, j = j - 1 in for-post must parse as Seq rather than MultiAssign.
     forFile, dFor, okFor := parse("package p; func f() { for (i := 0; i < 5; ++i, j = j - 1) {} }");
@@ -336,4 +448,30 @@ func TestFrontendParserAndLegacyFixes(t *testing.T) {
     // Legacy buffer<T>[] and buffer<T, N>[M] diagnostics.
     expectError(t, "package p; func f() { x: buffer<i8>[]; }", "Square brackets go before the type for an array. Did you mean '[]buffer<i8>'?");
     expectError(t, "package p; func f() { x: buffer<i8, 4>[3]; }", "Square brackets go before the type for an array. Did you mean '[3]buffer<i8, 4>'?");
+}
+
+func TestTargetBlockStatementRecovery(t *testing.T) {
+    // editor recovery skips a bad statement inside a statement-level target
+    // block, so the block's closing brace and the statements after it survive
+    d := diag.NewList(); d.live = false;
+    src := new(ast.Source); src.path = "r.oc";
+    src.text = "package p;\nfunc f() {\n    target native { const; }\n    keep := 1;\n}\nfunc g() {}\n";
+    src.tokens, _ = scanner.Scan("r.oc", src.text, d, true);
+    f, ok := ParseFile(src, d, true);
+    if (ok) t.Error("a bad statement in a target block parsed cleanly");
+    if (len(f.list) != 2 || f.list[0].name != "f" || f.list[1].name != "g") { t.Error("declarations lost after recovery: ", len(f.list)); return; }
+    body := f.list[0].b.list;
+    if (len(body) != 1 || body[0].list[0].name != "keep") t.Error("the statement after the target block was lost: ", len(body), " statements");
+}
+
+func TestPackFieldNamedMapWithArrayType(t *testing.T) {
+    for (_, src := range []string{
+        "package p; struct S { pack map []int; }",
+        "package p; struct S { pack map [4]int; }",
+        "package p; struct S { pack map [sizeof(int)]u8; }",
+        "package p; struct S { pack map[int]int; }",
+    }) {
+        _, d, ok := parse(src);
+        if (!ok) t.Error("parse failed for ", src, ": ", d.items[0].message);
+    }
 }

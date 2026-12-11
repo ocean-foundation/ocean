@@ -18,6 +18,9 @@ from dependency_bundle import build_bundle
 LEGACY_REPO = "ocean-foundation/ocean-c"
 LEGACY_TAG = "nightly-2026.11.22"
 NIGHTLY = re.compile(r"nightly-\d{4}\.\d{2}\.\d{2}")
+# GitHub's hosted runners and RISE's riscv64 runners have four cores; the
+# default of 16 parallel test packages oversubscribes them.
+TEST_THREADS = "4"
 VERSION = re.compile(r"v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
 
 
@@ -143,7 +146,7 @@ def selfhost(args):
     subprocess.run([str(bootstrap_binary.resolve()), "--version"], check=True)
     subprocess.run(["make", "selfhost", f"OCEAN={native_path(bootstrap_binary.resolve())}"], env=env, check=True)
     stage2 = Path("build") / ("ocean-stage2" + suffix)
-    subprocess.run([str(stage2.resolve()), "test", "./...", "--notty",
+    subprocess.run([str(stage2.resolve()), "test", "./...", "--notty", "-t", TEST_THREADS,
                     "--outfile", "build/stage2-report.txt"], env=env, check=True)
 
 
@@ -160,7 +163,8 @@ def package(args):
     version = subprocess.check_output([str(binary.resolve()), "--version"], env=env, text=True)
     if f"Ocean compiler (ocean) {args.tag}\n" not in version:
         raise RuntimeError(f"Unexpected version from {binary}")
-    subprocess.run([str(binary.resolve()), "test", "./...", "--notty"], env=env, check=True)
+    subprocess.run([str(binary.resolve()), "test", "./...", "--notty", "-t", TEST_THREADS],
+                   env=env, check=True)
 
     output = Path("dist")
     output.mkdir(exist_ok=True)

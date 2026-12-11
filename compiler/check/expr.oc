@@ -46,7 +46,7 @@ func expr1(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         l := intLiteral(c, n);
         if (!l.ok) return tInvalid;
         if (!nilT(expected) && expected.kind == ast.TK.Int && litFits(l, expected.bits, expected.signed)) return expected;
-        if (!nilT(expected) && expected.kind == ast.TK.Float) { warnLiteralInfinity(c, n, l, expected.bits); return expected; }
+        if (!nilT(expected) && expected.kind == ast.TK.Float) { warnLiteralInfinity(c, n, l, expected); return expected; }
         return tUntypedInt;
     case ast.NK.FloatLit:
         if (!nilT(expected) && expected.kind == ast.TK.Float) {
@@ -58,7 +58,9 @@ func expr1(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     case ast.NK.Null: return tNull;
     case ast.NK.Ident: return identExpr(c, n);
     case ast.NK.Blank: err(c, n, "cannot use _ as a value"); return tInvalid;
-    case ast.NK.Member: return memberExpr(c, n, expected);
+    case ast.NK.Member:
+        if (pkgExternRef(c, n)) return expr1(c, n, expected);
+        return memberExpr(c, n, expected);
     case ast.NK.Unary: return unaryExpr(c, n, expected);
     case ast.NK.Binary: return binaryExpr(c, n, expected);
     case ast.NK.PostInc: return incExpr(c, n, n.a);
@@ -78,7 +80,12 @@ func expr1(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     case ast.NK.Composite: return compositeExpr(c, n, expected);
     case ast.NK.Cast: return castExpr(c, n);
     case ast.NK.FuncLit: return funcLit(c, n);
-    case ast.NK.ExternRef: err(c, n, "extern functions must be called with extern.name(...)"); return tInvalid;
+    case ast.NK.ExternRef:
+        ex := externTarget(c, n);
+        if (nilS(ex)) return tInvalid;
+        if (isExternVar(ex)) { n.sem = ast.Sem.ExternGlobal; return ex.ty; }
+        err(c, n, "extern function " + externSpell(n) + " must be called with " + externSpell(n) + "(...); &" + externSpell(n) + " is its C function pointer");
+        return tInvalid;
     case ast.NK.Zero: return zeroExpr(c, n);
     case ast.NK.New: return newExpr(c, n);
     case ast.NK.Make: return makeExpr(c, n);
@@ -88,7 +95,7 @@ func expr1(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     case ast.NK.TSlice:
         err(c, n, "Array type expression requires a literal body");
         return tInvalid;
-    case ast.NK.TPtr, ast.NK.TMap, ast.NK.TFunc, ast.NK.TVarint, ast.NK.TMixed, ast.NK.TInterface:
+    case ast.NK.TPtr, ast.NK.TMap, ast.NK.TFunc, ast.NK.TVarint, ast.NK.TMixed, ast.NK.TInterface, ast.NK.TStruct, ast.NK.TConst:
         err(c, n, "a type is not a value; use T{...}, zero(T), or [n]T to construct one");
         return tInvalid;
     }
@@ -97,12 +104,80 @@ func expr1(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
 }
 
 func checkF32Literal(c *Checker, n *ast.Node, t *ast.Type) {
-    if (t.bits != 32) return;
     lit := n;
     for (!nilN(lit) && lit.kind == ast.NK.Unary && (lit.op == scanner.Kind.Minus || lit.op == scanner.Kind.Plus)) lit = lit.a;
     if (nilN(lit) || lit.kind != ast.NK.FloatLit) return;
+    if (t.bits == 80 || t.bits == 128) {
+        _, finite := WideFloatLiteral(lit.text, false, t);
+        if (!finite) err(c, n, "floating-point literal is out of range for " + FloatName(t));
+        return;
+    }
+    if (t.bits == 16) {
+        v := RoundFloat(scanner.ParseF64(lit.text), t);
+        if (v - v != 0.0) err(c, n, "floating-point literal is out of range for " + FloatName(t));
+        return;
+    }
+    if (t.bits == 64) {
+        d := scanner.ParseF64(lit.text);
+        if (d - d != 0.0) err(c, n, "floating-point literal is out of range for float");
+        return;
+    }
+    if (t.bits != 32) return;
     v := scanner.ParseF32(lit.text);
     if (v - v != 0.0->f32) err(c, n, "floating-point literal is out of range for f32");
+}
+
+// RoundFloat rounds x to the nearest value of the 16-bit float type t (ties
+// to even), giving infinity beyond its range.
+func RoundFloat(x float, t *ast.Type) float {
+    if (x == 0.0 || x - x != 0.0) return x;
+    p, emax := FloatFormat(t);
+    emin := 2 - emax;   // the smallest normal exponent: -14 for f16, -126 for bf16
+    neg := x < 0.0;
+    m := neg ? -x : x;
+    raw := &m;
+    bits := *((raw -> (*void)) -> (*uint));
+    e := ((bits >> 52) & 0x7ff) -> int - 1023;
+    if (e < emin) e = emin;
+    if (e < emin - p - 2) return neg ? -0.0 : 0.0;
+    q := pow2(e - (p - 1));
+    s := m / q;
+    i := s -> int;
+    frac := s - i -> float;
+    if (frac > 0.5 || (frac == 0.5 && i % 2 == 1)) i++;
+    r := i -> float * q;
+    if (r >= pow2(emax)) r = 1.0 / 0.0;
+    return neg ? -r : r;
+}
+
+// RoundIntLiteral rounds the integer literal dec (decimal, with an optional
+// '-') to the 16-bit float type t once: its magnitude is rounded to odd at 53
+// bits, which RoundFloat then rounds exactly as the integer itself would be.
+// A magnitude of 2^128 or more is past every 16-bit type's range.
+func RoundIntLiteral(dec string, t *ast.Type) float {
+    neg := len(dec) > 0 && dec[0] == '-';
+    digits := neg ? dec[1:] : dec;
+    v: varuint(128) = 0;
+    limit: varuint(128) = ~(0 -> varuint(128)) / 10;
+    for (i := 0; i < len(digits); i++) {
+        d := (digits[i] - '0') -> varuint(128);
+        if (v > limit || (v == limit && d > ~(0 -> varuint(128)) % 10)) return neg ? -1.0 / 0.0 : 1.0 / 0.0;
+        v = v * 10 + d;
+    }
+    blen := 0;
+    for (x := v; x != 0; x = x >> 1) blen++;
+    shift := blen > 53 ? blen - 53 : 0;
+    low := v & (((1 -> varuint(128)) << shift) - 1);
+    m := v >> shift;
+    if (low != 0) m = m | 1;
+    r := RoundFloat((m -> u64) -> float * pow2(shift), t);
+    return neg ? -r : r;
+}
+
+func pow2(k int) float {
+    bits := ((k + 1023) -> uint) << 52;
+    raw := &bits;
+    return *((raw -> (*void)) -> (*float));
 }
 
 // markCapture records closure capture of a local variable from an outer function.
@@ -125,9 +200,19 @@ func markCapture(c *Checker, s *ast.Symbol) {
 func identExpr(c *Checker, n *ast.Node) *ast.Type {
     s := lookup(c, n.name);
     if (nilS(s)) {
-        if (!nilSrc(c.src)) {
-            _, isExtern := c.src.externs[n.name];
-            if (isExtern) { err(c, n, "extern functions must be called with extern.name(...)"); return tInvalid; }
+        if (!nilPkg(c.pkg)) {
+            _, isExtern := c.pkg.externs[n.name];
+            if (isExtern) { err(c, n, "use extern." + n.name + " for an extern declaration"); return tInvalid; }
+            // another package's exported extern is reached only through its package name
+            if (!nilSrc(c.src)) {
+                for (_, dp := range c.src.dotImports) {
+                    ex, ok := dp.externs[n.name];
+                    if (ok && ex.exported) {
+                        err(c, n, "extern " + n.name + " of package " + dp.name + " is not reachable through a dot import; import package " + dp.name + " by name and use " + dp.name + "." + n.name);
+                        return tInvalid;
+                    }
+                }
+            }
         }
         err(c, n, "unresolved name: " + n.name); return tInvalid;
     }
@@ -144,7 +229,7 @@ func identExpr(c *Checker, n *ast.Node) *ast.Type {
         }
         return s.ty;
     case ast.SK.Func:
-        if (s.cexport) { err(c, n, "extern func " + n.name + " uses the C calling convention: call it with extern." + n.name + "(...); it cannot be used as a function value"); return tInvalid; }
+        if (s.cexport) { err(c, n, cexportMisuse(c, s, n.name) + "; it cannot be used as a function value"); return tInvalid; }
         n.sem = ast.Sem.FuncValue;
         resolveSymType(c, s);
         if (len(s.typeParams) > 0) { err(c, n, "generic function requires explicit type arguments: " + n.name); return tInvalid; }
@@ -213,7 +298,7 @@ func typeOfExpr(c *Checker, n *ast.Node) (*ast.Type, bool) {
             }
         }
         return tInvalid, false;
-    case ast.NK.TPtr, ast.NK.TArray, ast.NK.TSlice, ast.NK.TMixed, ast.NK.TMap, ast.NK.TFunc, ast.NK.TBuffer, ast.NK.TVarint, ast.NK.TInterface:
+    case ast.NK.TPtr, ast.NK.TArray, ast.NK.TSlice, ast.NK.TMixed, ast.NK.TMap, ast.NK.TFunc, ast.NK.TBuffer, ast.NK.TVarint, ast.NK.TInterface, ast.NK.TStruct, ast.NK.TConst:
         return resolveTypeOrFamily(c, n), true;
     }
     return tInvalid, false;
@@ -302,7 +387,7 @@ func memberExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
             n.sem = n.name == "length" ? ast.Sem.ArrayLength : (n.name == "capacity" ? ast.Sem.ArrayCapacity : ast.Sem.ArraySize);
             return tInt;
         }
-        if (n.name == "data") { n.sem = ast.Sem.ArrayData; return BufferOf(b.kind == ast.TK.String ? tI8 : b.elem, -2); }
+        if (n.name == "data") { n.sem = ast.Sem.ArrayData; return dataType(c, n, b.kind == ast.TK.String, b.kind == ast.TK.String ? tI8 : b.elem); }
         if (n.name == "append" || n.name == "prepend" || n.name == "add" || n.name == "remove" || n.name == "pop" || n.name == "array") {
             n.sem = ast.Sem.Method; n.text = n.name; return tVoid;
         }
@@ -313,7 +398,13 @@ func memberExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     }
     if (b.kind == ast.TK.Array) {
         if (n.name == "size") { n.sem = ast.Sem.ArraySize; return tInt; }
-        if (n.name == "data") { n.sem = ast.Sem.ArrayData; return BufferOf(b.elem, -2); }
+        if (n.name == "data") {
+            n.sem = ast.Sem.ArrayData;
+            if (b.len >= 0 && c.dataOK != n && lowField(c, n.a) != "") {
+                err(c, n, "cannot take .data view of array in packed field " + lowField(c, n.a) + " except by direct indexing or .data = copy");
+            }
+            return dataType(c, n, false, b.elem);
+        }
     }
     if (b.kind == ast.TK.Struct) {
         fs := c.FieldsOf(b);
@@ -380,7 +471,7 @@ func unaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         if (lit.ok) {
             expr(c, n.a, zero(*ast.Type));
             if (!nilT(expected) && expected.kind == ast.TK.Int && litFits(lit, expected.bits, expected.signed)) { setLitType(c, n.a, expected); return expected; }
-            if (!nilT(expected) && expected.kind == ast.TK.Float) { setLitType(c, n.a, expected); warnLiteralInfinity(c, n.a, lit, expected.bits); return expected; }
+            if (!nilT(expected) && expected.kind == ast.TK.Float) { setLitType(c, n.a, expected); warnLiteralInfinity(c, n.a, lit, expected); return expected; }
             return tUntypedInt;
         }
         t := expr(c, n.a, expected);
@@ -391,6 +482,7 @@ func unaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
             return tUntypedInt;
         }
         if (t.kind == ast.TK.UntypedFloat) return tUntypedFloat;
+        if (IsComplex(t)) return t;
         if (!numericOp(c, t)) { err(c, n, "invalid unary operand"); return tInvalid; }
         return t;
     case scanner.Kind.Bang:
@@ -406,10 +498,26 @@ func unaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         if (t.kind == ast.TK.Invalid) return t;
         if (t.kind != ast.TK.Ptr) { err(c, n, "cannot dereference value"); return tInvalid; }
         if (t.elem.kind == ast.TK.Void) { err(c, n, "cast a void pointer to a concrete pointer type before dereferencing"); return tInvalid; }
+        if (IsCFunc(t)) { err(c, n, "cannot dereference an extern func value; call it instead"); return tInvalid; }
         c.CheckLayoutSize(n, t.elem);
         checkInstanceBitfields(c, n, t.elem);
         return t.elem;
     case scanner.Kind.Amp:
+        if (n.a.kind == ast.NK.Member) pkgExternRef(c, n.a);
+        if (n.a.kind == ast.NK.ExternRef) {
+            ex := externTarget(c, n.a);
+            if (nilS(ex) || nilT(ex.ty)) return tInvalid;
+            // the address of a C global (§11.6)
+            if (isExternVar(ex)) {
+                n.a.sem = ast.Sem.ExternGlobal;
+                if (ex.constVar) return ConstPtrTo(ex.ty);
+                return PtrTo(ex.ty);
+            }
+            // the C function pointer of an extern func or declared extern (§11.9);
+            // a C variadic function's has no extern func type
+            if (ex.ty.variadic) return TVoidPtr();
+            return CFuncOf(ex.ty);
+        }
         t := valueExpr(c, n.a);
         if (t.kind == ast.TK.Invalid) return t;
         u := Underlying(t);
@@ -418,6 +526,11 @@ func unaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
             return tInvalid;
         }
         checkAddressable(c, n.a, true);
+        // no pointers to storage below its natural alignment
+        lf := lowField(c, n.a);
+        if (lf != "") { err(c, n, "cannot take the address of packed field " + lf); return tInvalid; }
+        // the address of immutable storage is read-only
+        if (constPath(n.a)) return ConstPtrTo(t);
         return PtrTo(t);
     case scanner.Kind.PlusPlus, scanner.Kind.MinusMinus:
         return incExpr(c, n, n.a);
@@ -430,6 +543,7 @@ func incExpr(c *Checker, n *ast.Node, target *ast.Node) *ast.Type {
     t := valueExpr(c, target);
     if (t.kind == ast.TK.Invalid) return t;
     checkWritable(c, target, "increment requires a writable value");
+    if (IsCFunc(Underlying(t))) { err(c, n, "invalid pointer arithmetic operands"); return tInvalid; }
     u := Underlying(t);
     if (u.kind == ast.TK.Ptr) { ptrArith(c, n, u); return u.elem.kind == ast.TK.Void ? tInvalid : t; }
     if (!numericOp(c, t)) { err(c, n, "increment requires a writable value"); return tInvalid; }
@@ -485,7 +599,12 @@ func (c *Checker) NumericResult(a *ast.Type, b *ast.Type) *ast.Type {
         return zero(*ast.Type);
     }
     if (a.kind == ast.TK.Float || b.kind == ast.TK.Float) {
-        if (a.kind == ast.TK.Float && b.kind == ast.TK.Float) return a.bits == b.bits ? a : tFloat;
+        if (a.kind == ast.TK.Float && b.kind == ast.TK.Float) {
+            // the wider of the two, or f32 for f16 with bf16 (each widens to it)
+            if (FloatWidens(a, b)) return Identical(a, b) ? a : b;
+            if (FloatWidens(b, a)) return a;
+            return tF32;
+        }
         if (a.kind == ast.TK.Float && b.kind == ast.TK.Int) return a;
         if (b.kind == ast.TK.Float && a.kind == ast.TK.Int) return b;
         return zero(*ast.Type);
@@ -515,6 +634,19 @@ func (c *Checker) NumericResult(a *ast.Type, b *ast.Type) *ast.Type {
 
 // unifyLiteral gives an untyped literal operand the other operand's type when it fits.
 func unifyLiteral(c *Checker, lit *ast.Node, other *ast.Type) *ast.Type {
+    // beside a complex number a literal is its real type (promoted when used)
+    if (other.kind != ast.TK.Named && IsComplex(other)) {
+        e := ComplexElem(other);
+        if (lit.ty.kind == ast.TK.UntypedInt) {
+            l := intLiteral(c, lit);
+            if (!l.ok) return tInvalid;
+            setLitType(c, lit, e);
+            warnLiteralInfinity(c, lit, l, e);
+            return e;
+        }
+        setLitType(c, lit, e);
+        return e;
+    }
     if (lit.ty.kind == ast.TK.UntypedInt) {
         o := other;
         if (o.kind == ast.TK.Param) {
@@ -527,14 +659,14 @@ func unifyLiteral(c *Checker, lit *ast.Node, other *ast.Type) *ast.Type {
                 if (ti.ty.kind != ast.TK.Int && ti.ty.kind != ast.TK.Float) { ok = false; break; }
             }
             if (ok) {
-                for (_, ti := range infos) { if (ti.ty.kind == ast.TK.Float) warnLiteralInfinity(c, lit, l, ti.ty.bits); }
+                for (_, ti := range infos) { if (ti.ty.kind == ast.TK.Float) warnLiteralInfinity(c, lit, l, ti.ty); }
                 setLitType(c, lit, o);
                 return o;
             }
             return defaultType(c, lit, lit.ty);
         }
         if (o.kind == ast.TK.Int && litFits(intLiteral(c, lit), o.bits, o.signed)) { setLitType(c, lit, o); return o; }
-        if (o.kind == ast.TK.Float) { setLitType(c, lit, o); warnLiteralInfinity(c, lit, intLiteral(c, lit), o.bits); return o; }
+        if (o.kind == ast.TK.Float) { setLitType(c, lit, o); warnLiteralInfinity(c, lit, intLiteral(c, lit), o); return o; }
         if (o.kind == ast.TK.String) {
             if (litFits(intLiteral(c, lit), 8, true)) { setLitType(c, lit, tI8); return tI8; }
         }
@@ -546,7 +678,7 @@ func unifyLiteral(c *Checker, lit *ast.Node, other *ast.Type) *ast.Type {
         return defaultType(c, lit, lit.ty);
     }
     if (lit.ty.kind == ast.TK.UntypedFloat) {
-        if (other.kind == ast.TK.Float) { setLitType(c, lit, other); checkF32Literal(c, lit, other); return other; }
+        if (other.kind == ast.TK.Float) { setLitType(c, lit, other); return other; }
         if (other.kind == ast.TK.Param) {
             infos := constraintTermInfos(c, other);
             ok := len(infos) > 0;
@@ -572,8 +704,21 @@ func binaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         if (a.kind != ast.TK.Invalid && b.kind != ast.TK.Invalid && !Identical(a, b)) { err(c, n, "invalid operands"); return tInvalid; }
         return a;
     }
-    ta := expr(c, n.a, zero(*ast.Type));
-    tb := expr(c, n.b, zero(*ast.Type));
+    // an untyped {...} operand takes the other operand's type (p == {1, 2})
+    ta := zero(*ast.Type); tb := zero(*ast.Type);
+    if (untypedLiteral(n.a) && !untypedLiteral(n.b)) { tb = expr(c, n.b, zero(*ast.Type)); ta = expr(c, n.a, literalOperand(op, tb, n.a)); }
+    else if (complexCallNode(c, n.a) && !complexCallNode(c, n.b)) {
+        // complex(re, im) beside a complex takes its type (z / complex(0.0, 1.0))
+        tb = expr(c, n.b, zero(*ast.Type));
+        ta = expr(c, n.a, IsComplex(tb) ? tb : zero(*ast.Type));
+    }
+    else {
+        ta = expr(c, n.a, zero(*ast.Type));
+        want := zero(*ast.Type);
+        if (untypedLiteral(n.b)) want = literalOperand(op, ta, n.b);
+        else if (complexCallNode(c, n.b) && IsComplex(ta)) want = ta;
+        tb = expr(c, n.b, want);
+    }
     if (ta.kind == ast.TK.Invalid || tb.kind == ast.TK.Invalid) return isCompare(op) || isOrder(op) ? tBool : tInvalid;
     // literal unification
     if (isUntyped(ta) && isUntyped(tb)) {
@@ -583,6 +728,30 @@ func binaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     } else if (isUntyped(ta)) ta = unifyLiteral(c, n.a, tb);
     else if (isUntyped(tb)) tb = unifyLiteral(c, n.b, ta);
     return binaryTypes(c, n, op, ta, tb);
+}
+
+// complexCallNode reports a complex(re, im) call (of the builtin complex).
+func complexCallNode(c *Checker, n *ast.Node) bool {
+    if (nilN(n) || n.kind != ast.NK.Call || nilN(n.a) || n.a.kind != ast.NK.Ident || n.a.name != "complex") return false;
+    s := lookup(c, "complex");
+    return !nilS(s) && s == c.complexSym;
+}
+
+// complexBinary types + - * / with a complex operand: both complex<T>, or
+// one complex<T> and one T (promoted to a complex with no imaginary part).
+func complexBinary(c *Checker, n *ast.Node, op scanner.Kind, ta *ast.Type, tb *ast.Type) *ast.Type {
+    if (op != scanner.Kind.Plus && op != scanner.Kind.Minus && op != scanner.Kind.Star && op != scanner.Kind.Slash) {
+        err(c, n, "complex numbers support + - * / == and !=, not this operator");
+        return tInvalid;
+    }
+    ct := IsComplex(ta) ? ta : tb;
+    other := IsComplex(ta) ? tb : ta;
+    if (IsComplex(other)) {
+        if (!Identical(ta, tb)) { mismatch(c, n, ta, tb); return tInvalid; }
+        return ct;
+    }
+    if (ct.kind == ast.TK.Named || !Identical(other, ComplexElem(ct))) { mismatch(c, n, ct, other); return tInvalid; }
+    return ct;
 }
 
 func isEnumSelector(c *Checker, n *ast.Node) bool { return n.kind == ast.NK.Member && n.sem == ast.Sem.EnumSelector || (n.kind == ast.NK.Member && (n.sem == ast.Sem.EnumUnit || n.sem == ast.Sem.EnumFixed) && !nilT(n.tyAlt)); }
@@ -600,6 +769,7 @@ func binaryTypes(c *Checker, n *ast.Node, op scanner.Kind, ta *ast.Type, tb *ast
     if (isTypeList(ta) || isTypeList(tb)) return unionBinary(c, n, op, ta, tb);
     if (ta.kind == ast.TK.Param || tb.kind == ast.TK.Param) return paramBinary(c, n, op, ta, tb);
     ua := Underlying(ta); ub := Underlying(tb);
+    if (IsComplex(ta) || IsComplex(tb)) return complexBinary(c, n, op, ta, tb);
     if (isOrder(op)) {
         if (ua.kind == ast.TK.String && ub.kind == ast.TK.String && Identical(ta, tb)) return tBool;
         if (IsNumeric(ua) && IsNumeric(ub)) {
@@ -652,7 +822,7 @@ func binaryTypes(c *Checker, n *ast.Node, op scanner.Kind, ta *ast.Type, tb *ast
 }
 
 func ptrArith(c *Checker, n *ast.Node, p *ast.Type) {
-    if (p.elem.kind == ast.TK.Void) { err(c, n, "invalid pointer arithmetic operands"); return; }
+    if (p.elem.kind == ast.TK.Void || IsCFunc(p)) { err(c, n, "invalid pointer arithmetic operands"); return; }
     c.CheckLayoutSize(n, p.elem);
     checkInstanceBitfields(c, n, p.elem);
 }
@@ -661,15 +831,15 @@ func ptrArith(c *Checker, n *ast.Node, p *ast.Type) {
 func collectionAdd(c *Checker, n *ast.Node, ta *ast.Type, tb *ast.Type) *ast.Type {
     if (ta.kind == ast.TK.Dyn && tb.kind == ast.TK.Dyn && Identical(ta, tb)) return ta;
     // arrays with convertible elements concatenate (elements are boxed as needed)
-    if (ta.kind == ast.TK.Dyn && (tb.kind == ast.TK.Dyn || tb.kind == ast.TK.Array) && !Identical(ta.elem, tb) && c.Assignable(tb.elem, ta.elem)) return ta;
-    if (tb.kind == ast.TK.Dyn && ta.kind == ast.TK.Array && !Identical(tb.elem, ta) && c.Assignable(ta.elem, tb.elem)) return tb;
-    if (ta.kind == ast.TK.Dyn && c.Assignable(tb, ta.elem)) return ta;
-    if (tb.kind == ast.TK.Dyn && c.Assignable(ta, tb.elem)) return tb;
+    if (ta.kind == ast.TK.Dyn && (tb.kind == ast.TK.Dyn || tb.kind == ast.TK.Array) && !Identical(ta.elem, tb) && c.Assignable(tb.elem, ta.elem)) { checkBufferToPointer(c, n.b, tb.elem, ta.elem, n.b); return ta; }
+    if (tb.kind == ast.TK.Dyn && ta.kind == ast.TK.Array && !Identical(tb.elem, ta) && c.Assignable(ta.elem, tb.elem)) { checkBufferToPointer(c, n.a, ta.elem, tb.elem, n.a); return tb; }
+    if (ta.kind == ast.TK.Dyn && c.Assignable(tb, ta.elem)) { checkBufferToPointer(c, n.b, tb, ta.elem, n.b); return ta; }
+    if (tb.kind == ast.TK.Dyn && c.Assignable(ta, tb.elem)) { checkBufferToPointer(c, n.a, ta, tb.elem, n.a); return tb; }
     if (ta.kind == ast.TK.Array && tb.kind == ast.TK.Array && Identical(ta.elem, tb.elem)) {
         return ArrayConcatType(ta, tb);
     }
-    if (ta.kind == ast.TK.Array && c.Assignable(tb, ta.elem)) return ta.len >= 0 ? ArrayOf(ta.elem, ta.len + 1) : ArrayOf(ta.elem, -2);
-    if (tb.kind == ast.TK.Array && c.Assignable(ta, tb.elem)) return tb.len >= 0 ? ArrayOf(tb.elem, tb.len + 1) : ArrayOf(tb.elem, -2);
+    if (ta.kind == ast.TK.Array && c.Assignable(tb, ta.elem)) { checkBufferToPointer(c, n.b, tb, ta.elem, n.b); return ta.len >= 0 ? ArrayOf(ta.elem, ta.len + 1) : ArrayOf(ta.elem, -2); }
+    if (tb.kind == ast.TK.Array && c.Assignable(ta, tb.elem)) { checkBufferToPointer(c, n.a, ta, tb.elem, n.a); return tb.len >= 0 ? ArrayOf(tb.elem, tb.len + 1) : ArrayOf(tb.elem, -2); }
     if (ta.kind == ast.TK.Dyn || ta.kind == ast.TK.Array || tb.kind == ast.TK.Dyn || tb.kind == ast.TK.Array) {
         err(c, n, "array addition requires matching arrays or a compatible element");
         return tInvalid;
@@ -807,7 +977,8 @@ func comparable(c *Checker, n *ast.Node, ta *ast.Type, tb *ast.Type) bool {
         r := c.NumericResult(ta, tb);
         return !nilT(r) && r.kind != ast.TK.Invalid;
     }
-    if (ta.kind == ast.TK.Ptr && tb.kind == ast.TK.Ptr) return IsVoidPtr(ta) || IsVoidPtr(tb);
+    // pointers to the same type compare whether or not one is *const
+    if (ta.kind == ast.TK.Ptr && tb.kind == ast.TK.Ptr) return IsVoidPtr(ta) || IsVoidPtr(tb) || Identical(ta.elem, tb.elem);
     if ((ta.kind == ast.TK.Ptr && tb.kind == ast.TK.Buffer) || (tb.kind == ast.TK.Ptr && ta.kind == ast.TK.Buffer)) return (IsVoidPtr(ta) || IsVoidPtr(tb)) && !nilT(ua.elem) && !nilT(ub.elem);
     if (ta.kind == ast.TK.Interface || tb.kind == ast.TK.Interface || ta.kind == ast.TK.Union || tb.kind == ast.TK.Union) {
         if (ta.kind == ast.TK.Interface || ta.kind == ast.TK.Union) return c.Assignable(tb, ta) || tb.kind == ast.TK.Interface || tb.kind == ast.TK.Union;
@@ -843,21 +1014,73 @@ func comparable(c *Checker, n *ast.Node, ta *ast.Type, tb *ast.Type) bool {
     return false;
 }
 
+// elemLitDepth is the brace nesting depth of a single literal of type t.
+func elemLitDepth(t *ast.Type, depth int) int {
+    if (nilT(t) || depth > 32) return 0;
+    u := Underlying(t);
+    switch (u.kind) {
+    case ast.TK.Array, ast.TK.Dyn, ast.TK.Buffer:
+        if (!nilT(u.elem)) return 1 + elemLitDepth(u.elem, depth + 1);
+        return 1;
+    case ast.TK.Struct, ast.TK.Map: return 1;
+    }
+    return 0;
+}
+
+// litBraceDepth is the maximum nested untyped-literal depth of a positional {...} literal.
+func litBraceDepth(n *ast.Node, depth int) int {
+    if (!untypedLiteral(n) || depth > 32) return 0;
+    best := 1;
+    for (_, e := range n.list) {
+        if (!nilN(e.a)) return 1;
+        d := 1 + litBraceDepth(e.b, depth + 1);
+        if (d > best) best = d;
+    }
+    return best;
+}
+
+// litIsCollection reports an untyped positional {...} literal whose nesting
+// exceeds a single element of elem, so it represents a collection of elements.
+func litIsCollection(elem *ast.Type, lit *ast.Node) bool {
+    if (!untypedLiteral(lit) || len(lit.list) == 0) return false;
+    for (_, e := range lit.list) { if (!nilN(e.a)) return false; }
+    ed := elemLitDepth(elem, 0);
+    return ed > 0 && litBraceDepth(lit, 0) > ed;
+}
+
+// literalOperand is the type an untyped {...} operand takes beside a typed
+// one: an element added to an array whose elements are literals (as += does),
+// a fixed array sized by its own entries (concatenation, or comparison with
+// an array of another length), or else the other operand's type.
+func literalOperand(op scanner.Kind, other *ast.Type, lit *ast.Node) *ast.Type {
+    if (nilT(other)) return other;
+    u := Underlying(other);
+    if (op == scanner.Kind.Plus && (u.kind == ast.TK.Dyn || u.kind == ast.TK.Array) && !nilT(u.elem) && literalType(u.elem) && !litIsCollection(u.elem, lit)) return u.elem;
+    if (u.kind == ast.TK.Array && u.len >= 0 && !nilT(u.elem)) return ArrayOf(u.elem, len(lit.list));
+    return other;
+}
+
+// untypedLiteral reports a {...} literal without a type prefix.
+func untypedLiteral(n *ast.Node) bool { return !nilN(n) && n.kind == ast.NK.Composite && nilN(n.a); }
+
 func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     ct := valueExpr(c, n.a);
     if (Underlying(ct).kind != ast.TK.Bool && ct.kind != ast.TK.Invalid) err(c, n.a, "type mismatch: expected bool, got " + TypeString(ct));
-    ta := expr(c, n.b, expected);
-    tb := expr(c, n.c, expected);
+    // without a destination type, an untyped {...} branch takes the other's
+    ta := zero(*ast.Type); tb := zero(*ast.Type);
+    own := nilT(expected) || !literalType(expected);   // no destination a literal can take
+    if (own && untypedLiteral(n.b) && !untypedLiteral(n.c)) { tb = expr(c, n.c, expected); ta = expr(c, n.b, tb); }
+    else { ta = expr(c, n.b, expected); tb = expr(c, n.c, own && untypedLiteral(n.c) ? ta : expected); }
     validA := checkValue(c, n.b);
     validB := checkValue(c, n.c);
     if (!validA || !validB) return tInvalid;
     if (ta.kind == ast.TK.Null && tb.kind != ast.TK.Null) { coerce(c, n.b, tb, n.b); return defaultType(c, n.c, tb); }
     if (isUntyped(ta) && !isUntyped(tb)) {
-        if (Underlying(tb).kind != ast.TK.Int && Underlying(tb).kind != ast.TK.Float) { dt := defaultType(c, n.b, ta); mismatch(c, n, dt, tb); return dt; }
+        if (Underlying(tb).kind != ast.TK.Int && Underlying(tb).kind != ast.TK.Float && !(tb.kind != ast.TK.Named && IsComplex(tb))) { dt := defaultType(c, n.b, ta); mismatch(c, n, dt, tb); return dt; }
         coerce(c, n.b, tb, n.b); return tb;
     }
     if (isUntyped(ta) && isUntyped(tb)) {
-        if (!nilT(expected) && (expected.kind == ast.TK.Int || expected.kind == ast.TK.Float)) { coerce(c, n.b, expected, n.b); coerce(c, n.c, expected, n.c); return expected; }
+        if (!nilT(expected) && (expected.kind == ast.TK.Int || expected.kind == ast.TK.Float || (expected.kind != ast.TK.Named && IsComplex(expected)))) { coerce(c, n.b, expected, n.b); coerce(c, n.c, expected, n.c); return expected; }
         if (ta.kind == ast.TK.UntypedFloat || tb.kind == ast.TK.UntypedFloat) { coerce(c, n.b, tFloat, n.b); coerce(c, n.c, tFloat, n.c); return tFloat; }
         ta = defaultType(c, n.b, ta);
         tb = defaultType(c, n.c, tb);
@@ -874,7 +1097,15 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     if (isUntyped(tb)) { coerce(c, n.c, ta, n); return ta; }
     if (!c.Assignable(tb, ta) && !(IsVoidPtr(ta) || IsVoidPtr(tb))) { mismatch(c, n, ta, tb); return ta; }
     if (IsVoidPtr(ta) || IsVoidPtr(tb)) {
-        if ((ta.kind == ast.TK.Ptr || (ta.kind == ast.TK.Buffer && !nilT(ta.elem))) && (tb.kind == ast.TK.Ptr || (tb.kind == ast.TK.Buffer && !nilT(tb.elem)))) return tVoidPtr;
+        // a read-only arm keeps the result read-only (*const void): a read-only
+        // pointer type, or a sized buffer naming const storage (its type cannot say)
+        if ((ta.kind == ast.TK.Ptr || (ta.kind == ast.TK.Buffer && !nilT(ta.elem))) && (tb.kind == ast.TK.Ptr || (tb.kind == ast.TK.Buffer && !nilT(tb.elem)))) {
+            if (ta.kind == ast.TK.Buffer && ta.len > 0 && lowField(c, n.b) != "") err(c, n.b, "cannot use a buffer in packed field " + lowField(c, n.b) + " as a pointer or unsized buffer");
+            if (tb.kind == ast.TK.Buffer && tb.len > 0 && lowField(c, n.c) != "") err(c, n.c, "cannot use a buffer in packed field " + lowField(c, n.c) + " as a pointer or unsized buffer");
+            roA := ta.ro || (ta.kind == ast.TK.Buffer && ta.len > 0 && constPath(n.b));
+            roB := tb.ro || (tb.kind == ast.TK.Buffer && tb.len > 0 && constPath(n.c));
+            return roA || roB ? ConstPtrTo(tVoid) : tVoidPtr;
+        }
     }
     coerce(c, n.c, ta, n.c);
     return ta;
@@ -891,17 +1122,164 @@ func rootSym(c *Checker, n *ast.Node) *ast.Symbol {
     return zero(*ast.Symbol);
 }
 
+// constPath reports whether a checked lvalue denotes immutable storage: a
+// const variable or parameter, part of one held by value (a field, an element,
+// a map entry), or what a *const T or buffer<const T> reaches. Const does not
+// reach through ordinary pointers or unsized buffers.
+func ConstPath(n *ast.Node) bool { return constPath(n); }
+
+func constPath(n *ast.Node) bool {
+    if (nilN(n)) return false;
+    switch (n.kind) {
+    case ast.NK.Ident, ast.NK.ExternRef: return !nilS(n.sym) && n.sym.constVar;
+    case ast.NK.Member:
+        if (n.sem == ast.Sem.PkgMember) return !nilS(n.sym) && n.sym.constVar;
+        if (n.sem == ast.Sem.Field || n.sem == ast.Sem.BitField || n.sem == ast.Sem.ArrayData) {
+            if (nilT(n.a.ty)) return false;
+            if (Underlying(paramBound(n.a.ty)).kind == ast.TK.Ptr) return IsReadOnly(memberPtr(n.a.ty));
+            return constPath(n.a);
+        }
+        return false;
+    case ast.NK.Index:
+        if (nilT(n.a.ty)) return false;
+        u := Underlying(paramBound(n.a.ty));
+        if (u.kind == ast.TK.Ptr) return u.ro;
+        // an unsized buffer is a pointer, except array.data indexed directly
+        if (u.kind == ast.TK.Buffer && u.len == -2) return u.ro || (n.a.kind == ast.NK.Member && n.a.sem == ast.Sem.ArrayData && constPath(n.a));
+        if (u.kind == ast.TK.Param && constraintHasReadOnly(u, 0)) return true;
+        return constPath(n.a);
+    case ast.NK.Unary:
+        return n.op == scanner.Kind.Star && !nilT(n.a.ty) && IsReadOnly(Underlying(paramBound(n.a.ty)));
+    case ast.NK.Comma:
+        return len(n.list) > 0 && constPath(n.list[len(n.list) - 1]);
+    case ast.NK.Cast:
+        return !nilT(n.ty) && Underlying(n.ty).kind == ast.TK.Buffer && Underlying(n.ty).len > 0 && constPath(n.a);
+    }
+    return false;
+}
+
+func constraintHasReadOnly(t *ast.Type, depth int) bool {
+    if (nilT(t) || depth > 16) return false;
+    u := Underlying(t);
+    if (IsReadOnly(u)) return true;
+    if (u.kind == ast.TK.Param && !nilS(u.sym) && !nilT(u.sym.constraint)) return constraintHasReadOnly(u.sym.constraint, depth + 1);
+    if (u.kind == ast.TK.Union) {
+        for (_, term := range u.terms) { if (constraintHasReadOnly(term, depth + 1)) return true; }
+    }
+    if (u.kind == ast.TK.Interface) {
+        terms := u.terms;
+        if (len(terms) == 0 && !nilS(u.sym) && !nilT(u.sym.self)) terms = u.sym.self.terms;
+        for (_, term := range terms) { if (constraintHasReadOnly(term, depth + 1)) return true; }
+    }
+    return false;
+}
+
+// memberPtr is the pointer a member access goes through: the last of a
+// chain of pointers (p.x with p a **T goes through the inner *T).
+func memberPtr(t *ast.Type) *ast.Type {
+    u := Underlying(paramBound(t));
+    for (u.kind == ast.TK.Ptr && !nilT(u.elem) && Underlying(u.elem).kind == ast.TK.Ptr) u = Underlying(u.elem);
+    return u;
+}
+
+// lowField names a packed field below its type's alignment that holds the
+// storage n names, or returns "": a pointer to that storage would be
+// misaligned.
+func lowField(c *Checker, n *ast.Node) string {
+    if (nilN(n)) return "";
+    switch (n.kind) {
+    case ast.NK.Member:
+        if (n.sem != ast.Sem.Field && n.sem != ast.Sem.ArrayData) return "";
+        if (nilT(n.a.ty)) return "";
+        bu := Underlying(paramBound(n.a.ty));
+        viaPtr := bu.kind == ast.TK.Ptr;
+        if (n.sem == ast.Sem.Field) {
+            // member access follows every pointer (p.x on a **S reaches S)
+            st := bu;
+            for (st.kind == ast.TK.Ptr && !nilT(st.elem)) st = Underlying(st.elem);
+            if (st.kind == ast.TK.Struct) {
+                l := c.StructLayoutOf(st);
+                for (i, f := range c.FieldsOf(st)) {
+                    if (f.name == n.name && i < len(l.places) && l.places[i].low) return n.name;
+                }
+            }
+        }
+        if (viaPtr) return "";
+        return lowField(c, n.a);
+    case ast.NK.Index:
+        if (nilT(n.a.ty)) return "";
+        u := Underlying(paramBound(n.a.ty));
+        if ((u.kind == ast.TK.Array && u.len >= 0) || (u.kind == ast.TK.Buffer && u.len > 0)) return lowField(c, n.a);
+        if (u.kind == ast.TK.Buffer && u.len == -2 && n.a.kind == ast.NK.Member && n.a.sem == ast.Sem.ArrayData) return lowField(c, n.a);
+    case ast.NK.Comma:
+        if (len(n.list) > 0) return lowField(c, n.list[len(n.list) - 1]);
+    case ast.NK.Cast:
+        if (!nilT(n.ty) && Underlying(n.ty).kind == ast.TK.Buffer && Underlying(n.ty).len > 0) return lowField(c, n.a);
+    }
+    return "";
+}
+
+// constRoot names what makes a const path immutable, for diagnostics: the
+// const variable, or the *const T or buffer<const T> it is reached through.
+func constRoot(n *ast.Node) string {
+    // a const variable the path starts from, through fields and elements
+    for (v := n; !nilN(v);) {
+        if ((v.kind == ast.NK.Ident || v.kind == ast.NK.ExternRef) && !nilS(v.sym) && v.sym.constVar) return "const " + v.sym.name;
+        if (v.kind == ast.NK.Member && v.sem == ast.Sem.PkgMember && !nilS(v.sym) && v.sym.constVar) return "const " + v.sym.name;
+        if (v.kind == ast.NK.Comma && len(v.list) > 0) { v = v.list[len(v.list) - 1]; continue; }
+        if (v.kind == ast.NK.Cast && !nilT(v.ty) && Underlying(v.ty).kind == ast.TK.Buffer && Underlying(v.ty).len > 0) { v = v.a; continue; }
+        if (v.kind != ast.NK.Member && v.kind != ast.NK.Index) break;
+        v = v.a;
+    }
+    for (!nilN(n)) {
+        if ((n.kind == ast.NK.Ident || n.kind == ast.NK.ExternRef) && !nilS(n.sym) && n.sym.constVar) return "const " + n.sym.name;
+        if (n.kind == ast.NK.Member && n.sem == ast.Sem.PkgMember && !nilS(n.sym) && n.sym.constVar) return "const " + n.sym.name;
+        if (n.kind == ast.NK.Comma && len(n.list) > 0) { n = n.list[len(n.list) - 1]; continue; }
+        if (n.kind == ast.NK.Cast && !nilT(n.ty) && Underlying(n.ty).kind == ast.TK.Buffer && Underlying(n.ty).len > 0) { n = n.a; continue; }
+        through := n.kind == ast.NK.Member || n.kind == ast.NK.Index || (n.kind == ast.NK.Unary && n.op == scanner.Kind.Star);
+        if (!through) break;
+        if (!nilN(n.a) && !nilT(n.a.ty)) {
+            bu := Underlying(paramBound(n.a.ty));
+            pt := bu.kind == ast.TK.Ptr && n.kind == ast.NK.Member ? memberPtr(n.a.ty) : bu;
+            if (IsReadOnly(pt)) {
+                what := n.kind == ast.NK.Index && Underlying(pt).kind == ast.TK.Buffer ? "an element of " : "the pointee of ";
+                if (n.a.kind == ast.NK.Ident) return what + n.a.name + " (a " + TypeString(pt) + ")";
+                return what + "a " + TypeString(pt);
+            }
+            if (pt.kind == ast.TK.Param && constraintHasReadOnly(pt, 0)) {
+                what := n.kind == ast.NK.Index ? "an element of " : "the pointee of ";
+                if (n.a.kind == ast.NK.Ident) return what + n.a.name + " (a " + TypeString(n.a.ty) + ")";
+                return what + "a " + TypeString(n.a.ty);
+            }
+        }
+        n = n.a;
+    }
+    return "a const value";
+}
+
+// dataType is the unsized buffer array.data gives: read-only for const
+// storage (or storage reached through *const T), except a const string's
+// .data as a C call argument, which receives an isolated copy (§11.6).
+func dataType(c *Checker, n *ast.Node, isString bool, elem *ast.Type) *ast.Type {
+    if (!constPath(n) || (isString && c.cDataOK == n)) return BufferOf(elem, -2);
+    return ConstBufferOf(elem);
+}
+
 // checkWritable verifies an assignment target (§10.2).
 func checkWritable(c *Checker, n *ast.Node, msg string) bool {
+    if (constPath(n)) { err(c, n, "cannot modify " + constRoot(n)); return false; }
     switch (n.kind) {
     case ast.NK.Ident:
         if (n.sem == ast.Sem.LocalVar || n.sem == ast.Sem.GlobalVar) return true;
+        err(c, n, msg); return false;
+    case ast.NK.ExternRef:
+        if (n.sem == ast.Sem.ExternGlobal) return true;
         err(c, n, msg); return false;
     case ast.NK.Blank: return true;
     case ast.NK.Member:
         if (n.sem == ast.Sem.PkgMember && !nilS(n.sym) && n.sym.kind == ast.SK.Var) return true;
         if (n.sem == ast.Sem.Field || n.sem == ast.Sem.BitField) {
-            bt := n.a.ty;
+            bt := paramBound(n.a.ty);
             deref := false;
             for (!nilT(bt) && Underlying(bt).kind == ast.TK.Ptr) { bt = Underlying(bt).elem; deref = true; }
             if (!nilT(bt)) {
@@ -916,13 +1294,13 @@ func checkWritable(c *Checker, n *ast.Node, msg string) bool {
             return checkWritable(c, n.a, msg);
         }
         if (n.sem == ast.Sem.ArrayData) {
-            if (!nilT(n.a.ty) && Underlying(n.a.ty).kind == ast.TK.Ptr) return true;
+            if (!nilT(n.a.ty) && Underlying(paramBound(n.a.ty)).kind == ast.TK.Ptr) return true;
             return checkWritable(c, n.a, msg);
         }
         if (n.sem == ast.Sem.ArrayLength || n.sem == ast.Sem.ArrayCapacity || n.sem == ast.Sem.ArraySize) { err(c, n, "cannot modify immutable struct parameter or field"); return false; }
         err(c, n, msg); return false;
     case ast.NK.Index:
-        at := n.a.ty;
+        at := paramBound(n.a.ty);
         if (!nilT(at)) {
             u := Underlying(at);
             if (u.kind == ast.TK.String) { err(c, n, "strings are immutable; reassign the string instead"); return false; }
@@ -945,6 +1323,10 @@ func checkAddressable(c *Checker, n *ast.Node, mutable bool) bool {
         }
         err(c, n, "cannot take the address of this expression");
         return false;
+    case ast.NK.ExternRef:
+        if (n.sem == ast.Sem.ExternGlobal) return true;
+        err(c, n, "cannot take the address of this expression");
+        return false;
     case ast.NK.Member:
         if (n.sem == ast.Sem.BitField) { err(c, n, "cannot take the address of a bitfield"); return false; }
         if (n.sem == ast.Sem.ArrayData) { err(c, n, "array.data is inline storage; use array.data directly as its buffer address"); return false; }
@@ -953,7 +1335,7 @@ func checkAddressable(c *Checker, n *ast.Node, mutable bool) bool {
             return false;
         }
         if (n.sem == ast.Sem.Field) {
-            bt := n.a.ty;
+            bt := paramBound(n.a.ty);
             deref := false;
             for (!nilT(bt) && Underlying(bt).kind == ast.TK.Ptr) { bt = Underlying(bt).elem; deref = true; }
             if (!nilT(bt) && Underlying(bt).kind == ast.TK.Struct) {
@@ -969,7 +1351,7 @@ func checkAddressable(c *Checker, n *ast.Node, mutable bool) bool {
         err(c, n, "cannot take the address of this expression");
         return false;
     case ast.NK.Index:
-        at := n.a.ty;
+        at := paramBound(n.a.ty);
         if (!nilT(at)) {
             u := Underlying(at);
             if (u.kind == ast.TK.Map) { err(c, n, "cannot take the address of a map entry"); return false; }

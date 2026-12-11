@@ -1,0 +1,171 @@
+package cgen;
+import "github.com/ocean-foundation/ocean/compiler/util";
+
+// A small JSON reader for Clang's AST dumps. Objects keep their key order,
+// which matters: Clang omits a location's "file" and "line" when they repeat
+// the previously printed location, so locations are replayed in print order.
+
+struct J {
+    kind i8;          // 'o' object, 'a' array, 's' string, 'n' number, 't' true, 'f' false, 'z' null
+    s string;         // string or number text
+    keys []string;
+    vals []*J;
+}
+
+func none(j *J) bool { return (j -> int) == 0; }
+
+func (j *J) get(key string) *J {
+    if (none(j) || j.kind != 'o') return zero(*J);
+    for (i, k := range j.keys) { if (k == key) return j.vals[i]; }
+    return zero(*J);
+}
+
+func (j *J) str(key string) string {
+    v := j.get(key);
+    if (none(v) || (v.kind != 's' && v.kind != 'n')) return "";
+    return v.s;
+}
+
+func (j *J) flag(key string) bool { v := j.get(key); return !none(v) && v.kind == 't'; }
+
+func (j *J) inner() []*J {
+    v := j.get("inner");
+    if (none(v) || v.kind != 'a') return make([]*J);
+    return v.vals;
+}
+
+// qualType returns a declaration's C type spelling.
+func (j *J) qualType() string { return j.get("type").str("qualType"); }
+
+struct jparser { text string; pos int; failed bool; }
+
+func (p *jparser) space() {
+    for (p.pos < len(p.text)) {
+        c := p.text[p.pos];
+        if (c != ' ' && c != '\n' && c != '\t' && c != '\r') return;
+        p.pos++;
+    }
+}
+
+func (p *jparser) value() *J {
+    p.space();
+    j := new(J);
+    if (p.pos >= len(p.text)) { p.failed = true; return j; }
+    c := p.text[p.pos];
+    if (c == '{') {
+        j.kind = 'o';
+        p.pos++;
+        p.space();
+        if (p.pos < len(p.text) && p.text[p.pos] == '}') { p.pos++; return j; }
+        for (!p.failed) {
+            p.space();
+            k := p.value();
+            if (k.kind != 's') { p.failed = true; return j; }
+            p.space();
+            if (p.pos >= len(p.text) || p.text[p.pos] != ':') { p.failed = true; return j; }
+            p.pos++;
+            j.keys.append(k.s);
+            j.vals.append(p.value());
+            p.space();
+            if (p.pos < len(p.text) && p.text[p.pos] == ',') { p.pos++; continue; }
+            if (p.pos < len(p.text) && p.text[p.pos] == '}') { p.pos++; return j; }
+            p.failed = true;
+        }
+        return j;
+    }
+    if (c == '[') {
+        j.kind = 'a';
+        p.pos++;
+        p.space();
+        if (p.pos < len(p.text) && p.text[p.pos] == ']') { p.pos++; return j; }
+        for (!p.failed) {
+            j.vals.append(p.value());
+            p.space();
+            if (p.pos < len(p.text) && p.text[p.pos] == ',') { p.pos++; continue; }
+            if (p.pos < len(p.text) && p.text[p.pos] == ']') { p.pos++; return j; }
+            p.failed = true;
+        }
+        return j;
+    }
+    if (c == '"') {
+        j.kind = 's';
+        p.pos++;
+        start := p.pos;
+        // fast path: no escapes
+        for (p.pos < len(p.text) && p.text[p.pos] != '"' && p.text[p.pos] != '\\') p.pos++;
+        if (p.pos < len(p.text) && p.text[p.pos] == '"') { j.s = p.text[start:p.pos]; p.pos++; return j; }
+        b: util.Buf;
+        b.Add(p.text[start:p.pos]);
+        for (p.pos < len(p.text)) {
+            ch := p.text[p.pos];
+            if (ch == '"') { p.pos++; j.s = b.String(); return j; }
+            if (ch != '\\') { b.Addc(ch); p.pos++; continue; }
+            p.pos++;
+            if (p.pos >= len(p.text)) break;
+            e := p.text[p.pos];
+            p.pos++;
+            if (e == 'n') b.Addc('\n');
+            else if (e == 't') b.Addc('\t');
+            else if (e == 'r') b.Addc('\r');
+            else if (e == 'b') b.Addc(8);
+            else if (e == 'f') b.Addc(12);
+            else if (e == 'u') {
+                if (p.pos + 4 > len(p.text)) break;
+                code := 0;
+                for (k := 0; k < 4; k++) code = code * 16 + hexDigit(p.text[p.pos + k]);
+                p.pos += 4;
+                utf8(&b, code);
+            } else b.Addc(e);
+        }
+        p.failed = true;
+        return j;
+    }
+    start := p.pos;
+    for (p.pos < len(p.text)) {
+        ch := p.text[p.pos];
+        if (ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\n' || ch == '\t' || ch == '\r') break;
+        p.pos++;
+    }
+    word := p.text[start:p.pos];
+    if (word == "true") j.kind = 't';
+    else if (word == "false") j.kind = 'f';
+    else if (word == "null") j.kind = 'z';
+    else if (word != "") { j.kind = 'n'; j.s = word; }
+    else p.failed = true;
+    return j;
+}
+
+func hexDigit(c i8) int {
+    if (c >= '0' && c <= '9') return (c - '0') -> int;
+    if (c >= 'a' && c <= 'f') return (c - 'a') -> int + 10;
+    if (c >= 'A' && c <= 'F') return (c - 'A') -> int + 10;
+    return 0;
+}
+
+func utf8(b *util.Buf, code int) {
+    if (code < 128) { (*b).Addc(code -> i8); return; }
+    if (code < 2048) { (*b).Addc((192 | (code >> 6)) -> i8); (*b).Addc((128 | (code & 63)) -> i8); return; }
+    (*b).Addc((224 | (code >> 12)) -> i8);
+    (*b).Addc((128 | ((code >> 6) & 63)) -> i8);
+    (*b).Addc((128 | (code & 63)) -> i8);
+}
+
+// parseJSONSeq parses one or more concatenated JSON values (Clang prints one
+// object per declaration when -ast-dump-filter is used).
+func parseJSONSeq(text string) ([]*J, bool) {
+    p := new(jparser);
+    p.text = text;
+    out := make([]*J);
+    for (;;) {
+        p.space();
+        if (p.pos >= len(text)) break;
+        v := p.value();
+        if (p.failed) return out, false;
+        out.append(v);
+    }
+    return out, true;
+}
+
+// Map reads of missing keys panic, so set membership goes through these.
+func isSet(m map[string]bool, k string) bool { v, ok := m[k]; return ok && v; }
+func isSetI(m map[int]bool, k int) bool { v, ok := m[k]; return ok && v; }

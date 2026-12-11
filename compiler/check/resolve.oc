@@ -1,6 +1,7 @@
 package check;
 import "github.com/ocean-foundation/ocean/compiler/ast";
 import "github.com/ocean-foundation/ocean/compiler/scanner";
+import "github.com/ocean-foundation/ocean/compiler/util";
 
 struct savedCtx { pkg *ast.Package; src *ast.Source; scope *ast.Scope; fn *FuncCtx; }
 
@@ -41,6 +42,8 @@ func resolveSymType(c *Checker, s *ast.Symbol) *ast.Type {
     }
     s.state = 1;
     sv := enterSym(c, s);
+    hidden := c.lenHidden;
+    c.lenHidden = make([]string);   // a struct's value parameters hide names only in its own fields
     switch (s.kind) {
     case ast.SK.Struct: resolveStruct(c, s);
     case ast.SK.Enum: resolveEnum(c, s);
@@ -50,8 +53,7 @@ func resolveSymType(c *Checker, s *ast.Symbol) *ast.Type {
         selfType(c, s);
         u := resolveType(c, s.node.a);
         if (u.kind == ast.TK.Void) { err(c, s.node, "void cannot be the underlying type of a distinct type"); u = tInvalid; }
-        if (u.kind == ast.TK.Buffer && u.len == -1) err(c, s.node, "runtime-sized buffers cannot be used in type declarations");
-        if (u.kind == ast.TK.Array && u.len == -1) err(c, s.node, "runtime-sized buffers cannot be used in type declarations");
+        declRuntimeSize(c, s.node, u);
         if (hasInferredArray(u)) err(c, s.node, "Inferred array length requires a literal body");
         checkLenNodes(c, u);
         s.ty = u;
@@ -66,12 +68,13 @@ func resolveSymType(c *Checker, s *ast.Symbol) *ast.Type {
         else if (typeContainsSelf(c, u, s, false)) err(c, s.node, "cyclic type declaration");
     case ast.SK.Alias:
         t := resolveTypeOrFamily(c, s.node.a);
-        if (t.kind == ast.TK.Buffer && t.len == -1) err(c, s.node, "runtime-sized buffers cannot be used in type declarations");
+        declRuntimeSize(c, s.node, t);
         if (hasInferredArray(t)) err(c, s.node, "Inferred array length requires a literal body");
         checkLenNodes(c, t);
         s.ty = t;
     case ast.SK.Var: resolveGlobal(c, s);
     }
+    c.lenHidden = hidden;
     leave(c, sv);
     s.state = 2;
     return s.ty;
@@ -91,6 +94,8 @@ func resolveStruct(c *Checker, s *ast.Symbol) {
     s.typeParams = declareTypeParams(c, n.list3, s);
     withTypeParams(c, s.typeParams);
     s.ty = selfType(c, s);
+    s.isUnion = n.flag;
+    s.packed = n.flag2;
     resolveConstraints(c, s.typeParams);
     hasValueParams := false;
     for (_, vp := range n.list2) {
@@ -103,23 +108,32 @@ func resolveStruct(c *Checker, s *ast.Symbol) {
         s.fields.append(f);
         hasValueParams = true;
     }
+    // a value parameter hides a const global of its name in field lengths
+    savedHidden := c.lenHidden;
+    c.lenHidden = make([]string);
+    for (_, vp := range n.list2) c.lenHidden.append(vp.name);
     for (_, fd := range n.list) {
         for (_, prev := range s.fields) {
-            if (prev.name == fd.name) { err(c, fd, prev.valueParam ? "Struct field duplicates a value parameter" : "duplicate declaration: " + fd.name); }
+            if (prev.name == fd.name && fd.name != "_") { err(c, fd, prev.valueParam ? "Struct field duplicates a value parameter" : "duplicate declaration: " + fd.name); }
         }
         f := new(ast.FieldInfo);
         f.name = fd.name; f.node = fd; f.bits = fd.ival;
         f.ty = resolveType(c, fd.a);
         refField(c, fd.src, fd.line, fd.col, s, fd.name, f.ty, true);
         if (f.ty.kind == ast.TK.Void) err(c, fd, "void is not a field storage type");
-        if (f.ty.kind == ast.TK.Buffer && f.ty.len == -1) err(c, fd, "runtime-sized buffers cannot be used in type declarations");
+        if (len(n.list2) == 0) declRuntimeSize(c, fd, f.ty);
+        else if (f.ty.kind == ast.TK.Buffer && f.ty.len == -1) err(c, fd, "runtime-sized buffers cannot be used in type declarations");
         if (hasInferredArray(f.ty)) err(c, fd, "Inferred array length requires a literal body");
         if (f.bits > 0 && !checkBitfield(c, fd, f)) {
             f.bits = 0;
             f.ty = tInvalid;
         }
+        fieldPacking(c, fd, f, n.flag2);
+        if (f.name == "_") checkBlankField(c, fd, f);
         s.fields.append(f);
     }
+    c.lenHidden = savedHidden;
+    if (s.isUnion) checkUnionFields(c, s);
     // Field dimensions may use value parameters: struct M(n int) { data [n]int; }
     if (hasValueParams) {
         push(c);
@@ -142,6 +156,26 @@ func resolveStruct(c *Checker, s *ast.Symbol) {
         c.fn = savedFn;
     }
     pop(c);
+}
+
+// fieldPacking applies a field's `pack` and `align(n)` modifiers, and those
+// of a `pack struct` or `pack union`.
+func fieldPacking(c *Checker, fd *ast.Node, f *ast.FieldInfo, packed bool) {
+    f.pack = fd.flag2 || packed;
+    if (!nilN(fd.c)) {
+        if (isConstLenExpr(c, fd.c, 0)) {
+            if (!checkConstLen(c, fd.c)) return;
+        }
+        v, ok := constLength(c, fd.c, 0);
+        if (ok && nilT(fd.c.ty)) {
+            if (!checkConstLen(c, fd.c)) return;
+            v, ok = constLength(c, fd.c, 0);
+        }
+        if (!ok || v < 1 || v > 4096 || (v & (v - 1)) != 0) { err(c, fd.c, "field alignment must be a constant power of two from 1 through 4096"); return; }
+        f.align = v;
+    }
+    // a packed field may have any type: the runtime and generated code reach
+    // a misaligned owned value through an aligned copy (SPEC §6.7.4)
 }
 
 func checkBitfield(c *Checker, fd *ast.Node, f *ast.FieldInfo) bool {
@@ -180,6 +214,7 @@ func resolveEnum(c *Checker, s *ast.Symbol) {
             for (_, tn := range vn.list) {
                 t := resolveType(c, tn);
                 if (t.kind == ast.TK.Void) err(c, tn, "void is not an enum payload type");
+                declRuntimeSize(c, tn, t);
                 if (hasInferredArray(t)) err(c, tn, "Inferred array length requires a literal body");
                 checkLenNodes(c, t);
                 v.types.append(t);
@@ -190,6 +225,7 @@ func resolveEnum(c *Checker, s *ast.Symbol) {
                 f.name = fd.name; f.node = fd;
                 f.ty = resolveType(c, fd.a);
                 if (f.ty.kind == ast.TK.Void) err(c, fd, "void is not an enum payload type");
+                declRuntimeSize(c, fd, f.ty);
                 if (hasInferredArray(f.ty)) err(c, fd, "Inferred array length requires a literal body");
                 checkLenNodes(c, f.ty);
                 for (_, prev := range v.fields) { if (prev.name == f.name) err(c, fd, "duplicate declaration: " + f.name); }
@@ -300,6 +336,7 @@ func signature(c *Checker, params []*ast.Node, results []*ast.Node, variadic boo
                 pt = d;
             }
         }
+        sigRuntimeSize(c, p, pt);
         c.CheckLayoutSize(p, pt);
         checkInstanceBitfields(c, p, pt);
         p.ty = pt;
@@ -308,6 +345,7 @@ func signature(c *Checker, params []*ast.Node, results []*ast.Node, variadic boo
     rs := make([]*ast.Type);
     for (_, r := range results) {
         rt := resolveTypeOrUnion(c, r.a);
+        sigRuntimeSize(c, r, rt);
         if (hasInferredArray(rt)) err(c, r, "Inferred array length requires a literal body");
         checkLenNodes(c, rt);
         c.CheckLayoutSize(r, rt);
@@ -365,27 +403,46 @@ func receiverType(c *Checker, m *ast.Symbol) *ast.Type {
     return base;
 }
 
+func resolveExtern(c *Checker, s *ast.Symbol) {
+    if (s.state == 2) return;
+    // resolve in the declaring file's scope, whoever uses it first
+    sv := enterSym(c, s);
+    resolveExtern1(c, s);
+    leave(c, sv);
+}
+
+func resolveExtern1(c *Checker, s *ast.Symbol) {
+    s.state = 2;
+    n := s.node;
+    if (n.flag3) {
+        t := declType(c, n.a);
+        if (c.resolvingDecls) c.pendingDeclChecks.append(PendingDeclCheck{kind: 4, node: n, ty: t});
+        else checkExternVar(c, n, t);
+        s.ty = t;
+        s.constVar = constTop(n.a);
+        return;
+    }
+    s.ty = resolveExternSig(c, n);
+}
+
+// resolveExternSig resolves an extern function declaration's signature.
 func resolveExternSig(c *Checker, n *ast.Node) *ast.Type {
     ps := make([]*ast.Type);
     for (_, p := range n.list) {
         t := resolveType(c, p.a);
-        checkExternType(c, p, t, false);
+        if (c.resolvingDecls) c.pendingDeclChecks.append(PendingDeclCheck{kind: 5, node: p, ty: t});
+        else { checkExternType(c, p, t, false); checkCParam(c, p, t); }
         p.ty = t;
         ps.append(t);
     }
     rs := make([]*ast.Type);
     if (!nilN(n.a)) {
         t := resolveType(c, n.a);
-        checkExternType(c, n, t, true);
+        if (c.resolvingDecls) c.pendingDeclChecks.append(PendingDeclCheck{kind: 6, node: n, ty: t});
+        else checkExternType(c, n, t, true);
         if (t.kind != ast.TK.Void) rs.append(t);
     }
     return FuncOf(ps, rs, n.flag);
-}
-
-func resolveExtern(c *Checker, s *ast.Symbol) {
-    if (s.state == 2) return;
-    s.state = 2;
-    s.ty = resolveExternSig(c, s.node);
 }
 
 // checkExternFuncs validates every extern func: its signature must be
@@ -393,6 +450,93 @@ func resolveExtern(c *Checker, s *ast.Symbol) {
 // unique in the program and must not clash with a C symbol the runtime or the
 // standard library uses (see cnames.oc). Any extern declaration of the same
 // name in a user package must agree with it.
+// cAgree reports whether two extern declarations' types are the same at the
+// C level: every pointer-like type (*T, *void, an unsized buffer, a C
+// function pointer) is one C pointer; other types must be identical, or
+// mirrors (identical definitions in different packages).
+func cAgree(c *Checker, a *ast.Type, b *ast.Type, depth int) bool {
+    if (Identical(a, b)) return true;
+    if (depth > 8) return false;
+    if (cPointer(a) && cPointer(b)) return true;
+    ua := Underlying(a); ub := Underlying(b);
+    if (ua.kind == ast.TK.Func && ub.kind == ast.TK.Func) {
+        if (ua.variadic != ub.variadic || len(ua.params) != len(ub.params) || len(ua.results) != len(ub.results)) return false;
+        for (i, p := range ua.params) { if (!cAgree(c, p, ub.params[i], depth + 1)) return false; }
+        for (i, r := range ua.results) { if (!cAgree(c, r, ub.results[i], depth + 1)) return false; }
+        return true;
+    }
+    seen := make(map[string]bool);
+    return mirrors(c, a, b, &seen);
+}
+
+// mirrors reports whether two types are spelled by identical definitions,
+// possibly in different packages: defined types and structs of the same name
+// and kind whose fields (names, bitfield widths, pack and align) match, with
+// field types that are identical or mirrors themselves. A pair already being
+// compared is assumed to match, so self-referential structs (next *T) mirror.
+func mirrors(c *Checker, a *ast.Type, b *ast.Type, seen *map[string]bool) bool {
+    if (nilT(a) || nilT(b)) return nilT(a) && nilT(b);
+    if (Identical(a, b)) return true;
+    if (a.kind != b.kind) return false;
+    key := TypeKey(a) + "|" + TypeKey(b);
+    _, busy := (*seen)[key];
+    if (busy) return true;
+    (*seen)[key] = true;
+    switch (a.kind) {
+    case ast.TK.Named:
+        if (nilS(a.sym) || nilS(b.sym) || a.sym.name != b.sym.name || !mirrorArgs(c, a, b, seen)) return false;
+        return mirrors(c, Underlying(a), Underlying(b), seen);
+    case ast.TK.Struct:
+        if (nilS(a.sym) || nilS(b.sym) || a.sym.anon != b.sym.anon) return false;
+        sa := a.sym; sb := b.sym;
+        if ((!sa.anon && sa.name != sb.name) || sa.isUnion != sb.isUnion || sa.packed != sb.packed || !mirrorArgs(c, a, b, seen)) return false;
+        fa := c.FieldsOf(a); fb := c.FieldsOf(b);
+        if (len(fa) != len(fb)) return false;
+        for (i, f := range fa) {
+            g := fb[i];
+            if (f.name != g.name || f.bits != g.bits || f.pack != g.pack || f.align != g.align || f.valueParam != g.valueParam) return false;
+            if (!mirrors(c, f.ty, g.ty, seen)) return false;
+        }
+        return true;
+    case ast.TK.Ptr, ast.TK.Dyn: return mirrors(c, a.elem, b.elem, seen);
+    case ast.TK.Array, ast.TK.Buffer: return a.len == b.len && mirrors(c, a.elem, b.elem, seen);
+    case ast.TK.Map: return mirrors(c, a.key, b.key, seen) && mirrors(c, a.elem, b.elem, seen);
+    case ast.TK.Func:
+        if (a.variadic != b.variadic || a.cconv != b.cconv || len(a.params) != len(b.params) || len(a.results) != len(b.results)) return false;
+        for (i, p := range a.params) { if (!mirrors(c, p, b.params[i], seen)) return false; }
+        for (i, r := range a.results) { if (!mirrors(c, r, b.results[i], seen)) return false; }
+        return true;
+    }
+    return false;
+}
+
+func mirrorArgs(c *Checker, a *ast.Type, b *ast.Type, seen *map[string]bool) bool {
+    if (len(a.args) != len(b.args)) return false;
+    for (i, x := range a.args) { if (!mirrors(c, x, b.args[i], seen)) return false; }
+    return true;
+}
+
+// CSymbolKey is the object-file symbol an extern declaration or extern func
+// binds: its asm("...") label exactly, or its name with the target's C
+// symbol prefix (an underscore on macOS), so that `extern T f();` and
+// `extern T g() asm("_f");` name one symbol there.
+func CSymbolKey(s *ast.Symbol) string { return cSymbolOf(s.name, s.cname); }
+
+// cSymbolOf is the symbol a declaration named name with label cname binds.
+func cSymbolOf(name string, cname string) string {
+    if (cname != "") return cname;
+    if (util.BuildTarget().system == "macos") return "_" + name;
+    return name;
+}
+
+// CSymbolName spells the C symbol of a declaration for diagnostics.
+func CSymbolName(name string, cname string) string { return cname != "" ? "asm(\"" + cname + "\")" : name; }
+
+func cPointer(t *ast.Type) bool {
+    u := Underlying(t);
+    return u.kind == ast.TK.Ptr || (u.kind == ast.TK.Buffer && u.len == -2) || IsCFunc(t);
+}
+
 func checkExternFuncs(c *Checker, all []*ast.Package) {
     defined := make(map[string]*ast.Symbol);
     runtime := cRuntimeSymbols();
@@ -400,7 +544,7 @@ func checkExternFuncs(c *Checker, all []*ast.Package) {
     stdC := make(map[string]string);
     for (_, p := range all) {
         if (!p.std) continue;
-        for (_, src := range p.files) { for (name, _ := range src.externs) stdC[name] = p.path; }
+        for (_, ex := range p.externs) stdC[CSymbolKey(ex)] = p.path;
     }
     for (_, p := range all) {
         c.pkg = p;
@@ -412,26 +556,44 @@ func checkExternFuncs(c *Checker, all []*ast.Package) {
             if (isTestFuncShape(s)) { err(c, n, "extern func " + s.name + " cannot be a test function; use func " + s.name + "(t *testing.T) for tests"); continue; }
             why := reservedCName(s.name, runtime);
             if (why != "") { err(c, n, "extern func name " + s.name + " " + why); continue; }
-            stdPkg, inStd := stdC[s.name];
+            stdPkg, inStd := stdC[CSymbolKey(s)];
             if (inStd && !p.std) { err(c, n, "extern func name " + s.name + " clashes with the C function " + s.name + " used by standard package " + stdPkg); continue; }
-            prev, dup := defined[s.name];
+            prev, dup := defined[CSymbolKey(s)];
             if (dup) {
                 err(c, n, "extern func " + s.name + " is already defined at " + prev.src.path + ":" + itoa(prev.node.nameLine));
                 continue;
             }
-            defined[s.name] = s;
+            defined[CSymbolKey(s)] = s;
+        }
+    }
+    // one C symbol: every declaration that binds it, in any package and under
+    // any Ocean name (asm("...")), must agree (const is each package's own
+    // view, so it may differ)
+    first := make(map[string]*ast.Symbol);
+    for (_, p := range all) {
+        c.pkg = p;
+        for (_, ex := range sortedExterns(p)) {
+            c.src = ex.src;
+            key := CSymbolKey(ex);
+            prev, had := first[key];
+            if (!had) { first[key] = ex; continue; }
+            if (nilT(prev.ty) || nilT(ex.ty) || prev.ty.kind == ast.TK.Invalid || ex.ty.kind == ast.TK.Invalid) continue;
+            if (isExternVar(prev) != isExternVar(ex) || prev.tls != ex.tls || !cAgree(c, prev.ty, ex.ty, 0)) {
+                where := prev.pkg == p ? "" : " in package " + prev.pkg.path;
+                what := ex.name;
+                if (prev.name != ex.name || ex.cname != "" || prev.cname != "") what = ex.name + " (C symbol " + CSymbolName(ex.name, ex.cname) + ")";
+                err(c, ex.node, "conflicting extern declarations: " + what + " is declared differently" + where + " (" + prev.node.Pos() + ")");
+            }
         }
     }
     if (len(defined) == 0) return;
     for (_, p := range all) {
         c.pkg = p;
-        for (_, src := range p.files) {
-            c.src = src;
-            for (_, ex := range sortedExterns(src)) {
-                s, ok := defined[ex.name];
-                if (!ok || nilT(s.ty) || nilT(ex.ty)) continue;
-                if (ex.ty.variadic || !Identical(s.ty, ex.ty)) err(c, ex.node, "extern declaration of " + ex.name + " does not match its extern func definition");
-            }
+        for (_, ex := range sortedExterns(p)) {
+            c.src = ex.src;
+            s, ok := defined[CSymbolKey(ex)];
+            if (!ok || nilT(s.ty) || nilT(ex.ty)) continue;
+            if (ex.ty.variadic || !Identical(s.ty, ex.ty)) err(c, ex.node, "extern declaration of " + ex.name + " does not match its extern func definition");
         }
     }
 }
@@ -449,20 +611,6 @@ func isTestFuncShape(s *ast.Symbol) bool {
     return o.name == "T" && !nilPkg(o.pkg) && o.pkg.std && o.pkg.path == "testing";
 }
 
-// sortedExterns lists a file's extern declarations in source order, so
-// diagnostics do not depend on map iteration order.
-func sortedExterns(src *ast.Source) []*ast.Symbol {
-    out := make([]*ast.Symbol);
-    if (nilN(src.file)) return out;
-    for (_, d := range src.file.list) {
-        if (d.kind != ast.NK.Extern || nilS(d.sym)) continue;
-        dup := false;
-        for (_, x := range out) { if (x == d.sym) dup = true; }
-        if (!dup) out.append(d.sym);
-    }
-    return out;
-}
-
 func checkExternFuncSig(c *Checker, s *ast.Symbol) {
     n := s.node;
     ft := s.ty;
@@ -473,6 +621,7 @@ func checkExternFuncSig(c *Checker, s *ast.Symbol) {
         if (ft.variadic && i == len(ft.params) - 1) break;
         at := i < len(n.list) ? n.list[i] : n;
         checkExternFuncType(c, at, p);
+        checkCParam(c, at, p);
     }
     for (i, r := range ft.results) {
         at := i < len(n.list2) ? n.list2[i] : n;
@@ -481,17 +630,70 @@ func checkExternFuncSig(c *Checker, s *ast.Symbol) {
 }
 
 func checkExternFuncType(c *Checker, n *ast.Node, t *ast.Type) {
+    checkCFloat(c, n, t);
     u := Underlying(t);
     switch (u.kind) {
     case ast.TK.Invalid, ast.TK.Bool, ast.TK.Float, ast.TK.Ptr: return;
     case ast.TK.Int:
-        if (u.bits == 8 || u.bits == 16 || u.bits == 32 || u.bits == 64) return;
+        if (CIntWidth(u.bits)) return;
         err(c, n, "C has no " + itoa(u.bits) + "-bit integer type: declare a C-sized integer and cast with ->");
         return;
     case ast.TK.Buffer:
         if (!nilT(u.elem) && u.len == -2) return; // unsized buffer<T> only
+    case ast.TK.Struct, ast.TK.Enum:
+        checkCStruct(c, n, t);
+        return;
     }
-    err(c, n, "extern func parameters and results must be C ABI scalars (integers, floats, bool, pointers or unsized buffers), not " + TypeString(t));
+    err(c, n, "extern func parameters and results must be C ABI scalars (integers, floats, bool, pointers or unsized buffers) or C-compatible structs, not " + TypeString(t));
+}
+
+// cFuncType checks an extern func(P) R type (§6.13): a C function pointer
+// whose parameters and result follow the extern func rules (§11.9).
+func cFuncType(c *Checker, n *ast.Node, ft *ast.Type) *ast.Type {
+    if (ft.kind != ast.TK.Func) return tInvalid;
+    if (ft.variadic) { err(c, n, "extern func types cannot be variadic"); return tInvalid; }
+    if (len(ft.results) > 1) { err(c, n, "extern func types can have at most one result"); return tInvalid; }
+    if (c.resolvingDecls) {
+        c.pendingDeclChecks.append(PendingDeclCheck{kind: 3, node: n, ty: ft});
+        return CFuncOf(ft);
+    }
+    checkCFuncTypeNow(c, n, ft);
+    return CFuncOf(ft);
+}
+
+func checkCFuncTypeNow(c *Checker, n *ast.Node, ft *ast.Type) {
+    for (i, p := range ft.params) {
+        at := i < len(n.list) ? n.list[i] : n;
+        checkExternFuncType(c, at, p);
+        checkCParam(c, at, p);
+    }
+    for (_, r := range ft.results) checkExternFuncType(c, n, r);
+}
+
+// CIntWidth reports a width C has an integer type of: 8, 16, 32, 64, and
+// 128 (__int128, as varint(128) and varuint(128)).
+func CIntWidth(bits int) bool { return bits == 8 || bits == 16 || bits == 32 || bits == 64 || bits == 128; }
+
+// checkExternVar checks the type of an extern variable (a C global).
+func checkExternVar(c *Checker, n *ast.Node, t *ast.Type) {
+    checkCFloat(c, n, t);
+    u := Underlying(t);
+    switch (u.kind) {
+    case ast.TK.Invalid, ast.TK.Bool, ast.TK.Float, ast.TK.Ptr: return;
+    case ast.TK.Int:
+        if (CIntWidth(u.bits)) return;
+    case ast.TK.Buffer:
+        if (!nilT(u.elem) && u.len == -2) return; // a C pointer variable
+        if (!nilT(u.elem) && u.len > 0) {           // a C array variable
+            if (cFieldProblem(c, u.elem, 0, true) == "") return;
+        }
+    case ast.TK.Struct:
+        why := cStorageProblem(c, t);
+        if (why == "") return;
+        err(c, n, TypeString(t) + " cannot be the type of an extern variable: " + why);
+        return;
+    }
+    err(c, n, "extern variables must have a C type (an integer, float, bool, pointer, buffer, extern func, or C-compatible struct), not " + TypeString(t));
 }
 
 func checkExternType(c *Checker, n *ast.Node, t *ast.Type, result bool) {
@@ -499,24 +701,40 @@ func checkExternType(c *Checker, n *ast.Node, t *ast.Type, result bool) {
     checkLenNodes(c, t);
     u := Underlying(t);
     if (!result && u.kind == ast.TK.Void) err(c, n, "void is not a valid extern parameter type");
+    if (u.kind == ast.TK.Array) err(c, n, "Ocean arrays cannot be passed or returned through extern C declarations (use buffer<T, N> or a pointer)");
     if (u.kind == ast.TK.Func) err(c, n, "Ocean function values cannot be passed through extern C declarations");
-    if (u.kind == ast.TK.Int && u.varw && u.bits != 8 && u.bits != 16 && u.bits != 32 && u.bits != 64) {
+    if (u.kind == ast.TK.Int && u.varw && !CIntWidth(u.bits)) {
         err(c, n, "C has no " + itoa(u.bits) + "-bit integer type: declare a C-sized integer and cast with ->");
     }
-    if (u.kind == ast.TK.Struct || u.kind == ast.TK.Enum) err(c, n, "structs cannot be passed or returned by value through extern functions");
+    checkCFloat(c, n, t);
+    checkCStruct(c, n, t);
+}
+
+// constTop reports a global or extern variable type `const T`, which makes
+// the variable itself immutable (`p: const *T` is an immutable pointer
+// variable; what it points to is not const).
+func constTop(n *ast.Node) bool { return !nilN(n) && n.kind == ast.NK.TConst && !nilN(n.a); }
+
+// declType resolves a global or extern variable type, without a top-level const.
+func declType(c *Checker, n *ast.Node) *ast.Type {
+    if (constTop(n)) return resolveType(c, n.a);
+    return resolveType(c, n);
 }
 
 func resolveGlobal(c *Checker, s *ast.Symbol) {
     d := s.decl;
     if (!nilN(d.a)) {
-        t := resolveType(c, d.a);
+        t := declType(c, d.a);
         d.tyAlt = t;
         s.ty = t;
+        if (constTop(d.a)) s.constVar = true;
         if (!d.flag) {
             d.flag = true;
             checkLenNodes(c, t);
+            if (s.constVar && len(d.list2) == 0) err(c, d, "const variable " + s.name + " requires an initializer");
             if (t.kind == ast.TK.Void) err(c, d, "void is not a variable storage type");
             if (t.kind == ast.TK.Buffer && t.len == -1) err(c, d, "global buffers require fixed dimensions; use an array for runtime-sized storage");
+            else globalRuntimeSize(c, d, t);
             if (hasInferredArray(t)) err(c, d, "Inferred array length requires a literal body");
             if (len(d.list2) == 0) {
                 u := Underlying(t);
@@ -562,8 +780,29 @@ func resolveGlobal(c *Checker, s *ast.Symbol) {
         s.ty = tInvalid;
     }
     if (nilT(s.ty)) s.ty = tInvalid;
+    globalRuntimeSize(c, d, s.ty);
     c.CheckLayoutSize(d, s.ty);
     checkInstanceBitfields(c, d, s.ty);
+}
+
+func globalRuntimeSize(c *Checker, d *ast.Node, t *ast.Type) {
+    k := runtimeSized(t, 0);
+    if (k == "array") err(c, d, "global arrays require a constant length");
+    else if (k == "buffer") err(c, d, "global buffers require fixed dimensions; use an array for runtime-sized storage");
+}
+
+// sigRuntimeSize rejects runtime sizes in parameter and result types.
+func sigRuntimeSize(c *Checker, n *ast.Node, t *ast.Type) {
+    k := runtimeSized(t, 0);
+    if (k == "array") err(c, n, "parameter and result array lengths must be constant");
+    else if (k == "buffer" && !(t.kind == ast.TK.Buffer && t.len == -1)) err(c, n, "parameter and result buffer sizes must be constant");
+}
+
+// declRuntimeSize rejects runtime sizes in a type declaration, field, or payload.
+func declRuntimeSize(c *Checker, n *ast.Node, t *ast.Type) {
+    k := runtimeSized(t, 0);
+    if (k == "array") err(c, n, "array lengths in type declarations must be constant");
+    else if (k == "buffer") err(c, n, "runtime-sized buffers cannot be used in type declarations");
 }
 
 // ---- type syntax ----
@@ -668,7 +907,13 @@ func instantiate(c *Checker, n *ast.Node, s *ast.Symbol, args []*ast.Type) *ast.
 
 func symToType(c *Checker, n *ast.Node, s *ast.Symbol) *ast.Type {
     switch (s.kind) {
-    case ast.SK.BuiltinType: return s.ty;
+    case ast.SK.BuiltinType:
+        // the x87 extended format exists only on x86
+        if (s.ty.kind == ast.TK.Float && s.ty.bits == 80 && util.BuildTarget().arch != "x86_64") {
+            err(c, n, "f80 (the x87 80-bit format) is only available on x86 targets; use f128 or float");
+            return tInvalid;
+        }
+        return s.ty;
     case ast.SK.TypeParam: if (nilT(s.ty)) s.ty = ParamType(s); return s.ty;
     case ast.SK.Alias: return resolveSymType(c, s);
     case ast.SK.TypeDef:
@@ -728,9 +973,21 @@ func resolveTypeOrFamily(c *Checker, n *ast.Node) *ast.Type {
         args := typeArgsOf(c, n.list);
         return instantiate(c, n, base, args);
     case ast.NK.TPtr:
+        // *const T: a pointer through which the pointee is read-only
+        if (constTop(n.a)) {
+            if (constTop(n.a.a)) { err(c, n.a, "const const T is not a type"); return tInvalid; }
+            ce := resolveTypeOrFamily(c, n.a.a);
+            if (hasInferredArray(ce)) { err(c, n, "Inferred array length requires a literal body"); return tInvalid; }
+            return ConstPtrTo(ce);
+        }
         e := resolveTypeOrFamily(c, n.a);
         if (hasInferredArray(e)) { err(c, n, "Inferred array length requires a literal body"); return tInvalid; }
         return PtrTo(e);
+    case ast.NK.TConst:
+        // const T (an immutable variable) is only a global or extern variable
+        // type, handled by declType; pointers to immutable values are *const T
+        err(c, n, "const T is only allowed as the type of a global or extern variable, or as a pointee (*const T, buffer<const T>)");
+        return resolveTypeOrFamily(c, n.a);
     case ast.NK.TSlice:
         e := resolveTypeOrUnion(c, n.a);
         if (e.kind == ast.TK.Void) { err(c, n, "void is not an array element storage type"); return tInvalid; }
@@ -753,6 +1010,20 @@ func resolveTypeOrFamily(c *Checker, n *ast.Node) *ast.Type {
             return ArrayOf(e, v);
         }
         if (n.b.kind == ast.NK.Unary && n.b.op == scanner.Kind.Minus && n.b.a.kind == ast.NK.IntLit) { err(c, n, "array length must be nonnegative"); return tInvalid; }
+        cv := 0; cok := false;
+        if (isConstLenExpr(c, n.b, 0)) {
+            if (!checkConstLen(c, n.b)) return tInvalid;
+            cv, cok = constLength(c, n.b, 0);
+        } else {
+            cv, cok = constLength(c, n.b, 0);
+            if (cok && !checkConstLen(c, n.b)) return tInvalid;
+            if (cok) { v2, ok2 := constLength(c, n.b, 0); cv = v2; cok = ok2; }   // again, wrapping at the checked operand types
+        }
+        if (cok) {
+            if (cv < 0) { err(c, n, "array length must be nonnegative"); return tInvalid; }
+            if (cv > maxStaticSize(c)) { err(c, n, "type size exceeds maximum addressable size"); return tInvalid; }
+            return ArrayOf(e, cv);
+        }
         t := ArrayOf(e, -1);
         t.lenNode = n.b;
         return t;
@@ -766,9 +1037,18 @@ func resolveTypeOrFamily(c *Checker, n *ast.Node) *ast.Type {
         push(c);
         t := signature(c, n.list, n.list2, n.flag);
         pop(c);
+        if (n.flag2) return cFuncType(c, n, t);
         return t;
     case ast.NK.TBuffer:
         if (nilN(n.a)) return tBufferFamily;
+        if (constTop(n.a)) {
+            // buffer<const T>: an unsized buffer of read-only elements
+            if (!nilN(n.b)) { err(c, n, "a sized buffer is storage, not a view: write buffer<const T> for read-only elements, or declare the variable const"); return tInvalid; }
+            ce := resolveTypeOrUnion(c, n.a.a);
+            if (ce.kind == ast.TK.Void) err(c, n, "void is not a buffer element storage type");
+            if (hasInferredArray(ce)) { err(c, n, "Inferred array length requires a literal body"); return tInvalid; }
+            return ConstBufferOf(ce);
+        }
         e := resolveTypeOrUnion(c, n.a);
         if (e.kind == ast.TK.Void) { err(c, n, "void is not a buffer element storage type"); return tInvalid; }
         if (hasInferredArray(e)) { err(c, n, "Inferred array length requires a literal body"); return tInvalid; }
@@ -780,6 +1060,20 @@ func resolveTypeOrFamily(c *Checker, n *ast.Node) *ast.Type {
             return BufferOf(e, v);
         }
         if (n.b.kind == ast.NK.Unary && n.b.op == scanner.Kind.Minus && n.b.a.kind == ast.NK.IntLit) { err(c, n, "expected buffer<T, size> with a positive size, or buffer<T>"); return tInvalid; }
+        cv := 0; cok := false;
+        if (isConstLenExpr(c, n.b, 0)) {
+            if (!checkConstLen(c, n.b)) return tInvalid;
+            cv, cok = constLength(c, n.b, 0);
+        } else {
+            cv, cok = constLength(c, n.b, 0);
+            if (cok && !checkConstLen(c, n.b)) return tInvalid;
+            if (cok) { v2, ok2 := constLength(c, n.b, 0); cv = v2; cok = ok2; }
+        }
+        if (cok) {
+            if (cv > maxStaticSize(c)) { err(c, n, "type size exceeds maximum addressable size"); return tInvalid; }
+            if (cv <= 0) { err(c, n, "expected buffer<T, size> with a positive size, or buffer<T>"); return tInvalid; }
+            return BufferOf(e, cv);
+        }
         t := BufferOf(e, -1);
         t.lenNode = n.b;
         return t;
@@ -790,14 +1084,153 @@ func resolveTypeOrFamily(c *Checker, n *ast.Node) *ast.Type {
         fillInterface(c, t, n);
         if (len(t.methods) == 0 && len(t.terms) == 0) return tAny;
         return t;
-    case ast.NK.TStruct:
-        err(c, n, "anonymous struct types are not supported; declare a named struct");
-        return tInvalid;
+    case ast.NK.TStruct: return anonStruct(c, n);
     case ast.NK.TUnion, ast.NK.TTilde: return resolveConstraint(c, n);
     case ast.NK.Null: err(c, n, "null is not a primitive, addressable value, or storage type"); return tInvalid;
     }
     err(c, n, "expected a type");
     return tInvalid;
+}
+
+// checkBlankField checks a blank field `_ T;`: padding that has storage but
+// no name. Nothing reads, writes, compares, hashes or prints it, so it must
+// be plain data (§6.7), which needs no copying or release either. A blank
+// bitfield is padding bits within its unit.
+func checkBlankField(c *Checker, fd *ast.Node, f *ast.FieldInfo) {
+    if (f.bits > 0) return;   // padding bits in a bitfield unit
+    if (c.resolvingDecls) {
+        c.pendingDeclChecks.append(PendingDeclCheck{kind: 2, node: fd, field: f});
+        return;
+    }
+    checkBlankFieldNow(c, fd, f);
+}
+
+func checkBlankFieldNow(c *Checker, fd *ast.Node, f *ast.FieldInfo) {
+    why := plainProblem(c, f.ty, 0);
+    if (why != "") err(c, fd, "blank field " + why);
+}
+
+// IsBlankField reports a blank (padding) field.
+func IsBlankField(f *ast.FieldInfo) bool { return f.name == "_" && !f.valueParam; }
+
+// anonStruct resolves an anonymous struct { ... } or union { ... } type.
+// Anonymous types are structural: every one with the same kind, field names,
+// field types and bitfield widths in the same order (in any package) is the
+// same type, represented by one synthetic struct symbol.
+//
+// One whose fields mention type parameters of an enclosing generic is an
+// implicit generic over those parameters, instantiated with them; once
+// substitution makes them concrete, Subst rebuilds it as the concrete
+// anonymous type of its fields (concreteAnon), so struct { v T; } with T =
+// int is struct { v int; }.
+func anonStruct(c *Checker, n *ast.Node) *ast.Type {
+    s := newSym(c, ast.SK.Struct, n.flag ? "union" : "struct", n);
+    s.anon = true;
+    s.state = 1;
+    resolveStruct(c, s);
+    s.state = 2;
+    params := make([]*ast.Symbol);
+    for (_, f := range s.fields) {
+        for (at := f.ty; at.kind == ast.TK.Array; at = at.elem) {
+            if (at.len < 0) { err(c, f.node, "anonymous struct and union fields need constant array lengths"); return tInvalid; }
+        }
+        if (f.ty.kind == ast.TK.Invalid) return tInvalid;
+        collectParams(f.ty, &params, 0);
+    }
+    key := anonShapeKey(s.isUnion, s.packed, s.fields);
+    cached, ok := c.anonTypes[key];
+    if (ok) { n.sym = cached.sym; return cached; }
+    s.name = anonName(s);
+    n.sym = s;
+    if (len(params) > 0) {
+        for (_, p := range params) { if (nilT(p.ty)) p.ty = ParamType(p); }
+        s.typeParams = params;
+        s.self = zero(*ast.Type);
+        s.ty = selfType(c, s);
+        c.anonTypes[key] = s.ty;
+        return s.ty;
+    }
+    c.anonTypes[key] = s.ty;
+    c.CheckLayoutSize(n, s.ty);
+    checkInstanceBitfields(c, n, s.ty);
+    return s.ty;
+}
+
+// anonShapeKey is the structural identity of an anonymous struct or union.
+func anonShapeKey(isUnion bool, packed bool, fields []*ast.FieldInfo) string {
+    key := isUnion ? "u{" : "s{";
+    for (_, f := range fields) key += f.name + ":" + TypeKey(f.ty) + ":" + itoa(f.bits) + ":" + (f.pack ? "p" : "") + itoa(f.align) + ";";
+    key += "}";
+    if (packed) key = "pack " + key;
+    return key;
+}
+
+// collectParams appends the type parameters t mentions, once each.
+func collectParams(t *ast.Type, out *[]*ast.Symbol, depth int) {
+    if (nilT(t) || depth > 64) return;
+    switch (t.kind) {
+    case ast.TK.Param:
+        for (_, p := range *out) { if (p == t.sym) return; }
+        out.append(t.sym);
+    case ast.TK.Ptr, ast.TK.Dyn, ast.TK.Array, ast.TK.Buffer: collectParams(t.elem, out, depth + 1);
+    case ast.TK.Map: collectParams(t.key, out, depth + 1); collectParams(t.elem, out, depth + 1);
+    case ast.TK.Func, ast.TK.Tuple:
+        for (_, p := range t.params) collectParams(p, out, depth + 1);
+        for (_, r := range t.results) collectParams(r, out, depth + 1);
+    case ast.TK.Struct, ast.TK.Enum:
+        for (_, a := range t.args) collectParams(a, out, depth + 1);
+    case ast.TK.Interface:
+        for (_, a := range t.args) collectParams(a, out, depth + 1);
+        if (nilS(t.sym)) {
+            for (_, m := range t.methods) collectParams(m.ty, out, depth + 1);
+            for (_, term := range t.terms) collectParams(term, out, depth + 1);
+        }
+    case ast.TK.Union:
+        for (_, a := range t.terms) collectParams(a, out, depth + 1);
+    }
+}
+
+// substAnon is the canonical anonymous type of an implicit generic one after
+// substituting its arguments, whether the result is concrete or still mentions
+// enclosing type parameters.
+func substAnon(c *Checker, t *ast.Type) *ast.Type {
+    g := t.sym;
+    env := makeEnv(g.typeParams, t.args);
+    fields := make([]*ast.FieldInfo);
+    params := make([]*ast.Symbol);
+    for (_, f := range g.fields) {
+        nf := new(ast.FieldInfo);
+        nf.name = f.name; nf.ty = Subst(f.ty, env); nf.bits = f.bits; nf.pack = f.pack; nf.align = f.align; nf.node = f.node;
+        collectParams(nf.ty, &params, 0);
+        fields.append(nf);
+    }
+    key := anonShapeKey(g.isUnion, g.packed, fields);
+    cached, ok := c.anonTypes[key];
+    if (ok) return cached;
+    s := newSym(c, ast.SK.Struct, g.isUnion ? "union" : "struct", g.node);
+    s.anon = true; s.isUnion = g.isUnion; s.packed = g.packed; s.fields = fields; s.state = 2;
+    s.name = anonName(s);
+    if (len(params) > 0) {
+        for (_, p := range params) { if (nilT(p.ty)) p.ty = ParamType(p); }
+        s.typeParams = params;
+    }
+    s.ty = selfType(c, s);
+    c.anonTypes[key] = s.ty;
+    return s.ty;
+}
+
+// anonName spells an anonymous struct or union type: struct { x int; y int; }
+func anonName(s *ast.Symbol) string {
+    out := (s.packed ? "pack " : "") + (s.isUnion ? "union" : "struct") + " {";
+    for (_, f := range s.fields) {
+        out += " ";
+        if (f.pack && !s.packed) out += "pack ";
+        if (f.align > 0) out += "align(" + itoa(f.align) + ") ";
+        out += f.name + " " + TypeString(f.ty);
+        if (f.bits > 0) out += " : " + itoa(f.bits);
+        out += ";";
+    }
+    return out + " }";
 }
 
 // qualifiedSym resolves pkg.Name (and nested member chains on packages).
@@ -815,10 +1248,13 @@ func qualifiedSym(c *Checker, n *ast.Node) *ast.Symbol {
 
 func packageMember(c *Checker, n *ast.Node, p *ast.Package, name string) *ast.Symbol {
     s := p.scope.LookupLocal(name);
+    if (nilS(s)) { ex, ok := p.externs[name]; if (ok && ex.exported) s = ex; }
     qual := n.a.name;
     if (nilS(s) || !s.exported) {
-        if (nilS(s)) diagPkg(c, n, "package " + qual + " has no declaration " + name);
-        else if (s.cexport) diagPkg(c, n, "extern func " + name + " is only visible in package " + qual + "; call it from C or wrap it in an exported Ocean function");
+        _, isExtern := p.externs[name];
+        if (nilS(s) && isExtern) diagPkg(c, n, "extern " + name + " is only visible in package " + qual + "; declare it `export extern` to export it");
+        else if (nilS(s)) diagPkg(c, n, "package " + qual + " has no declaration " + name);
+        else if (s.cexport) diagPkg(c, n, "extern func " + name + " is only visible in package " + qual + "; declare it `export extern func` to export it");
         else diagPkg(c, n, "declaration " + name + " is not exported by package " + qual);
         return zero(*ast.Symbol);
     }
@@ -830,6 +1266,348 @@ func diagPkg(c *Checker, n *ast.Node, msg string) {
     line := n.nameLine > 0 ? n.nameLine : n.line;
     col := n.nameCol > 0 ? n.nameCol : n.col;
     c.diags.Error(n.src.path, line, col, "package", msg);
+}
+
+// shiftWidth is the bit width a shift of type t works in: its integer
+// width, or 64 for an untyped constant.
+func shiftWidth(t *ast.Type) int {
+    if (nilT(t)) return 64;
+    u := Underlying(t);
+    if (u.kind == ast.TK.Int && u.bits > 0) return u.bits;
+    return 64;
+}
+
+// isConstLenExpr reports whether n is syntactically a constant-length
+// candidate (literals, const integer globals, arithmetic/shifts, casts)
+// that should be type-checked before evaluating its constant value.
+func isConstLenExpr(c *Checker, n *ast.Node, depth int) bool {
+    if (nilN(n) || depth > 256) return false;
+    switch (n.kind) {
+    case ast.NK.IntLit: return !n.flag;
+    case ast.NK.Unary:
+        return (n.op == scanner.Kind.Minus || n.op == scanner.Kind.Plus || n.op == scanner.Kind.Caret || n.op == scanner.Kind.Tilde) && isConstLenExpr(c, n.a, depth + 1);
+    case ast.NK.Binary:
+        switch (n.op) {
+        case scanner.Kind.Plus, scanner.Kind.Minus, scanner.Kind.Star, scanner.Kind.Slash, scanner.Kind.Percent,
+            scanner.Kind.Shl, scanner.Kind.Shr, scanner.Kind.Amp, scanner.Kind.Pipe, scanner.Kind.Caret:
+            return isConstLenExpr(c, n.a, depth + 1) && isConstLenExpr(c, n.b, depth + 1);
+        }
+        return false;
+    case ast.NK.Cast: return isConstLenExpr(c, n.a, depth + 1);
+    case ast.NK.Ident:
+        for (_, h := range c.lenHidden) { if (h == n.name) return false; }
+        s := lookup(c, n.name);
+        return !nilS(s) && s.kind == ast.SK.Var && s.global && !nilN(s.decl) && constTop(s.decl.a) && s.lenState != 3;
+    case ast.NK.Member:
+        if (nilN(n.a) || n.a.kind != ast.NK.Ident) return false;
+        ps := lookup(c, n.a.name);
+        if (nilS(ps) || ps.kind != ast.SK.Package) return false;
+        s := ps.importPkg.scope.LookupLocal(n.name);
+        return !nilS(s) && s.exported && s.kind == ast.SK.Var && s.global && !nilN(s.decl) && constTop(s.decl.a) && s.lenState != 3;
+    }
+    return false;
+}
+
+// constLength evaluates an array or buffer length known at compile time:
+// integer literals, const globals with such initializers (also pkg.Name),
+// and unary and binary integer arithmetic on them. A runtime length (a local
+// variable, a call) is not constant.
+func constLength(c *Checker, n *ast.Node, depth int) (int, bool) {
+    if (nilN(n) || depth > 4096) return 0, false;
+    switch (n.kind) {
+    case ast.NK.IntLit:
+        if (n.flag) return 0, false;   // character literals are not lengths
+        return parseLayoutDim(n.text);
+    case ast.NK.Unary:
+        v, ok := constLength(c, n.a, depth + 1);
+        if (!ok) return 0, false;
+        if (n.op == scanner.Kind.Minus) return wrapLen(-v, n.ty);
+        if (n.op == scanner.Kind.Plus) return wrapLen(v, n.ty);
+        if (n.op == scanner.Kind.Caret || n.op == scanner.Kind.Tilde) return wrapLen(-v - 1, n.ty);
+        return 0, false;
+    case ast.NK.Binary:
+        a, aok := constLength(c, n.a, depth + 1);
+        if (!aok) return 0, false;
+        b, bok := constLength(c, n.b, depth + 1);
+        if (!bok) return 0, false;
+        lim := 4611686018427387904;   // keep intermediate values far from overflow
+        if (a > lim || a < -lim || b > lim || b < -lim) return 0, false;
+        r := 0;
+        switch (n.op) {
+        case scanner.Kind.Plus: r = a + b;
+        case scanner.Kind.Minus: r = a - b;
+        case scanner.Kind.Star:
+            if (a != 0 && (b > lim / (a < 0 ? -a : a) || b < -lim / (a < 0 ? -a : a))) return 0, false;
+            r = a * b;
+        case scanner.Kind.Slash: if (b == 0) return 0, false; r = a / b;
+        case scanner.Kind.Percent: if (b == 0) return 0, false; r = a % b;
+        case scanner.Kind.Shl:
+            // a count of at least the operand width gives 0 (SPEC 9.2); a small
+            // operand type shifts within its width (wrapLen); others must not overflow
+            if (b < 0) return 0, false;
+            if (b >= shiftWidth(n.ty)) return wrapLen(0, n.ty);
+            if (b > 62 || a < 0) return 0, false;
+            if (a > (lim >> b)) {
+                u := nilT(n.ty) ? zero(*ast.Type) : Underlying(n.ty);
+                if (nilT(u) || u.kind != ast.TK.Int || u.bits >= 64) return 0, false;
+                a = a & ((1 << u.bits) - 1);
+                if (b >= u.bits) return wrapLen(0, n.ty);
+            }
+            r = a << b;
+        case scanner.Kind.Shr:
+            if (b < 0) return 0, false;
+            sw := shiftWidth(n.ty);
+            if (b >= sw) return wrapLen(0, n.ty);   // SPEC 9.2: 0, even for a negative operand
+            if (b >= 64) {
+                u := nilT(n.ty) ? zero(*ast.Type) : Underlying(n.ty);
+                if (!nilT(u) && u.kind == ast.TK.Int && !u.signed && a < 0) return 0, false;
+                r = a < 0 ? -1 : 0;
+            } else {
+                r = a >> b;
+            }
+        case scanner.Kind.Amp: r = a & b;
+        case scanner.Kind.Pipe: r = a | b;
+        case scanner.Kind.Caret: r = a ^ b;
+        default: return 0, false;
+        }
+        return wrapLen(r, n.ty);
+    case ast.NK.Ident:
+        for (_, h := range c.lenHidden) { if (h == n.name) return 0, false; }
+        return constGlobalValue(c, lookup(c, n.name), depth);
+    case ast.NK.Member:
+        if (nilN(n.a) || n.a.kind != ast.NK.Ident) return 0, false;
+        ps := lookup(c, n.a.name);
+        if (nilS(ps) || ps.kind != ast.SK.Package) return 0, false;
+        s := ps.importPkg.scope.LookupLocal(n.name);
+        if (nilS(s) || !s.exported) return 0, false;
+        return constGlobalValue(c, s, depth);
+    case ast.NK.Sizeof:
+        return sizeofLength(c, n);
+    case ast.NK.Cast:
+        // an integer cast of a constant (2 -> I) wraps at the target type; a
+        // cast through a non-integer type (2 -> float) is not a constant
+        tt := n.ty;
+        if (nilT(tt) && !nilN(n.b)) tt = resolveType(c, n.b);
+        if (!nilT(tt) && Underlying(tt).kind != ast.TK.Int) return 0, false;
+        if (!nilT(n.a.ty) && Underlying(n.a.ty).kind != ast.TK.Int && !isUntyped(n.a.ty)) return 0, false;
+        v, ok := constLength(c, n.a, depth + 1);
+        if (!ok) {
+            // a wide integer literal (or chained cast of one) narrowed to <= 64 bits depends only on its low 64 bits
+            if (!nilT(tt) && Underlying(tt).bits <= 64) {
+                lo, lok := constCastLow64(c, n.a, depth + 1);
+                if (lok) return wrapLen(lo, tt);
+            }
+            return 0, false;
+        }
+        return wrapLen(v, tt);
+    }
+    return 0, false;
+}
+
+func constCastLow64(c *Checker, n *ast.Node, depth int) (int, bool) {
+    if (nilN(n) || depth > 256) return 0, false;
+    if (!hasCharLit(n)) {
+        l := intLiteral(c, n);
+        if (l.ok) {
+            lo := (len(l.mag.limbs) > 0 ? l.mag.limbs[0] : 0) | ((len(l.mag.limbs) > 1 ? l.mag.limbs[1] : 0) << 32);
+            if (l.neg) lo = -lo;
+            return lo, true;
+        }
+    }
+    if (n.kind == ast.NK.Cast) {
+        tt := n.ty;
+        if (nilT(tt) && !nilN(n.b)) tt = resolveType(c, n.b);
+        if (nilT(tt) || Underlying(tt).kind != ast.TK.Int) return 0, false;
+        v, ok := constCastLow64(c, n.a, depth + 1);
+        if (!ok) v, ok = constLength(c, n.a, depth + 1);
+        if (!ok) return 0, false;
+        if (Underlying(tt).bits <= 64) return wrapLen(v, tt);
+        return v, true;
+    }
+    return 0, false;
+}
+
+func hasCharLit(n *ast.Node) bool {
+    for (!nilN(n) && n.kind == ast.NK.Unary && (n.op == scanner.Kind.Minus || n.op == scanner.Kind.Plus)) n = n.a;
+    return !nilN(n) && n.kind == ast.NK.IntLit && n.flag;
+}
+
+// sizeofLength evaluates sizeof(T) or sizeof(expr) as a constant length: the
+// storage size of a type with a fixed layout and no type parameters. A type
+// still being laid out (struct S { b buffer<u8, sizeof(S)>; }) has no size
+// yet, so its sizeof is a cycle.
+func sizeofLength(c *Checker, n *ast.Node) (int, bool) {
+    t := n.tyAlt;
+    if (nilT(t)) {
+        if (!nilT(n.ty)) return 0, false;   // checked before, and not constant
+        // resolve the operand's type (which lays nothing out) and look for a
+        // type it embeds that is still being resolved, before any layout
+        cyc := sizeofCycle(c, n.a, 0);
+        if (!cyc) {
+            t0, isType := typeOfExpr(c, n.a);
+            if (isType && embedsResolving(c, t0, 0)) cyc = true;
+        }
+        if (cyc) {
+            err(c, n, "sizeof depends on the size of a type that is still being laid out (a type cannot contain its own size)");
+            n.ty = tInvalid;
+            return 0, false;
+        }
+        if (!checkConstLen(c, n)) return 0, false;
+        t = n.tyAlt;
+        if (!nilT(t) && embedsResolving(c, t, 0)) {
+            err(c, n, "sizeof depends on the size of a type that is still being laid out (a type cannot contain its own size)");
+            n.ty = tInvalid;
+            return 0, false;
+        }
+    }
+    if (nilT(t) || t.kind == ast.TK.Invalid || HasParams(t) || hasRuntimeLength(t) || c.hasLayoutOverflow(t)) return 0, false;
+    return c.SizeOf(t), true;
+}
+
+// embedsResolving reports a type that holds by value (as a field, at any
+// depth, or as sized buffer or fixed array elements) a struct or defined type
+// whose declaration is being resolved, so its size is not known yet.
+func embedsResolving(c *Checker, t *ast.Type, depth int) bool {
+    seen := make(map[string]bool);
+    return embedsResolvingWalk(c, t, depth, seen);
+}
+
+func embedsResolvingWalk(c *Checker, t *ast.Type, depth int, seen map[string]bool) bool {
+    if (nilT(t) || depth > 64) return false;
+    if (!nilS(t.sym) && (t.kind == ast.TK.Named || t.kind == ast.TK.Struct || t.kind == ast.TK.Enum) && t.sym.state == 1) return true;
+    u := Underlying(t);
+    switch (u.kind) {
+    case ast.TK.Struct:
+        if (!nilS(u.sym)) {
+            if (u.sym.state == 1) return true;
+            key := TypeKey(u);
+            _, busy := seen[key];
+            if (busy) return false;
+            seen[key] = true;
+        }
+        for (_, f := range c.FieldsOf(u)) { if (embedsResolvingWalk(c, f.ty, depth + 1, seen)) return true; }
+    case ast.TK.Enum:
+        if (!nilS(u.sym)) {
+            if (u.sym.state == 1) return true;
+            key := TypeKey(u);
+            _, busy := seen[key];
+            if (busy) return false;
+            seen[key] = true;
+        }
+        for (_, v := range c.VariantsOf(u)) {
+            for (_, vt := range v.types) { if (embedsResolvingWalk(c, vt, depth + 1, seen)) return true; }
+            for (_, f := range v.fields) { if (embedsResolvingWalk(c, f.ty, depth + 1, seen)) return true; }
+            if (!nilT(v.fixedType) && embedsResolvingWalk(c, v.fixedType, depth + 1, seen)) return true;
+        }
+    case ast.TK.Tuple:
+        for (_, r := range u.results) { if (embedsResolvingWalk(c, r, depth + 1, seen)) return true; }
+    case ast.TK.Buffer, ast.TK.Array:
+        if ((u.kind == ast.TK.Buffer && u.len > 0) || (u.kind == ast.TK.Array && u.len >= 0)) return embedsResolvingWalk(c, u.elem, depth + 1, seen);
+    }
+    return false;
+}
+
+// sizeofCycle reports a sizeof operand that names (directly, or as the
+// element of a sized buffer or fixed array, or a field of an anonymous
+// struct) a type whose declaration is being resolved.
+func sizeofCycle(c *Checker, n *ast.Node, depth int) bool {
+    if (nilN(n) || depth > 32) return false;
+    switch (n.kind) {
+    case ast.NK.Ident:
+        s := lookup(c, n.name);
+        if (nilS(s)) return false;
+        if (s.kind == ast.SK.Var && !nilN(s.decl)) return sizeofCycle(c, s.decl.a, depth + 1);   // sizeof(global) of a declared type
+        return (s.kind == ast.SK.Struct || s.kind == ast.SK.Enum || s.kind == ast.SK.TypeDef || s.kind == ast.SK.Alias) && s.state == 1;
+    case ast.NK.Inst: return sizeofCycle(c, n.a, depth + 1);
+    case ast.NK.TArray: return sizeofCycle(c, n.a, depth + 1);
+    case ast.NK.TBuffer: return !nilN(n.b) && sizeofCycle(c, n.a, depth + 1);
+    case ast.NK.TStruct:
+        for (_, f := range n.list) { if (sizeofCycle(c, f.a, depth + 1)) return true; }
+    }
+    return false;
+}
+
+// wrapLen gives a constant's value at its checked integer type (an operation
+// on u8 operands wraps as it does at run time). Without a type (untyped, or
+// not checked yet) the value is unchanged; a 64-bit unsigned value beyond
+// int is not a constant length.
+func wrapLen(v int, t *ast.Type) (int, bool) {
+    if (nilT(t)) return v, true;
+    u := Underlying(t);
+    if (u.kind != ast.TK.Int) return v, true;
+    if (u.bits >= 64) return v, u.signed || v >= 0;
+    v = v & ((1 << u.bits) - 1);
+    if (u.signed && v >= (1 << (u.bits - 1))) v -= 1 << u.bits;
+    return v, true;
+}
+
+// checkConstLen type-checks a constant length expression once, as the
+// runtime-length path does (operands must agree; the result is an integer).
+func checkConstLen(c *Checker, n *ast.Node) bool {
+    if (!nilT(n.ty)) return n.ty.kind != ast.TK.Invalid;
+    errs := c.errors;
+    savedFn := c.fn;
+    c.fn = zero(*FuncCtx);
+    lt := expr(c, n, tInt);
+    if (isUntyped(lt)) lt = defaultType(c, n, lt);
+    c.fn = savedFn;
+    if (!IsInteger(lt) && lt.kind != ast.TK.Invalid) { mismatch(c, n, tInt, lt); return false; }
+    return c.errors == errs && lt.kind != ast.TK.Invalid;
+}
+
+// hasRuntimeLength reports an array with a length known only at run time.
+func hasRuntimeLength(t *ast.Type) bool { return runtimeSized(t, 0) != ""; }
+
+// runtimeSized names a runtime-length array ("array") or runtime-sized
+// buffer ("buffer") anywhere inside a type's elements and pointees.
+func runtimeSized(t *ast.Type, depth int) string {
+    if (nilT(t) || depth > 32) return "";
+    switch (t.kind) {
+    case ast.TK.Array: if (t.len == -1) return "array"; return runtimeSized(t.elem, depth + 1);
+    case ast.TK.Buffer: if (t.len == -1) return "buffer"; return runtimeSized(t.elem, depth + 1);
+    case ast.TK.Ptr, ast.TK.Dyn: return runtimeSized(t.elem, depth + 1);
+    case ast.TK.Map:
+        k := runtimeSized(t.key, depth + 1);
+        if (k != "") return k;
+        return runtimeSized(t.elem, depth + 1);
+    }
+    return "";
+}
+
+// constGlobalValue is the value of a const integer global whose initializer
+// is a constant length expression (evaluated in the global's own package).
+func constGlobalValue(c *Checker, s *ast.Symbol, depth int) (int, bool) {
+    if (nilS(s) || s.kind != ast.SK.Var || !s.global || nilN(s.decl)) return 0, false;
+    if (s.lenState == 2) return s.lenValue, true;
+    if (s.lenState != 0) return 0, false;   // not constant, or a cycle
+    d := s.decl;
+    if (!constTop(d.a) || len(d.list2) != len(d.list)) { s.lenState = 3; return 0, false; }
+    s.lenState = 1;
+    sv := enterSym(c, s);
+    hidden := c.lenHidden;
+    c.lenHidden = make([]string);   // the global's initializer is outside any struct
+    t := resolveType(c, d.a.a);
+    v := 0; ok := false;
+    if (IsInteger(t)) {
+        for (i, id := range d.list) {
+            if (id.name == s.name) {
+                init := d.list2[i];
+                if (isConstLenExpr(c, init, depth + 1) && !checkConstLen(c, init)) break;
+                r, rok := constLength(c, init, depth + 1);
+                if (rok && nilT(init.ty)) {
+                    if (checkConstLen(c, init)) { r, rok = constLength(c, init, depth + 1); }
+                    else rok = false;
+                }
+                if (rok) { w, wok := wrapLen(r, t); r = w; rok = wok; }
+                v = r; ok = rok;
+                break;
+            }
+        }
+    }
+    c.lenHidden = hidden;
+    leave(c, sv);
+    s.lenState = ok ? 2 : 3; s.lenValue = v;
+    return v, ok;
 }
 
 func parseLayoutDim(text string) (int, bool) {

@@ -201,6 +201,7 @@ func genVarDecl(g *Gen, n *ast.Node) {
             }
             if (u.kind == ast.TK.Buffer && u.len == -1 && !nilN(vt.lenNode)) {
                 cnt := genI64Index(g, vt.lenNode);
+                lengthCheck(g, vt.lenNode, cnt.r);
                 emit(g, "store ptr " + runtimeBuffer(g, u.elem, cnt.r) + ", ptr " + p);
                 setBufLen(g, id.sym, cnt.r);
                 continue;
@@ -551,6 +552,18 @@ func releaseDeferItem(g *Gen, rec string, items []V, i int, checkFlag bool) {
 }
 
 // genDefer captures the callee and arguments now and registers a thunk record.
+// deferredSizedArg captures a sized buffer argument of a deferred C call as a
+// deferred Ocean call does: a stable lvalue is borrowed, so the call reads and
+// writes the caller's storage when it runs; anything else is copied now.
+func deferredSizedArg(g *Gen, a *ast.Node, pt *ast.Type) V {
+    v := argValue(g, a, pt);
+    if (v.borrowed && !v.fresh && !isStableLvalue(g, a)) {
+        v = copyV(g, load(g, v.t, v.r));
+        v.borrowed = true;
+    }
+    return v;
+}
+
 func genDefer(g *Gen, n *ast.Node) {
     c := n.a;
     items := make([]V);
@@ -613,7 +626,11 @@ func genDefer(g *Gen, n *ast.Node) {
         if (c.a.kind == ast.NK.Inst && !nilT(c.a.ty)) ft = sub(g, c.a.ty);
         callee = recordGenericIfaceCall(g, ifaceT, mem.text, c, ft);
     }
-    if (kind == 6) items.append(ffiCapture(g, c)...);
+    if (kind == 6) {
+        captured, _ := ffiCapture(g, c, true);
+        items.append(captured...);
+        items.append(mkV("null", check.TVoidPtr()));   // cell list for deferred .data scratch copies
+    }
     else if (kind == 8) {
         recv := memberOf(c).a;
         rt := derefType(typeOf(g, recv));
@@ -670,13 +687,14 @@ func genDefer(g *Gen, n *ast.Node) {
         // extern: copy owned values at defer time before converting string data in the thunk
         cdups := 0;
         for (i, a := range c.list) {
-            if (i < len(c.sym.ty.params) && a.kind == ast.NK.Member && a.sem == ast.Sem.ArrayData && under(derefType(typeOf(g, a.a))).kind == ast.TK.String) {
+            if (stringData(g, a)) {   // a fixed argument or a variadic extra
                 sv := genExpr(g, a.a);
                 for (sv.t.kind == ast.TK.Ptr) sv = load(g, sv.t.elem, sv.r);
                 items.append(copyV(g, sv));
                 cdups++;
                 continue;
             }
+            if (i < len(c.sym.ty.params) && isSizedBuffer(c.sym.ty.params[i])) { items.append(deferredSizedArg(g, a, c.sym.ty.params[i])); continue; }
             v := genExpr(g, a);
             if (i < len(c.sym.ty.params)) v = conv(g, v, c.sym.ty.params[i]);
             v = copyV(g, v);
@@ -708,7 +726,7 @@ func genDefer(g *Gen, n *ast.Node) {
         }
         if (indirectDeferCapture(v.t)) {
             h := tmp(g);
-            emit(g, h + " = call ptr @oc_alloc(i64 " + itoa(sizeOf(g, v.t)) + ")");
+            emitAlloc(g, h, sizeOf(g, v.t), alignOf(g, v.t));
             store(g, v.t, h, v);
             emit(g, "store ptr " + h + ", ptr " + slot);
         } else store(g, v.t, slot, v);
@@ -741,12 +759,16 @@ func deferThunk(g *Gen, site0 *ast.Node, c *ast.Node, kind int, callee string, f
             emit(g, "call void @oc_free(ptr " + p + ")");
             continue;
         }
+        if (kind == 6 && i == len(items) - 1) {
+            emit(g, "call void @oc_cell_drop(ptr " + deferSlot(g, "%rec", i) + ")");
+            continue;
+        }
         releaseDeferItem(g, "%rec", items, i, true);
     }
     term(g, "ret void");
     label(g, run);
     vals := make([]V);
-    argCount := kind == 3 ? len(c.list) : len(items);
+    argCount := kind == 3 ? len(c.list) : (kind == 6 ? len(items) - 1 : len(items));
     for (i := 0; i < argCount; i++) {
         v := items[i];
         slot := deferSlot(g, "%rec", i);
@@ -763,7 +785,10 @@ func deferThunk(g *Gen, site0 *ast.Node, c *ast.Node, kind int, callee string, f
         emit(g, "call void @oc_recover(ptr " + out + ")");
         if (g.trackTemps) emit(g, "call void @oc_drop(ptr " + out + ", ptr " + desc(g, check.TAny()) + ")");
     } else if (kind == 6) {
-        ffiCall(g, c.sym, vals, check.TVoid());
+        dups := new(CDups);
+        dups.slot = deferSlot(g, "%rec", len(items) - 1);
+        ffiCall(g, c.sym, ffiStringData(g, c, vals, dups), check.TVoid());
+        cdupRelease(g, dups);
     } else if (kind == 10) {
         if (c.text == "len") {
             if (len(vals) > 0 && under(vals[0].t).kind != ast.TK.Int) collectionLen(g, vals[0]);
@@ -817,7 +842,7 @@ func deferThunk(g *Gen, site0 *ast.Node, c *ast.Node, kind int, callee string, f
                     continue;
                 }
                 p := tmp(g);
-                emit(g, p + " = call ptr @oc_arr_insert(ptr " + slot + ", i64 " + index + ", i64 1, i64 " + itoa(es) + ", i64 " + st + ")");
+                emitArrInsert(g, p, slot, index, "1", elem, st);
                 store(g, elem, p, v);
                 moveDeferCapture(g, items, i);
                 if (homogeneous(rt)) homCheckSlot(g, rt, slot, index, "1");
@@ -858,34 +883,32 @@ func deferThunk(g *Gen, site0 *ast.Node, c *ast.Node, kind int, callee string, f
         s := c.sym;
         declareExtern(g, s);
         eft := s.ty;
-        sig := cRet(eft.results) + " (";
-        for (i, p := range eft.params) { if (i > 0) sig += ", "; sig += ll(under(p)); } // no attributes in a function type
-        if (eft.variadic) sig += len(eft.params) > 0 ? ", ..." : "...";
-        sig += ")";
+        csig := cSigOf(g, eft);
         scratch := make([]int);
         cdupIdx := len(c.list);
         args := "";
+        gpr := csig.gpr; fpr := csig.fpr;
         for (i, v0 := range vals) {
             v := v0;
+            if (c.list[i].kind == ast.NK.Member && c.list[i].sem == ast.Sem.ArrayData && under(v.t).kind == ast.TK.String) {
+                p := tmp(g); emit(g, p + " = call ptr @oc_str_cdup(ptr " + v.r + ")");
+                emit(g, "store ptr " + p + ", ptr " + deferSlot(g, "%rec", cdupIdx));
+                scratch.append(cdupIdx);
+                cdupIdx++;
+                if (args != "") args += ", ";
+                if (i < len(eft.params)) args += cArgText(g, csig.params[i], mkV(p, eft.params[i]));
+                else args += cExtraArg(g, mkV(p, typeOf(g, c.list[i])), &gpr, &fpr);
+                continue;
+            }
             if (i < len(eft.params)) {
-                if (c.list[i].kind == ast.NK.Member && c.list[i].sem == ast.Sem.ArrayData && under(v.t).kind == ast.TK.String) {
-                    p := tmp(g); emit(g, p + " = call ptr @oc_str_cdup(ptr " + v.r + ")");
-                    emit(g, "store ptr " + p + ", ptr " + deferSlot(g, "%rec", cdupIdx));
-                    scratch.append(cdupIdx);
-                    cdupIdx++;
-                    if (args != "") args += ", ";
-                    args += cParam(eft.params[i]) + " " + p;
-                    continue;
-                }
                 if (args != "") args += ", ";
-                args += cParam(eft.params[i]) + " " + v.r;
+                args += cArgText(g, csig.params[i], v);
             } else {
-                v = promoteVariadic(g, v);
                 if (args != "") args += ", ";
-                args += ll(v.t) + " " + v.r;
+                args += cExtraArg(g, v, &gpr, &fpr);
             }
         }
-        emit(g, "call " + sig + " @\"" + s.name + "\"(" + args + ")");
+        cEmitCall(g, s, csig, args, check.TVoid());
         for (_, idx := range scratch) {
             sl := deferSlot(g, "%rec", idx);
             p := tmp(g); emit(g, p + " = load ptr, ptr " + sl);

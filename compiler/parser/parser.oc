@@ -3,6 +3,7 @@ import "github.com/ocean-foundation/ocean/compiler/ast";
 import "github.com/ocean-foundation/ocean/compiler/diag";
 import "github.com/ocean-foundation/ocean/compiler/scanner";
 import "github.com/ocean-foundation/ocean/compiler/legacy";
+import "github.com/ocean-foundation/ocean/compiler/util";
 
 struct Parser {
     src *ast.Source;
@@ -265,9 +266,35 @@ func recoverTop(p *Parser, start int) {
     for (!is(p, scanner.Kind.EOF)) {
         k := tk(p);
         t := tok(p);
-        if (t.col == 1 && (k == scanner.Kind.KwFunc || k == scanner.Kind.KwStruct || k == scanner.Kind.KwEnum ||
+        if (t.col == 1 && (k == scanner.Kind.KwFunc || k == scanner.Kind.KwStruct || k == scanner.Kind.KwUnion || k == scanner.Kind.KwEnum ||
             k == scanner.Kind.KwInterface || k == scanner.Kind.KwType || k == scanner.Kind.KwImport ||
             k == scanner.Kind.KwExtern || k == scanner.Kind.Ident)) return;
+        next(p);
+    }
+}
+
+// recoverInBlock skips a failed declaration inside a target block: to the
+// next declaration that starts a line outside the braces the failed one
+// opened, or to the block's closing brace. Declarations in a block are
+// usually indented, so recoverTop's column-1 rule would skip the block.
+func recoverInBlock(p *Parser, start int) {
+    if (p.pos <= start) next(p);
+    depth := 0;
+    for (i := start; i < p.pos; i++) {
+        k := p.toks[i].kind;
+        if (k == scanner.Kind.LBrace) depth++;
+        else if (k == scanner.Kind.RBrace && depth > 0) depth--;
+    }
+    for (!is(p, scanner.Kind.EOF)) {
+        k := tk(p);
+        t := tok(p);
+        if (k == scanner.Kind.RBrace) {
+            if (depth == 0) return;
+            depth--;
+        } else if (k == scanner.Kind.LBrace) depth++;
+        else if (depth == 0 && p.pos > 0 && p.toks[p.pos - 1].line != t.line && (k == scanner.Kind.KwFunc || k == scanner.Kind.KwStruct ||
+            k == scanner.Kind.KwUnion || k == scanner.Kind.KwEnum || k == scanner.Kind.KwInterface || k == scanner.Kind.KwType ||
+            k == scanner.Kind.KwImport || k == scanner.Kind.KwExtern || k == scanner.Kind.Ident)) return;
         next(p);
     }
 }
@@ -284,6 +311,28 @@ func topLevel(p *Parser, f *ast.Node) {
         err(p, "Branch statement is not valid in this context"); return;
     }
     if (k == scanner.Kind.KwAsm) { err(p, "asm blocks are only allowed inside functions"); return; }
+    if (k == scanner.Kind.KwConst) { err(p, "const qualifies a type: declare an immutable global as name: const T = value;"); return; }
+    if (isTargetBlock(p)) {
+        p.depth++;
+        if (p.depth > 400) { err(p, "Parser nesting limit exceeded"); p.depth--; return; }
+        // Declarations of a matching block join the file; others are parsed and dropped.
+        dest := targetHeader(p) ? f : node(p, ast.NK.File);
+        if (p.failed) { p.depth--; return; }
+        for (!is(p, scanner.Kind.RBrace) && !is(p, scanner.Kind.EOF)) {
+            start := p.pos;
+            topLevel(p, dest);
+            if (p.failed) {
+                if (!p.recover) { p.depth--; return; }
+                p.anyError = true;
+                p.failed = false;
+                recoverInBlock(p, start);
+            }
+        }
+        p.depth--;
+        if (!accept(p, scanner.Kind.RBrace)) { err(p, "Expected '}' to close target block"); return; }
+        accept(p, scanner.Kind.Semi);
+        return;
+    }
     if (isIdent(p, "forward") && peek(p, 1) == scanner.Kind.KwPanic) { err(p, "Forward panic is only allowed inside a function"); return; }
     d := declaration(p, true);
     if (!ast.Nil(d)) { f.list.append(d); return; }
@@ -300,13 +349,31 @@ func declaration(p *Parser, top bool) *ast.Node {
         if (!top && peek(p, 1) != scanner.Kind.Ident) return zero(*ast.Node);
         return funcDecl(p);
     }
+    if (isIdent(p, "export") && peek(p, 1) == scanner.Kind.KwExtern && peek(p, 2) != scanner.Kind.Dot) {
+        // `export` is contextual: only before an extern declaration or extern func
+        if (!top) { err(p, "Extern declarations are only allowed at file scope"); return zero(*ast.Node); }
+        line := tok(p).line; col := tok(p).col; off := tok(p).off;
+        next(p);
+        d := peek(p, 1) == scanner.Kind.KwFunc ? externFuncDecl(p) : externDecl(p);
+        d.export = true;
+        d.line = line; d.col = col; d.off = off;
+        return d;
+    }
     if (k == scanner.Kind.KwExtern) {
         if (peek(p, 1) == scanner.Kind.Dot) return zero(*ast.Node);
         if (!top) { err(p, "Extern declarations are only allowed at file scope"); return zero(*ast.Node); }
         if (peek(p, 1) == scanner.Kind.KwFunc) return externFuncDecl(p);
         return externDecl(p);
     }
-    if (k == scanner.Kind.KwStruct) return structDecl(p);
+    if ((k == scanner.Kind.KwStruct || k == scanner.Kind.KwUnion) && peek(p, 1) != scanner.Kind.LBrace) return structDecl(p);
+    if (packStruct(p) && peek(p, 2) != scanner.Kind.LBrace) {
+        start := tok(p);
+        next(p);
+        d := structDecl(p);
+        d.flag2 = true;
+        d.line = start.line; d.col = start.col; d.off = start.off;
+        return d;
+    }
     if (k == scanner.Kind.KwEnum) return enumDecl(p);
     if (k == scanner.Kind.KwInterface && peek(p, 1) == scanner.Kind.Ident) return interfaceDecl(p);
     if (k == scanner.Kind.KwType) return typeDecl(p);
@@ -411,18 +478,29 @@ func startsType(p *Parser) bool {
     k := tk(p);
     return k == scanner.Kind.Ident || k == scanner.Kind.KwAny || k == scanner.Kind.Star || k == scanner.Kind.LBrack ||
         k == scanner.Kind.KwFunc || k == scanner.Kind.KwMixed || k == scanner.Kind.KwVarint || k == scanner.Kind.KwVaruint ||
-        k == scanner.Kind.KwInterface || k == scanner.Kind.KwStruct || k == scanner.Kind.Tilde;
+        k == scanner.Kind.KwInterface || k == scanner.Kind.KwStruct || k == scanner.Kind.KwUnion || k == scanner.Kind.Tilde || k == scanner.Kind.KwConst ||
+        (k == scanner.Kind.KwExtern && peek(p, 1) == scanner.Kind.KwFunc);
 }
 
 // paramList parses '(' ... ')' for parameters (allowVariadic) or results.
 func paramList(p *Parser, allowVariadic bool, what string) []*ast.Node {
+    return paramListOpts(p, allowVariadic, what, false);
+}
+
+func paramListOpts(p *Parser, allowVariadic bool, what string, allowBarePack bool) []*ast.Node {
     out := make([]*ast.Node);
     if (!expect(p, scanner.Kind.LParen, "Expected function parameter list")) return out;
     elems := make([]*paramElem);
     anyNamed := false;
     for (!is(p, scanner.Kind.RParen) && !is(p, scanner.Kind.EOF)) {
         e := new(paramElem);
-        if ((is(p, scanner.Kind.Ident) || is(p, scanner.Kind.Blank)) && (peek(p, 1) == scanner.Kind.Comma || peek(p, 1) == scanner.Kind.RParen)) {
+        if (packStruct(p) && peek(p, 2) == scanner.Kind.LBrace) {
+            if (!allowBarePack) {
+                err(p, "unnamed packed parameter requires '_': write '_ " + tok(p).text + " " + peekTok(p, 1).text + " { ... }'");
+                return out;
+            }
+            e.ty = constraintChecked(p);
+        } else if ((is(p, scanner.Kind.Ident) || is(p, scanner.Kind.Blank)) && (peek(p, 1) == scanner.Kind.Comma || peek(p, 1) == scanner.Kind.RParen)) {
             e.bare = true; e.name = tok(p).text; e.nameNode = node(p, ast.NK.Ident); e.nameNode.name = e.name;
             finish(p, e.nameNode); next(p);
         } else if ((is(p, scanner.Kind.Ident) || is(p, scanner.Kind.Blank)) && namedParamFollows(p) && !unnamedMapParam(p)) {
@@ -496,12 +574,13 @@ func namedParamFollows(p *Parser) bool {
     if (k == scanner.Kind.Dot) return peek(p, 2) == scanner.Kind.Dot;
     return k == scanner.Kind.Ident || k == scanner.Kind.KwAny || k == scanner.Kind.Star || k == scanner.Kind.LBrack ||
         k == scanner.Kind.KwFunc || k == scanner.Kind.KwMixed || k == scanner.Kind.KwVarint || k == scanner.Kind.KwVaruint ||
-        k == scanner.Kind.KwInterface || k == scanner.Kind.KwStruct || k == scanner.Kind.Tilde;
+        k == scanner.Kind.KwInterface || k == scanner.Kind.KwStruct || k == scanner.Kind.KwUnion || k == scanner.Kind.Tilde || k == scanner.Kind.KwConst ||
+        (k == scanner.Kind.KwExtern && peek(p, 2) == scanner.Kind.KwFunc);
 }
 
 // results parses an optional result list after parameters.
 func results(p *Parser) []*ast.Node {
-    if (is(p, scanner.Kind.LParen)) return paramList(p, false, "result");
+    if (is(p, scanner.Kind.LParen)) return paramListOpts(p, false, "result", true);
     out := make([]*ast.Node);
     if (startsType(p) && !is(p, scanner.Kind.LBrace)) {
         n := node(p, ast.NK.Param);
@@ -634,12 +713,29 @@ func externFuncDecl(p *Parser) *ast.Node {
 func externDecl(p *Parser) *ast.Node {
     n := node(p, ast.NK.Extern);
     next(p);
+    // `thread_local` (contextual) declares a thread-local C variable when a
+    // type and a name follow it
+    if (isIdent(p, "thread_local") && peek(p, 1) != scanner.Kind.Semi && peek(p, 1) != scanner.Kind.LParen &&
+        peek(p, 1) != scanner.Kind.Dot && peek(p, 1) != scanner.Kind.Lt &&
+        !(peek(p, 1) == scanner.Kind.Ident && (peek(p, 2) == scanner.Kind.Semi || peek(p, 2) == scanner.Kind.LParen || peek(p, 2) == scanner.Kind.KwAsm))) {
+        next(p);
+        n.flag2 = true;
+    }
     if (isIdent(p, "void") && peek(p, 1) == scanner.Kind.Ident) next(p);
     else n.a = typeChecked(p);
     if (!is(p, scanner.Kind.Ident)) { err(p, "Expected extern function name after return type"); return n; }
     n.name = tok(p).text; n.nameLine = tok(p).line; n.nameCol = tok(p).col;
     next(p);
-    if (!accept(p, scanner.Kind.LParen)) { err(p, "Expected extern function parameter list"); return n; }
+    if (is(p, scanner.Kind.KwAsm) || is(p, scanner.Kind.Semi)) {
+        // extern T name; declares a C global variable
+        if (!asmLabel(p, n)) return n;
+        if (!accept(p, scanner.Kind.Semi)) { err(p, "Expected semicolon after extern variable"); return n; }
+        if (ast.Nil(n.a)) { err(p, "An extern variable cannot be void"); return n; }
+        n.flag3 = true;
+        return finish(p, n);
+    }
+    if (!accept(p, scanner.Kind.LParen)) { err(p, "Expected extern function parameter list, or ';' for an extern variable"); return n; }
+    if (n.flag2) { err(p, "Only extern variables can be thread_local"); return n; }
     if (isIdent(p, "void") && peek(p, 1) == scanner.Kind.RParen) { next(p); }
     else {
         for (!is(p, scanner.Kind.RParen) && !is(p, scanner.Kind.EOF)) {
@@ -658,16 +754,96 @@ func externDecl(p *Parser) *ast.Node {
         }
     }
     if (!accept(p, scanner.Kind.RParen)) { err(p, "Expected comma or closing parenthesis"); return n; }
+    if (!asmLabel(p, n)) return n;
     expect(p, scanner.Kind.Semi, "Expected semicolon after extern function");
     return finish(p, n);
+}
+
+// asmLabel parses an optional `asm("symbol")` after an extern declaration's
+// name or parameters into n.text: the assembler symbol it binds, as in C.
+func asmLabel(p *Parser, n *ast.Node) bool {
+    if (!accept(p, scanner.Kind.KwAsm)) return true;
+    if (!accept(p, scanner.Kind.LParen)) { err(p, "Expected ( after asm"); return false; }
+    if (!is(p, scanner.Kind.Str)) { err(p, "Expected the quoted C symbol name in asm(\"...\")"); return false; }
+    label := tok(p).text;
+    next(p);
+    if (label == "") { err(p, "An asm symbol name cannot be empty"); return false; }
+    for (i := 0; i < len(label); i++) {
+        c := label[i];
+        ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c == '.' || c == '@';
+        if (!ok) { err(p, "An asm symbol name may contain only letters, digits, '_', '$', '.' and '@'"); return false; }
+    }
+    n.text = label;
+    if (!accept(p, scanner.Kind.RParen)) { err(p, "Expected ) after the asm symbol name"); return false; }
+    return true;
+}
+
+// packStruct reports whether the cursor is at `pack struct` or `pack union`
+// (pack is a contextual word).
+func packStruct(p *Parser) bool {
+    return isIdent(p, "pack") && (peek(p, 1) == scanner.Kind.KwStruct || peek(p, 1) == scanner.Kind.KwUnion);
+}
+
+// fieldModifier reports whether the cursor is at a field's `pack` or
+// `align(n)` modifier rather than at a field named pack or align: `pack`
+// modifies a field when a field name and the start of a type follow it.
+func fieldModifier(p *Parser) bool {
+    if (isIdent(p, "align")) return peek(p, 1) == scanner.Kind.LParen;
+    if (!isIdent(p, "pack") || (peek(p, 1) != scanner.Kind.Ident && peek(p, 1) != scanner.Kind.Blank)) return false;
+    k := peek(p, 2);
+    if (peekTok(p, 1).text == "align" && k == scanner.Kind.LParen) return true;
+    if (k == scanner.Kind.LBrack) {
+        // `pack map[int]int;` is a field named pack of a map type, while
+        // `pack map []int;` / `pack map [4]int;` packs an array field named map
+        if (peekTok(p, 1).text == "map") {
+            k3 := peek(p, 3);
+            if (k3 != scanner.Kind.RBrack && k3 != scanner.Kind.Int && k3 != scanner.Kind.LParen && k3 != scanner.Kind.Dot &&
+                !(k3 == scanner.Kind.Ident && peekTok(p, 3).text == "sizeof")) return false;
+        }
+        // `pack xs [4]int;` modifies xs, but `pack List[int];` is a field named pack
+        depth := 0;
+        for (i := 2; ; i++) {
+            ki := peek(p, i);
+            if (ki == scanner.Kind.EOF) return false;
+            if (ki == scanner.Kind.LBrack) depth++;
+            else if (ki == scanner.Kind.RBrack) {
+                depth--;
+                if (depth == 0) {
+                    after := peek(p, i + 1);
+                    return after != scanner.Kind.Semi && after != scanner.Kind.RBrace && after != scanner.Kind.Colon && after != scanner.Kind.Comma;
+                }
+            }
+        }
+    }
+    // `pack a, b u16;` groups names: a field named pack has a type, not a comma, after its name
+    return k == scanner.Kind.Comma || k == scanner.Kind.Ident || k == scanner.Kind.KwAny || k == scanner.Kind.Star ||
+        k == scanner.Kind.KwFunc || k == scanner.Kind.KwMixed || k == scanner.Kind.KwVarint || k == scanner.Kind.KwVaruint ||
+        k == scanner.Kind.KwInterface || k == scanner.Kind.KwStruct || k == scanner.Kind.KwUnion ||
+        (k == scanner.Kind.KwExtern && peek(p, 3) == scanner.Kind.KwFunc);
 }
 
 func fieldDecls(p *Parser, n *ast.Node, valueNames map[string]bool) {
     for (!is(p, scanner.Kind.RBrace) && !is(p, scanner.Kind.EOF)) {
         if (accept(p, scanner.Kind.Semi)) continue;
+        // `pack` and `align(n)` modifiers apply to every name in the declaration
+        pack := false;
+        alignExpr := zero(*ast.Node);
+        for (fieldModifier(p)) {
+            if (isIdent(p, "pack")) {
+                if (pack) { err(p, "Duplicate pack modifier"); return; }
+                pack = true;
+                next(p);
+                continue;
+            }
+            if (!ast.Nil(alignExpr)) { err(p, "Duplicate align modifier"); return; }
+            next(p); next(p);
+            alignExpr = expr(p);
+            if (p.failed) return;
+            if (!accept(p, scanner.Kind.RParen)) { err(p, "Expected closing parenthesis after alignment"); return; }
+        }
         names := make([]*ast.Node);
         for (;;) {
-            if (!is(p, scanner.Kind.Ident)) { err(p, "Expected struct field name before type"); return; }
+            if (!is(p, scanner.Kind.Ident) && !is(p, scanner.Kind.Blank)) { err(p, "Expected struct field name before type"); return; }
             f := node(p, ast.NK.Field);
             f.name = tok(p).text; f.nameLine = f.line; f.nameCol = f.col;
             _, dupValue := valueNames[f.name];
@@ -686,7 +862,7 @@ func fieldDecls(p *Parser, n *ast.Node, valueNames map[string]bool) {
             bits = v;
             next(p);
         }
-        for (_, f := range names) { f.a = t; f.ival = bits; finish(p, f); n.list.append(f); }
+        for (_, f := range names) { f.a = t; f.ival = bits; f.flag2 = pack; f.c = alignExpr; finish(p, f); n.list.append(f); }
         if (!accept(p, scanner.Kind.Semi)) {
             if (is(p, scanner.Kind.RBrace)) break;
             err(p, "Expected semicolon after struct fields"); return;
@@ -716,13 +892,26 @@ func smallInt(text string) int {
     return v;
 }
 
+// structDecl parses a struct, or a C-style union (all fields share storage).
 func structDecl(p *Parser) *ast.Node {
     n := node(p, ast.NK.Struct);
+    n.flag = is(p, scanner.Kind.KwUnion);
+    what := n.flag ? "union" : "struct";
     next(p);
-    if (!is(p, scanner.Kind.Ident)) { err(p, "Expected struct name"); return n; }
+    if (!is(p, scanner.Kind.Ident)) { err(p, "Expected " + what + " name"); return n; }
     n.name = tok(p).text; n.nameLine = tok(p).line; n.nameCol = tok(p).col;
     if (n.name == "array") { err(p, "array is a reserved type name"); return n; }
     next(p);
+    if (n.flag) {
+        if (is(p, scanner.Kind.Lt) || is(p, scanner.Kind.LBrack)) { err(p, "Unions cannot have type parameters"); return n; }
+        if (is(p, scanner.Kind.LParen)) { err(p, "Unions cannot have value parameters"); return n; }
+        if (!accept(p, scanner.Kind.LBrace)) { err(p, "Expected union body"); return n; }
+        valueNames: map[string]bool;
+        fieldDecls(p, n, valueNames);
+        for (_, f := range n.list) { if (f.ival > 0) { errNode(p, f, "Union fields cannot be bitfields"); return n; } }
+        expect(p, scanner.Kind.RBrace, "Expected end of block");
+        return finish(p, n);
+    }
     n.list3 = typeParams(p, false);
     valueNames: map[string]bool;
     if (is(p, scanner.Kind.LParen)) {
@@ -890,6 +1079,23 @@ func typeDecl(p *Parser) *ast.Node {
     n.name = tok(p).text; n.nameLine = tok(p).line; n.nameCol = tok(p).col;
     if (n.name == "array") { err(p, "array is a reserved type name"); return n; }
     next(p);
+    packed := false;
+    if (packStruct(p) && peek(p, 2) == scanner.Kind.LBrace) { packed = true; next(p); }
+    if ((is(p, scanner.Kind.KwStruct) || is(p, scanner.Kind.KwUnion)) && peek(p, 1) == scanner.Kind.LBrace) {
+        // type name struct { ... } declares exactly what struct name { ... } does
+        s := node(p, ast.NK.Struct);
+        s.flag2 = packed;
+        s.line = n.line; s.col = n.col; s.off = n.off;
+        s.name = n.name; s.nameLine = n.nameLine; s.nameCol = n.nameCol;
+        s.flag = is(p, scanner.Kind.KwUnion);
+        next(p); next(p);
+        valueNames: map[string]bool;
+        fieldDecls(p, s, valueNames);
+        if (s.flag) { for (_, f := range s.list) { if (f.ival > 0) { errNode(p, f, "Union fields cannot be bitfields"); return s; } } }
+        expect(p, scanner.Kind.RBrace, "Expected end of block");
+        accept(p, scanner.Kind.Semi);
+        return finish(p, s);
+    }
     if (accept(p, scanner.Kind.Assign)) n.flag = true;
     n.a = typeChecked(p);
     expect(p, scanner.Kind.Semi, "Expected semicolon after type declaration");
@@ -1003,4 +1209,49 @@ func ParseExpression(src *ast.Source, diags *diag.List) (*ast.Node, bool) {
     p.src = src; p.toks = src.tokens; p.diags = diags; p.trial = 1;
     e := expr(p);
     return e, !p.failed && is(p, scanner.Kind.EOF);
+}
+
+// ---- target blocks ----
+
+// isTargetBlock recognizes the contextual keyword: `target` followed by a
+// selector, which no expression statement can begin with.
+func isTargetBlock(p *Parser) bool {
+    return isIdent(p, "target") && (peek(p, 1) == scanner.Kind.Ident || peek(p, 1) == scanner.Kind.Bang);
+}
+
+func targetArch(s string) bool { return s == "x86_64" || s == "aarch64" || s == "riscv64" || s == "wasm"; }
+func targetPlatform(s string) bool { return s == "linux" || s == "macos" || s == "windows" || s == "js"; }
+
+// targetHeader consumes `target selectors {` and reports whether the block
+// applies to the build target: some positive selector matches (or there are
+// none) and no negated selector does.
+func targetHeader(p *Parser) bool {
+    next(p);
+    t := util.BuildTarget();
+    positive := false; matched := false; excluded := false;
+    for (;;) {
+        neg := accept(p, scanner.Kind.Bang);
+        if (!is(p, scanner.Kind.Ident)) { err(p, "Expected target selector (an architecture, a platform, arch/platform, or native)"); return false; }
+        first := tok(p).text;
+        next(p);
+        m := false;
+        if (accept(p, scanner.Kind.Slash)) {
+            if (!is(p, scanner.Kind.Ident)) { err(p, "Expected platform after '/' in target selector"); return false; }
+            plat := tok(p).text;
+            if (!targetArch(first) || !targetPlatform(plat)) { err(p, "Target selector " + first + "/" + plat + " must be architecture/platform, such as aarch64/linux"); return false; }
+            known := false;
+            for (_, k := range util.KnownTargets()) { if (k.arch == first && k.system == plat) known = true; }
+            if (!known) { err(p, "Unsupported target " + first + "/" + plat); return false; }
+            next(p);
+            m = t.arch == first && t.system == plat;
+        } else if (first == "native") m = !t.Wasm();
+        else if (targetArch(first)) m = t.arch == first;
+        else if (targetPlatform(first)) m = t.system == first;
+        else { err(p, "Unknown target selector " + first + "; expected x86_64, aarch64, riscv64, wasm, linux, macos, windows, js, or native"); return false; }
+        if (neg) { if (m) excluded = true; }
+        else { positive = true; if (m) matched = true; }
+        if (!accept(p, scanner.Kind.Comma)) break;
+    }
+    if (!accept(p, scanner.Kind.LBrace)) { err(p, "Expected '{' after target selectors"); return false; }
+    return (matched || !positive) && !excluded;
 }

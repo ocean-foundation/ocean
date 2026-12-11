@@ -31,9 +31,9 @@ struct OcType {
     const OcType *under;
 };
 enum { K_INT = 1, K_FLOAT, K_BOOL, K_STRING, K_PTR, K_DYN, K_ARRAY, K_BUFFER, K_MAP, K_STRUCT, K_ENUM, K_IFACE, K_FUNC, K_BUFLIST, K_CELLLIST, K_ENVPIN, K_RESULTESC };
-enum { F_SIGNED = 1, F_OWNED = 2, F_VARW = 4, F_MIXED = 8, F_NAMED = 16 };
+enum { F_SIGNED = 1, F_OWNED = 2, F_VARW = 4, F_MIXED = 8, F_NAMED = 16, F_UNION = 32 };
 
-typedef struct OcArr { int64_t len, cap; char *data; } OcArr;
+typedef struct OcArr { int64_t len, cap; char *data; int64_t align; } OcArr;
 typedef struct { const OcType *t; void *data; } OcAny;
 typedef struct { const char *file; int64_t line, col, caret; const char *text; } OcSite;
 typedef struct OcDefer {
@@ -104,9 +104,7 @@ static void report_allocs(void) {
         (long long)__atomic_load_n(&alloc_count, __ATOMIC_RELAXED),
         (long long)__atomic_load_n(&alloc_total, __ATOMIC_RELAXED));
 }
-void *oc_alloc(int64_t n) {
-    if (n < 0 || (uint64_t)n > SIZE_MAX) __builtin_trap();
-    size_t sz = n == 0 ? 1 : (size_t)n;
+static void record_alloc_stat(int64_t n) {
     if (__atomic_load_n(&alloc_stats, __ATOMIC_RELAXED) < 0) {
         int enabled = getenv("OC_ALLOC_STATS") != NULL;
         int expected = -1;
@@ -118,13 +116,108 @@ void *oc_alloc(int64_t n) {
         __atomic_fetch_add(&alloc_count, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&alloc_total, n, __ATOMIC_RELAXED);
     }
+}
+#ifdef _WIN32
+#include <malloc.h>
+/* Track over-aligned (>16) Windows allocations so oc_free calls _aligned_free
+ * on them while still calling C's free() on ordinary and C-allocated pointers. */
+static atomic_flag win_al_lock = ATOMIC_FLAG_INIT;
+static void **win_al_tab;
+static size_t win_al_cap, win_al_used, win_al_len;
+static void win_al_lock_acquire(void) { while (atomic_flag_test_and_set_explicit(&win_al_lock, memory_order_acquire)) {} }
+static void win_al_lock_release(void) { atomic_flag_clear_explicit(&win_al_lock, memory_order_release); }
+static size_t win_al_hash(void *p) { uintptr_t x = (uintptr_t)p; x ^= x >> 16; x *= 0x45d9f3bU; return (size_t)(x ^ (x >> 16)); }
+static void win_al_add(void *p) {
+    win_al_lock_acquire();
+    size_t len = __atomic_load_n(&win_al_len, __ATOMIC_RELAXED);
+    if (win_al_used * 2 >= win_al_cap) {
+        size_t ncap = win_al_cap ? (len * 4 >= win_al_cap ? win_al_cap * 2 : win_al_cap) : 64;
+        void **ntab = calloc(ncap, sizeof(void *));
+        if (!ntab) __builtin_trap();
+        for (size_t i = 0; i < win_al_cap; i++) {
+            void *q = win_al_tab[i];
+            if (!q || q == (void *)1) continue;
+            size_t idx = win_al_hash(q) & (ncap - 1);
+            while (ntab[idx]) idx = (idx + 1) & (ncap - 1);
+            ntab[idx] = q;
+        }
+        free(win_al_tab);
+        win_al_tab = ntab;
+        win_al_cap = ncap;
+        win_al_used = len;
+    }
+    size_t idx = win_al_hash(p) & (win_al_cap - 1);
+    while (win_al_tab[idx] && win_al_tab[idx] != (void *)1) idx = (idx + 1) & (win_al_cap - 1);
+    if (!win_al_tab[idx]) win_al_used++;
+    win_al_tab[idx] = p;
+    __atomic_store_n(&win_al_len, len + 1, __ATOMIC_RELEASE);
+    win_al_lock_release();
+}
+static int win_al_take(void *p) {
+    if (!__atomic_load_n(&win_al_len, __ATOMIC_ACQUIRE)) return 0;
+    win_al_lock_acquire();
+    int found = 0;
+    if (win_al_cap) {
+        size_t idx = win_al_hash(p) & (win_al_cap - 1);
+        for (size_t i = 0; i < win_al_cap; i++) {
+            void *q = win_al_tab[idx];
+            if (!q) break;
+            if (q == p) {
+                win_al_tab[idx] = (void *)1;
+                size_t len = __atomic_load_n(&win_al_len, __ATOMIC_RELAXED);
+                __atomic_store_n(&win_al_len, len - 1, __ATOMIC_RELEASE);
+                found = 1;
+                break;
+            }
+            idx = (idx + 1) & (win_al_cap - 1);
+        }
+    }
+    win_al_lock_release();
+    return found;
+}
+#endif
+void *oc_alloc(int64_t n) {
+    if (n < 0 || (uint64_t)n > SIZE_MAX) __builtin_trap();
+    size_t sz = n == 0 ? 1 : (size_t)n;
+    record_alloc_stat(n);
     void *p = calloc(1, sz);
     if (!p) __builtin_trap();
     return p;
 }
+void *oc_alloc_aligned(int64_t n, int64_t align) {
+    if (align <= 16) return oc_alloc(n);
+    if (n < 0 || (uint64_t)n > SIZE_MAX) __builtin_trap();
+    size_t sz = n == 0 ? 1 : (size_t)n;
+    size_t a = (size_t)align;
+    if (a < sizeof(void *)) a = sizeof(void *);
+    record_alloc_stat(n);
+#ifdef _WIN32
+    void *p = _aligned_malloc(sz, a);
+    if (!p) __builtin_trap();
+    memset(p, 0, sz);
+    win_al_add(p);
+    return p;
+#else
+    void *p = NULL;
+    if (posix_memalign(&p, a, sz) != 0 || !p) __builtin_trap();
+    memset(p, 0, sz);
+    return p;
+#endif
+}
 static void *oc_alloc_size(size_t n) {
     if (n > (size_t)INT64_MAX) __builtin_trap();
     return oc_alloc((int64_t)n);
+}
+static void *oc_alloc_aligned_size(size_t n, int64_t align) {
+    if (n > (size_t)INT64_MAX) __builtin_trap();
+    return oc_alloc_aligned((int64_t)n, align);
+}
+void oc_free(void *p) {
+    if (!p) return;
+#ifdef _WIN32
+    if (win_al_take(p)) { _aligned_free(p); return; }
+#endif
+    free(p);
 }
 void *oc_realloc(void *p, int64_t n) {
     if (n < 0 || (uint64_t)n > SIZE_MAX) __builtin_trap();
@@ -133,22 +226,27 @@ void *oc_realloc(void *p, int64_t n) {
     if (!q) __builtin_trap();
     return q;
 }
-void oc_free(void *p) { if (p) free(p); }
 void oc_trap(void) { __builtin_trap(); }
 
 /* ---------------- strings ---------------- */
-/* An array is one allocation: a 32-byte header followed by the elements and
- * one zero byte (so string data is always NUL-terminated). */
-#define ARR_HDR 32
-static OcArr *arr_make(int64_t len, int64_t cap, int64_t es) {
+/* An array is one allocation: a 32-byte header (or the element alignment, when
+ * larger, so elements stay aligned) followed by the elements and one zero
+ * byte (so string data is always NUL-terminated). */
+static size_t arr_hdr(int64_t align) { return align > 32 ? (size_t)align : (size_t)32; }
+static OcArr *arr_make_aligned(int64_t len, int64_t cap, int64_t es, int64_t align) {
     if (len < 0 || cap < 0 || es < 0) __builtin_trap();
+    size_t hdr = arr_hdr(align);
     size_t payload = 0;
     if (cap && es) payload = checked_mul(checked_i64_size(cap), checked_i64_size(es));
-    size_t total = checked_add(ARR_HDR, checked_add(payload, 1));
-    OcArr *a = oc_alloc_size(total);
+    size_t total = checked_add(hdr, checked_add(payload, 1));
+    OcArr *a = oc_alloc_aligned_size(total, align);
     a->len = len; a->cap = cap;
-    a->data = (char *)a + ARR_HDR;
+    a->data = (char *)a + hdr;
+    a->align = align > 16 ? align : 16;
     return a;
+}
+static OcArr *arr_make(int64_t len, int64_t cap, int64_t es) {
+    return arr_make_aligned(len, cap, es, 16);
 }
 OcArr *oc_str_bytes(const char *p, int64_t n) {
     if (n < 0) __builtin_trap();
@@ -267,6 +365,11 @@ void oc_data_literal_bounds(int64_t lit, int64_t length, int64_t site) {
     snprintf(b, sizeof b, "Array data literal too large: literal length %lld exceeds array length %lld", (long long)lit, (long long)length);
     fatal(b, site);
 }
+void oc_negative_length(int64_t length, int64_t site) {
+    char b[120];
+    snprintf(b, sizeof b, "Negative length for a runtime-sized array or buffer: %lld", (long long)length);
+    fatal(b, site);
+}
 void oc_array_replace_bounds(int64_t site) { fatal("Array replacement exceeds the destination's storage", site); }
 
 /* ---------------- deep copy / equality / hash ---------------- */
@@ -292,7 +395,7 @@ static int owned(const OcType *t) { return t && (t->flags & F_OWNED); }
 OcArr *oc_arr_copy(OcArr *a, const OcType *elem) {
     if (!a || !a->len) return NULL;
     int64_t es = elem->size;
-    OcArr *r = arr_make(a->len, a->len, es);
+    OcArr *r = arr_make_aligned(a->len, a->len, es, elem ? elem->align : 16);
     size_t bytes = checked_mul(checked_i64_size(a->len), checked_i64_size(es));
     if (bytes && a->data) memcpy(r->data, a->data, bytes);
     if (owned(elem)) for (int64_t i = 0; i < a->len; i++) oc_copy(r->data + i * es, a->data + i * es, elem);
@@ -305,6 +408,26 @@ static int64_t block_count(const void *block, const OcType *elem) {
 }
 static void read_bits(const void *base, const OcField *f, void *out, const OcType *t);
 OcArr *oc_arr_new(int64_t len, int64_t es, int64_t site);
+
+/* A packed field may hold a value below its type's alignment (SPEC §6.7.4).
+ * The runtime reaches such a value through an aligned copy, so everything it
+ * reads or writes inside the value is aligned: aligned_in gives the value's
+ * address, or a copy's when it is misaligned, and aligned_out writes a copy
+ * back (when the operation changed it) and releases it. */
+typedef struct { void *p; _Alignas(16) char stack[64]; } OcAligned;
+static int below_align(const void *p, const OcType *t) { return t->align > 1 && ((uintptr_t)p & (uintptr_t)(t->align - 1)) != 0; }
+static void *aligned_in(OcAligned *al, const void *p, const OcType *t) {
+    al->p = NULL;
+    if (!below_align(p, t)) return (void *)p;
+    al->p = t->size <= 64 && t->align <= 16 ? al->stack : oc_alloc_aligned_size((size_t)t->size, t->align);
+    memcpy(al->p, p, (size_t)t->size);
+    return al->p;
+}
+static void aligned_out(OcAligned *al, void *p, const OcType *t, int write) {
+    if (!al->p) return;
+    if (write) memcpy(p, al->p, (size_t)t->size);
+    if (al->p != al->stack) oc_free(al->p);
+}
 
 /* Deep-copy owned contents of the value at dst (already shallow-copied from src). */
 void oc_copy(void *dst, const void *src, const OcType *t) {
@@ -337,7 +460,11 @@ void oc_copy(void *dst, const void *src, const OcType *t) {
     case K_STRUCT:
         for (int64_t i = 0; i < t->nfields; i++) {
             const OcField *f = &t->fields[i];
-            if (!f->bits && owned(f->type)) oc_copy((char *)dst + f->offset, (char *)dst + f->offset, f->type);
+            if (!f->bits && owned(f->type)) {
+                OcAligned al; char *q = aligned_in(&al, (char *)dst + f->offset, f->type);
+                oc_copy(q, q, f->type);
+                aligned_out(&al, (char *)dst + f->offset, f->type, 1);
+            }
         }
         break;
     case K_ENUM: {
@@ -347,7 +474,7 @@ void oc_copy(void *dst, const void *src, const OcType *t) {
         for (int64_t i = 0; i < v->nfields; i++) {
             const OcField *f = &v->fields[i];
             char *p = (char *)dst + t->payloadOffset + f->offset;
-            if (owned(f->type)) oc_copy(p, p, f->type);
+            if (owned(f->type)) { OcAligned al; char *q = aligned_in(&al, p, f->type); oc_copy(q, q, f->type); aligned_out(&al, p, f->type, 1); }
         }
         break;
     }
@@ -369,7 +496,12 @@ static void fix_headers(char *p, const OcType *t) {
             for (int64_t i = 0; i < t->bits; i++) fix_headers(p + i * t->elem->size, t->elem);
         break;
     case K_STRUCT:
-        for (int64_t i = 0; i < t->nfields; i++) if (!t->fields[i].bits) fix_headers(p + t->fields[i].offset, t->fields[i].type);
+        for (int64_t i = 0; i < t->nfields; i++) {
+            if (t->fields[i].bits) continue;
+            OcAligned al; char *q = aligned_in(&al, p + t->fields[i].offset, t->fields[i].type);
+            fix_headers(q, t->fields[i].type);
+            aligned_out(&al, p + t->fields[i].offset, t->fields[i].type, 1);
+        }
         break;
     case K_ENUM:
         if (t->nvariants > 0) for (int64_t i = 0; i < t->variants[0].nfields; i++) fix_headers(p + t->payloadOffset + t->variants[0].fields[i].offset, t->variants[0].fields[i].type);
@@ -382,8 +514,9 @@ void oc_init_block(char *blk, const OcType *elem) {
     int64_t n = block_count(blk, elem), off = array_elems_offset(elem);
     for (int64_t i = 0; i < n; i++) fix_headers(blk + off + i * elem->size, elem);
 }
+OcArr *oc_arr_new_aligned(int64_t len, int64_t es, int64_t align, int64_t site);
 OcArr *oc_arr_new_init(int64_t len, const OcType *elem, int64_t site) {
-    OcArr *a = oc_arr_new(len, elem->size, site);
+    OcArr *a = oc_arr_new_aligned(len, elem->size, elem->align, site);
     for (int64_t i = 0; i < len; i++) fix_headers(a->data + i * elem->size, elem);
     return a;
 }
@@ -399,7 +532,7 @@ void *oc_block_copy(const void *src, const OcType *elem) {
     int64_t off = array_elems_offset(elem);
     int64_t bytes = src ? *(const int64_t *)src : 0;
     if (bytes < 0) __builtin_trap();
-    char *r = oc_alloc(checked_i64_add(off, bytes));
+    char *r = oc_alloc_aligned(checked_i64_add(off, bytes), elem->align);
     if (src) memcpy(r, src, checked_i64_size(checked_i64_add(off, bytes)));
     else *(int64_t *)r = 0;
     if (owned(elem)) {
@@ -421,7 +554,7 @@ void *oc_block_new(int64_t count, const OcType *elem) {
     if (count < 0) __builtin_trap();
     int64_t off = array_elems_offset(elem);
     int64_t payload = checked_i64_mul(count, elem->size);
-    char *r = oc_alloc(checked_i64_add(off, payload));
+    char *r = oc_alloc_aligned(checked_i64_add(off, payload), elem->align);
     *(int64_t *)r = payload;
     return r;
 }
@@ -432,16 +565,116 @@ static int64_t sext_bits(uint64_t v, int64_t bits) {
     v &= ((uint64_t)1 << bits) - 1;
     return (int64_t)((v ^ m) - m);
 }
+/* Loads go through memcpy: a packed field (SPEC 6.7.4) may be misaligned, and
+ * strict-alignment hardware traps on an ordinary access to it. */
 static uint64_t load_u(const void *p, int64_t size) {
     uint64_t v = 0;
     memcpy(&v, p, (size_t)(size > 8 ? 8 : size));
     return v;
 }
 
+/* oc_load_float reads a float of any width as a double: f16 (IEEE half) and
+ * bf16 (descriptor flag 128) are decoded from their bits, which every value
+ * of either survives exactly. */
+/* make_double rounds (m + sticky) * 2^e2 to the nearest double (ties to
+ * even), with subnormals and overflow, without libm. */
+static double make_double(int neg, int64_t e2, uint64_t m, int sticky) {
+    union { uint64_t u; double d; } r;
+    uint64_t sign = neg ? (uint64_t)1 << 63 : 0;
+    if (!m) { r.u = sign; return r.d; }
+    int lead = 63; while (!(m >> lead)) lead--;
+    int64_t top = e2 + lead;                       /* exponent of the leading bit */
+    int64_t lsb = (top > -1022 ? top : -1022) - 52; /* exponent of the last kept bit */
+    int64_t sh = lsb - e2;
+    uint64_t q;
+    if (sh <= 0) q = m << -sh;
+    else if (sh > 64) q = 0, sticky = 1;
+    else {
+        uint64_t half = (uint64_t)1 << (sh - 1);
+        uint64_t rest = sh == 64 ? m : m & (((uint64_t)1 << sh) - 1);
+        q = sh == 64 ? 0 : m >> sh;
+        if (rest > half || (rest == half && (sticky || (q & 1)))) q++;
+        else if (rest == half && !sticky && !(q & 1)) {}
+    }
+    if (q >> 53) { q >>= 1; lsb++; }
+    if (q && lsb + 52 > 1023) { r.u = sign | 0x7ff0000000000000ULL; return r.d; }
+    if (q >> 52) r.u = sign | ((uint64_t)(lsb + 52 + 1023) << 52) | (q & 0xfffffffffffffULL);
+    else r.u = sign | q;   /* subnormal */
+    return r.d;
+}
+
+/* wide_parts splits an f80 or f128 into its sign, biased exponent, and the
+ * top 64 bits of its significand (integer bit first), with a sticky flag for
+ * f128's lower bits; nan reports a NaN. */
+static void wide_parts(const OcType *t, const void *p, int *neg, int *exp, uint64_t *m, int *sticky, int *nan) {
+    unsigned char b[16]; memcpy(b, p, 16);
+    uint64_t lo, hi; memcpy(&lo, b, 8); memcpy(&hi, b + 8, 8);
+    if (t->bits == 80) {
+        uint16_t se = (uint16_t)hi;
+        *neg = se >> 15; *exp = se & 0x7fff; *m = lo; *sticky = 0;
+        *nan = *exp == 0x7fff && (lo & 0x7fffffffffffffffULL) != 0;
+        return;
+    }
+    *neg = (int)(hi >> 63); *exp = (int)((hi >> 48) & 0x7fff);
+    uint64_t fhi = hi & 0xffffffffffffULL;
+    *nan = *exp == 0x7fff && (fhi || lo);
+    *m = (*exp ? (uint64_t)1 << 63 : 0) | (fhi << 15) | (lo >> 49);
+    *sticky = (lo & (((uint64_t)1 << 49) - 1)) != 0;
+}
+
+static double wide_to_double(const OcType *t, const void *p) {
+    int neg, exp, sticky, nan; uint64_t m;
+    wide_parts(t, p, &neg, &exp, &m, &sticky, &nan);
+    union { uint64_t u; double d; } r;
+    if (exp == 0x7fff) { r.u = (neg ? (uint64_t)1 << 63 : 0) | 0x7ff0000000000000ULL | (nan ? 0x8000000000000ULL : 0); return r.d; }
+    /* both formats: bias 16383, and the 64 bits hold 2^63 at the integer bit */
+    int64_t e = exp ? exp - 16383 : 1 - 16383;
+    return make_double(neg, e - 63, m, sticky);
+}
+
+/* wide_equal_float compares two f80 or f128 values exactly: ±0 are equal, a
+ * NaN equals nothing, and f80's padding bytes are ignored. */
+static int wide_equal_float(const OcType *t, const void *a, const void *b) {
+    int na, ea, sa, xa, nb, eb, sb, xb; uint64_t ma, mb;
+    wide_parts(t, a, &na, &ea, &ma, &sa, &xa);
+    wide_parts(t, b, &nb, &eb, &mb, &sb, &xb);
+    if (xa || xb) return 0;
+    int za = ea == 0 && ma == 0 && !sa, zb = eb == 0 && mb == 0 && !sb;
+    if (t->bits == 128) {
+        uint64_t la, lb; memcpy(&la, a, 8); memcpy(&lb, b, 8);
+        za = za && la == 0; zb = zb && lb == 0;
+        if (za || zb) return za && zb;
+        uint64_t ha, hb; memcpy(&ha, (const char *)a + 8, 8); memcpy(&hb, (const char *)b + 8, 8);
+        return la == lb && ha == hb;
+    }
+    if (za || zb) return za && zb;
+    return na == nb && ea == eb && ma == mb;
+}
+
+static double oc_load_float(const OcType *t, const void *p) {
+    if (t->bits == 32) { float f; memcpy(&f, p, sizeof f); return f; }
+    if (t->bits == 80 || t->bits == 128) return wide_to_double(t, p);
+    if (t->bits != 16) { double d; memcpy(&d, p, sizeof d); return d; }
+    uint16_t h; memcpy(&h, p, 2);
+    if (t->flags & 128) { uint32_t w = (uint32_t)h << 16; float f; memcpy(&f, &w, 4); return f; }
+    /* rebuild the same value as float bits */
+    uint32_t sign = (uint32_t)(h & 0x8000) << 16, e = (h >> 10) & 31, m = h & 1023, w;
+    if (e == 31) w = sign | 0x7f800000u | (m << 13);
+    else if (e != 0) w = sign | ((e + 112) << 23) | (m << 13);
+    else if (m == 0) w = sign;
+    else {
+        uint32_t fe = 113;   /* a subnormal half: normalize it */
+        while (!(m & 1024)) { m <<= 1; fe--; }
+        w = sign | (fe << 23) | ((m & 1023) << 13);
+    }
+    float f; memcpy(&f, &w, 4);
+    return f;
+}
+
 /* Numeric view of a boxed number for exact cross-type comparison. */
 typedef struct { int kind; /* 0 int, 1 float */ int neg; uint64_t mag[4]; int wide; double f; long double ld; } Num;
 static int num_of(const OcType *t, const void *p, int64_t *ival, uint64_t *uval, double *fval, int *isunsigned) {
-    if (t->kind == K_FLOAT) { *fval = t->bits == 32 ? *(const float *)p : *(const double *)p; return 2; }
+    if (t->kind == K_FLOAT) { *fval = oc_load_float(t, p); return 2; }
     if (t->kind == K_BOOL) return 0;
     if (t->kind != K_INT) return 0;
     if (t->bits > 64) return 3;
@@ -478,9 +711,20 @@ static int wide_equal(const OcType *ta, const void *a, const OcType *tb, const v
     return 1;
 }
 /* Exact comparison of a wide integer with a double. */
+static int wide_scaled_equal(const OcType *t, const void *v, int fneg, unsigned __int128 m, int64_t shift);
 static int wide_float_equal(const OcType *t, const void *v, double f) {
     if (f != f || f - f != 0) return 0;          /* NaN or infinity */
     if (!integral(f)) return 0;
+    double af = f < 0 ? -f : f;
+    uint64_t bitsf; memcpy(&bitsf, &af, 8);      /* af = m * 2^shift, from the IEEE fields */
+    int exp = (int)((bitsf >> 52) & 0x7ff);
+    uint64_t m = bitsf & ((1ull << 52) - 1); int shift;
+    if (exp == 0) shift = -1074; else { m |= 1ull << 52; shift = exp - 1075; }
+    return wide_scaled_equal(t, v, f < 0, m, shift);
+}
+/* wide_scaled_equal compares the wide integer at v with (fneg ? -1 : 1) *
+ * m * 2^shift exactly. */
+static int wide_scaled_equal(const OcType *t, const void *v, int fneg, unsigned __int128 m, int64_t shift) {
     int64_t n = (t->bits + 7) / 8;
     unsigned char stack_mag[256];
     size_t mag_sz = checked_add(checked_i64_size(n), 1);
@@ -497,29 +741,122 @@ static int wide_float_equal(const OcType *t, const void *v, double f) {
             for (int64_t i = 0; i < n; i++) { int x = (unsigned char)~mag[i] + carry; mag[i] = (unsigned char)x; carry = x >> 8; }
         } else if (top < 7) mag[n - 1] &= (unsigned char)((1 << (top + 1)) - 1);
     } else if (top < 7) mag[n - 1] &= (unsigned char)((1 << (top + 1)) - 1);
-    if ((f < 0) != neg && f != 0) { if (mag != stack_mag) free(mag); return 0; }
-    double af = f < 0 ? -f : f;
-    uint64_t bitsf; memcpy(&bitsf, &af, 8);      /* af = m * 2^shift, from the IEEE fields */
-    int exp = (int)((bitsf >> 52) & 0x7ff);
-    uint64_t m = bitsf & ((1ull << 52) - 1); int shift;
-    if (exp == 0) shift = -1074; else { m |= 1ull << 52; shift = exp - 1075; }
-    if (af == 0) { m = 0; shift = 0; }
+    if (m && fneg != neg) { if (mag != stack_mag) free(mag); return 0; }
+    if (!m) shift = 0;
     while (shift < 0 && m && !(m & 1)) { m >>= 1; shift++; }
     if (shift < 0) { if (mag != stack_mag) free(mag); return 0; }
     /* compare mag with m << shift byte by byte */
-    int64_t total = n + 1 > (shift + 64) / 8 + 2 ? n + 1 : (shift + 64) / 8 + 2;
+    int64_t total = n + 1 > (shift + 128) / 8 + 2 ? n + 1 : (shift + 128) / 8 + 2;
     int eq = 1;
     for (int64_t i = 0; i < total; i++) {
         int64_t bit = i * 8 - shift;            /* bits of m landing in byte i */
         unsigned int want = 0;
-        for (int k = 0; k < 8; k++) { int64_t mb = bit + k; if (mb >= 0 && mb < 64 && ((m >> mb) & 1)) want |= 1u << k; }
+        for (int k = 0; k < 8; k++) { int64_t mb = bit + k; if (mb >= 0 && mb < 128 && ((m >> mb) & 1)) want |= 1u << k; }
         unsigned int have = i <= n ? mag[i] : 0;
         if (have != want) { eq = 0; break; }
     }
     if (mag != stack_mag) free(mag);
     return eq;
 }
+/* to_wide writes, exactly, the f80 or f128 (t) whose value is sign * m *
+ * 2^e2 (m != 0, at most 64 bits, and in range: every double, 64-bit integer
+ * and f80 value is exact in f128, and every double and integer in f80). */
+static void to_wide(const OcType *t, int neg, uint64_t m, int64_t e2, unsigned char out[16]) {
+    memset(out, 0, 16);
+    int lead = 63; while (!(m >> lead)) lead--;
+    if (e2 + lead + 16383 <= 0) {
+        /* below the normal range: a subnormal with exponent field 0, its
+           significand the value in units of the smallest subnormal (2^-16445
+           in f80, 2^-16494 in f128); exact for every f80 and binary64 value */
+        uint16_t sign = neg ? 0x8000u : 0;
+        if (t->bits == 80) {
+            uint64_t mant = e2 + 16445 >= 0 ? m << (e2 + 16445) : m >> -(e2 + 16445);
+            memcpy(out, &mant, 8); memcpy(out + 8, &sign, 2);
+            return;
+        }
+        unsigned __int128 v = e2 + 16494 >= 0 ? (unsigned __int128)m << (e2 + 16494) : (unsigned __int128)(m >> -(e2 + 16494));
+        v |= (unsigned __int128)sign << 112;
+        uint64_t lo = (uint64_t)v, hi = (uint64_t)(v >> 64);
+        memcpy(out, &lo, 8); memcpy(out + 8, &hi, 8);
+        return;
+    }
+    uint64_t exp = (uint64_t)(e2 + lead + 16383);
+    uint64_t se = (neg ? 0x8000u : 0) | exp;
+    if (t->bits == 80) {
+        uint64_t mant = m << (63 - lead);
+        memcpy(out, &mant, 8); uint16_t h = (uint16_t)se; memcpy(out + 8, &h, 2);
+        return;
+    }
+    unsigned __int128 frac = (unsigned __int128)(m & ~((uint64_t)1 << lead)) << (112 - lead);
+    unsigned __int128 v = ((unsigned __int128)se << 112) | frac;
+    uint64_t lo = (uint64_t)v, hi = (uint64_t)(v >> 64);
+    memcpy(out, &lo, 8); memcpy(out + 8, &hi, 8);
+}
+
+/* wide_of_double writes double x exactly as the f80 or f128 type t. */
+static void wide_of_double(const OcType *t, double x, unsigned char out[16]) {
+    union { double d; uint64_t u; } c; c.d = x;
+    int neg = (int)(c.u >> 63), e = (int)((c.u >> 52) & 0x7ff); uint64_t f = c.u & 0xfffffffffffffULL;
+    if (e == 0x7ff || (e == 0 && f == 0)) {
+        /* infinity, NaN or zero: keep the class */
+        memset(out, 0, 16);
+        uint16_t se = (uint16_t)((neg ? 0x8000u : 0) | (e ? 0x7fff : 0));
+        if (t->bits == 80) { uint64_t mant = e ? 0x8000000000000000ULL | (f << 11) : 0; memcpy(out, &mant, 8); memcpy(out + 8, &se, 2); }
+        else { uint64_t hi = ((uint64_t)se << 48) | (f >> 4), lo = f << 60; memcpy(out, &lo, 8); memcpy(out + 8, &hi, 8); }
+        return;
+    }
+    if (e == 0) to_wide(t, neg, f, -1074, out);
+    else to_wide(t, neg, f | ((uint64_t)1 << 52), e - 1075, out);
+}
+
+/* wide_numeric_equal compares a wide float with another number exactly, by
+ * writing the other in the wide format (an integer wider than 64 bits is
+ * compared with the wide value's exact significand and exponent). */
+static int wide_numeric_equal(const OcType *tw, const void *w, const OcType *to, const void *o) {
+    unsigned char tmp[16];
+    if (to->kind == K_FLOAT && (to->bits == 80 || to->bits == 128)) {
+        if (to->bits == tw->bits) return wide_equal_float(tw, w, o);
+        /* f80 against f128: write the f80 as an f128 */
+        const OcType *t80 = tw->bits == 80 ? tw : to, *t128 = tw->bits == 80 ? to : tw;
+        const void *p80 = tw->bits == 80 ? w : o, *p128 = tw->bits == 80 ? o : w;
+        int neg, exp, sticky, nan; uint64_t m;
+        wide_parts(t80, p80, &neg, &exp, &m, &sticky, &nan);
+        if (nan) return 0;
+        if (exp == 0x7fff || m == 0) wide_of_double(t128, wide_to_double(t80, p80), tmp);
+        else to_wide(t128, neg, m, (exp ? exp : 1) - 16383 - 63, tmp);
+        return wide_equal_float(t128, p128, tmp);
+    }
+    int64_t iv = 0; uint64_t uv = 0; double fv = 0; int us = 0;
+    int k = num_of(to, o, &iv, &uv, &fv, &us);
+    if (k == 1) {
+        uint64_t mag = us ? uv : (iv < 0 ? (uint64_t)0 - (uint64_t)iv : (uint64_t)iv);
+        if (!mag) { memset(tmp, 0, 16); return wide_equal_float(tw, w, tmp); }
+        to_wide(tw, !us && iv < 0, mag, 0, tmp);
+        return wide_equal_float(tw, w, tmp);
+    }
+    if (k == 2) { wide_of_double(tw, fv, tmp); return wide_equal_float(tw, w, tmp); }
+    if (k != 3) return 0;
+    /* an integer wider than 64 bits: compare with the wide float's exact
+     * value, sign * significand * 2^e2 */
+    uint64_t lo, hi; memcpy(&lo, w, 8); memcpy(&hi, (const char *)w + 8, 8);
+    int neg, exp; unsigned __int128 sig; int64_t e2;
+    if (tw->bits == 80) {
+        uint16_t se = (uint16_t)hi;
+        neg = se >> 15; exp = se & 0x7fff;
+        sig = lo; e2 = (exp ? exp : 1) - 16383 - 63;
+    } else {
+        neg = (int)(hi >> 63); exp = (int)((hi >> 48) & 0x7fff);
+        sig = ((unsigned __int128)(hi & 0xffffffffffffULL) << 64) | lo;
+        if (exp) sig |= (unsigned __int128)1 << 112;
+        e2 = (exp ? exp : 1) - 16383 - 112;
+    }
+    if (exp == 0x7fff) return 0;   /* infinity or NaN */
+    return wide_scaled_equal(to, o, neg, sig, e2);
+}
+
 static int numeric_equal(const OcType *ta, const void *a, const OcType *tb, const void *b) {
+    if (ta->kind == K_FLOAT && (ta->bits == 80 || ta->bits == 128)) return wide_numeric_equal(ta, a, tb, b);
+    if (tb->kind == K_FLOAT && (tb->bits == 80 || tb->bits == 128)) return wide_numeric_equal(tb, b, ta, a);
     int64_t ia = 0, ib = 0; uint64_t ua = 0, ub = 0; double fa = 0, fb = 0; int sa = 0, sb = 0;
     int ka = num_of(ta, a, &ia, &ua, &fa, &sa), kb = num_of(tb, b, &ib, &ub, &fb, &sb);
     if (ka == 3 || kb == 3) {
@@ -577,41 +914,94 @@ static uint64_t hash_twos_comp(const unsigned char *b, int64_t n, int neg) {
     for (int64_t i = 0; i < used; i++) { h ^= b[i]; h *= 1099511628211ULL; }
     return mix(h);
 }
+static uint64_t hash_float_exact(int neg, unsigned __int128 m, int64_t shift) {
+    uint64_t mlo = (uint64_t)m, mhi = (uint64_t)(m >> 64);
+    int tz = mlo ? __builtin_ctzll(mlo) : 64 + __builtin_ctzll(mhi);
+    m >>= tz;
+    shift += tz;
+    mlo = (uint64_t)m; mhi = (uint64_t)(m >> 64);
+    if (shift >= 0) {
+        int blen = mhi ? 128 - __builtin_clzll(mhi) : 64 - __builtin_clzll(mlo);
+        int64_t tot = shift + blen;
+        if (!neg && tot <= 64) return mix(mlo << shift);
+        if (neg && (tot <= 63 || (m == 1 && shift == 63))) {
+            uint64_t mag = mlo << shift;
+            return mix((uint64_t)0 - mag);
+        }
+        int64_t nbytes = (tot + 7) / 8 + 1;
+        unsigned char stack_buf[256];
+        size_t buf_sz = checked_i64_size(nbytes);
+        unsigned char *buf = buf_sz <= sizeof(stack_buf) ? stack_buf : xmalloc(buf_sz);
+        memset(buf, 0, buf_sz);
+        for (int64_t i = 0; i < nbytes; i++) {
+            int64_t bit = i * 8 - shift;
+            unsigned char b = 0;
+            if (bit >= 0 && bit < 128) b = (unsigned char)(m >> bit);
+            else if (bit < 0 && bit > -8) b = (unsigned char)(m << (-bit));
+            buf[i] = b;
+        }
+        if (neg) {
+            int carry = 1;
+            for (int64_t i = 0; i < nbytes; i++) {
+                int x = (unsigned char)~buf[i] + carry;
+                buf[i] = (unsigned char)x;
+                carry = x >> 8;
+            }
+        }
+        uint64_t h = hash_twos_comp(buf, nbytes, neg);
+        if (buf != stack_buf) free(buf);
+        return h;
+    }
+    uint64_t h = 0x9e3779b97f4a7c15ULL ^ (uint64_t)(neg ? 1 : 0);
+    h = mix(h ^ mlo);
+    h = mix(h ^ mhi);
+    h = mix(h ^ (uint64_t)shift);
+    return h;
+}
+static uint64_t hash_float(const OcType *t, const void *p) {
+    if (t->bits == 80) {
+        unsigned char b[16]; memcpy(b, p, 16);
+        uint64_t lo, hi; memcpy(&lo, b, 8); memcpy(&hi, b + 8, 8);
+        uint16_t se = (uint16_t)hi;
+        int neg = se >> 15, exp = se & 0x7fff;
+        if (exp == 0x7fff) {
+            if ((lo & 0x7fffffffffffffffULL) != 0) return mix(0x7ff8000000000001ULL ^ 0x9e3779b97f4a7c15ULL);
+            return mix((neg ? 0xfff0000000000000ULL : 0x7ff0000000000000ULL) ^ 0x9e3779b97f4a7c15ULL);
+        }
+        if (lo == 0) return mix(0);
+        int64_t shift = (exp ? exp - 16383 : 1 - 16383) - 63;
+        return hash_float_exact(neg, (unsigned __int128)lo, shift);
+    }
+    if (t->bits == 128) {
+        unsigned char b[16]; memcpy(b, p, 16);
+        uint64_t lo, hi; memcpy(&lo, b, 8); memcpy(&hi, b + 8, 8);
+        int neg = (int)(hi >> 63), exp = (int)((hi >> 48) & 0x7fff);
+        uint64_t fhi = hi & 0xffffffffffffULL;
+        if (exp == 0x7fff) {
+            if (fhi || lo) return mix(0x7ff8000000000001ULL ^ 0x9e3779b97f4a7c15ULL);
+            return mix((neg ? 0xfff0000000000000ULL : 0x7ff0000000000000ULL) ^ 0x9e3779b97f4a7c15ULL);
+        }
+        unsigned __int128 m = ((unsigned __int128)fhi << 64) | lo;
+        if (exp) m |= (unsigned __int128)1 << 112;
+        if (m == 0) return mix(0);
+        int64_t shift = (exp ? exp - 16383 : 1 - 16383) - 112;
+        return hash_float_exact(neg, m, shift);
+    }
+    double fv = oc_load_float(t, p);
+    if (fv != fv) return mix(0x7ff8000000000001ULL ^ 0x9e3779b97f4a7c15ULL);
+    if (fv == 0) return mix(0);
+    uint64_t bits; memcpy(&bits, &fv, 8);
+    int neg = (int)(bits >> 63), exp = (int)((bits >> 52) & 0x7ff);
+    if (exp == 0x7ff) return mix((neg ? 0xfff0000000000000ULL : 0x7ff0000000000000ULL) ^ 0x9e3779b97f4a7c15ULL);
+    unsigned __int128 m = bits & ((1ULL << 52) - 1);
+    int64_t shift = exp ? exp - 1075 : -1074;
+    if (exp) m |= (unsigned __int128)1 << 52;
+    return hash_float_exact(neg, m, shift);
+}
 static uint64_t hash_number(const OcType *t, const void *p) {
+    if (t->kind == K_FLOAT) return hash_float(t, p);
     int64_t iv = 0; uint64_t uv = 0; double fv = 0; int us = 0;
     int k = num_of(t, p, &iv, &uv, &fv, &us);
-    if (k == 2) {
-        if (fv == 0) return mix(0);
-        if (integral(fv)) {
-            if (fv >= -9223372036854775808.0 && fv < 9223372036854775808.0) return mix((uint64_t)(int64_t)fv);
-            if (fv >= 0 && fv < 18446744073709551616.0) return mix((uint64_t)fv);
-            int neg = fv < 0;
-            double af = neg ? -fv : fv;
-            uint64_t bits; memcpy(&bits, &af, 8);
-            int exp = (int)((bits >> 52) & 0x7ff);
-            uint64_t m = (bits & ((1ull << 52) - 1)) | (1ull << 52);
-            int shift = exp - 1075;
-            int nbytes = (shift + 53 + 7) / 8 + 1;
-            unsigned char buf[136] = {0};
-            for (int i = 0; i < nbytes; i++) {
-                int bit = i * 8 - shift;
-                unsigned char b = 0;
-                if (bit >= 0 && bit < 64) b = (unsigned char)(m >> bit);
-                else if (bit < 0 && bit > -8) b = (unsigned char)(m << (-bit));
-                buf[i] = b;
-            }
-            if (neg) {
-                int carry = 1;
-                for (int i = 0; i < nbytes; i++) {
-                    int x = (unsigned char)~buf[i] + carry;
-                    buf[i] = (unsigned char)x;
-                    carry = x >> 8;
-                }
-            }
-            return hash_twos_comp(buf, nbytes, neg);
-        }
-        uint64_t bits; memcpy(&bits, &fv, 8); return mix(bits ^ 0x9e3779b97f4a7c15ULL);
-    }
     if (k == 1) return mix(us ? uv : (uint64_t)iv);
     if (k == 3) {
         int64_t n = (t->bits + 7) / 8;
@@ -666,17 +1056,22 @@ uint64_t oc_hash(const void *p, const OcType *t) {
         return h;
     }
     case K_STRUCT: {
+        if (t->flags & F_UNION) return mix(hash_bytes(p, t->size) + 17); /* fields overlap: hash the storage */
         uint64_t h = 17;
         for (int64_t i = 0; i < t->nfields; i++) {
             const OcField *f = &t->fields[i];
             if (f->bits) {
                 _Alignas(16) char stack_tmp[16] = {0};
-                char *tmp = f->type->size > 16 ? xcalloc(1, checked_i64_size(f->type->size)) : stack_tmp;
+                char *tmp = f->type->size > 16 ? oc_alloc(f->type->size) : stack_tmp;
                 read_bits(p, f, tmp, f->type);
                 uint64_t fh = oc_hash(tmp, f->type);
-                if (tmp != stack_tmp) free(tmp);
+                if (tmp != stack_tmp) oc_free(tmp);
                 h = mix(h * 31 + fh);
-            } else h = mix(h * 31 + oc_hash((const char *)p + f->offset, f->type));
+            } else {
+                OcAligned al; void *q = aligned_in(&al, (const char *)p + f->offset, f->type);
+                h = mix(h * 31 + oc_hash(q, f->type));
+                aligned_out(&al, NULL, f->type, 0);
+            }
         }
         return h;
     }
@@ -684,7 +1079,11 @@ uint64_t oc_hash(const void *p, const OcType *t) {
         int64_t tag = *(const int64_t *)p; uint64_t h = mix((uint64_t)tag + 19);
         if (tag >= 0 && tag < t->nvariants) {
             const OcVariant *v = &t->variants[tag];
-            for (int64_t i = 0; i < v->nfields; i++) h = mix(h * 31 + oc_hash((const char *)p + t->payloadOffset + v->fields[i].offset, v->fields[i].type));
+            for (int64_t i = 0; i < v->nfields; i++) {
+                OcAligned al; void *q = aligned_in(&al, (const char *)p + t->payloadOffset + v->fields[i].offset, v->fields[i].type);
+                h = mix(h * 31 + oc_hash(q, v->fields[i].type));
+                aligned_out(&al, NULL, v->fields[i].type, 0);
+            }
         }
         return h;
     }
@@ -713,7 +1112,9 @@ int64_t oc_equal(const void *a, const void *b, const OcType *t) {
         if (t->bits < 64) { uint64_t m = ((uint64_t)1 << t->bits) - 1; x &= m; y &= m; }
         return x == y;
     }
-    case K_FLOAT: return t->bits == 32 ? *(const float *)a == *(const float *)b : *(const double *)a == *(const double *)b;
+    case K_FLOAT:
+        if (t->bits == 80 || t->bits == 128) return wide_equal_float(t, a, b);
+        return oc_load_float(t, a) == oc_load_float(t, b);
     case K_BOOL: return (*(const unsigned char *)a & 1) == (*(const unsigned char *)b & 1);
     case K_STRING: return oc_str_eq(*(OcArr *const *)a, *(OcArr *const *)b);
     case K_PTR: return load_u(a, t->size) == load_u(b, t->size);
@@ -740,19 +1141,25 @@ int64_t oc_equal(const void *a, const void *b, const OcType *t) {
         for (int64_t i = 0; i < t->bits; i++) if (!oc_equal((const char *)a + i * t->elem->size, (const char *)b + i * t->elem->size, t->elem)) return 0;
         return 1;
     case K_STRUCT:
+        if (t->flags & F_UNION) return memcmp(a, b, (size_t)t->size) == 0; /* fields overlap: compare the storage */
         for (int64_t i = 0; i < t->nfields; i++) {
             const OcField *f = &t->fields[i];
             if (f->bits) {
-                _Alignas(16) char sx[16] = {0};
-                _Alignas(16) char sy[16] = {0};
-                char *x = f->type->size > 16 ? xcalloc(1, checked_i64_size(f->type->size)) : sx;
-                char *y = f->type->size > 16 ? xcalloc(1, checked_i64_size(f->type->size)) : sy;
+                _Alignas(16) char sx[16] = {0}; _Alignas(16) char sy[16] = {0};
+                char *x = f->type->size > 16 ? oc_alloc(f->type->size) : sx;
+                char *y = f->type->size > 16 ? oc_alloc(f->type->size) : sy;
                 read_bits(a, f, x, f->type); read_bits(b, f, y, f->type);
                 int64_t eq = oc_equal(x, y, f->type);
-                if (x != sx) free(x);
-                if (y != sy) free(y);
+                if (x != sx) oc_free(x);
+                if (y != sy) oc_free(y);
                 if (!eq) return 0;
-            } else if (!oc_equal((const char *)a + f->offset, (const char *)b + f->offset, f->type)) return 0;
+            } else {
+                OcAligned la, lb;
+                void *x = aligned_in(&la, (const char *)a + f->offset, f->type), *y = aligned_in(&lb, (const char *)b + f->offset, f->type);
+                int64_t eq = oc_equal(x, y, f->type);
+                aligned_out(&la, NULL, f->type, 0); aligned_out(&lb, NULL, f->type, 0);
+                if (!eq) return 0;
+            }
         }
         return 1;
     case K_ENUM: {
@@ -762,7 +1169,11 @@ int64_t oc_equal(const void *a, const void *b, const OcType *t) {
         const OcVariant *v = &t->variants[ta];
         for (int64_t i = 0; i < v->nfields; i++) {
             const OcField *f = &v->fields[i];
-            if (!oc_equal((const char *)a + t->payloadOffset + f->offset, (const char *)b + t->payloadOffset + f->offset, f->type)) return 0;
+            OcAligned la, lb;
+            void *x = aligned_in(&la, (const char *)a + t->payloadOffset + f->offset, f->type), *y = aligned_in(&lb, (const char *)b + t->payloadOffset + f->offset, f->type);
+            int64_t eq = oc_equal(x, y, f->type);
+            aligned_out(&la, NULL, f->type, 0); aligned_out(&lb, NULL, f->type, 0);
+            if (!eq) return 0;
         }
         return 1;
     }
@@ -800,7 +1211,7 @@ void oc_destroy(void *slot, const OcType *t) {
     switch (t->kind) {
     case K_STRING: {
         OcArr *a = *(OcArr **)slot;
-        if (a && a->cap >= 0) free(a);
+        if (a && a->cap >= 0) oc_free(a);
         break;
     }
     case K_DYN: { OcArr *a = *(OcArr **)slot; oc_arr_free(&a, t->elem); break; }
@@ -812,7 +1223,7 @@ void oc_destroy(void *slot, const OcType *t) {
             oc_destroy(m->keys + i * m->kt->size, m->kt);
             oc_destroy(m->vals + i * m->vt->size, m->vt);
         }
-        free(m->hashes); free(m->keys); free(m->vals); free(m);
+        oc_free(m->hashes); oc_free(m->keys); oc_free(m->vals); oc_free(m);
         break;
     }
     case K_ARRAY: {
@@ -820,7 +1231,7 @@ void oc_destroy(void *slot, const OcType *t) {
         if (!blk) break;
         int64_t off = array_elems_offset(t->elem), n = block_count(blk, t->elem);
         if (owned(t->elem)) for (int64_t i = 0; i < n; i++) oc_destroy(blk + off + i * t->elem->size, t->elem);
-        if (t->bits < 0) free(blk);
+        if (t->bits < 0) oc_free(blk);
         break;
     }
     case K_BUFFER:
@@ -829,14 +1240,23 @@ void oc_destroy(void *slot, const OcType *t) {
     case K_STRUCT:
         for (int64_t i = 0; i < t->nfields; i++) {
             const OcField *f = &t->fields[i];
-            if (!f->bits) oc_destroy((char *)slot + f->offset, f->type);
+            if (f->bits || !owned(f->type)) continue;
+            OcAligned al; char *q = aligned_in(&al, (char *)slot + f->offset, f->type);
+            oc_destroy(q, f->type);
+            aligned_out(&al, (char *)slot + f->offset, f->type, 1);
         }
         break;
     case K_ENUM: {
         int64_t tag = *(int64_t *)slot;
         if (tag < 0 || tag >= t->nvariants) break;
         const OcVariant *v = &t->variants[tag];
-        for (int64_t i = 0; i < v->nfields; i++) oc_destroy((char *)slot + t->payloadOffset + v->fields[i].offset, v->fields[i].type);
+        for (int64_t i = 0; i < v->nfields; i++) {
+            if (!owned(v->fields[i].type)) continue;
+            char *fp = (char *)slot + t->payloadOffset + v->fields[i].offset;
+            OcAligned al; char *q = aligned_in(&al, fp, v->fields[i].type);
+            oc_destroy(q, v->fields[i].type);
+            aligned_out(&al, fp, v->fields[i].type, 1);
+        }
         break;
     }
     case K_IFACE: { OcAny *x = slot; if (x->t) destroy_boxed(x->t, x->data); break; }
@@ -850,7 +1270,7 @@ static void destroy_boxed(const OcType *t, void *data) {
     if (!data || (t->kind == K_BUFFER && t->bits <= 0)) return;
     if (t->kind == K_ARRAY && t->bits < 0) { oc_destroy(&data, t); return; }
     oc_destroy(data, t);
-    free(data);
+    oc_free(data);
 }
 /* Destroy then clear a slot (temporaries, reassignment, scope exit). */
 void oc_drop(void *slot, const OcType *t) {
@@ -860,7 +1280,7 @@ void oc_drop(void *slot, const OcType *t) {
 void oc_free_ptr(void *p, const OcType *pointee) {
     if (!p) return;
     if (pointee) oc_destroy(p, pointee);
-    free(p);
+    oc_free(p);
 }
 void oc_buf_push(void **head, void *blk, const OcType *elem) {
     if (!head || !blk) return;
@@ -884,7 +1304,7 @@ void oc_buf_drop(void **head) {
                     oc_destroy((char *)n->blk + off + i * n->elem->size, n->elem);
                 }
             }
-            free(n->blk);
+            oc_free(n->blk);
         }
         free(n);
         n = next;
@@ -920,7 +1340,7 @@ static size_t env_storage_offset(const OcType *caps) {
 }
 static void **env_alloc(const OcType *caps, int owned_env, uint64_t id) {
     size_t bytes = owned_env ? checked_add(env_storage_offset(caps), checked_i64_size(caps->size)) : sizeof(OcEnvHdr) + (size_t)caps->nfields * sizeof(void *);
-    OcEnvHdr *h = oc_alloc_size(bytes);
+    OcEnvHdr *h = oc_alloc_aligned_size(bytes, owned_env ? caps->align : 16);
     h->caps = caps; h->owned = owned_env;
     atomic_init(&h->pin_state, 0);
     h->id = id ? id : atomic_fetch_add_explicit(&next_env_id, 1, memory_order_relaxed);
@@ -962,7 +1382,7 @@ void *oc_env_snapshot(void *env) {
 }
 static void env_free(OcEnvHdr *h) {
     if (h->owned) oc_destroy((char *)h + env_storage_offset(h->caps), h->caps);
-    free(h);
+    oc_free(h);
 }
 void oc_env_release(void *env) {
     if (!env) return;
@@ -1017,7 +1437,7 @@ void oc_cell_drop(void **head) {
     while (n) {
         OcBufNode *next = n->next;
         if (n->elem) oc_destroy(n->blk, n->elem);
-        free(n->blk);
+        oc_free(n->blk);
         free(n);
         n = next;
     }
@@ -1032,7 +1452,13 @@ const OcType oc_type_resultesc = { K_RESULTESC, (int64_t)(2 * sizeof(void *)), (
 
 void oc_data_destroy_elems(void *dst, int64_t count, const OcType *elem) {
     if (!dst || count <= 0 || !elem || !owned(elem)) return;
-    for (int64_t i = 0; i < count; i++) oc_destroy((char *)dst + i * elem->size, elem);
+    size_t es = checked_i64_size(elem->size);
+    for (int64_t i = 0; i < count; i++) {
+        char *d = (char *)dst + (size_t)i * es;
+        OcAligned al; void *q = aligned_in(&al, d, elem);
+        oc_destroy(q, elem);
+        aligned_out(&al, d, elem, 1);
+    }
 }
 void oc_data_copy_elems(void *dst, const void *src, int64_t count, const OcType *elem) {
     if (count <= 0) return;
@@ -1043,20 +1469,29 @@ void oc_data_copy_elems(void *dst, const void *src, int64_t count, const OcType 
         if (bytes) memmove(dst, src, bytes);
         return;
     }
-    char *tmp = xmalloc(bytes ? bytes : 1);
-    for (int64_t i = 0; i < count; i++) oc_copy(tmp + (size_t)i * es, (const char *)src + (size_t)i * es, elem);
-    for (int64_t i = 0; i < count; i++) oc_destroy((char *)dst + (size_t)i * es, elem);
+    char *tmp = oc_alloc_aligned_size(bytes, elem->align);
+    for (int64_t i = 0; i < count; i++) {
+        OcAligned al; void *s = aligned_in(&al, (const char *)src + (size_t)i * es, elem);
+        oc_copy(tmp + (size_t)i * es, s, elem);
+        aligned_out(&al, NULL, elem, 0);
+    }
+    for (int64_t i = 0; i < count; i++) {
+        char *d = (char *)dst + (size_t)i * es;
+        OcAligned al; void *q = aligned_in(&al, d, elem);
+        oc_destroy(q, elem);
+        aligned_out(&al, NULL, elem, 0);
+    }
     if (bytes) memcpy(dst, tmp, bytes);
-    free(tmp);
+    oc_free(tmp);
 }
 
 /* ---------------- boxing ---------------- */
 void *oc_box(const OcType *t, const void *value) {
     int64_t size = t->size;
     /* Unsized buffer views box as their address: the view is non-owning. */
-    if (t->kind == K_BUFFER && t->bits <= 0) return *(void *const *)value;
+    if (t->kind == K_BUFFER && t->bits <= 0) { void *view; memcpy(&view, value, sizeof view); return view; }   /* may be a packed field */
     if (t->kind == K_ARRAY && t->bits < 0) return oc_block_copy(*(void *const *)value, t->elem);
-    void *d = oc_alloc(size);
+    void *d = oc_alloc_aligned(size, t->align);
     oc_copy(d, value, t);
     return d;
 }
@@ -1064,30 +1499,34 @@ void *oc_box(const OcType *t, const void *value) {
 void oc_unbox(void *dst, const OcType *t, const void *data) { oc_copy(dst, data, t); }
 
 /* ---------------- dynamic arrays ---------------- */
-static void reserve(OcArr **slot, int64_t need, int64_t es) {
+static void reserve_aligned(OcArr **slot, int64_t need, int64_t es, int64_t align) {
     OcArr *a = *slot;
-    if (!a) { a = arr_make(0, 0, es); *slot = a; }
+    int64_t al = a && a->align > align ? a->align : align;
+    if (!a) { a = arr_make_aligned(0, 0, es, al); *slot = a; }
     if (need <= a->cap) return;
     int64_t cap = a->cap >= 4 ? (a->cap > INT64_MAX / 2 ? INT64_MAX : a->cap * 2) : 8;
     if (cap < need) cap = need;
     /* malloc/free only (no realloc): allocation tracking tools see every block. */
-    OcArr *b = arr_make(a->len, cap, es);
+    OcArr *b = arr_make_aligned(a->len, cap, es, al);
     if (a->len) memcpy(b->data, a->data, checked_mul(checked_i64_size(a->len), checked_i64_size(es)));
-    if (a->cap >= 0) free(a);
+    if (a->cap >= 0) oc_free(a);
     *slot = b;
 }
 /* Open a gap of 'count' elements at 'index'; returns its address. */
-void *oc_arr_insert(OcArr **slot, int64_t index, int64_t count, int64_t es, int64_t site) {
+void *oc_arr_insert_aligned(OcArr **slot, int64_t index, int64_t count, int64_t es, int64_t align, int64_t site) {
     if (count < 0 || es < 0) __builtin_trap();
     int64_t len = alen(*slot);
     if (index < 0 || index > len) oc_bounds(index, len, site);
     int64_t total = checked_i64_add(len, count);
-    reserve(slot, total, es);
+    reserve_aligned(slot, total, es, align);
     OcArr *a = *slot;
     size_t tail_bytes = checked_mul(checked_i64_size(len - index), checked_i64_size(es));
     if (tail_bytes) memmove(a->data + checked_i64_mul(index + count, es), a->data + checked_i64_mul(index, es), tail_bytes);
     a->len = total;
     return a->data + checked_i64_mul(index, es);
+}
+void *oc_arr_insert(OcArr **slot, int64_t index, int64_t count, int64_t es, int64_t site) {
+    return oc_arr_insert_aligned(slot, index, count, es, 16, site);
 }
 void oc_arr_insert_from(OcArr **slot, int64_t index, const void *src, int64_t count, const OcType *elem, int64_t site) {
     if (count < 0) __builtin_trap();
@@ -1098,18 +1537,21 @@ void oc_arr_insert_from(OcArr **slot, int64_t index, const void *src, int64_t co
     size_t bytes = checked_mul(checked_i64_size(count), checked_i64_size(es));
     if (bytes && !src) __builtin_trap();
     /* the source may alias the destination array: snapshot it first */
-    char *copy = bytes ? xmalloc(bytes) : NULL;
+    char *copy = bytes ? oc_alloc_size(bytes) : NULL;
     if (bytes) memcpy(copy, src, bytes);
-    char *dst = oc_arr_insert(slot, index, count, es, site);
+    char *dst = oc_arr_insert_aligned(slot, index, count, es, elem->align, site);
     if (bytes) memcpy(dst, copy, bytes);
-    free(copy);
+    oc_free(copy);
     if (owned(elem)) for (int64_t i = 0; i < count; i++) oc_copy(dst + i * es, dst + i * es, elem);
 }
-void *oc_arr_push(OcArr **slot, int64_t es) {
+void *oc_arr_push_aligned(OcArr **slot, int64_t es, int64_t align) {
     int64_t len = alen(*slot);
-    reserve(slot, checked_i64_add(len, 1), es);
+    reserve_aligned(slot, checked_i64_add(len, 1), es, align);
     (*slot)->len = len + 1;
     return (*slot)->data + checked_i64_mul(len, es);
+}
+void *oc_arr_push(OcArr **slot, int64_t es) {
+    return oc_arr_push_aligned(slot, es, 16);
 }
 void oc_arr_remove(OcArr **slot, int64_t index, int64_t es, void *out, int64_t site) {
     OcArr *a = *slot; int64_t len = alen(a);
@@ -1126,10 +1568,13 @@ void oc_arr_pop(OcArr **slot, int64_t es, void *out, int64_t site) {
     if (len == 0) oc_bounds(-1, 0, site);
     oc_arr_remove(slot, len - 1, es, out, site);
 }
-OcArr *oc_arr_new(int64_t len, int64_t es, int64_t site) {
-    if (len < 0) oc_bounds(len, 0, site);
+OcArr *oc_arr_new_aligned(int64_t len, int64_t es, int64_t align, int64_t site) {
+    if (len < 0) oc_negative_length(len, site);
     if (!len) return NULL;
-    return arr_make(len, len, es);
+    return arr_make_aligned(len, len, es, align);
+}
+OcArr *oc_arr_new(int64_t len, int64_t es, int64_t site) {
+    return oc_arr_new_aligned(len, es, 16, site);
 }
 OcArr *oc_arr_from(const void *data, int64_t n, int64_t es) {
     if (n < 0) __builtin_trap();
@@ -1148,7 +1593,7 @@ OcArr *oc_slice(const void *data, int64_t len, int64_t lo, int64_t hi, const OcT
     if (!checked && (lo < 0 || lo > hi)) oc_slice_bounds(lo, hi, len, site);
     int64_t n = hi - lo;
     if (n <= 0) return NULL;
-    OcArr *a = arr_make(n, n, elem->size);
+    OcArr *a = arr_make_aligned(n, n, elem->size, elem->align);
     size_t bytes = checked_mul(checked_i64_size(n), checked_i64_size(elem->size));
     if (bytes) {
         if (!data) __builtin_trap();
@@ -1161,7 +1606,7 @@ OcArr *oc_concat(const void *da, int64_t na, const void *db, int64_t nb, const O
     if (na < 0 || nb < 0) __builtin_trap();
     int64_t n = checked_i64_add(na, nb), es = elem->size;
     if (n == 0) return NULL;
-    OcArr *a = arr_make(n, n, es);
+    OcArr *a = arr_make_aligned(n, n, es, elem->align);
     size_t ba = checked_mul(checked_i64_size(na), checked_i64_size(es));
     size_t bb = checked_mul(checked_i64_size(nb), checked_i64_size(es));
     if (ba) memcpy(a->data, da, ba);
@@ -1174,7 +1619,7 @@ void oc_arr_free(OcArr **slot, const OcType *elem) {
     OcArr *a = *slot;
     if (a && a->cap >= 0) {
         if (owned(elem)) for (int64_t i = 0; i < a->len; i++) oc_destroy(a->data + i * elem->size, elem);
-        free(a);
+        oc_free(a);
     }
     *slot = NULL;
 }
@@ -1225,7 +1670,7 @@ void oc_hom_store_check(OcArr *a, int64_t index, const OcType *type) {
 void *oc_arr_to_block(OcArr *a, const OcType *elem) {
     int64_t n = alen(a), off = array_elems_offset(elem);
     int64_t payload = checked_i64_mul(n, elem->size);
-    char *r = oc_alloc(checked_i64_add(off, payload));
+    char *r = oc_alloc_aligned(checked_i64_add(off, payload), elem->align);
     *(int64_t *)r = payload;
     if (payload) memcpy(r + off, a->data, (size_t)payload);
     if (owned(elem)) for (int64_t i = 0; i < n; i++) oc_copy(r + off + i * elem->size, r + off + i * elem->size, elem);
@@ -1257,8 +1702,8 @@ static void map_grow(OcMap *m) {
     int64_t vs = m->vt->size ? m->vt->size : 1;
     m->cap = cap; m->tombs = 0;
     m->hashes = oc_alloc(checked_i64_mul(cap, 8));
-    m->keys = oc_alloc(checked_i64_mul(cap, ks));
-    m->vals = oc_alloc(checked_i64_mul(cap, vs));
+    m->keys = oc_alloc_aligned(checked_i64_mul(cap, ks), m->kt ? m->kt->align : 16);
+    m->vals = oc_alloc_aligned(checked_i64_mul(cap, vs), m->vt ? m->vt->align : 16);
     for (int64_t i = 0; i < old; i++) {
         if (oh[i] < 2) continue;
         int64_t j = map_home(oh[i], cap);
@@ -1267,7 +1712,7 @@ static void map_grow(OcMap *m) {
         if (m->kt->size) memcpy(m->keys + j * m->kt->size, ok + i * m->kt->size, (size_t)m->kt->size);
         if (m->vt->size) memcpy(m->vals + j * m->vt->size, ov + i * m->vt->size, (size_t)m->vt->size);
     }
-    free(oh); free(ok); free(ov);
+    oc_free(oh); oc_free(ok); oc_free(ov);
 }
 /* Returns the value slot for key, or NULL when absent. */
 void *oc_map_get(OcMap *m, const void *key, const OcType *kt) {
@@ -1288,11 +1733,11 @@ static void *map_put(OcMap **slot, const void *key, const void *val, const OcTyp
         if (owned(vt)) {
             _Alignas(16) char stack_tmp[256];
             size_t vsz = vt->size ? checked_i64_size(vt->size) : 1;
-            char *tmp = vsz <= sizeof(stack_tmp) ? stack_tmp : xmalloc(vsz);
+            char *tmp = vsz <= sizeof(stack_tmp) && vt->align <= 16 ? stack_tmp : oc_alloc_aligned_size(vsz, vt->align);
             oc_copy(tmp, val, vt);
             oc_destroy(old, vt);
             if (vt->size) memcpy(old, tmp, (size_t)vt->size);
-            if (tmp != stack_tmp) free(tmp);
+            if (tmp != stack_tmp) oc_free(tmp);
         } else oc_copy(old, val, vt);
         return old;
     }
@@ -1349,8 +1794,8 @@ int64_t oc_map_equal(OcMap *a, OcMap *b) {
 void oc_map_snapshot(OcMap *m, const OcType *kt, const OcType *vt, OcArr **keys, OcArr **vals) {
     *keys = NULL; *vals = NULL;
     if (!m || !m->count) return;
-    *keys = arr_make(m->count, m->count, kt->size);
-    *vals = arr_make(m->count, m->count, vt->size ? vt->size : 1);
+    *keys = arr_make_aligned(m->count, m->count, kt->size, kt->align);
+    *vals = arr_make_aligned(m->count, m->count, vt->size ? vt->size : 1, vt->align);
     int64_t n = 0;
     for (int64_t i = 0; i < m->cap; i++) {
         if (m->hashes[i] < 2) continue;
@@ -1370,7 +1815,7 @@ int64_t oc_arr_contains(OcArr *a, const void *val, const OcType *elem) {
 static OcArr *map_side(OcMap *m, const OcType *t, int64_t keys) {
     if (!m || !m->count) return NULL;
     int64_t sz = t->size ? t->size : 1;
-    OcArr *a = arr_make(m->count, m->count, sz);
+    OcArr *a = arr_make_aligned(m->count, m->count, sz, t->align);
     int64_t n = 0;
     for (int64_t i = 0; i < m->cap; i++) {
         if (m->hashes[i] < 2) continue;
@@ -1401,13 +1846,21 @@ void *oc_reflect_fields(const OcType *t, const void *data) {
             out[i].value.t = f->type;
             if (f->bits) {
                 _Alignas(16) char stack_tmp[16] = {0};
-                char *tmp = f->type->size > 16 ? xcalloc(1, checked_i64_size(f->type->size)) : stack_tmp;
+                char *tmp = f->type->size > 16 ? oc_alloc(f->type->size) : stack_tmp;
                 read_bits(data, f, tmp, f->type);
                 out[i].value.data = oc_box(f->type, tmp);
-                if (tmp != stack_tmp) free(tmp);
+                if (tmp != stack_tmp) oc_free(tmp);
             }
-            else if (f->type->kind == K_IFACE) oc_copy(&out[i].value, (const char *)data + f->offset, f->type);
-            else out[i].value.data = oc_box(f->type, (const char *)data + f->offset);
+            else if (f->type->kind == K_IFACE) {
+                OcAligned al; void *q = aligned_in(&al, (const char *)data + f->offset, f->type);
+                oc_copy(&out[i].value, q, f->type);
+                aligned_out(&al, NULL, f->type, 0);
+            }
+            else {
+                OcAligned al; void *q = aligned_in(&al, (const char *)data + f->offset, f->type);
+                out[i].value.data = oc_box(f->type, q);
+                aligned_out(&al, NULL, f->type, 0);
+            }
         }
         return (char *)out - 8;
     }
@@ -1420,8 +1873,10 @@ void *oc_reflect_fields(const OcType *t, const void *data) {
             const OcField *f = &v->fields[i];
             out[i].name = f->name && f->name[0] && !(f->name[0] >= '0' && f->name[0] <= '9') ? oc_str_c(f->name) : NULL;
             const char *p = (const char *)data + t->payloadOffset + f->offset;
-            if (f->type->kind == K_IFACE) oc_copy(&out[i].value, p, f->type);
-            else { out[i].value.t = f->type; out[i].value.data = oc_box(f->type, p); }
+            OcAligned al; void *q = aligned_in(&al, p, f->type);
+            if (f->type->kind == K_IFACE) oc_copy(&out[i].value, q, f->type);
+            else { out[i].value.t = f->type; out[i].value.data = oc_box(f->type, q); }
+            aligned_out(&al, NULL, f->type, 0);
         }
         return (char *)out - 8;
     }
@@ -1506,7 +1961,7 @@ void *oc_box_elements_block(const OcType *t, const void *data) {
     char *r = oc_alloc(checked_i64_add(8, payload));
     *(int64_t *)r = payload;
     if (n) memcpy(r + 8, a->data, (size_t)payload);
-    if (a) free(a); /* elements were moved into the block */
+    if (a) oc_free(a); /* elements were moved into the block */
     return r;
 }
 
@@ -1564,7 +2019,7 @@ static void clear_panics_for_frame(OcFrame *f, int all) {
 
 static void release_defer(OcDefer *d) {
     d->thunk(d, 0);
-    free(d);
+    oc_free(d);
 }
 
 void oc_run_defers(OcFrame *f) {
@@ -1764,14 +2219,23 @@ void ocean_runtime_thread_invoke(void *code, void *environment) {
 }
 
 /* ---------------- startup ---------------- */
-#ifndef OC_LIBRARY
+/* os.Args lock. A library can publish the host arguments from its load-time
+ * constructor after an earlier extern func call already started Ocean code
+ * on other threads (SPEC §11.9), so os.setArgs and os.Args take this lock
+ * around publishing and copying the arguments. It lives in core, not the
+ * threads runtime, so programs using os stay free of threads (and build for
+ * WebAssembly); the critical sections are a pointer swap and one copy. */
+static int32_t oc_args_spin;
+void ocean_args_lock(void) {
+    while (__atomic_exchange_n(&oc_args_spin, 1, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(&oc_args_spin, __ATOMIC_RELAXED)) {}
+    }
+}
+void ocean_args_unlock(void) { __atomic_store_n(&oc_args_spin, 0, __ATOMIC_RELEASE); }
 extern void oc_init_globals(void);
-extern int64_t oc_user_main(void);
 extern void oc_set_args(char *stream, int64_t argc);
-int oc_argc; char **oc_argv;
-int oc_start(void) {
-    int argc = oc_argc; char **argv = oc_argv;
-    if (!argv || argc <= 0) { static char *none[] = {"", NULL}; argv = none; argc = 1; }
+/* oc_pass_args hands argv to os.Args as one stream of NUL-terminated strings. */
+static void oc_pass_args(int argc, char **argv) {
     size_t total = 0;
     for (int i = 0; i < argc; i++) total = checked_add(total, checked_add(strlen(argv[i] ? argv[i] : ""), 1));
     char *stream = xmalloc(checked_add(total, 1)), *p = stream;
@@ -1784,8 +2248,130 @@ int oc_start(void) {
     *p = 0;
     oc_set_args(stream, argc);
     free(stream);
+}
+#ifndef OC_LIBRARY
+extern int64_t oc_user_main(void);
+int oc_argc; char **oc_argv;
+int oc_start(void) {
+    int argc = oc_argc; char **argv = oc_argv;
+    if (!argv || argc <= 0) { static char *none[] = {"", NULL}; argv = none; argc = 1; }
+    oc_pass_args(argc, argv);
     oc_init_globals();
     int64_t status = oc_user_main();
     return (int)status;
 }
+#else
+static int32_t oc_lib_args_set;
+static void oc_pass_lib_args(int argc, char **argv) {
+    if (argc > 0 && argv) {
+        oc_pass_args(argc, argv);
+        __atomic_store_n(&oc_lib_args_set, 1, __ATOMIC_RELEASE);
+    }
+}
+/* glibc passes argc and argv to constructors. For early calls and other
+ * platforms, obtain the host arguments before initializing globals. */
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#elif defined(__linux__)
+#include <errno.h>
+#include <fcntl.h>
+/* oc_proc_args reads /proc/self/cmdline when argv is unavailable. */
+static void oc_proc_args(void) {
+    int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    size_t len = 0, cap = 4096;
+    char *buf = xmalloc(cap);
+    for (;;) {
+        if (len == cap) {
+            cap = checked_add(cap, cap);
+            char *grown = realloc(buf, cap);
+            if (!grown) { free(buf); close(fd); return; }
+            buf = grown;
+        }
+        ssize_t n = read(fd, buf + len, cap - len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        len += (size_t)n;
+    }
+    close(fd);
+    int argc = 0;
+    for (size_t i = 0; i < len; i++) if (buf[i] == 0) argc++;
+    char **argv = xmalloc(checked_add((size_t)argc, 1) * sizeof(char *));
+    size_t at = 0;
+    for (int i = 0; i < argc; i++) { argv[i] = buf + at; at += strlen(buf + at) + 1; }
+    oc_pass_lib_args(argc, argv);
+    free(argv);
+    free(buf);
+}
+#endif
+static void oc_library_args(int argc, char **argv) {
+#if defined(__APPLE__)
+    (void)argc; (void)argv;
+    oc_pass_lib_args(*_NSGetArgc(), *_NSGetArgv());
+#elif defined(_WIN32)
+    (void)argc; (void)argv;
+    oc_pass_lib_args(__argc, __argv);
+#elif defined(__linux__) && defined(__GLIBC__)
+    if (argc > 0 && argv) oc_pass_lib_args(argc, argv);
+    else oc_proc_args();
+#elif defined(__linux__)
+    (void)argc; (void)argv;
+    oc_proc_args();
+#else
+    (void)argc; (void)argv;
+#endif
+}
+
+/* Library initialization (SPEC §11.9). A library runs package initialization
+ * once: from its load-time constructor, or from the first extern func C calls
+ * before that constructor ran (a C constructor that runs first). Every extern
+ * func checks oc_lib_state (2 once initialized) with an acquire load first;
+ * oc_lib_ensure runs init exactly once and aborts if another thread enters
+ * before initialization finishes, while the initializing thread itself may
+ * call extern funcs during init. */
+int32_t oc_lib_state; /* 0 not started, 1 running, 2 done */
+static __thread int oc_lib_initializing;
+static void oc_lib_ensure_args(void (*init)(void), int argc, char **argv) {
+    int32_t state = __atomic_load_n(&oc_lib_state, __ATOMIC_ACQUIRE);
+    if (state != 2) {
+        if (oc_lib_initializing) return;
+        int32_t expected = 0;
+        if (__atomic_compare_exchange_n(&oc_lib_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            oc_lib_initializing = 1;
+            oc_library_args(argc, argv);
+            init();
+            oc_lib_initializing = 0;
+            __atomic_store_n(&oc_lib_state, 2, __ATOMIC_RELEASE);
+            return;
+        }
+        if (expected != 2) {
+            fprintf(stderr, "Fatal: extern func called from another thread during library initialization\n");
+            die();
+        }
+    }
+#if defined(__linux__) && defined(__GLIBC__)
+    if (argc > 0 && argv && !__atomic_load_n(&oc_lib_args_set, __ATOMIC_ACQUIRE)) {
+        int32_t exp = 0;
+        if (__atomic_compare_exchange_n(&oc_lib_args_set, &exp, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            oc_pass_args(argc, argv);
+    }
+#else
+    (void)argc; (void)argv;
+#endif
+}
+
+void oc_lib_ensure(void (*init)(void)) {
+    oc_lib_ensure_args(init, 0, NULL);
+}
+
+#if defined(__linux__) && defined(__GLIBC__)
+void oc_library_start(int argc, char **argv, char **envp) {
+    (void)envp;
+    oc_lib_ensure_args(oc_init_globals, argc, argv);
+}
+#else
+void oc_library_start(void) {
+    oc_lib_ensure(oc_init_globals);
+}
+#endif
 #endif

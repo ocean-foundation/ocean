@@ -13,7 +13,7 @@ func checkElem(c *Checker, e *ast.Node, t *ast.Type) {
 
 func compositeExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     if (nilN(n.a)) {
-        if (n.flag2 && !nilT(expected)) return literalOf(c, n, expected);
+        if (!nilT(expected) && (literalType(expected) || (n.flag2 && !IsInterface(expected)))) return literalOf(c, n, expected);
         return standaloneLiteral(c, n);
     }
     // enum record construction E.V{...}
@@ -39,6 +39,18 @@ func compositeExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     if (t.kind == ast.TK.Array && t.len == -2) { err(c, n, "array<T> cannot instantiate an array; use T[n]"); return tInvalid; }
     if (t.kind == ast.TK.Family) { err(c, n, "struct literals require concrete type arguments"); return tInvalid; }
     return literalOf(c, n, t);
+}
+
+// literalType reports a known type an untyped {...} literal takes wherever
+// it is the expected type (an argument, a case, an operand, an element...):
+// structs, unions, fixed arrays and buffers, dynamic arrays, and maps.
+func literalType(t *ast.Type) bool {
+    u := Underlying(t);
+    switch (u.kind) {
+    case ast.TK.Struct, ast.TK.Dyn, ast.TK.Map: return true;
+    case ast.TK.Array, ast.TK.Buffer: return u.len >= 0 && !nilT(u.elem);
+    }
+    return false;
 }
 
 func standaloneLiteral(c *Checker, n *ast.Node) *ast.Type {
@@ -114,13 +126,17 @@ func dynamicTypeHint(c *Checker, e *ast.Node) *ast.Type {
 }
 
 func structLiteral(c *Checker, n *ast.Node, t *ast.Type, fields []*ast.FieldInfo) *ast.Type {
+    if (IsUnion(t) && len(n.list) > 1) {
+        // fields share storage, so a literal sets at most one (positionally, the first)
+        err(c, n.list[1], "a union literal initializes at most one field");
+        return t;
+    }
     keyed := len(n.list) > 0 && !nilN(n.list[0].a);
     seen := make([]bool);
     for (i := 0; i < len(fields); i++) seen.append(false);
     if (keyed) {
         for (_, e := range n.list) {
-            if (e.a.kind != ast.NK.Ident) { err(c, e, "struct literal keys must be field names"); continue; }
-            idx := -1;
+            if (e.a.kind != ast.NK.Ident) { err(c, e, "struct literal keys must be field names"); continue; }            idx := -1;
             for (i, f := range fields) { if (f.name == e.a.name) idx = i; }
             if (idx < 0) { err(c, e, "unknown composite field or too many struct literal elements"); continue; }
             if (seen[idx]) { err(c, e, "duplicate struct field initializer"); continue; }
@@ -130,9 +146,13 @@ func structLiteral(c *Checker, n *ast.Node, t *ast.Type, fields []*ast.FieldInfo
             checkElem(c, e.b, fields[idx].ty);
         }
     } else {
-        if (len(n.list) > len(fields)) err(c, n, "unknown composite field or too many struct literal elements");
-        for (i, e := range n.list) {
-            if (i >= len(fields)) break;
+        // positional elements initialize the named fields in order, skipping blank ones
+        named := make([]int);
+        for (i, f := range fields) { if (!IsBlankField(f)) named.append(i); }
+        if (len(n.list) > len(named)) err(c, n, "unknown composite field or too many struct literal elements");
+        for (k, e := range n.list) {
+            if (k >= len(named)) break;
+            i := named[k];
             seen[i] = true;
             e.ival = i;
             checkElem(c, e.b, fields[i].ty);
@@ -269,13 +289,21 @@ func castExpr(c *Checker, n *ast.Node) *ast.Type {
     checkInstanceBitfields(c, n, target);
     st := expr(c, n.a, zero(*ast.Type));
     if (target.kind == ast.TK.Invalid || st.kind == ast.TK.Invalid) return target;
+    if (constStorageAsPointer(n.a, st, target)) { err(c, n, "cannot convert " + constRoot(n.a) + " to a mutable pointer or unsized buffer; use *const T or buffer<const T>"); return target; }
+    if (bufferAsPointer(st, target) && lowField(c, n.a) != "") { err(c, n, "cannot convert a buffer in packed field " + lowField(c, n.a) + " to a pointer or unsized buffer"); return target; }
     if (st.kind == ast.TK.UntypedInt) {
         u := Underlying(target);
         l := intLiteral(c, n.a);
         if (u.kind == ast.TK.Int && litFits(l, u.bits, u.signed)) { setLitType(c, n.a, u); return target; }
         if (u.kind == ast.TK.Float) {
             setLitType(c, n.a, u);
-            if (u.bits == 32) warnLiteralInfinity(c, n, l, 32);
+            if (u.bits != 64) warnLiteralInfinity(c, n, l, u);
+            return target;
+        }
+        if (IsComplex(u)) {
+            ct := ComplexElem(u);
+            setLitType(c, n.a, ct);
+            if (ct.bits != 64) warnLiteralInfinity(c, n, l, ct);
             return target;
         }
         st = defaultType(c, n.a, st);
@@ -283,7 +311,8 @@ func castExpr(c *Checker, n *ast.Node) *ast.Type {
     }
     if (st.kind == ast.TK.UntypedFloat) {
         u := Underlying(target);
-        if (u.kind == ast.TK.Float) { setLitType(c, n.a, u); checkF32Literal(c, n.a, u); return target; }
+        if (u.kind == ast.TK.Float) { setLitType(c, n.a, u); return target; }
+        if (IsComplex(u)) { ct := ComplexElem(u); setLitType(c, n.a, ct); return target; }
         st = defaultType(c, n.a, st);
     }
     ust := Underlying(st); utgt := Underlying(target);
@@ -349,6 +378,7 @@ func makeExpr(c *Checker, n *ast.Node) *ast.Type {
 // binding at the leaf makes the same spelling an expression.
 func sizeofType(c *Checker, n *ast.Node) (*ast.Type, bool) {
     if (n.kind == ast.NK.TPtr) {
+        if (constTop(n.a)) return resolveTypeOrFamily(c, n), true;
         elem, ok := sizeofType(c, n.a);
         if (ok) return PtrTo(elem), true;
         n.kind = ast.NK.Unary;

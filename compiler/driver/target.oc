@@ -178,6 +178,74 @@ func systemTargetReady(target util.Target) bool {
     return toolchainReady(target, dir, systemClangArgs(target), "llvm-ar");
 }
 
+// cgenHeaders reports why ocean cgen cannot use target's C headers, or "".
+// Clang quietly falls back to the host's headers for a target without its
+// own, so a target other than the host must find <stdlib.h> through headers
+// that are not the host's. Managed target components are trusted; an
+// OCEAN_SYSROOT or a system cross toolchain is checked the same way.
+func cgenHeaders(target util.Target) string {
+    if (!target.explicit) return "";
+    host := util.HostTarget();
+    if (target.system == host.system && target.arch == host.arch) return "";
+    if (managedTargetRoot(target) != "") return "";
+    // Clang has no host fallback for WebAssembly, and its runtime has no libc
+    if (target.Wasm()) return "";
+    sysroot, _ := util.Getenv("OCEAN_SYSROOT");
+    hint := "install them with `ocean target " + target.Name() + "`, or set OCEAN_SYSROOT to the target's sysroot";
+    if (sysroot != "") hint = "OCEAN_SYSROOT=" + sysroot + " is not a sysroot for it";
+    dir, ok := util.MakeTempDir("ocean-cgen-probe-");
+    if (!ok) return "cannot create a temporary directory";
+    defer util.RemoveAll(dir);
+    dirs, found := includeDirs(clangTargetArgs(target), dir);
+    if (!found) {
+        // Debian's libc6-dev-<arch>-cross installs headers that Clang only finds
+        // beside GCC's cross compiler
+        cross := "/usr/" + target.arch + "-linux-gnu";
+        if (sysroot == "" && target.system == "linux" && util.IsRegular(cross + "/include/stdlib.h"))
+            hint = "set OCEAN_SYSROOT=" + cross + " to use the cross headers there (Clang finds them by itself only beside gcc-" + target.arch + "-linux-gnu)";
+        return "no C headers for this target; " + hint;
+    }
+    clang, _ := util.Getenv("OCEAN_CLANG");
+    own, hostFound := includeDirs([]string{clang == "" ? "clang" : clang}, dir);
+    if (hostFound && subset(dirs, own))
+        return "no C headers for this target (Clang would use the host's); " + hint;
+    return "";
+}
+
+// includeDirs lists, resolved, the directories Clang searches for
+// `#include <...>` with args, if it finds <stdlib.h> there. The host's
+// headers adapt to a foreign target's macros, so the directories are
+// compared rather than the files read.
+func includeDirs(args []string, dir string) ([]string, bool) {
+    dirs := make([]string);
+    source := dir + "/probe.c";
+    if (!util.WriteFile(source, "#include <stdlib.h>\n")) return dirs, false;
+    args.append("-E", "-v", "-x", "c", source, "-o", dir + "/probe.i");
+    status, out := util.RunCapture(args.array());
+    if (status.Failed || status.Code != 0) return dirs, false;
+    inList := false;
+    for (_, line := range strings.Split(out, "\n")) {
+        line = strings.TrimSpace(line);
+        if (strings.HasPrefix(line, "#include <...> search starts here")) { inList = true; continue; }
+        if (strings.HasPrefix(line, "End of search list")) break;
+        if (!inList || line == "") continue;
+        line = strings.TrimSuffix(line, " (framework directory)");
+        r, real := util.Realpath(line);
+        dirs.append(real ? r : line);
+    }
+    return dirs, len(dirs) > 0;
+}
+
+// subset reports whether every entry of a is in b.
+func subset(a []string, b []string) bool {
+    for (_, x := range a) {
+        found := false;
+        for (_, y := range b) { if (x == y) { found = true; break; } }
+        if (!found) return false;
+    }
+    return true;
+}
+
 func toolchainReady(target util.Target, dir string, args []string, archiver string) bool {
     if (!target.Wasm()) args.append(ffiCompileFlags(target)...);
     if (!appendTargetProbe(target, dir, &args)) return false;
