@@ -2347,6 +2347,11 @@ AsmLabel    = 'asm' '(' string ')' .
   appear in an extern declaration, an `extern func`, an extern func type or
   an extern variable (an error), nor can `f128` (or `complex<f128>`) on macOS
   and Windows on ARM64, where C has no binary128 type.
+- libffi lays a struct out naturally from its members, so in a call whose
+  arguments are expanded at run time a fixed parameter or result that is a
+  union, or a struct holding one or laid out otherwise (`pack`, `align(n)`, or
+  blank fields off the natural offsets), at any depth, is a compile error; an
+  expanded element of such a type panics.
 - Passing an integer wider than 64 bits to an extern, other than to a 128-bit
   parameter, including as a variadic argument, is an error ("integers wider
   than 64 bits require an explicit narrowing cast for C interoperability"),
