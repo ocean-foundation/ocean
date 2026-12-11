@@ -1454,7 +1454,9 @@ Pointers to immutable storage are read-only (§6.4): its address (`&Limit`,
 except that a const string's `.data` passed directly as an argument of an
 extern call is a `buffer<i8>`, since the call receives an isolated copy
 (§11.6). A const sized buffer converts, implicitly or with `->`, only to a
-`buffer<const T>` or `*const T`, not to a mutable buffer or pointer.
+`buffer<const T>` or `*const T`, not to a mutable buffer or pointer; nor is
+it passed to a C parameter of sized `buffer<T, N>` type (C's `T name[N]`),
+which C receives as a pointer to its elements and may write through.
 Const does not reach through pointers: given `s: const S` with a field
 `q *int`, `*s.q = 1` is allowed.
 
