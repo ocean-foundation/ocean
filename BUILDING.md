@@ -161,11 +161,8 @@ GitHub prereleases.
 used by CI. Each runner downloads the verified compiler binary from the
 previous published release on `main` and runs `make release` for its target.
 The first Ocean release bootstraps from the pinned historical `ocean-c`
-release. RISC-V release builds run under QEMU. The RISC-V self-host workflow
-runs natively on the target's `selfhost_runner`, one of the
-[RISE RISC-V runners](https://ci.riseproject.dev/), which need the RISE GitHub
-App installed on the repository. WebAssembly builds use the shared host tools
-and the embedded runtime.
+release. RISC-V builds run under QEMU. WebAssembly builds use the shared host
+tools and the embedded runtime.
 
 The workflow publishes the release after all seven native targets
 have produced their compiler archives, dependency bundles, and SHA-256
