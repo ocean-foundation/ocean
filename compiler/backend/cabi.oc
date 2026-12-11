@@ -445,12 +445,52 @@ func sysvMerge(a int, b int) int {
     return 2;
 }
 
+// sysvClasses merges each member's classification in declaration order.
+// Memory absorbs subsequent members, so sorting the scalar storage leaves
+// can change the result when an x87, SSE and integer class overlap.
+func sysvClasses(g *Gen, t *ast.Type, off int) (int, int) {
+    u := under(t);
+    lo := 0;
+    hi := 0;
+    if (u.kind == ast.TK.Struct) {
+        places := g.c.StructLayoutOf(u).places;
+        for (i, f := range g.c.FieldsOf(u)) {
+            if (check.IsBlankField(f)) continue;
+            low, high := sysvClasses(g, f.ty, off + places[i].offset);
+            lo = sysvMerge(lo, low);
+            hi = sysvMerge(hi, high);
+            if (lo == 6 || hi == 6) return 6, 6;
+        }
+    } else if (u.kind == ast.TK.Buffer && u.len > 0) {
+        stride := sizeOf(g, u.elem);
+        for (i := 0; i < u.len; i++) {
+            low, high := sysvClasses(g, u.elem, off + i * stride);
+            lo = sysvMerge(lo, low);
+            hi = sysvMerge(hi, high);
+            if (lo == 6 || hi == 6) return 6, 6;
+        }
+    } else {
+        if (sizeOf(g, u) == 16) {
+            if (u.kind != ast.TK.Float) return 1, 1;
+            if (u.bits == 80) return 4, 5;
+            return 2, 3;
+        }
+        cls := u.kind == ast.TK.Float ? 2 : 1;
+        if (off < 8) return cls, 0;
+        return 0, cls;
+    }
+    // Darwin follows the older ABI and keeps an unpaired X87UP here.
+    if (hi == 5 && lo != 4 && util.BuildTarget().system != "macos") return 6, 6;
+    if (hi == 3 && lo != 2) hi = 2;
+    return lo, hi;
+}
+
 // sysvPieces classifies each eightbyte of a struct of at most 16 bytes per the
 // SysV AMD64 psABI class lattice and picks Clang's IR type for it: the scalar
 // that starts it when nothing else is in the eightbyte, <2 x float> for two
 // floats, otherwise an integer covering the bytes the struct has there. The
-// class comes from every scalar (leaves); the type from Clang's IR type for t,
-// in which a union is only its storage member (cIRLeaves).
+// class comes from the aggregate's ordered members. The type comes from
+// Clang's IR type for t, in which a union is only its storage member (cIRLeaves).
 func sysvPieces(g *Gen, t *ast.Type, a *CArg, leaves []CLeaf, result bool) bool {
     if (a.size > 16) return false;
     ir := make([]CLeaf);
@@ -460,36 +500,13 @@ func sysvPieces(g *Gen, t *ast.Type, a *CArg, leaves []CLeaf, result bool) bool 
     for (_, l := range leaves) { if (l.off % l.size != 0) return false; }
     if (cMisalignedRecord(g, t, 0, 0)) return false;
     n := (a.size + 7) / 8;
-    cls := make([]int);
-    for (i := 0; i < n; i++) cls.append(0);
+    lo, hi := sysvClasses(g, t, 0);
+    if (lo == 6 || hi == 6) return false;
+    cls := []int{lo, hi};
     hasI128 := false;
-    for (_, l := range leaves) {
-        if (l.size == 16) {
-            if (a.size != 16 || n < 2) return false;
-            if (l.ty == "fp128") {
-                cls[0] = sysvMerge(cls[0], 2);
-                cls[1] = sysvMerge(cls[1], 3);
-            } else if (l.ty == "x86_fp80") {
-                cls[0] = sysvMerge(cls[0], 4);
-                cls[1] = sysvMerge(cls[1], 5);
-            } else {
-                hasI128 = true;
-                cls[0] = sysvMerge(cls[0], 1);
-                cls[1] = sysvMerge(cls[1], 1);
-            }
-            continue;
-        }
-        i := l.off / 8;
-        cls[i] = sysvMerge(cls[i], l.float ? 2 : 1);
-    }
-    for (i := 0; i < n; i++) { if (cls[i] == 6) return false; }
-    // X87UP not preceded by X87 makes the whole argument MEMORY (psABI 0.98),
-    // except on Darwin, where Clang (predating that revision) passes the
-    // eightbyte as SSE: union { long double; long long } is { i64, double }
-    if (n == 2 && cls[1] == 5 && cls[0] != 4) {
-        if (util.BuildTarget().system != "macos") return false;
-        cls[1] = 2;
-    }
+    for (_, l := range leaves) { if (l.ty == "i128") hasI128 = true; }
+    // Darwin passes an unpaired X87UP eightbyte as SSE.
+    if (n == 2 && cls[1] == 5 && cls[0] != 4) cls[1] = 2;
     if (cls[0] == 4) {
         if (!result || n != 2 || cls[1] != 5) return false;
         a.pieces = make([]string); a.offs = make([]int);
@@ -497,12 +514,9 @@ func sysvPieces(g *Gen, t *ast.Type, a *CArg, leaves []CLeaf, result bool) bool 
         return true;
     }
     if (n == 2 && cls[1] == 3) {
-        if (cls[0] == 2) {
-            a.pieces = make([]string); a.offs = make([]int);
-            cPiece(a, "fp128", 0);
-            return true;
-        }
-        cls[1] = 2;
+        a.pieces = make([]string); a.offs = make([]int);
+        cPiece(a, "fp128", 0);
+        return true;
     }
     if (n == 2 && cls[0] == 1 && cls[1] == 1 && hasI128 && a.size == 16) {
         a.pieces = make([]string); a.offs = make([]int);
