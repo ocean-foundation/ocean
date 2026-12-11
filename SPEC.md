@@ -2195,7 +2195,12 @@ runs when the enclosing **function** returns (not at block end), in reverse
 registration order (including defers registered in loops). Deferred calls run
 after return values are evaluated and can modify named results (directly via a
 closure or through pointers). A deferred call to a method on an interface
-dispatches dynamically.
+dispatches dynamically. A sized buffer passed to a sized buffer parameter, of
+an Ocean or a C function, is borrowed as in an immediate call when it is
+stable storage (a variable, or a field or element of one, or storage reached
+through a pointer, but not an element of a dynamic array or map): the call
+reads and writes that storage when it runs. Any other sized buffer argument is
+copied at registration.
 
 ### 11.4 `panic` and `recover`
 
