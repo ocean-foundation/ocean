@@ -2659,7 +2659,9 @@ func quadruple(x i32) i32 { return extern.double(extern.double(x)); }
 writes Ocean source declaring a C library's interface, meant to be checked in.
 Clang is the source of truth: declarations and types come from its AST, macros
 from its preprocessor, and constant values and record layouts from probe
-files Clang evaluates, so no C is parsed by hand.
+files Clang evaluates, so no C is parsed by hand. Like `ocean build`, it
+refuses to write `-o` over a named header (as a path or found in an `-I` or
+`-isystem` directory), including through a hard or symbolic link.
 
 - **Which declarations.** Those in the named headers. A header path also
   covers the other headers in its directory; a system header named with a
