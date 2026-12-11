@@ -129,7 +129,6 @@ static ffi_type *member_type(const OcType *t, Pool *pool, int depth) {
         return t->bits == 32 ? &ffi_type_float : &ffi_type_double;
     case K_PTR: return &ffi_type_pointer;
     case K_BUFFER: if (t->bits <= 0) return &ffi_type_pointer; break;
-    case K_FUNC: if (t->flags & F_CFUNC) return &ffi_type_pointer; break;
     case K_STRUCT: return struct_type(t, pool, depth);
     }
     bad_struct(pool, "a struct field has no C equivalent, so the struct cannot be passed as a C variadic argument; pass a pointer");
@@ -213,8 +212,12 @@ static void promote(const OcAny *a, int64_t *kind, uint64_t *value, Pool *pool) 
         store_slot(5, (uint64_t)(uintptr_t)oc_str_cdata(*(OcArr *const *)a->data), value);
         return;
     }
+    /* what the checker accepts statically (§11.6): an Ocean closure, array,
+     * map, enum or interface has no C form, and its box is not C data */
+    if (t->kind != K_PTR && t->kind != K_BUFFER)
+        bad_struct(pool, "a value with no C equivalent (a closure, array, map, enum or interface) cannot be a C variadic argument");
     *kind = 5;
-    if (t->kind == K_PTR || t->kind == K_FUNC) {
+    if (t->kind == K_PTR) {
         size_t sz = (t->size > 0 && t->size < 8) ? (size_t)t->size : (t->size >= 8 ? 8 : 0);
         if (sz) memcpy(value, a->data, sz);
     } else {
