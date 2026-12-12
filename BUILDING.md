@@ -73,6 +73,8 @@ host target.
 | `linux` | `x86_64`, `aarch64`, `riscv64` |
 | `macos` | `x86_64`, `aarch64` |
 | `windows` | `x86_64`, `aarch64` |
+| `none` | `armv7a` (`armv7a-none-eabihf`, hard-float) |
+| `vexv5` | `armv7a` (`armv7a-none-eabi`, Cortex-A9 `softfp`) |
 | `js` | `wasm` |
 
 ```sh
@@ -130,6 +132,11 @@ libraries are in a separate sysroot.
   `ocean target` or an osxcross toolchain.
 - Windows needs a matching MinGW-w64 toolchain such as LLVM-MinGW. Put
   `llvm-ar` on PATH to build package libraries.
+- Bare-metal ARMv7-A (`none` and `vexv5`) needs Clang with ARM support, LLD
+  (`ld.lld`), and bare-metal libc headers/libraries (such as `arm-none-eabi` /
+  newlib or a PROS/VEXos SDK) via `OCEAN_SYSROOT` or `OCEAN_CLANG`. `none`
+  uses `armv7a-none-eabihf` (hard-float VFPv3/NEON); `vexv5` uses
+  `armv7a-none-eabi` with `-mcpu=cortex-a9 -mfpu=neon-fp16 -mfloat-abi=softfp`.
 - WebAssembly needs Clang with WebAssembly support and the LLD tool `wasm-ld`.
 
 Install target libffi development files for C variadic calls and target libcurl
