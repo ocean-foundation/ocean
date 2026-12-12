@@ -158,7 +158,11 @@ def build_bundle(destination, version, arch, system, *, compress=True):
                 copy(located,root/'bin'/name)
             # macOS provides libcurl and its native trust store with the OS SDK.
             for package, pattern in [('libffi','libffi*.dylib')]:
-                prefix=Path(output('brew','--prefix',package))
+                toolchain_prefix = clang.parent.parent
+                if (toolchain_prefix / 'include' / 'ffi.h').is_file():
+                    prefix = toolchain_prefix
+                else:
+                    prefix = Path(output('brew','--prefix',package))
                 for file in (prefix/'lib').glob(pattern): copy(file,root/'lib'/file.name)
                 copy(prefix/'include',root/'include')
             brewroot=Path(output('brew','--prefix'))
