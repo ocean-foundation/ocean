@@ -137,7 +137,7 @@ func newGen(target util.Target, raw bool) *Gen {
     g := new(Gen);
     g.target = target;
     g.raw = raw;
-    g.ptrSize = target.Wasm() ? 4 : 8;
+    g.ptrSize = target.PtrSize();
     g.labels = make(map[string]string);
     g.fsigs = make(map[string]*FSig);
     g.ctypes = make(map[string]string);
@@ -342,14 +342,14 @@ func (g *Gen) recName(r *Rec) string {
 // ---- type mapping ----
 
 // cLong reports whether C long is 32 bits on the target.
-func (g *Gen) long32() bool { return g.target.system == "windows" || g.target.Wasm(); }
+func (g *Gen) long32() bool { return g.target.system == "windows" || g.target.PtrSize() == 4; }
 
 // longDouble is the Ocean type of C's long double on the target: the x87
 // format on x86-64 (MinGW's too), binary128 on AArch64 Linux, RISC-V and
-// WebAssembly, and double on Windows on ARM64 and Apple's ARM64.
+// WebAssembly, and double on ARMv7-A, Windows on ARM64, and Apple's ARM64.
 func (g *Gen) longDouble() string {
     if (g.target.arch == "x86_64") return "f80";
-    if (g.target.arch == "aarch64" && (g.target.system == "windows" || g.target.system == "macos")) return "f64";
+    if (g.target.arch == "armv7a" || (g.target.arch == "aarch64" && (g.target.system == "windows" || g.target.system == "macos"))) return "f64";
     return "f128";
 }
 
@@ -641,7 +641,7 @@ func (g *Gen) sizeAlign(t *CT, hint string, depth int) (int, int, bool) {
         plain := *t;
         plain.atomic = false;
         s, a, ok := g.sizeAlign(&plain, hint, depth + 1);
-        if (!ok || s == 0 || s > (g.target.Wasm() ? 8 : 16)) return s, a, ok;
+        if (!ok || s == 0 || s > (g.target.PtrSize() == 4 ? 8 : 16)) return s, a, ok;
         p := 1;
         for (p < s) p *= 2;
         return p, p > a ? p : a, true;
@@ -760,6 +760,7 @@ func (g *Gen) atomicFieldABIProblem(t *CT, hint string) bool {
         if (t.atomic) {
             if (g.target.arch == "x86_64" && g.target.system != "windows") return true;
             if (g.target.Wasm()) return !noneRec(g.recordOf(t, hint));
+            if (g.target.arch == "armv7a") return !g.target.SoftFP() && g.atomicFloatABI(t, hint, 0);
             if (g.target.arch != "aarch64" && g.target.arch != "riscv64") return false;
             return g.atomicFloatABI(t, hint, 0);
         }
@@ -1621,7 +1622,10 @@ func (g *Gen) cValue(t *CT, result bool) (string, string) {
     if (!noneRec(r) && r.probed && r.size == 0) return "", "an empty struct (size 0 in C, which Ocean has no struct for) by value";
     if (!noneRec(r) && g.hasFlexArray(r, 0)) return "", "a record with a flexible array member by value";
     if (!noneRec(r) && (g.atomicFieldABIProblem(t, "") || !g.abiSafe(r, 0))) return "", "a record whose C layout or calling convention Ocean cannot reproduce by value";
-    if (!result && !noneRec(r) && g.alignRaisedParam(r)) return "", "on AArch64 Linux, a record of at most 16 bytes made 16-aligned by an aligned attribute, by value (Ocean's align(n) cannot say whether C put the attribute on the record or a field, which C passes differently)";
+    if (!result && !noneRec(r) && g.alignRaisedParam(r)) {
+        if (g.target.arch == "armv7a") return "", "on ARMv7-A, a record of at most 64 bytes made 8-aligned by an aligned attribute, by value (Ocean's align(n) cannot say whether C put the attribute on the record or a field, which C passes differently)";
+        return "", "on AArch64 Linux, a record of at most 16 bytes made 16-aligned by an aligned attribute, by value (Ocean's align(n) cannot say whether C put the attribute on the record or a field, which C passes differently)";
+    }
     s, w := g.oType(t, "", true);
     if (w != "") return "", w;
     if (s == "void" && !result) return "", "void parameter";
@@ -1635,7 +1639,7 @@ func (g *Gen) cValue(t *CT, result bool) (string, string) {
 // rely on it and read bits above the C result's width.
 func (g *Gen) atomicScalarResultProblem(t *CT, spelling string) bool {
     riscv := g.target.arch == "riscv64";
-    if (!riscv && !(g.target.arch == "aarch64" && g.target.system == "macos")) return false;
+    if (!riscv && g.target.arch != "armv7a" && !(g.target.arch == "aarch64" && g.target.system == "macos")) return false;
     s := g.underOcean(spelling);
     if (!(s == "bool" || s == "i8" || s == "u8" || s == "i16" || s == "u16" ||
         (riscv && (s == "i32" || s == "u32")))) return false;
@@ -1650,17 +1654,17 @@ func (g *Gen) atomicScalarResultProblem(t *CT, spelling string) bool {
 }
 
 // plainCharUnsigned reports a target whose plain char is unsigned (Clang's
-// AArch64 and RISC-V Linux; Apple and Windows AArch64 keep it signed).
+// ARMv7-A, AArch64 Linux, and RISC-V Linux; Apple and Windows AArch64 keep it signed).
 func (g *Gen) plainCharUnsigned() bool {
-    return g.target.system == "linux" && (g.target.arch == "aarch64" || g.target.arch == "riscv64");
+    return g.target.arch == "armv7a" || (g.target.system == "linux" && (g.target.arch == "aarch64" || g.target.arch == "riscv64"));
 }
 
 // unsignedCharValue reports a plain char (or a typedef of one) passed by
-// value on RISC-V, where char is unsigned and the convention zero-extends
-// it: Ocean's i8 would be sign-extended, so it is passed as u8 there. Other
-// uses of char keep i8 (char * is buffer<i8>).
+// value on RISC-V or ARMv7-A, where char is unsigned and the convention
+// zero-extends it: Ocean's i8 would be sign-extended, so it is passed as u8
+// there. Other uses of char keep i8 (char * is buffer<i8>).
 func (g *Gen) unsignedCharValue(t *CT) bool {
-    if (g.target.arch != "riscv64") return false;
+    if (g.target.arch != "riscv64" && g.target.arch != "armv7a") return false;
     for (k := 0; k < 64 && t.kind == 'n'; k++) {
         td, ok := g.typedefType(t.name);
         if (!ok || td.recId != "" || td.enumId != "") return false;
@@ -1677,15 +1681,16 @@ func (g *Gen) unsignedCharValue(t *CT) bool {
 // (checked against clang -emit-llvm for each target).
 func (g *Gen) conventionProblem(cc string) string {
     tg := g.target;
-    x64 := tg.arch == "x86_64"; a64 := tg.arch == "aarch64"; win := tg.system == "windows";
+    x64 := tg.arch == "x86_64"; a64 := tg.arch == "aarch64"; a32 := tg.arch == "armv7a"; win := tg.system == "windows";
     bad := false;
     switch (cc) {
-    case "", "stdcall", "fastcall", "cdecl", "thiscall", "pascal", "pcs", "m68k_rtd": bad = false;   // ignored on 64-bit targets
+    case "", "stdcall", "fastcall", "cdecl", "thiscall", "pascal", "m68k_rtd": bad = false;   // ignored on supported targets
+    case "pcs": bad = a32;
     case "ms_abi": bad = !win;
     case "sysv_abi": bad = x64 && win;
     case "vectorcall", "regcall", "intel_ocl_bicc": bad = x64;
     case "aarch64_vector_pcs", "aarch64_sve_pcs": bad = a64 && !win;
-    case "preserve_most", "preserve_all", "preserve_none": bad = x64 || a64;
+    case "preserve_most", "preserve_all", "preserve_none": bad = x64 || a64 || a32;
     case "swiftcall", "swiftasynccall": bad = tg.arch != "riscv64";
     case "riscv_vector_cc": bad = tg.arch == "riscv64";
     default: bad = true;
@@ -1695,18 +1700,22 @@ func (g *Gen) conventionProblem(cc string) string {
 }
 
 // alignRaisedParam reports a record the checker rejects as a by-value
-// parameter on AArch64 Linux (check.cAlignedParamProblem): at most 16 bytes,
-// 16-aligned, with no field 16-aligned by its own type, so the alignment
-// comes from an aligned attribute that Ocean spells as align(n).
+// parameter (check.cAlignedParamProblem): on AArch64 Linux, at most 16 bytes
+// and 16-aligned; on ARMv7-A, at most 64 bytes and >= 8-aligned, with no field
+// naturally aligned that high.
 func (g *Gen) alignRaisedParam(r *Rec) bool {
-    if (g.target.arch != "aarch64" || g.target.system != "linux") return false;
-    if (!r.probed || none(r.node) || r.size > 16 || r.align != 16) return false;
+    arm32 := g.target.arch == "armv7a";
+    if (!arm32 && (g.target.arch != "aarch64" || g.target.system != "linux")) return false;
+    maxSz := arm32 ? 64 : 16;
+    needAl := arm32 ? 8 : 16;
+    if (!r.probed || none(r.node) || r.size > maxSz) return false;
+    if (arm32 ? r.align < needAl : r.align != needAl) return false;
     pending := "";
     for (_, f := range r.node.inner()) {
         k := f.str("kind");
         if (k == "RecordDecl" || k == "EnumDecl") { pending = f.str("id"); continue; }
         if (k != "FieldDecl") continue;
-        if (g.oceanAlign(parseCType(f.qualType()), pending, 1) >= 16) return false;
+        if (g.oceanAlign(parseCType(f.qualType()), pending, 1) >= needAl) return false;
     }
     return true;
 }
@@ -1730,7 +1739,7 @@ func (g *Gen) variable(v *J) {
     for (_, d := range g.out) { if (d.key == key) return; }
     note := "";
     tls := v.str("tls") != "";
-    if (tls && g.target.Wasm()) { g.skip(what, "thread-local (WebAssembly modules cannot import thread-local globals)"); return; }
+    if (tls && (g.target.Wasm() || g.target.BareMetal())) { g.skip(what, "thread-local (" + g.target.Name() + " cannot import thread-local globals)"); return; }
     oname, label := g.symbolName(name);
     if (unsized) note = "// C does not give " + name + "'s size: buffer<T, 1> stands for it; index past 0, or view it as (&extern." + oname + ") -> buffer<T>\n";
     // a const C global (const int x; const int grid[2][3];, or through a
