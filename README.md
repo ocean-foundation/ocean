@@ -14,6 +14,9 @@ or downloading and installing the Ocean compiler and stdlib yourself by followin
 ## Contributing
 
 Follow [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/) for every commit.
+
+Use separate commits for each change rather than bundling a lot of changes in one commit. This keeps the commit history clean and readable, and helps to make the commit messages more useful as the message only describes one change rather than multiple.
+
 Read about the repository layout and more at [ocean-lang.dev/docs/contribute/compiler](https://ocean-lang.dev/docs/contribute/compiler).
 
 ## Examples

@@ -14,6 +14,19 @@ func boundsCheck(g *Gen, n *ast.Node, idx string, length string) {
     label(g, ok);
 }
 
+// lengthCheck stops with a message when a runtime length is negative (which
+// oc_block_new would only trap on).
+func lengthCheck(g *Gen, n *ast.Node, length string) {
+    c := tmp(g);
+    emit(g, c + " = icmp slt i64 " + length + ", 0");
+    bad := newLabel(g, "neglen"); ok := newLabel(g, "lenok");
+    condBr(g, c, bad, ok);
+    label(g, bad);
+    emit(g, "call void @oc_negative_length(i64 " + length + ", i64 " + itoa(site(g, n)) + ")");
+    term(g, "unreachable");
+    label(g, ok);
+}
+
 func toI64Index(g *Gen, r string, t *ast.Type) string {
     u := under(t);
     if (u.kind != ast.TK.Int || u.bits <= 64) return intConv(g, r, t, check.TInt());
@@ -75,7 +88,11 @@ func indexAddr(g *Gen, n *ast.Node, readOnly bool) string {
     if (readOnly && u.kind != ast.TK.Buffer && mayMutate(n.b, rootSym(n.a))) base = copyV(g, base);
     idxV := genExpr(g, n.b);
     idx := toI64Index(g, idxV.r, idxV.t);
-    if (u.kind == ast.TK.Buffer || u.kind == ast.TK.Ptr) return gepDyn(g, base.r, idx, sizeOf(g, u.elem));
+    if (u.kind == ast.TK.Buffer || u.kind == ast.TK.Ptr) {
+        r := gepDyn(g, base.r, idx, sizeOf(g, u.elem));
+        if (u.kind == ast.TK.Buffer && isLow(g, base.r)) g.fn.low[r] = true;
+        return r;
+    }
     elem := u.kind == ast.TK.String ? check.TI8() : u.elem;
     length := collectionLen(g, base);
     boundsCheck(g, n, idx, length);
@@ -85,10 +102,15 @@ func indexAddr(g *Gen, n *ast.Node, readOnly bool) string {
 
 func mapSlot(g *Gen, n *ast.Node) string {
     mt := under(typeOf(g, n.a));
-    slot := lvalueAddr(g, n.a);
+    // the receiver's path is fixed before the key, but its address is taken
+    // after: evaluating the key may grow the slice or map holding the map
+    lp := captureLPath(g, n.a);
     k := genAs(g, n.b, mt.key);
+    slot := rtSlot(g, resolveLPath(g, lp), mt);   // the map may be created
     r := tmp(g);
     emit(g, r + " = call ptr @oc_map_slot(ptr " + slot + ", ptr " + spill(g, k) + ", ptr " + desc(g, mt.key) + ", ptr " + desc(g, mt.elem) + ")");
+    rtFlush(g);
+    dropLPath(g, lp);
     return r;
 }
 
@@ -184,10 +206,13 @@ func assignTo(g *Gen, target *ast.Node, v V) V {
     }
     if (target.kind == ast.NK.Index && under(typeOf(g, target.a)).kind == ast.TK.Map) {
         mt := under(typeOf(g, target.a));
-        slot := lvalueAddr(g, target.a);
+        lp := captureLPath(g, target.a);   // as in mapSlot
         k := genAs(g, target.b, mt.key);
         val := conv(g, v, mt.elem);
+        slot := rtSlot(g, resolveLPath(g, lp), mt);
         emit(g, "call void @oc_map_set(ptr " + slot + ", ptr " + spill(g, k) + ", ptr " + spill(g, val) + ", ptr " + desc(g, mt.key) + ", ptr " + desc(g, mt.elem) + ")");
+        rtFlush(g);
+        dropLPath(g, lp);
         return val;
     }
     p := addrOf(g, target);
@@ -210,6 +235,7 @@ func isStableLvalue(g *Gen, n *ast.Node) bool {
     if (nilN(n)) return false;
     switch (n.kind) {
     case ast.NK.Ident: return true;
+    case ast.NK.ExternRef: return n.sem == ast.Sem.ExternGlobal;
     case ast.NK.Unary: return n.op == scanner.Kind.Star;
     case ast.NK.Member:
         if (n.sem == ast.Sem.PkgMember) return true;
@@ -300,7 +326,7 @@ func resolveLPath(g *Gen, lp *LPath) string {
     if (!lp.isIdx && !lp.isBit) {
         if (lp.node.kind == ast.NK.Member && lp.node.sem == ast.Sem.Field) {
             base := lp.fixedPtr != "" ? lp.fixedPtr : resolveLPath(g, lp.parent);
-            return gep(g, base, fieldPlace(g, lp.bitSt, lp.node.ival).offset);
+            return fieldAddr(g, base, fieldPlace(g, lp.bitSt, lp.node.ival));
         }
         return lp.fixedPtr;
     }
@@ -311,7 +337,9 @@ func resolveLPath(g *Gen, lp *LPath) string {
     u := under(bt);
     if (lp.isMap) {
         r := tmp(g);
-        emit(g, r + " = call ptr @oc_map_slot(ptr " + slot + ", ptr " + lp.keySlot + ", ptr " + desc(g, u.key) + ", ptr " + desc(g, u.elem) + ")");
+        ms := rtSlot(g, slot, u);   // a map in a packed field
+        emit(g, r + " = call ptr @oc_map_slot(ptr " + ms + ", ptr " + lp.keySlot + ", ptr " + desc(g, u.key) + ", ptr " + desc(g, u.elem) + ")");
+        rtFlush(g);
         return r;
     }
     bv := load(g, bt, slot);
@@ -319,7 +347,11 @@ func resolveLPath(g *Gen, lp *LPath) string {
         lp.rawIndexAddr = gepDyn(g, bv.r, lp.keyVal.r, sizeOf(g, u.elem));
         return lp.rawIndexAddr;
     }
-    if (u.kind == ast.TK.Buffer) return gepDyn(g, bv.r, lp.keyVal.r, sizeOf(g, u.elem));
+    if (u.kind == ast.TK.Buffer) {
+        r := gepDyn(g, bv.r, lp.keyVal.r, sizeOf(g, u.elem));
+        if (isLow(g, bv.r)) g.fn.low[r] = true;
+        return r;
+    }
     elem := u.kind == ast.TK.String ? check.TI8() : u.elem;
     length := collectionLen(g, bv);
     boundsCheck(g, lp.node, lp.keyVal.r, length);
@@ -356,10 +388,12 @@ func genAssign(g *Gen, n *ast.Node) V {
     u := under(tt);
     if (op == scanner.Kind.Plus && (u.kind == ast.TK.Dyn || u.kind == ast.TK.Array) && (u.kind == ast.TK.Dyn)) {
         // dynamic-array += element or array (snapshot first so RHS mutations cannot UAF)
+        // a packed field's slot may be misaligned: the runtime and these loads
+        // and stores reach it through an aligned slot (rtSlot), written back
         lp := captureLPath(g, target);
         slot := resolveLPath(g, lp);
         if (mayMutate(n.b, rootSym(target)) || target.kind != ast.NK.Ident) {
-            cur := tmp(g); emit(g, cur + " = load ptr, ptr " + slot);
+            cur := tmp(g); emit(g, cur + " = load ptr, ptr " + rtView(g, slot, tt));
             cp := tmp(g); emit(g, cp + " = call ptr @oc_arr_copy(ptr " + cur + ", ptr " + desc(g, u.elem) + ")");
             snap := alloca(g, check.TVoidPtr());
             emit(g, "store ptr " + cp + ", ptr " + snap);
@@ -368,18 +402,21 @@ func genAssign(g *Gen, n *ast.Node) V {
             appendSide(g, snap, bv, isArraySide(g, bv.t, tt), u.elem);
             homCheckSlot(g, tt, snap, "0", "9223372036854775807");
             nv := tmp(g); emit(g, nv + " = load ptr, ptr " + snap);
-            dst := resolveLPath(g, lp);
+            dst := rtSlot(g, resolveLPath(g, lp), tt);
             if (g.trackTemps) emit(g, "call void @oc_drop(ptr " + dst + ", ptr " + desc(g, tt) + ")");
             emit(g, "store ptr " + nv + ", ptr " + dst);
             clearUnwindSlot(g, snapUnwind);
             res := load(g, tt, dst);
+            rtFlush(g);
             dropLPath(g, lp);
             return res;
         }
         bv := copyV(g, genExpr(g, n.b));
+        slot = rtSlot(g, slot, tt);
         appendSide(g, slot, bv, isArraySide(g, bv.t, tt), u.elem);
         homCheckSlot(g, tt, slot, "0", "9223372036854775807");
         res := load(g, tt, slot);
+        rtFlush(g);
         dropLPath(g, lp);
         return res;
     }
@@ -487,7 +524,9 @@ func genMultiAssign(g *Gen, n *ast.Node) {
             slot := !nilLPath(lp.parent) ? resolveLPath(g, lp.parent) : lp.fixedPtr;
             mt := under(typeOf(g, t.a));
             val := conv(g, vals[i], mt.elem);
-            emit(g, "call void @oc_map_set(ptr " + slot + ", ptr " + lp.keySlot + ", ptr " + spill(g, val) + ", ptr " + desc(g, mt.key) + ", ptr " + desc(g, mt.elem) + ")");
+            ms := rtSlot(g, slot, mt);
+            emit(g, "call void @oc_map_set(ptr " + ms + ", ptr " + lp.keySlot + ", ptr " + spill(g, val) + ", ptr " + desc(g, mt.key) + ", ptr " + desc(g, mt.elem) + ")");
+            rtFlush(g);
         } else {
             p := resolveLPath(g, lp);
             val := conv(g, vals[i], tt);
@@ -623,7 +662,7 @@ func genComposite(g *Gen, n *ast.Node, t *ast.Type) V {
             val := genAs(g, e.b, f.ty);
             place := l.places[e.ival];
             if (f.bits > 0) writeBitfield(g, p, place, f.ty, val);
-            else store(g, f.ty, gep(g, p, place.offset), val);
+            else store(g, f.ty, fieldAddr(g, p, place), val);
         }
         inited := make([]bool);
         for (len(inited) < len(fs)) inited.append(false);
@@ -671,7 +710,7 @@ func genComposite(g *Gen, n *ast.Node, t *ast.Type) V {
         for (_, e := range n.list) vals.append(genAs(g, e.b, u.elem));
         if (len(vals) == 0) return freshV(g, "null", t);
         arr := tmp(g);
-        emit(g, arr + " = call ptr @oc_arr_new(i64 " + itoa(len(vals)) + ", i64 " + itoa(es) + ", i64 0)");
+        emitArrNew(g, arr, itoa(len(vals)), u.elem, "0");
         data := tmp(g);
         emit(g, data + " = call ptr @oc_arr_data(ptr " + arr + ")");
         for (i, v := range vals) store(g, u.elem, gep(g, data, i * es), v);
@@ -728,6 +767,7 @@ func genCast(g *Gen, n *ast.Node, t *ast.Type) V {
         return res;
     }
     if (check.Identical(st, t)) return v;
+    if (check.IsComplex(t)) return complexConv(g, v, t);
     if ((us.kind == ast.TK.Int || us.kind == ast.TK.Float || us.kind == ast.TK.Bool) && (ut.kind == ast.TK.Int || ut.kind == ast.TK.Float || ut.kind == ast.TK.Bool)) {
         return mkV(numConv(g, v.r, us, ut), t);
     }
@@ -761,6 +801,7 @@ func genCast(g *Gen, n *ast.Node, t *ast.Type) V {
     }
     if (ut.kind == ast.TK.Array && ut.len < 0 && (us.kind == ast.TK.Buffer || us.kind == ast.TK.Ptr) && !nilN(t.lenNode)) {
         cnt := genI64Index(g, t.lenNode);
+        lengthCheck(g, t.lenNode, cnt.r);
         gt0 := tmp(g); emit(g, gt0 + " = icmp sgt i64 " + cnt.r + ", 0");
         isZero := tmp(g); emit(g, isZero + " = icmp eq ptr " + v.r + ", null");
         badNull := tmp(g); emit(g, badNull + " = and i1 " + gt0 + ", " + isZero);
@@ -1026,11 +1067,11 @@ func sizedFields(g *Gen, u *ast.Type, p string, inited []bool) {
     l := g.c.StructLayoutOf(u);
     k := 0;
     for (i, f := range fs) {
-        if (f.valueParam && k < len(vsyms)) { g.fn.locals[vsyms[k].id] = gep(g, p, l.places[i].offset); k++; }
+        if (f.valueParam && k < len(vsyms)) { g.fn.locals[vsyms[k].id] = fieldAddr(g, p, l.places[i]); k++; }
     }
     for (i, f := range fs) {
         if (f.valueParam || (i < len(inited) && inited[i])) continue;
-        fp := gep(g, p, l.places[i].offset);
+        fp := fieldAddr(g, p, l.places[i]);
         if (f.ty.kind == ast.TK.Array && f.ty.len == -1 && !nilN(f.ty.lenNode)) {
             store(g, f.ty, fp, newRuntimeArrayV(g, f.ty));
         } else if (hasRuntimeElems(f.ty)) {

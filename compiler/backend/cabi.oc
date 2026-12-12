@@ -1,0 +1,986 @@
+package backend;
+import "github.com/ocean-foundation/ocean/compiler/ast";
+import "github.com/ocean-foundation/ocean/compiler/check";
+import "github.com/ocean-foundation/ocean/compiler/util";
+
+// ---- C calling convention for extern declarations and extern funcs ----
+//
+// LLVM leaves C aggregate passing to the front end, so a struct passed or
+// returned by value is lowered here the way Clang lowers it for the target:
+//
+//   x86-64 SysV  <= 16 bytes: one i64/double per eightbyte (INTEGER/SSE), each
+//                its own argument while registers remain, else byval memory;
+//                results in RAX/RDX/XMM0/XMM1, else sret.
+//   Win64        1, 2, 4 or 8 bytes: an integer of that size; otherwise a
+//                pointer to a caller copy, and results through sret.
+//   AAPCS64      homogeneous float aggregates (1-4 equal floats): [N x float];
+//                <= 16 bytes: i64 or [2 x i64]; otherwise a pointer to a
+//                caller copy, results through sret (x8).
+//   RISC-V LP64D one float, or a float paired with a float or an integer, in
+//                FPRs/GPRs while they remain; <= 16 bytes: i64 or [2 x i64];
+//                otherwise a pointer to a caller copy, results through sret.
+//   wasm32       a struct with a single scalar: that scalar; otherwise byval
+//                memory, results through sret.
+//
+// Packed and aligned layouts follow Clang too: on x86-64 a scalar below its
+// natural alignment makes the struct MEMORY and an eightbyte holding only
+// padding is dropped; on AArch64 and RISC-V a 16-aligned struct of at most 16
+// bytes is one i128 (an aligned register pair). Blank fields are padding.
+//
+// Scalars keep their own type with C's extension attributes. The checker only
+// admits structs whose Ocean layout is C's (check/cabi.oc), so a struct value
+// is moved bytewise between its Ocean storage and the C pieces.
+
+// CArg describes how one C parameter or result is passed.
+struct CArg {
+    t *ast.Type;
+    kind int;        // 0 scalar, 1 direct struct, 2 indirect struct
+    ty string;       // kinds 0 and 1: the IR type of the value
+    flat bool;       // kind 1 parameter: each piece is its own IR argument
+    pieces []string; // kind 1: IR types of the pieces of ty
+    offs []int;      // kind 1: byte offsets of the pieces in the struct
+    byval bool;      // kind 2 parameter: byval memory instead of a pointer to a caller copy
+    attr string;     // kind 1 parameter: extra IR attributes (" alignstack(8)")
+    sseLo bool;      // SysV: the first piece is an SSE eightbyte widened to i64, still counted as SSE
+    size int;
+    align int;
+}
+
+// CSig is the C lowering of an extern function type. gpr and fpr are the
+// argument registers the fixed parameters leave for variadic arguments.
+struct CSig { params []*CArg; ret *CArg; sret bool; variadic bool; gpr int; fpr int; }
+
+// CLeaf is a scalar inside a struct, flattened through nested structs and buffers.
+struct CLeaf { off int; size int; float bool; boolean bool; ty string; }
+
+func cABI() string {
+    tg := util.BuildTarget();
+    if (tg.Wasm()) return "wasm";
+    if (tg.arch == "aarch64") return "aapcs";
+    if (tg.arch == "riscv64") return "riscv";
+    if (tg.system == "windows") return "win64";
+    return "sysv";
+}
+
+// cNarrowExt is which bool and sub-32-bit integer arguments and results the
+// target's C ABI extends (as Clang marks them): "all" (x86-64 SysV, RISC-V,
+// Apple ARM64, wasm), "bool" (Win64: only bool is zero-extended), or "none"
+// (AAPCS64 on Linux and Windows: the callee or caller masks).
+func cNarrowExt() string {
+    tg := util.BuildTarget();
+    abi := cABI();
+    if (abi == "aapcs" && tg.system != "macos") return "none";
+    if (abi == "win64") return "bool";
+    return "all";
+}
+
+func isCStruct(t *ast.Type) bool { return under(t).kind == ast.TK.Struct; }
+
+// cLeaves appends the scalars of t at byte offset base.
+func cLeaves(g *Gen, t *ast.Type, base int, out *[]CLeaf) {
+    u := under(t);
+    switch (u.kind) {
+    case ast.TK.Struct:
+        fields := g.c.FieldsOf(u);
+        if (check.IsUnion(u)) {
+            // members overlap at base: merge their scalars, ordered by offset and then
+            // largest first (so an eightbyte starts with its widest scalar), and keep one
+            // of each identical scalar, as a homogeneous aggregate counts them
+            for (_, f := range fields) {
+                if (check.IsBlankField(f)) continue;
+                mine := make([]CLeaf);
+                cLeaves(g, f.ty, base, &mine);
+                for (_, l := range mine) cMergeLeaf(out, l);
+            }
+            return;
+        }
+        places := g.c.StructLayoutOf(u).places;
+        for (i, f := range fields) { if (!check.IsBlankField(f)) cLeaves(g, f.ty, base + places[i].offset, out); }
+        return;
+    case ast.TK.Buffer:
+        if (u.len > 0) {
+            es := sizeOf(g, u.elem);
+            for (i := 0; i < u.len; i++) cLeaves(g, u.elem, base + i * es, out);
+            return;
+        }
+    }
+    l: CLeaf;
+    l.off = base;
+    l.size = sizeOf(g, u);
+    if (u.kind == ast.TK.Float) { l.float = true; l.ty = ll(u); }
+    else if (u.kind == ast.TK.Int) l.ty = "i" + itoa(u.bits);
+    else if (u.kind == ast.TK.Bool) { l.ty = "i8"; l.boolean = true; }
+    else l.ty = "ptr";
+    out.append(l);
+}
+
+// cLeafCount counts the scalars of t (as cLeaves lists them, before merging
+// a union's members), stopping past limit.
+func cLeafCount(g *Gen, t *ast.Type, limit int) int {
+    u := under(t);
+    switch (u.kind) {
+    case ast.TK.Struct:
+        n := 0;
+        for (_, f := range g.c.FieldsOf(u)) {
+            if (check.IsBlankField(f)) continue;
+            n += cLeafCount(g, f.ty, limit - n);
+            if (n > limit) return n;
+        }
+        return n;
+    case ast.TK.Buffer:
+        if (u.len > 0) {
+            e := cLeafCount(g, u.elem, limit);
+            if (e == 0) return 0;
+            if (e > limit || u.len > limit) return limit + 1;
+            return e * u.len;
+        }
+    }
+    return 1;
+}
+
+// cStructLeaves lists t's scalars when its lowering can depend on them: at
+// most 32 bytes, at most 64 on AArch64 (an HFA of four 16-byte floats, as
+// two complex<f128>), or (RISC-V's two-scalar rule) at most two scalars.
+func cStructLeaves(g *Gen, t *ast.Type, size int, abi string) []CLeaf {
+    leaves := make([]CLeaf);
+    if (size <= 32 || (abi == "aapcs" && size <= 64) || (abi == "riscv" && cLeafCount(g, t, 2) <= 2)) cLeaves(g, t, 0, &leaves);
+    return leaves;
+}
+
+// cIRAlign is the LLVM ABI alignment of Clang's lowered IR type for t, which
+// ignores C's aligned(n) attribute (padded in IR with trailing bytes) and drops
+// to 1 when a struct's fields are packed below their IR alignment.
+func cIRAlign(g *Gen, t *ast.Type, depth int) int {
+    if (depth > 64) return 1;
+    u := under(t);
+    switch (u.kind) {
+    case ast.TK.Struct:
+        fields := g.c.FieldsOf(u);
+        if (check.IsUnion(u)) {
+            st := cUnionStorage(g, fields, depth);
+            return st >= 0 ? cIRAlign(g, fields[st].ty, depth + 1) : 1;
+        }
+        places := g.c.StructLayoutOf(u).places;
+        al := 1;
+        for (i, f := range fields) {
+            if (check.IsBlankField(f) || i >= len(places)) continue;
+            fa := cIRAlign(g, f.ty, depth + 1);
+            if (places[i].offset % fa != 0) return 1;
+            if (fa > al) al = fa;
+        }
+        return al;
+    case ast.TK.Buffer:
+        if (u.len > 0) return cIRAlign(g, u.elem, depth + 1);
+    }
+    return alignOf(g, u);
+}
+
+func cUnionStorage(g *Gen, fields []*ast.FieldInfo, depth int) int {
+    st := -1;
+    bestA := 0;
+    bestS := 0;
+    for (i, f := range fields) {
+        if (check.IsBlankField(f)) continue;
+        fa := cIRAlign(g, f.ty, depth + 1);
+        fs := sizeOf(g, f.ty);
+        if (st < 0 || fa > bestA || (fa == bestA && fs > bestS)) {
+            st = i; bestA = fa; bestS = fs;
+        }
+    }
+    return st;
+}
+
+// cIRLeaves appends the scalars of Clang's IR type for t at byte offset base:
+// like cLeaves, except that a union is its storage member alone (the member of
+// largest lowered IR alignment, then largest size, as CGRecordLowering picks it),
+// the rest of the union being padding bytes. x86-64 picks each eightbyte's IR
+// type from these, while classifying it from every member (cLeaves).
+func cIRLeaves(g *Gen, t *ast.Type, base int, out *[]CLeaf) {
+    u := under(t);
+    switch (u.kind) {
+    case ast.TK.Struct:
+        fields := g.c.FieldsOf(u);
+        if (check.IsUnion(u)) {
+            st := cUnionStorage(g, fields, 0);
+            if (st >= 0) cIRLeaves(g, fields[st].ty, base, out);
+            return;
+        }
+        places := g.c.StructLayoutOf(u).places;
+        for (i, f := range fields) { if (!check.IsBlankField(f)) cIRLeaves(g, f.ty, base + places[i].offset, out); }
+        return;
+    case ast.TK.Buffer:
+        if (u.len > 0) {
+            es := sizeOf(g, u.elem);
+            for (i := 0; i < u.len; i++) cIRLeaves(g, u.elem, base + i * es, out);
+            return;
+        }
+    }
+    cLeaves(g, t, base, out);
+}
+
+// cMergeLeaf inserts l into out (sorted by offset, then size descending), unless
+// an identical scalar is already there.
+func cMergeLeaf(out *[]CLeaf, l CLeaf) {
+    at := len(*out);
+    for (i, x := range *out) {
+        if (x.off == l.off && x.size == l.size && x.ty == l.ty && x.float == l.float && x.boolean == l.boolean) return;
+        if (at == len(*out) && (x.off > l.off || (x.off == l.off && x.size < l.size))) at = i;
+    }
+    out.add(at, l);
+}
+
+// cUnionIn reports whether t holds a union somewhere in its value layout;
+// multi is true when only unions with more than one member count.
+func cUnionIn(g *Gen, t *ast.Type, multi bool) bool {
+    u := under(t);
+    if (u.kind == ast.TK.Buffer && u.len > 0) return cUnionIn(g, u.elem, multi);
+    if (u.kind != ast.TK.Struct) return false;
+    fields := g.c.FieldsOf(u);
+    if (check.IsUnion(u) && (!multi || len(fields) > 1)) return true;
+    for (_, f := range fields) { if (cUnionIn(g, f.ty, multi)) return true; }
+    return false;
+}
+
+func newCStruct(g *Gen, t *ast.Type) *CArg {
+    a := new(CArg);
+    a.t = t; a.kind = 2;
+    a.size = sizeOf(g, t); a.align = alignOf(g, t);
+    return a;
+}
+
+func cPiece(a *CArg, ty string, off int) { a.pieces.append(ty); a.offs.append(off); }
+// cJoin makes ty from the pieces: the piece itself, or a literal struct of them.
+func cJoin(a *CArg) {
+    if (len(a.pieces) == 1) { a.ty = a.pieces[0]; return; }
+    s := "{ ";
+    for (i, p := range a.pieces) { if (i > 0) s += ", "; s += p; }
+    a.ty = s + " }";
+}
+// cPairTy is the type of a 9 to 16 byte struct passed in two integer
+// registers: i128 when it is 16-aligned (an even-numbered register pair on
+// AArch64 and RISC-V), as Clang lowers it, else [2 x i64].
+func cPairTy(a *CArg) string { return a.align >= 16 ? "i128" : "[2 x i64]"; }
+
+func cWhole(a *CArg, ty string) { a.kind = 1; a.ty = ty; a.pieces = make([]string); a.offs = make([]int); cPiece(a, ty, 0); }
+
+// cSigOf lowers a concrete extern function type for the build target.
+func cSigOf(g *Gen, ft *ast.Type) *CSig {
+    abi := cABI();
+    sig := new(CSig);
+    sig.variadic = ft.variadic;
+    gpr := 6; fpr := 8; // argument registers (SysV GPR/SSE, RISC-V GPR/FPR)
+    if (abi == "riscv") gpr = 8;
+    if (len(ft.results) > 0) {
+        rt := sub(g, ft.results[0]);
+        if (isCStruct(rt)) {
+            r := cStructResult(g, abi, rt);
+            if (r.kind == 2) { sig.sret = true; gpr--; }
+            sig.ret = r;
+        } else if (cWin128(rt)) sig.ret = cWin128Result(rt);
+        else if (cWinWide(rt)) { sig.ret = cWin128Param(rt); sig.sret = true; gpr--; }
+        else sig.ret = cScalar(rt);
+    }
+    for (_, p0 := range ft.params) {
+        p := sub(g, p0);
+        if (cWin128(p) || cWinWide(p)) { sig.params.append(cWin128Param(p)); continue; }
+        if (!isCStruct(p)) {
+            a := cScalar(p);
+            u := under(p);
+            if (abi == "sysv" || abi == "riscv") {
+                // a float without an FPR goes on the stack on x86-64, but in a GPR on RISC-V;
+                // an x87 f80 always goes on the stack, and RISC-V passes f128 in two GPRs;
+                // a 128-bit integer takes two GPRs (on x86-64, both or none: with
+                // one left it goes on the stack and the GPR stays free)
+                if (u.kind == ast.TK.Float && u.bits == 80) {}
+                else if (u.kind == ast.TK.Float && u.bits == 128 && abi == "riscv") gpr = gpr >= 2 ? gpr - 2 : 0;
+                else if (u.kind == ast.TK.Int && u.bits == 128) { if (gpr >= 2) gpr -= 2; else if (abi == "riscv") gpr = 0; }
+                else if (u.kind == ast.TK.Float) { if (fpr > 0) fpr--; else if (abi == "riscv" && gpr > 0) gpr--; }
+                else if (gpr > 0) gpr--;
+            }
+            sig.params.append(a);
+            continue;
+        }
+        // Windows on ARM64 passes every struct of a variadic function as integers
+        if (ft.variadic && cWinArm64()) sig.params.append(cIntStruct(g, abi, p));
+        else sig.params.append(cStructParam(g, abi, p, &gpr, &fpr));
+    }
+    sig.gpr = gpr; sig.fpr = fpr;
+    return sig;
+}
+
+func cWinArm64() bool { return cABI() == "aapcs" && util.BuildTarget().system == "windows"; }
+
+// cIntStruct passes a struct by the integer convention, as RISC-V passes a
+// variadic argument and Windows on ARM64 any struct of a variadic function:
+// in one or two integer registers (an aligned pair when 16-aligned) up to 16
+// bytes, else through a pointer to a caller copy.
+func cIntStruct(g *Gen, abi string, t *ast.Type) *CArg {
+    a := newCStruct(g, t);
+    if (a.size <= 8) cWhole(a, abi == "riscv" ? "i" + itoa(a.size * 8) : "i64");
+    else if (a.size <= 16) cWhole(a, cPairTy(a));
+    return a;
+}
+
+// cVarStruct lowers a struct passed as a C variadic argument, given the
+// registers earlier arguments left (x86-64 classifies it against them).
+func cVarStruct(g *Gen, t *ast.Type, gpr *int, fpr *int) *CArg {
+    abi := cABI();
+    if (abi == "riscv" || cWinArm64()) return cIntStruct(g, abi, t);
+    return cStructParam(g, abi, t, gpr, fpr);
+}
+
+// cExtraArg passes variadic argument v after the fixed ones: a struct as C
+// passes it there, any other value promoted. gpr and fpr track the argument
+// registers left.
+func cExtraArg(g *Gen, v V, gpr *int, fpr *int) string {
+    if (isCStruct(v.t)) return cArgText(g, cVarStruct(g, v.t, gpr, fpr), v);
+    if (cWinWide(v.t) || cWin128(v.t)) return cArgText(g, cWin128Param(v.t), v);
+    v = promoteVariadic(g, v);
+    if (cABI() == "sysv") {
+        u := under(v.t);
+        if (u.kind == ast.TK.Float) { if (u.bits != 80 && *fpr > 0) *fpr = *fpr - 1; }
+        else if (u.kind == ast.TK.Int && u.bits == 128) { if (*gpr >= 2) *gpr = *gpr - 2; }
+        else if (*gpr > 0) *gpr = *gpr - 1;
+    }
+    return cVarArg(v);
+}
+
+func cScalar(t *ast.Type) *CArg {
+    a := new(CArg);
+    a.t = t; a.kind = 0; a.ty = ll(under(t));
+    return a;
+}
+
+// cInt128 reports a 128-bit integer, which Win64 passes through a pointer to
+// a caller copy and returns as <2 x i64> in XMM0, as Clang does.
+func cWin128(t *ast.Type) bool { u := under(t); return cABI() == "win64" && u.kind == ast.TK.Int && u.bits == 128; }
+
+// cWinWide reports an f80 or f128, which Win64 passes through a pointer to a
+// caller copy and returns through sret, as Clang does for MinGW's long double
+// and __float128.
+func cWinWide(t *ast.Type) bool { return cABI() == "win64" && check.IsWideFloat(t); }
+
+func cWin128Param(t *ast.Type) *CArg {
+    a := new(CArg);
+    a.t = t; a.kind = 2; a.size = 16; a.align = 16;
+    return a;
+}
+
+func cWin128Result(t *ast.Type) *CArg {
+    a := new(CArg);
+    a.t = t; a.size = 16; a.align = 16;
+    cWhole(a, "<2 x i64>");
+    return a;
+}
+
+func cStructParam(g *Gen, abi string, t *ast.Type, gpr *int, fpr *int) *CArg {
+    a := newCStruct(g, t);
+    leaves := cStructLeaves(g, t, a.size, abi);
+    switch (abi) {
+    case "sysv":
+        if (sysvPieces(g, t, a, leaves, false)) {
+            ni := 0; ns := 0;
+            for (i, p := range a.pieces) { if (cIsFP(p) || (i == 0 && a.sseLo)) ns++; else ni += p == "i128" ? 2 : 1; }
+            if (*gpr >= ni && *fpr >= ns) { *gpr -= ni; *fpr -= ns; a.kind = 1; a.flat = true; cJoin(a); return a; }
+        }
+        // with no integer register left, Clang passes a struct of at most 8
+        // bytes (8-aligned or less) as an integer, which goes on the stack
+        // exactly as byval memory would
+        if (*gpr == 0 && a.size <= 8 && a.align <= 8) { cWhole(a, "i" + itoa(a.size * 8)); return a; }
+        a.byval = true;
+    case "win64":
+        if (a.size == 1 || a.size == 2 || a.size == 4 || a.size == 8) cWhole(a, "i" + itoa(a.size * 8));
+    case "aapcs":
+        if (aapcsHFA(g, t, a, leaves)) {
+            // AAPCS64 aligns a spilled HFA to clamp(alignof(T), 8, 16); Darwin and Windows pack it
+            if (util.BuildTarget().system == "linux") a.attr = a.align >= 16 ? " alignstack(16)" : " alignstack(8)";
+        } else if (a.size <= 16) cWhole(a, a.size <= 8 ? "i64" : cPairTy(a));
+    case "riscv":
+        if (!cUnionIn(g, t, false) && riscvFP(a, leaves)) {
+            nf := 0; ni := 0;
+            for (_, p := range a.pieces) { if (cFPTy(p)) nf++; else ni++; }
+            if (*fpr >= nf && *gpr >= ni) { *fpr -= nf; *gpr -= ni; a.kind = 1; a.flat = true; cJoin(a); return a; }
+            a.pieces = make([]string); a.offs = make([]int);
+        }
+        if (a.size <= 16) {
+            cWhole(a, a.size <= 8 ? "i" + itoa(a.size * 8) : cPairTy(a));
+            n := a.size <= 8 ? 1 : 2;
+            *gpr = *gpr >= n ? *gpr - n : 0;
+        } else if (*gpr > 0) *gpr = *gpr - 1;
+    case "wasm":
+        if (len(leaves) == 1 && leaves[0].size == a.size && !cUnionIn(g, t, true)) cWhole(a, cLeafTy(leaves[0]));
+        else a.byval = true;
+    }
+    return a;
+}
+
+func cStructResult(g *Gen, abi string, t *ast.Type) *CArg {
+    a := newCStruct(g, t);
+    if (abi == "sysv" && check.IsComplex(t) && under(check.ComplexElem(t)).bits == 80) { cWhole(a, "{ x86_fp80, x86_fp80 }"); return a; }
+    leaves := cStructLeaves(g, t, a.size, abi);
+    switch (abi) {
+    case "sysv":
+        if (sysvPieces(g, t, a, leaves, true)) { a.kind = 1; cJoin(a); }
+    case "win64":
+        if (a.size == 1 || a.size == 2 || a.size == 4 || a.size == 8) cWhole(a, "i" + itoa(a.size * 8));
+    case "aapcs":
+        if (!aapcsHFA(g, t, a, leaves) && a.size <= 16) cWhole(a, a.size <= 8 ? "i" + itoa(a.size * 8) : cPairTy(a));
+    case "riscv":
+        if (!cUnionIn(g, t, false) && riscvFP(a, leaves)) { a.kind = 1; cJoin(a); }
+        else if (a.size <= 16) cWhole(a, a.size <= 8 ? "i" + itoa(a.size * 8) : cPairTy(a));
+    case "wasm":
+        if (len(leaves) == 1 && leaves[0].size == a.size && !cUnionIn(g, t, true)) cWhole(a, cLeafTy(leaves[0]));
+    }
+    return a;
+}
+
+// sysvMerge combines two SysV AMD64 eightbyte classes:
+// 0=NO_CLASS, 1=INTEGER, 2=SSE, 3=SSEUP, 4=X87, 5=X87UP, 6=MEMORY.
+func sysvMerge(a int, b int) int {
+    if (a == b) return a;
+    if (a == 0) return b;
+    if (b == 0) return a;
+    if (a == 6 || b == 6) return 6;
+    if (a == 1 || b == 1) return 1;
+    if (a == 4 || a == 5 || b == 4 || b == 5) return 6;
+    return 2;
+}
+
+// sysvClasses merges each member's classification in declaration order.
+// Memory absorbs subsequent members, so sorting the scalar storage leaves
+// can change the result when an x87, SSE and integer class overlap.
+func sysvClasses(g *Gen, t *ast.Type, off int) (int, int) {
+    u := under(t);
+    lo := 0;
+    hi := 0;
+    if (u.kind == ast.TK.Struct) {
+        places := g.c.StructLayoutOf(u).places;
+        for (i, f := range g.c.FieldsOf(u)) {
+            if (check.IsBlankField(f)) continue;
+            low, high := sysvClasses(g, f.ty, off + places[i].offset);
+            lo = sysvMerge(lo, low);
+            hi = sysvMerge(hi, high);
+            if (lo == 6 || hi == 6) return 6, 6;
+        }
+    } else if (u.kind == ast.TK.Buffer && u.len > 0) {
+        stride := sizeOf(g, u.elem);
+        for (i := 0; i < u.len; i++) {
+            low, high := sysvClasses(g, u.elem, off + i * stride);
+            lo = sysvMerge(lo, low);
+            hi = sysvMerge(hi, high);
+            if (lo == 6 || hi == 6) return 6, 6;
+        }
+    } else {
+        if (sizeOf(g, u) == 16) {
+            if (u.kind != ast.TK.Float) return 1, 1;
+            if (u.bits == 80) return 4, 5;
+            return 2, 3;
+        }
+        cls := u.kind == ast.TK.Float ? 2 : 1;
+        if (off < 8) return cls, 0;
+        return 0, cls;
+    }
+    // Darwin follows the older ABI and keeps an unpaired X87UP here.
+    if (hi == 5 && lo != 4 && util.BuildTarget().system != "macos") return 6, 6;
+    if (hi == 3 && lo != 2) hi = 2;
+    return lo, hi;
+}
+
+// sysvPieces classifies each eightbyte of a struct of at most 16 bytes per the
+// SysV AMD64 psABI class lattice and picks Clang's IR type for it: the scalar
+// that starts it when nothing else is in the eightbyte, <2 x float> for two
+// floats, otherwise an integer covering the bytes the struct has there. The
+// class comes from the aggregate's ordered members. The type comes from
+// Clang's IR type for t, in which a union is only its storage member (cIRLeaves).
+func sysvPieces(g *Gen, t *ast.Type, a *CArg, leaves []CLeaf, result bool) bool {
+    if (a.size > 16) return false;
+    ir := make([]CLeaf);
+    cIRLeaves(g, t, 0, &ir);
+    // a scalar or a nested struct below its natural alignment (packed) makes
+    // the struct MEMORY
+    for (_, l := range leaves) { if (l.off % l.size != 0) return false; }
+    if (cMisalignedRecord(g, t, 0, 0)) return false;
+    n := (a.size + 7) / 8;
+    lo, hi := sysvClasses(g, t, 0);
+    if (lo == 6 || hi == 6) return false;
+    cls := []int{lo, hi};
+    hasI128 := false;
+    for (_, l := range leaves) { if (l.ty == "i128") hasI128 = true; }
+    // Darwin passes an unpaired X87UP eightbyte as SSE.
+    if (n == 2 && cls[1] == 5 && cls[0] != 4) cls[1] = 2;
+    if (cls[0] == 4) {
+        if (!result || n != 2 || cls[1] != 5) return false;
+        a.pieces = make([]string); a.offs = make([]int);
+        cPiece(a, "x86_fp80", 0);
+        return true;
+    }
+    if (n == 2 && cls[1] == 3) {
+        a.pieces = make([]string); a.offs = make([]int);
+        cPiece(a, "fp128", 0);
+        return true;
+    }
+    if (n == 2 && cls[0] == 1 && cls[1] == 1 && hasI128 && a.size == 16) {
+        a.pieces = make([]string); a.offs = make([]int);
+        cPiece(a, "i128", 0);
+        return true;
+    }
+    a.pieces = make([]string); a.offs = make([]int);
+    for (i := 0; i < n; i++) {
+        // an eightbyte holding only padding (NO_CLASS) is not passed
+        if (cls[i] == 0 && len(leaves) > 0) continue;
+        o := i * 8;
+        end := a.size < o + 8 ? a.size : o + 8;
+        first := -1;
+        for (k, l := range ir) { if (l.off == o) { first = k; break; } }
+        ty := "i" + itoa((end - o) * 8);
+        if (cls[i] == 2) {
+            ty = sseTypeAt(ir, o, a.size);
+            if (cTySize(ty) < 8 && cUserData(leaves, o + cTySize(ty), o + 8)) {
+                ty = sseTypeAt(leaves, o, a.size);
+                if (cTySize(ty) < 8 && cUserData(leaves, o + cTySize(ty), o + 8)) {
+                    ty = cUserData(leaves, o + 4, o + 8) ? "double" : (cIs16(ty) ? "<2 x " + ty + ">" : "float");
+                }
+            }
+        }
+        else if (first >= 0) {
+            l := ir[first];
+            alone := !cUserData(leaves, o + l.size, o + 8);
+            if (!l.float) {
+                if (l.ty == "ptr" || l.ty == "i64") ty = l.ty;
+                else if (alone) ty = l.ty;
+            }
+        }
+        cPiece(a, ty, o);
+    }
+    if (len(a.pieces) == 2) {
+        // a first piece other than 8 bytes would move the second one off
+        // byte 8 in {lo, hi}: Clang widens a half or float to double and
+        // anything else (bfloat, <2 x half>, a small integer, or an fp128, a
+        // union's binary128 storage member over two SSE eightbytes) to i64,
+        // though it still counts an SSE register for an SSE eightbyte
+        lo := a.pieces[0];
+        if (alignUp(cTySize(lo), cTyAlign(a.pieces[1])) != 8) {
+            a.pieces[0] = lo == "half" || lo == "float" ? "double" : "i64";
+            a.sseLo = cls[0] == 2 && a.pieces[0] == "i64";
+        }
+    }
+    return true;
+}
+
+// cMisalignedRecord reports a struct or union inside t (at byte offset base)
+// placed below its own alignment, as a packed field can place one: Clang's
+// x86-64 classification makes such a struct MEMORY even when every scalar in
+// it is aligned (a struct of bytes with align(8)).
+func cMisalignedRecord(g *Gen, t *ast.Type, base int, depth int) bool {
+    u := under(t);
+    if (depth > 64) return false;
+    if (u.kind == ast.TK.Buffer && u.len > 0) {
+        es := sizeOf(g, u.elem);
+        for (i := 0; i < u.len; i++) { if (cMisalignedRecord(g, u.elem, base + i * es, depth + 1)) return true; }
+        return false;
+    }
+    if (u.kind != ast.TK.Struct) return false;
+    if (depth > 0 && base % alignOf(g, u) != 0) return true;
+    places := g.c.StructLayoutOf(u).places;
+    for (i, f := range g.c.FieldsOf(u)) {
+        if (check.IsBlankField(f) || i >= len(places)) continue;
+        if (cMisalignedRecord(g, f.ty, base + places[i].offset, depth + 1)) return true;
+    }
+    return false;
+}
+
+// sseTypeAt is Clang's IR type for an SSE eightbyte at offset o of a struct
+// of size bytes (GetSSETypeAtOffset): double, a lone float or 16-bit float,
+// two floats as <2 x float>, 16-bit floats as <2 x half> or <4 x half> (or
+// bfloat), and a 16-bit float beside a float as <4 x half>.
+func sseTypeAt(leaves []CLeaf, o int, size int) string {
+    t0 := leafAt(leaves, o);
+    if (t0 == "" || t0 == "double") return "double";
+    rest := size - o;
+    s0 := cTySize(t0);
+    t1 := rest > s0 ? leafAt(leaves, o + s0) : "";
+    if (t1 == "") {
+        if (cIs16(t0) && rest > 4) t1 = leafAt(leaves, o + 4);
+        if ((cIs16(t0) || t0 == "float") && t1 == "" && rest > 6) t1 = leafAt(leaves, o + 6);
+        if (t1 == "") return t0;
+    }
+    if (t0 == "float" && t1 == "float") return "<2 x float>";
+    if (cIs16(t0) && cIs16(t1)) {
+        t2 := rest > 4 ? leafAt(leaves, o + 4) : "";
+        t3 := rest > 6 ? leafAt(leaves, o + 6) : "";
+        return (t2 == "" && t3 == "") ? "<2 x " + t0 + ">" : "<4 x " + t0 + ">";
+    }
+    if (cIs16(t0) || cIs16(t1)) return "<4 x half>";
+    return "double";
+}
+
+// leafAt is the IR type of the float scalar at offset o, or "".
+func leafAt(leaves []CLeaf, o int) string {
+    for (_, l := range leaves) { if (l.off == o && l.float) return l.ty; }
+    return "";
+}
+
+func cIs16(ty string) bool { return ty == "half" || ty == "bfloat"; }
+func cFPTy(ty string) bool { return ty == "float" || ty == "double" || cIs16(ty); }
+
+// cUserData reports a leaf overlapping bytes [from, to).
+func cUserData(leaves []CLeaf, from int, to int) bool {
+    for (_, l := range leaves) { if (l.off < to && l.off + l.size > from) return true; }
+    return false;
+}
+
+func cTySize(ty string) int {
+    switch (ty) {
+    case "half", "bfloat": return 2;
+    case "float", "<2 x half>", "<2 x bfloat>": return 4;
+    case "double", "ptr", "<2 x float>", "<4 x half>", "<4 x bfloat>": return 8;
+    case "fp128", "x86_fp80": return 16;
+    }
+    if (ty[0] == 'i') { b := 0; for (k := 1; k < len(ty); k++) b = b * 10 + (ty[k] - '0') -> int; return (b + 7) / 8; }
+    return 8;
+}
+func cTyAlign(ty string) int {
+    sz := cTySize(ty);
+    if (sz > 4) return 8;
+    if (sz > 2) return 4;
+    return sz;
+}
+func alignUp(n int, a int) int { return (n + a - 1) / a * a; }
+func cIsFP(ty string) bool { return cFPTy(ty) || ty == "fp128" || ty[0] == '<'; }
+
+// aapcsHFA makes a homogeneous floating-point aggregate direct as [N x float].
+// As in Clang, every struct and union inside it must be one too, with no
+// padding: a union member's padding is not filled by another member's floats.
+func aapcsHFA(g *Gen, t *ast.Type, a *CArg, leaves []CLeaf) bool {
+    if (len(leaves) == 0) return false;
+    cnt := cHFACount(g, t, leaves[0].size, 0);
+    if (cnt <= 0 || cnt > 4) return false;
+    for (_, l := range leaves) { if (!l.float || l.size != leaves[0].size) return false; }
+    if (cnt * leaves[0].size != a.size) return false;
+    cWhole(a, "[" + itoa(cnt) + " x " + leaves[0].ty + "]");
+    return true;
+}
+
+// cHFACount counts t's floats as Clang's isHomogeneousAggregate does (a
+// union counts its largest member), or is -1 when t or a struct or union in
+// it is not exactly that many floats of size bs (padding, or a non-float).
+func cHFACount(g *Gen, t *ast.Type, bs int, depth int) int {
+    u := under(t);
+    if (depth > 64) return -1;
+    switch (u.kind) {
+    case ast.TK.Float: return sizeOf(g, u) == bs ? 1 : -1;
+    case ast.TK.Buffer:
+        if (u.len > 0) { c := cHFACount(g, u.elem, bs, depth + 1); return c < 0 ? -1 : c * u.len; }
+    case ast.TK.Struct:
+        isUnion := check.IsUnion(u);
+        total := 0;
+        for (_, f := range g.c.FieldsOf(u)) {
+            if (check.IsBlankField(f)) return -1;   // a blank field is padding: not a float
+            c := cHFACount(g, f.ty, bs, depth + 1);
+            if (c < 0) return -1;
+            if (!isUnion) total += c; else if (c > total) total = c;
+        }
+        if (total * bs != sizeOf(g, u)) return -1;
+        return total;
+    }
+    return -1;
+}
+
+// riscvFP applies the hardware floating-point convention: one float, or two
+// scalars of which at least one is a float and the other a float or an
+// integer (a pointer makes the struct ineligible, as in Clang).
+func riscvFP(a *CArg, leaves []CLeaf) bool {
+    // any size: two scalars may be far apart (align(n)), as in Clang
+    if (len(leaves) == 0 || len(leaves) > 2) return false;
+    if (len(leaves) == 1 && !leaves[0].float) return false;
+    if (len(leaves) == 2 && !leaves[0].float && !leaves[1].float) return false;
+    for (_, l := range leaves) { if (l.ty == "ptr" || l.size > 8) return false; }   // FPRs hold at most a double
+    a.pieces = make([]string); a.offs = make([]int);
+    for (_, l := range leaves) cPiece(a, cLeafTy(l), l.off);
+    return true;
+}
+
+// cLeafTy is the IR type Clang gives a scalar that is passed as its own piece:
+// a bool is i1 there (held as a byte in memory, see cLoadPiece).
+func cLeafTy(l CLeaf) string { return l.boolean ? "i1" : l.ty; }
+
+// cLoadPiece loads a piece of type ty from offset off of buf (aligned to at
+// least 8); an i1 piece is a bool byte. A piece below its natural alignment
+// (a packed field passed in a register) is loaded with the alignment it has.
+func cLoadPiece(g *Gen, ty string, buf string, off int) string {
+    p := gep(g, buf, off);
+    r := tmp(g);
+    if (ty != "i1") { emit(g, r + " = load " + ty + ", ptr " + p + cPieceAlign(ty, off)); return r; }
+    emit(g, r + " = load i8, ptr " + p);
+    b := tmp(g); emit(g, b + " = trunc i8 " + r + " to i1");
+    return b;
+}
+
+// cStorePiece stores piece value v of type ty at offset off of buf.
+func cStorePiece(g *Gen, ty string, v string, buf string, off int) {
+    p := gep(g, buf, off);
+    if (ty != "i1") { emit(g, "store " + ty + " " + v + ", ptr " + p + cPieceAlign(ty, off)); return; }
+    b := tmp(g); emit(g, b + " = zext i1 " + v + " to i8");
+    emit(g, "store i8 " + b + ", ptr " + p);
+}
+
+// cPieceAlign is ", align n" for a piece at an offset below its natural
+// alignment: the largest power of two dividing the offset.
+func cPieceAlign(ty string, off int) string {
+    if (ty[0] == '[' || ty[0] == '{' || off % cTyAlign(ty) == 0) return "";
+    al := 1;
+    for (off % (al * 2) == 0) al = al * 2;
+    return ", align " + itoa(al);
+}
+
+// ---- IR text ----
+
+func cMemTy(a *CArg) string { return "[" + itoa(a.size) + " x i8]"; }
+
+// cParamTypes lists the IR parameter types of a, with attributes when decl.
+func cParamTypes(a *CArg, decl bool) []string {
+    out := make([]string);
+    switch (a.kind) {
+    case 0: out.append(decl ? cParam(a.t) : a.ty);
+    case 1:
+        if (a.flat) { for (_, p := range a.pieces) out.append(p); }
+        else out.append(decl ? a.ty + a.attr : a.ty);
+    case 2:
+        if (decl && a.byval) out.append("ptr byval(" + cMemTy(a) + ") align " + itoa(cByvalAlign(a)));
+        else if (decl) out.append("ptr align " + itoa(a.align));
+        else out.append("ptr");
+    }
+    return out;
+}
+
+func cRetText(sig *CSig) string {
+    if (nilCA(sig.ret) || sig.sret) return "void";
+    if (sig.ret.kind == 0) return cExt(sig.ret.t) + sig.ret.ty;
+    return sig.ret.ty;
+}
+func nilCA(a *CArg) bool { return (a -> int) == 0; }
+
+func cSretParam(sig *CSig, decl bool) string {
+    if (!decl) return "ptr";
+    return "ptr sret(" + cMemTy(sig.ret) + ") align " + itoa(sig.ret.align);
+}
+
+// cDeclParams is the parameter list of a declaration (without names) or of a
+// function type (decl false).
+func cDeclParams(sig *CSig, decl bool) string {
+    s := "";
+    if (sig.sret) s = cSretParam(sig, decl);
+    for (_, a := range sig.params) {
+        for (_, p := range cParamTypes(a, decl)) { if (s != "") s += ", "; s += p; }
+    }
+    if (sig.variadic) s += s != "" ? ", ..." : "...";
+    return s;
+}
+
+// cFnType is the function type for calls of a variadic function.
+func cFnType(sig *CSig) string {
+    r := cRetText(sig);
+    if (!nilCA(sig.ret) && sig.ret.kind == 0) r = sig.ret.ty;
+    return r + " (" + cDeclParams(sig, false) + ")";
+}
+
+// cBuf allocates scratch storage covering a struct and every coerced piece.
+func cBuf(g *Gen, a *CArg) string {
+    n := (a.size + 7) / 8 * 8;
+    al := a.align > 16 ? a.align : 16;
+    return allocaBytes(g, n < 16 ? 16 : n, al);
+}
+
+// cArgText passes value v (a struct's address for structs) as parameter a.
+func cArgText(g *Gen, a *CArg, v V) string {
+    if (a.kind == 0) return cParam(a.t) + " " + v.r;
+    if (a.kind == 2 && !isCStruct(a.t)) {
+        // a Win64 __int128, long double or __float128: a pointer to a copy of the value
+        cp := allocaBytes(g, 16, 16);
+        emit(g, "store " + ll(under(a.t)) + " " + v.r + ", ptr " + cp);
+        return "ptr align 16 " + cp;
+    }
+    if (a.kind == 2) {
+        if (a.byval) {
+            // byval copies at the call, after later arguments run, so snapshot
+            // the value now (as for every other argument) into storage with
+            // the alignment the attribute promises, as Clang does
+            al := cByvalAlign(a);
+            cp := allocaBytes(g, a.size, al);
+            memcpy(g, cp, v.r, a.size);
+            return "ptr byval(" + cMemTy(a) + ") align " + itoa(al) + " " + cp;
+        }
+        cpAl := util.BuildTarget().system == "windows" && util.BuildTarget().arch == "x86_64" && a.align < 16 ? 16 : a.align;
+        cp := allocaBytes(g, a.size, cpAl);
+        memcpy(g, cp, v.r, a.size);
+        return "ptr align " + itoa(a.align) + " " + cp;
+    }
+    buf := cBuf(g, a);
+    memcpy(g, buf, v.r, a.size);
+    if (!a.flat) return a.ty + a.attr + " " + cLoadPiece(g, a.ty, buf, a.offs[0]);
+    s := "";
+    for (i, p := range a.pieces) {
+        r := cLoadPiece(g, p, buf, a.offs[i]);
+        if (s != "") s += ", ";
+        s += p + " " + r;
+    }
+    return s;
+}
+
+// cStoreValue stores a direct value r of a into struct storage at buf.
+func cStoreValue(g *Gen, a *CArg, r string, buf string) {
+    if (len(a.pieces) == 1 || a.ty[0] == '[') { cStorePiece(g, a.ty, r, buf, a.offs[0]); return; }
+    for (i, p := range a.pieces) {
+        x := tmp(g); emit(g, x + " = extractvalue " + a.ty + " " + r + ", " + itoa(i));
+        cStorePiece(g, p, x, buf, a.offs[i]);
+    }
+}
+
+// cLoadValue loads the direct value of a from struct storage at buf.
+func cLoadValue(g *Gen, a *CArg, buf string) string {
+    if (len(a.pieces) == 1 || a.ty[0] == '[') return cLoadPiece(g, a.ty, buf, a.offs[0]);
+    cur := "undef";
+    for (i, p := range a.pieces) {
+        x := cLoadPiece(g, p, buf, a.offs[i]);
+        n := tmp(g); emit(g, n + " = insertvalue " + a.ty + " " + cur + ", " + p + " " + x + ", " + itoa(i));
+        cur = n;
+    }
+    return cur;
+}
+
+// cEmitCall calls extern s with the C arguments args and returns its result
+// (a struct result as its storage).
+// cSymRef is the interned IR name of the C symbol an extern declaration or
+// extern func binds, keyed by check.CSymbolKey so aliases share one LLVM global.
+func cSymRef(g *Gen, s *ast.Symbol) string {
+    key := check.CSymbolKey(s);
+    if (name, ok := g.cSyms[key]; ok) return name;
+    name := s.cname != "" ? "@\"\\01" + s.cname + "\"" : "@\"" + s.name + "\"";
+    g.cSyms[key] = name;
+    return name;
+}
+
+func cEmitCall(g *Gen, s *ast.Symbol, sig *CSig, args string, t *ast.Type) V {
+    return cEmitCallTo(g, cSymRef(g, s), sig, args, t);
+}
+
+// cEmitCallTo emits a C-convention call to fn (a symbol or a pointer value).
+func cEmitCallTo(g *Gen, fn string, sig *CSig, args string, t *ast.Type) V {
+    res: V;
+    res.t = t;
+    slot := "";
+    if (sig.sret) {
+        slot = cBuf(g, sig.ret);
+        pre := cSretParam(sig, true) + " " + slot;
+        args = args == "" ? pre : pre + ", " + args;
+    }
+    // a variadic call spells the function type, whose return carries no
+    // attributes: its zeroext or signext goes before it, as on the declaration
+    ext := !nilCA(sig.ret) && !sig.sret && sig.ret.kind == 0 ? cExt(sig.ret.t) : "";
+    callee := (sig.variadic ? ext + cFnType(sig) : cRetText(sig)) + " " + fn;
+    if (nilCA(sig.ret) || sig.sret) {
+        emit(g, "call " + callee + "(" + args + ")");
+        if (sig.sret && !isCStruct(sig.ret.t)) { res.r = load(g, sig.ret.t, slot).r; res.t = sig.ret.t; return res; }   // a Win64 wide float
+        if (sig.sret) return freshV(g, slot, sig.ret.t);
+        return res;
+    }
+    r := tmp(g); emit(g, r + " = call " + callee + "(" + args + ")");
+    if (sig.ret.kind == 0) { res.r = r; res.t = sig.ret.t; return res; }
+    buf := cBuf(g, sig.ret);
+    cStoreValue(g, sig.ret, r, buf);
+    if (!isCStruct(sig.ret.t)) { res.r = load(g, sig.ret.t, buf).r; res.t = sig.ret.t; return res; }   // a Win64 __int128
+    return freshV(g, buf, sig.ret.t);
+}
+
+// ---- extern func definitions ----
+
+// cDefineParams is the parameter list of an extern func definition.
+func cDefineParams(sig *CSig) string {
+    s := "";
+    if (sig.sret) s = cSretParam(sig, true) + " %sret";
+    for (i, a := range sig.params) {
+        types := cParamTypes(a, true);
+        for (k, p := range types) {
+            if (s != "") s += ", ";
+            if (a.kind == 0) s += ll(a.t) + " " + cExt(a.t) + "%p" + itoa(i);
+            else if (len(types) > 1) s += p + " %p" + itoa(i) + "." + itoa(k);
+            else s += p + " %p" + itoa(i);
+        }
+    }
+    return s;
+}
+
+// cParamArg gives the Ocean ABI value of extern func parameter i: a struct's
+// address, materialized from its C pieces when passed directly.
+func cParamArg(g *Gen, sig *CSig, i int) string {
+    a := sig.params[i];
+    name := "%p" + itoa(i);
+    if (a.kind == 2 && !isCStruct(a.t)) return load(g, a.t, name).r;   // a Win64 __int128
+    if (a.kind != 1) return name;
+    buf := cBuf(g, a);
+    if (!a.flat) cStorePiece(g, a.ty, name, buf, a.offs[0]);
+    else {
+        for (k, p := range a.pieces) {
+            arg := len(a.pieces) > 1 ? name + "." + itoa(k) : name;
+            cStorePiece(g, p, arg, buf, a.offs[k]);
+        }
+    }
+    return buf;
+}
+
+// cReturn returns the struct held in slot as a direct C result.
+func cReturn(g *Gen, a *CArg, slot string) {
+    buf := cBuf(g, a);
+    memcpy(g, buf, slot, a.size);
+    term(g, "ret " + a.ty + " " + cLoadValue(g, a, buf));
+}
+func nilCS(s *CSig) bool { return (s -> int) == 0; }
+
+// cByvalAlign: x86-64 stack arguments occupy 8-byte aligned slots, as Clang states.
+func cByvalAlign(a *CArg) int { return cABI() == "sysv" && a.align < 8 ? 8 : a.align; }
+
+// cVarArg passes a promoted C variadic argument; RV64 sign-extends every
+// 32-bit int, as Clang marks it.
+func cVarArg(v V) string {
+    u := under(v.t);
+    if (u.kind == ast.TK.Int && u.bits == 32 && cABI() == "riscv") return ll(u) + " signext " + v.r;
+    return ll(v.t) + " " + v.r;
+}
+
+// CFootprint describes how the build target's C convention passes struct t
+// as a parameter (or returns it, with result), coarsely enough that two
+// structs of the same size with the same footprint use the same registers
+// and memory: the lowering (direct, byval memory, or through a pointer), its
+// stack alignment attribute, and each direct piece's offset with its
+// register: "fp" for a float or vector piece (float and <2 x float> are both
+// xmm0 holding the same leading bytes), "gpr" for an integer of at most 64
+// bits or a pointer (i8 and i64 are both one integer register), and
+// otherwise its exact IR type ([2 x float] in two float registers differs
+// from i64, and i128 takes an aligned register pair where [2 x i64] may
+// not). ocean build --header compares an Ocean struct with the C struct it
+// writes for it.
+func CFootprint(c *check.Checker, t *ast.Type, result bool) string {
+    g := new(Gen);
+    g.c = c;
+    abi := cABI();
+    gpr := abi == "riscv" ? 8 : 6;
+    fpr := 8;
+    a := result ? cStructResult(g, abi, t) : cStructParam(g, abi, t, &gpr, &fpr);
+    s := itoa(a.kind) + ":" + itoa(a.size) + ":" + itoa(a.align) + (a.byval ? ":byval" : "") + a.attr;
+    if (a.kind == 1) {
+        for (i, p := range a.pieces) s += ";" + itoa(a.offs[i]) + "=" + cRegister(p);
+    }
+    return s;
+}
+
+// cRegister is the register class of a direct piece for CFootprint.
+func cRegister(ty string) string {
+    if (cIsFP(ty)) return "fp";
+    if (ty == "ptr" || ty == "i1") return "gpr";
+    if (ty[0] == 'i') {
+        b := 0;
+        for (k := 1; k < len(ty); k++) { if (ty[k] < '0' || ty[k] > '9') return ty; b = b * 10 + (ty[k] - '0') -> int; }
+        if (b <= 64) return "gpr";
+    }
+    return ty;
+}

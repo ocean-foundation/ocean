@@ -1,0 +1,203 @@
+package check;
+import "testing";
+import "strings";
+import "path" as filepath;
+import "github.com/ocean-foundation/ocean/compiler/diag";
+import "github.com/ocean-foundation/ocean/compiler/loader";
+import "github.com/ocean-foundation/ocean/compiler/util";
+
+// checkTree checks the main package of a module written from (path, text)
+// pairs; ocean.mod is added.
+func checkTree(t *testing.T, files []string) *diag.List {
+    dir, ok := util.MakeTempDir("ocean-check-tree-");
+    if (!ok) t.Fatal("create fixture directory");
+    defer util.RemoveAll(dir);
+    real, _ := util.Realpath(dir);
+    util.WriteFile(real + "/ocean.mod", "module example.com/m\n");
+    for (i := 0; i + 1 < len(files); i += 2) {
+        path := real + "/" + files[i];
+        util.MkdirAll(filepath.Dir(path));
+        util.WriteFile(path, files[i + 1]);
+    }
+    d := diag.NewList(); d.live = false;
+    b := loader.NewBuild(d);
+    if (!b.LoadPackage(real)) t.Fatal("load checker fixture");
+    NewChecker(d).Check(b.Order(), b.StandardSource());
+    return d;
+}
+
+func treeHas(d *diag.List, want string) bool {
+    for (_, x := range d.items) { if (strings.Contains(x.message, want)) return true; }
+    return false;
+}
+
+func TestExternDeclsArePackageWide(t *testing.T) {
+    d := checkTree(t, []string{
+        "a.oc", "package main; extern i32 abs(i32 x); extern i32 opterr;",
+        "b.oc", "package main; func main() { extern.opterr = extern.abs(-1); }"});
+    if (d.errors != 0) t.Error("an extern declared in another file of the package was not visible: ", d.items[0].message);
+    d = checkTree(t, []string{
+        "a.oc", "package main; extern i32 abs(i32 x);",
+        "b.oc", "package main; extern i32 abs(i32 value); func main() { extern.abs(1); }"});
+    if (d.errors != 0) t.Error("an agreeing redeclaration in another file was rejected");
+    d = checkTree(t, []string{
+        "a.oc", "package main; extern i32 abs(i32 x);",
+        "b.oc", "package main; extern i64 abs(i32 x); func main() {}"});
+    if (!treeHas(d, "conflicting extern declarations: abs")) t.Error("a conflicting redeclaration in another file was accepted");
+}
+
+func TestExportExtern(t *testing.T) {
+    lib := "lib/lib.oc";
+    src := "package lib; export extern i32 abs(i32 x); export extern i32 opterr; extern i64 labs(i64 x); " +
+        "export extern func twice(x i32) i32 { return x * 2; } extern func hidden() {}";
+    d := checkTree(t, []string{lib, src,
+        "main.oc", "package main; import \"example.com/m/lib\"; " +
+            "func main() { lib.opterr = lib.abs(-1); p := &lib.opterr; *p = lib.twice(2); f: extern func(i32) i32 = &lib.abs; f(1); }"});
+    if (d.errors != 0) t.Error("exported externs rejected: ", d.items[0].message);
+    d = checkTree(t, []string{lib, src, "main.oc", "package main; import \"example.com/m/lib\"; func main() { lib.labs(1); }"});
+    if (!treeHas(d, "declare it `export extern` to export it")) t.Error("an unexported extern was visible to another package");
+    d = checkTree(t, []string{lib, src, "main.oc", "package main; import \"example.com/m/lib\"; func main() { extern.hidden(); lib.hidden(); }"});
+    if (!treeHas(d, "extern func hidden is only visible in package lib")) t.Error("an unexported extern func was visible to another package");
+    // only export exports an extern, whatever the case of its name
+    d = checkTree(t, []string{"lib/lib.oc", "package lib; extern i32 Abs(i32 x); func Abs2() {}",
+        "main.oc", "package main; import \"example.com/m/lib\"; func main() { lib.Abs(1); }"});
+    if (!treeHas(d, "declare it `export extern` to export it")) t.Error("a capitalized extern without export was visible to another package");
+    d = checkTree(t, []string{"main.oc", "package main; extern i32 Abs(i32 x); func Abs() {} func main() {}"});
+    if (treeHas(d, "duplicate package declaration")) t.Error("an unexported capitalized extern collided with a function");
+    d = checkTree(t, []string{"main.oc", "package main; export extern i32 abs(i32 x); func abs() {} func main() {}"});
+    if (!treeHas(d, "duplicate package declaration: abs")) t.Error("an exported extern and a function of the same name were accepted");
+    d = checkTree(t, []string{"main.oc", "package main; func abs() {} export extern i32 abs(i32 x); func main() {}"});
+    if (!treeHas(d, "duplicate package declaration: abs")) t.Error("a function and a later exported extern of the same name were accepted");
+    // an exported extern shadows nothing in its own package
+    d = checkTree(t, []string{lib, "package lib; export extern void free(*void p); func Plain() { p := new(int); free(p); extern.free(new(int)); }",
+        "main.oc", "package main; import \"example.com/m/lib\"; func main() { lib.free(new(int)); lib.Plain(); }"});
+    if (d.errors != 0) t.Error("export extern free shadowed the builtin: ", d.items[0].message);
+    // misuse of another package's externs names them as written
+    d = checkTree(t, []string{lib, src, "main.oc", "package main; import \"example.com/m/lib\"; func main() { a := lib.abs; lib.opterr(1); }"});
+    if (!treeHas(d, "extern function lib.abs must be called with lib.abs(...)")) t.Error("a value use of lib.abs got the wrong hint");
+    if (!treeHas(d, "lib.opterr is a C variable of type i32")) t.Error("calling lib.opterr got the wrong hint");
+    d = checkTree(t, []string{lib, src, "main.oc", "package main; import . \"example.com/m/lib\"; func main() { twice(2); }"});
+    if (!treeHas(d, "not reachable through a dot import; import package lib by name and call lib.twice(...)")) t.Error("a dot-imported extern func got the wrong hint");
+    d = checkTree(t, []string{lib, "package lib; export extern i32 Opterr; export extern i32 Abs(i32 x); extern i32 Hidden;",
+        "main.oc", "package main; import . \"example.com/m/lib\"; func main() { x := Opterr; Opterr = Abs(1); y := Hidden; }"});
+    if (!treeHas(d, "extern Opterr of package lib is not reachable through a dot import; import package lib by name and use lib.Opterr")) t.Error("a dot-imported extern variable got the wrong hint");
+    if (!treeHas(d, "extern Abs of package lib is not reachable through a dot import; import package lib by name and use lib.Abs")) t.Error("a dot-imported extern function got the wrong hint");
+    if (!treeHas(d, "unresolved name: Hidden")) t.Error("an unexported extern was named through a dot import");
+    d = checkTree(t, []string{"main.oc", "package main; type export int; func f(e export) export { return e; } func main() { export := 1; export++; }"});
+    if (d.errors != 0) t.Error("export is not usable as an identifier: ", d.items[0].message);
+}
+
+func TestExternsAgreeAcrossPackages(t *testing.T) {
+    d := checkTree(t, []string{
+        "a/a.oc", "package a; extern i32 abs(i32 x); extern const i32 opterr; func A() i32 { return extern.abs(extern.opterr); }",
+        "main.oc", "package main; import \"example.com/m/a\"; type cint = i32; extern cint abs(cint v); extern i32 opterr; func main() { extern.opterr = a.A(); }"});
+    if (d.errors != 0) t.Error("agreeing externs in two packages rejected: ", d.items[0].message);
+    cases := []string{
+        "extern i64 opterr;", "extern i64 abs(i32 x);", "extern i32 abs;", "extern i32 opterr(i32 x);"};
+    for (_, mine := range cases) {
+        d = checkTree(t, []string{
+            "a/a.oc", "package a; extern i32 abs(i32 x); extern i32 opterr; func A() i32 { return extern.abs(extern.opterr); }",
+            "main.oc", "package main; import \"example.com/m/a\"; " + mine + " func main() { a.A(); }"});
+        if (!treeHas(d, "is declared differently in package example.com/m/a")) t.Error("a conflicting extern in another package was accepted: ", mine);
+    }
+    // pointer-like types are one C pointer
+    d = checkTree(t, []string{
+        "a/a.oc", "package a; extern void free(*void p); extern i32 qsort(*void b, u64 n, u64 s, extern func(*void, *void) i32 cmp); func A() {}",
+        "main.oc", "package main; import \"example.com/m/a\"; extern void free(buffer<i8> p); extern i32 qsort(*int b, u64 n, u64 s, *void cmp); func main() { a.A(); }"});
+    if (d.errors != 0) t.Error("C-compatible pointer types across packages rejected: ", d.items[0].message);
+    // identical struct definitions in two packages (mirrors) agree by value
+    tm := "struct In { q u8; } struct Tm { a i32; b i64; in In; sub struct { i In; }; next *Tm; } ";
+    d = checkTree(t, []string{
+        "a/a.oc", "package a; " + tm + "extern i32 f(Tm t); extern Tm g(i32 x); func A() {}",
+        "main.oc", "package main; import \"example.com/m/a\"; " + tm + "extern i32 f(Tm t); extern Tm g(i32 x); func main() { a.A(); }"});
+    if (d.errors != 0) t.Error("mirrored structs across packages rejected: ", d.items[0].message);
+    near := []string{
+        "struct In { q u8; } struct Tm { a i32; b i32; in In; next *Tm; }",        // a field type
+        "struct In { q u8; } struct Tm { a i32; c i64; in In; next *Tm; }",        // a field name
+        "struct In { q i8; } struct Tm { a i32; b i64; in In; next *Tm; }",        // a nested struct's field
+        "struct In { q u8; } struct Time { a i32; b i64; in In; next *Time; }",    // the struct name
+        "struct In { q u8; } union Tm { a i32; b i64; in In; next *Tm; }",         // union, not struct
+        "struct In { q u8; } pack struct Tm { a i32; b i64; in In; next *Tm; }",   // packed
+        "struct In { q u8; } struct Tm { a i32; b i64; in In; }"};                 // a field fewer
+    for (_, mine := range near) {
+        ty := strings.Contains(mine, "Time {") ? "Time" : "Tm";
+        d = checkTree(t, []string{
+            "a/a.oc", "package a; " + tm + "extern i32 f(Tm t); func A() {}",
+            "main.oc", "package main; import \"example.com/m/a\"; " + mine + " extern i32 f(" + ty + " t); func main() { a.A(); }"});
+        if (!treeHas(d, "is declared differently in package example.com/m/a")) t.Error("a struct that is not a mirror was accepted: ", mine);
+    }
+}
+
+func TestExternResolutionAndUse(t *testing.T) {
+    // an extern used first from another file's global initializer resolves in its own file
+    d := checkTree(t, []string{
+        "ty/t.oc", "package ty; type CInt = i32;",
+        "a.oc", "package main; g := extern.abs(-2); func main() { h := g; h++; }",
+        "b.oc", "package main; import t \"example.com/m/ty\"; extern t.CInt abs(t.CInt x);"});
+    if (d.errors != 0) t.Error("extern resolved in the wrong file: ", d.items[0].message);
+    // redeclarations compare types, also within one file
+    d = checkTree(t, []string{"main.oc", "package main; type cint = i32; extern i32 abs(i32 x); extern cint abs(cint x); func main() {}"});
+    if (d.errors != 0) t.Error("agreeing same-file redeclaration rejected: ", d.items[0].message);
+    d = checkTree(t, []string{"main.oc", "package main; extern i32 abs(i32 x); extern i64 abs(i32 x); func main() {}"});
+    if (!treeHas(d, "conflicting extern declarations: abs")) t.Error("conflicting same-file redeclaration accepted");
+    d = checkTree(t, []string{"main.oc", "package main; extern i32 counter; func main() { free(&extern.counter); }"});
+    if (!treeHas(d, "cannot free address of a local or global variable")) t.Error("free of an extern variable's address accepted");
+    d = checkTree(t, []string{"main.oc", "package main; struct P { x i32; } func (p *P) bump() { p.x++; } extern P pt; func main() { extern.pt.bump(); }"});
+    if (d.errors != 0) t.Error("pointer method on an extern variable rejected: ", d.items[0].message);
+}
+
+func TestExternAsmLabels(t *testing.T) {
+    // a label is the raw symbol: on ELF, C's abs is the symbol abs
+    oldOS, _ := util.Getenv("OCOS");
+    oldArch, _ := util.Getenv("OCARCH");
+    util.Setenv("OCOS", "linux");
+    util.Setenv("OCARCH", "x86_64");
+    defer util.Setenv("OCOS", oldOS);
+    defer util.Setenv("OCARCH", oldArch);
+    d := checkTree(t, []string{
+        "main.oc", "package main; extern i32 my_abs(i32 x) asm(\"abs\"); extern i32 err_ asm(\"opterr\"); " +
+            "func main() { extern.err_ = extern.my_abs(-1); }"});
+    if (d.errors != 0) t.Error("labeled externs rejected: ", d.items[0].message);
+    // one symbol under two names must agree
+    d = checkTree(t, []string{"main.oc", "package main; extern i32 abs(i32 x); extern i64 wide(i32 x) asm(\"abs\"); func main() {}"});
+    if (!treeHas(d, "conflicting extern declarations: wide (C symbol asm(\"abs\")) is declared differently")) t.Error("disagreeing declarations of one symbol accepted");
+    d = checkTree(t, []string{"main.oc", "package main; extern i32 abs(i32 x); extern i32 same(i32 v) asm(\"abs\"); func main() {}"});
+    if (d.errors != 0) t.Error("agreeing declarations of one symbol rejected: ", d.items[0].message);
+    // redeclarations of a name repeat its label
+    d = checkTree(t, []string{
+        "a.oc", "package main; extern i32 f() asm(\"g\");",
+        "b.oc", "package main; extern i32 f(); func main() {}"});
+    if (!treeHas(d, "f binds C symbol f here but asm(\"g\")")) t.Error("a redeclaration with a different label was accepted");
+    // a label that names the symbol the plain name binds agrees with it
+    d = checkTree(t, []string{
+        "a.oc", "package main; extern i32 foo();",
+        "b.oc", "package main; extern i32 foo() asm(\"foo\"); func main() { extern.foo(); }"});
+    if (d.errors != 0) t.Error("a redeclaration labeling the same symbol was rejected: ", d.items[0].message);
+    // across packages, by symbol
+    d = checkTree(t, []string{
+        "lib/lib.oc", "package lib; extern i64 renamed(i64 x) asm(\"labs\"); func L() i64 { return extern.renamed(1); }",
+        "main.oc", "package main; import \"example.com/m/lib\"; extern i32 labs(i32 x); func main() { lib.L(); }"});
+    if (!treeHas(d, "conflicting extern declarations")) t.Error("packages disagreeing on one labeled symbol were accepted");
+    // on Mach-O, C's abs is the symbol _abs: asm("abs") names another symbol
+    util.Setenv("OCOS", "macos");
+    util.Setenv("OCARCH", "aarch64");
+    d = checkTree(t, []string{"main.oc", "package main; extern i32 abs(i32 x); extern i64 wide(i32 x) asm(\"abs\"); func main() {}"});
+    if (d.errors != 0) t.Error("Mach-O: distinct symbols _abs and abs conflict: ", d.items[0].message);
+    d = checkTree(t, []string{"main.oc", "package main; extern i32 abs(i32 x); extern i64 wide(i32 x) asm(\"_abs\"); func main() {}"});
+    if (!treeHas(d, "conflicting extern declarations")) t.Error("Mach-O: disagreeing declarations of _abs accepted");
+}
+
+func TestExternThreadLocalAgreement(t *testing.T) {
+    d := checkTree(t, []string{"main.oc", "package main; extern thread_local i32 count; func main() { extern.count = 1; p := &extern.count; *p += 1; }"});
+    if (d.errors != 0) t.Error("thread_local extern rejected: ", d.items[0].message);
+    d = checkTree(t, []string{
+        "a.oc", "package main; extern thread_local i32 count;",
+        "b.oc", "package main; extern i32 count; func main() {}"});
+    if (!treeHas(d, "conflicting extern declarations: count")) t.Error("a redeclaration without thread_local was accepted");
+    d = checkTree(t, []string{
+        "lib/lib.oc", "package lib; extern thread_local i32 count; func L() i32 { return extern.count; }",
+        "main.oc", "package main; import \"example.com/m/lib\"; extern i32 count; func main() { lib.L(); }"});
+    if (!treeHas(d, "conflicting extern declarations")) t.Error("packages disagreeing on thread_local were accepted");
+    d = checkTree(t, []string{"main.oc", "package main; extern buffer<u64, 1152921504606846976> table; func main() {}"});
+    if (!treeHas(d, "type size exceeds maximum addressable size")) t.Error("oversized extern variable was accepted");
+}

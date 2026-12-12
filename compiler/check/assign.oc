@@ -23,7 +23,7 @@ func (c *Checker) Assignable(a *ast.Type, d *ast.Type) bool {
     if (a.kind == ast.TK.Invalid || d.kind == ast.TK.Invalid) return true;
     if (Identical(a, d)) return true;
     if (a.kind == ast.TK.Int && d.kind == ast.TK.Int) return intFits(a, d);
-    if (a.kind == ast.TK.Float && d.kind == ast.TK.Float) return a.bits <= d.bits;
+    if (a.kind == ast.TK.Float && d.kind == ast.TK.Float) return FloatWidens(a, d);
     if (a.kind == ast.TK.Null && d.kind == ast.TK.Named) return c.Assignable(a, Underlying(d));
     if (a.kind == ast.TK.Null) return d.kind == ast.TK.Interface || IsOptional(d) || d.kind == ast.TK.Union;
     if (isTypeList(d)) {
@@ -43,14 +43,18 @@ func (c *Checker) Assignable(a *ast.Type, d *ast.Type) bool {
         if (IsAny(d)) return a.kind != ast.TK.Void && a.kind != ast.TK.Tuple;
         return c.Implements(a, d);
     }
-    if (IsVoidPtr(d) && (a.kind == ast.TK.Ptr || (a.kind == ast.TK.Buffer && !nilT(a.elem) && a.len == -2))) return true;
+    // any pointer converts to *void, and to *const void; read-only ones only to *const void
+    if (IsVoidPtr(d) && (a.kind == ast.TK.Ptr || (a.kind == ast.TK.Buffer && !nilT(a.elem) && a.len == -2))) return d.ro || !a.ro;
+    // adding const: *T to *const T
+    if (d.kind == ast.TK.Ptr && a.kind == ast.TK.Ptr && d.ro && !a.ro) return Identical(a.elem, d.elem);
     if (d.kind == ast.TK.Family) return (a.kind == ast.TK.Struct || a.kind == ast.TK.Enum) && a.sym == d.sym;
     if (a.kind == ast.TK.String && d.kind == ast.TK.Dyn && !d.isMixed && Identical(d.elem, tI8)) return true;
     if (d.kind == ast.TK.String && a.kind == ast.TK.Dyn && !a.isMixed && Identical(a.elem, tI8)) return true;
     if (d.kind == ast.TK.Buffer) {
         if (nilT(d.elem)) return a.kind == ast.TK.Buffer;
         if (a.kind != ast.TK.Buffer || nilT(a.elem)) return false;
-        if (d.len == -2) return Identical(a.elem, d.elem);
+        // buffer<T> (or a sized buffer) to buffer<const T>, but not back
+        if (d.len == -2) return (d.ro || !a.ro) && Identical(a.elem, d.elem);
         return a.len == d.len && Identical(a.elem, d.elem);
     }
     if (d.kind == ast.TK.Array && a.kind == ast.TK.Array) {
@@ -89,7 +93,7 @@ func (c *Checker) TypeListWidenTarget(a *ast.Type, d *ast.Type) *ast.Type {
         if (entry.tilde) continue;
         t := entry.ty;
         if (a.kind == ast.TK.Int && t.kind == ast.TK.Int && intFits(a, t)) return t;
-        if (a.kind == ast.TK.Float && t.kind == ast.TK.Float && a.bits <= t.bits) return t;
+        if (a.kind == ast.TK.Float && t.kind == ast.TK.Float && FloatWidens(a, t)) return t;
     }
     return zero(*ast.Type);
 }
@@ -109,15 +113,38 @@ func coerce(c *Checker, n *ast.Node, d *ast.Type, at *ast.Node) bool {
     if (t.kind == ast.TK.UntypedInt) return coerceIntLit(c, n, d, at);
     if (t.kind == ast.TK.UntypedFloat) return coerceFloatLit(c, n, d, at);
     if (t.kind == ast.TK.Void) { err(c, at, "function returns no value"); return false; }
+    if (!checkBufferToPointer(c, n, t, d, at)) return false;
     if (c.Assignable(t, d)) return true;
     // An `any` value is not implicitly assignable to collections.
     mismatch(c, at, d, t);
     return false;
 }
 
+func checkBufferToPointer(c *Checker, n *ast.Node, t *ast.Type, d *ast.Type, at *ast.Node) bool {
+    if (constStorageAsPointer(n, t, d)) { err(c, at, "cannot use " + constRoot(n) + " as a mutable pointer or unsized buffer; use *const T or buffer<const T>"); return false; }
+    if (bufferAsPointer(t, d) && lowField(c, n) != "") { err(c, at, "cannot use a buffer in packed field " + lowField(c, n) + " as a pointer or unsized buffer"); return false; }
+    return true;
+}
+
+// constStorageAsPointer reports const sized-buffer storage converted to an
+// unsized buffer or pointer, through which its elements could be changed.
+func constStorageAsPointer(n *ast.Node, t *ast.Type, d *ast.Type) bool {
+    return bufferAsPointer(t, d) && !IsReadOnly(d) && constPath(n);
+}
+
+// bufferAsPointer reports a sized buffer converted to an unsized buffer or a
+// pointer to its storage.
+func bufferAsPointer(t *ast.Type, d *ast.Type) bool {
+    u := Underlying(t); ud := Underlying(d);
+    if (u.kind != ast.TK.Buffer || u.len <= 0) return false;
+    return ud.kind == ast.TK.Ptr || (ud.kind == ast.TK.Buffer && ud.len < 0);
+}
+
 func coerceIntLit(c *Checker, n *ast.Node, d *ast.Type, at *ast.Node) bool {
     l := intLiteral(c, n);
     if (!l.ok) return false;
+    // a literal stored in a complex is its real part (not for a distinct defined type)
+    if (d.kind != ast.TK.Named && IsComplex(d)) { e := ComplexElem(d); setLitType(c, n, e); warnLiteralInfinity(c, at, l, e); return true; }
     if (d.kind == ast.TK.Param) {
         // Checked per specialization: every admitted concrete type must accept the literal.
         terms := constraintTermInfos(c, d);
@@ -128,7 +155,7 @@ func coerceIntLit(c *Checker, n *ast.Node, d *ast.Type, at *ast.Node) bool {
             if (ti.ty.kind != ast.TK.Int && ti.ty.kind != ast.TK.Float) { ok = false; break; }
         }
         if (ok) {
-            for (_, ti := range terms) { if (ti.ty.kind == ast.TK.Float) warnLiteralInfinity(c, at, l, ti.ty.bits); }
+            for (_, ti := range terms) { if (ti.ty.kind == ast.TK.Float) warnLiteralInfinity(c, at, l, ti.ty); }
             setLitType(c, n, d);
             return true;
         }
@@ -157,7 +184,7 @@ func coerceIntLit(c *Checker, n *ast.Node, d *ast.Type, at *ast.Node) bool {
     }
     if (u.kind == ast.TK.Float) {
         setLitType(c, n, d);
-        warnLiteralInfinity(c, at, l, u.bits);
+        warnLiteralInfinity(c, at, l, u);
         return true;
     }
     if (u.kind == ast.TK.Named) {
@@ -183,6 +210,7 @@ func litTargetName(c *Checker, at *ast.Node) string {
 }
 
 func coerceFloatLit(c *Checker, n *ast.Node, d *ast.Type, at *ast.Node) bool {
+    if (d.kind != ast.TK.Named && IsComplex(d)) { setLitType(c, n, ComplexElem(d)); return true; }
     u := d;
     if (u.kind == ast.TK.Param) {
         terms := constraintTermInfos(c, u);
@@ -196,11 +224,11 @@ func coerceFloatLit(c *Checker, n *ast.Node, d *ast.Type, at *ast.Node) bool {
             return true;
         }
     }
-    if (u.kind == ast.TK.Float) { setLitType(c, n, d); checkF32Literal(c, n, u); return true; }
+    if (u.kind == ast.TK.Float) { setLitType(c, n, d); return true; }
     if (isTypeList(u)) {
         for (_, entry := range constraintTermInfos(c, u)) {
             term := entry.ty;
-            if (!entry.tilde && term.kind == ast.TK.Float) { setLitType(c, n, term); checkF32Literal(c, n, term); return true; }
+            if (!entry.tilde && term.kind == ast.TK.Float) { setLitType(c, n, term); return true; }
         }
     }
     setLitType(c, n, tFloat);
@@ -211,6 +239,8 @@ func coerceFloatLit(c *Checker, n *ast.Node, d *ast.Type, at *ast.Node) bool {
 
 // setLitType assigns a concrete type to an untyped literal expression tree.
 func setLitType(c *Checker, n *ast.Node, t *ast.Type) {
+    // an untyped float literal is range-checked once it has its float type
+    if (n.kind == ast.NK.FloatLit && !nilT(t) && Underlying(t).kind == ast.TK.Float && (nilT(n.ty) || n.ty.kind == ast.TK.UntypedFloat)) { n.ty = t; checkF32Literal(c, n, Underlying(t)); }
     n.ty = t;
     if (n.kind == ast.NK.Unary) setLitType(c, n.a, t);
     if (n.flag3 && n.kind == ast.NK.Comma) return;
@@ -290,6 +320,8 @@ func (c *Checker) Convertible(a *ast.Type, d *ast.Type) bool {
     if (c.Assignable(a, d)) return true;
     ua := Underlying(a); ud := Underlying(d);
     if (Identical(ua, ud)) return true;
+    // between complex types (part by part), and a real number to a complex
+    if (IsComplex(d) && (IsComplex(a) || IsNumeric(a))) return true;
     if (d.kind == ast.TK.Named && ud.kind == ast.TK.Interface && c.Assignable(a, ud)) return true;
     if (ua.kind == ast.TK.Param || ud.kind == ast.TK.Param) {
         taList := paramConvertibleTerms(c, ua);
@@ -355,5 +387,13 @@ func layoutEquivalent(c *Checker, a *ast.Type, b *ast.Type) bool {
     fa := c.FieldsOf(a); fb := c.FieldsOf(b);
     if (len(fa) != len(fb)) return false;
     for (i := 0; i < len(fa); i++) { if (!Identical(fa[i].ty, fb[i].ty) || fa[i].bits != fb[i].bits) return false; }
+    // the same fields can sit elsewhere: a union, pack and align(n) move them
+    if (IsUnion(a) != IsUnion(b)) return false;
+    la := c.StructLayoutOf(a); lb := c.StructLayoutOf(b);
+    if (la.size != lb.size || la.align != lb.align || len(la.places) != len(lb.places)) return false;
+    for (i, p := range la.places) {
+        q := lb.places[i];
+        if (p.offset != q.offset || p.bitOffset != q.bitOffset || p.unitSize != q.unitSize) return false;
+    }
     return true;
 }

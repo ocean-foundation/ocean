@@ -1,0 +1,307 @@
+package driver;
+import "github.com/ocean-foundation/ocean/compiler/util";
+import "strings";
+import "testing";
+
+func headerFor(t *testing.T, files []string) string {
+    dir, ok := util.MakeTempDir("ocean-header-test-");
+    if (!ok) t.Fatal("temporary directory");
+    for (i := 0; i + 1 < len(files); i += 2) {
+        path := dir + "/" + files[i];
+        util.MkdirAll(path[:strings.LastIndexByte(path, '/')]);
+        if (!util.WriteFile(path, files[i + 1])) t.Fatal("write ", path);
+    }
+    prog := Frontend(dir, false, "", newDiags());
+    if (prog.fatal || !prog.ok) { util.RemoveAll(dir); t.Fatal("frontend failed"); }
+    h := CHeader(prog, "out/my-lib.h");
+    util.RemoveAll(dir);
+    return h;
+}
+
+func TestCHeader(t *testing.T) {
+    h := headerFor(t, []string{
+        "ocean.mod", "module example.com/h\n",
+        "lib.oc", "package lib; import \"example.com/h/sub\";\n" +
+            "struct Vec { x, y f32; }\n" +
+            "struct Shape { origin Vec; corners buffer<f32, 4>; val union { i i32; f f32; }; int i32; }\n" +
+            "struct Node { next *Node; }\n" +
+            "type Count i32;\n" +
+            "extern func scale(v Vec, double f32) Vec { return v; }\n" +
+            "extern func area(s *Shape, n *Node, c Count, q *[]int) f64 { return 0; }\n" +
+            "extern func apply(f extern func(i32) i32, p buffer<u8>) { sub.F(); }\n" +
+            "func hidden() {}\n",
+        "sub/sub.oc", "package sub; struct Vec { a i64; } extern func subVec(v Vec) Vec { return v; } func F() {}\n"});
+    for (_, want := range []string{
+        "#ifndef MY_LIB_H\n#define MY_LIB_H\n",
+        "#include <stdbool.h>\n#include <stdint.h>\n",
+        "extern \"C\" {",
+        "struct Vec { float x; float y; };\n",
+        "struct sub_Vec { int64_t a; };\n",
+        "struct Vec scale(struct Vec v, float);\n", // double names no parameter
+        "struct sub_Vec subVec(struct sub_Vec v);\n",
+        "struct Shape { struct Vec origin; float corners[4]; union { int32_t i; float f; } val; int32_t int_; };\n",
+        "struct Node { struct Node *next; };\n",
+        "double area(struct Shape *s, struct Node *n, int32_t c, void *q);\n",
+        "void apply(int32_t (*f)(int32_t), uint8_t *p);\n",
+        "#endif /* MY_LIB_H */\n"}) {
+        if (!strings.Contains(h, want)) t.Error("header lacks ", want, "\n", h);
+    }
+    // ordinary functions are not C symbols
+    if (strings.Contains(h, "hidden") || strings.Contains(h, "F(")) t.Error("header declares an ordinary function\n", h);
+}
+
+func TestCHeaderFloats(t *testing.T) {
+    // x86-64 Linux has both f80 and a C binary128
+    h := headerOn(t, "linux", "x86_64", []string{
+        "ocean.mod", "module example.com/h\n",
+        "lib.oc", "package lib;\nextern func widths(a f16, b bf16, c f32, d float, e f80, f f128) f80 { return e; }\n" +
+            "extern func cx(z complex128, w complex64) complex<f80> { return zero(complex<f80>); }\n"});
+    for (_, want := range []string{"long double widths(_Float16 a, __bf16 b, float c, double d, long double e, __float128 f);\n",
+            "long double _Complex cx(double _Complex z, float _Complex w);\n"}) {
+        if (!strings.Contains(h, want)) t.Error("header lacks ", want, "\n", h);
+    }
+    if (strings.Contains(h, "struct complex")) t.Error("complex<T> was declared as a struct\n", h);
+}
+
+func TestCHeaderConstPointers(t *testing.T) {
+    h := headerFor(t, []string{
+        "ocean.mod", "module example.com/h\n",
+        "lib.oc", "package lib;\nstruct Vec { x, y f32; }\n" +
+            "extern func names(n buffer<const i8>, v *const Vec, p *const void, pp *const *i32, bb *buffer<const u8>, m buffer<i8>, fp *const extern func(i32) i32) *const i64 { return zero(*const i64); }\n"});
+    want := "const int64_t *names(const int8_t *n, const struct Vec *v, const void *p, int32_t *const *pp, const uint8_t **bb, int8_t *m, int32_t (*const *fp)(int32_t));\n";
+    if (!strings.Contains(h, want)) t.Error("header lacks ", want, "\n", h);
+    // colliding keyword-escaped extern func keeps __asm__ label on renamed symbol
+    h2 := headerFor(t, []string{
+        "ocean.mod", "module example.com/h\n",
+        "lib.oc", "package lib;\nextern func double() i32 { return 1; }\nextern func double_() i32 { return 2; }\n"});
+    if (!strings.Contains(h2, "double__2(void) __asm__(")) t.Error("renamed extern func lost __asm__ label:\n", h2);
+    // pointer to array of struct defines element struct before enclosing struct
+    h3 := headerFor(t, []string{
+        "ocean.mod", "module example.com/h\n",
+        "lib.oc", "package lib;\nstruct A { p *buffer<B, 2>; }\nstruct B { v i32; }\nextern func take(a *A) {}\n"});
+    if (strings.Index(h3, "struct B {") < 0 || strings.Index(h3, "struct B {") > strings.Index(h3, "struct A {")) {
+        t.Error("array element struct B defined after struct A:\n", h3);
+    }
+    // target-unspellable *f128 falls back to void * on Apple ARM64
+    h4 := headerOn(t, "macos", "aarch64", []string{
+        "ocean.mod", "module example.com/h\n",
+        "lib.oc", "package lib;\nextern func take(p *f128) {}\n"});
+    if (!strings.Contains(h4, "void take(void *p);")) t.Error("macos-aarch64 *f128 not spelled as void *:\n", h4);
+}
+
+func TestCHeaderPackedAligned(t *testing.T) {
+    h := headerFor(t, []string{
+        "ocean.mod", "module example.com/h\n",
+        "lib.oc", "package lib;\n" +
+            "struct Hdr { tag u8; pack length u32; _ buffer<u8, 3>; align(16) data buffer<u8, 16>; _ u8; pack align(2) w u16; }\n" +
+            "pack struct Wire { kind u8; id u64; }\n" +
+            "extern func hdr(h Hdr, w Wire) {}\n"});
+    for (_, want := range []string{
+        "struct Hdr { uint8_t tag; uint32_t length __attribute__((packed)); " +
+            "uint8_t data[16] __attribute__((aligned(16))); uint8_t _ocean_pad0[2]; uint16_t w __attribute__((packed, aligned(2))); };\n",
+        "struct Wire { uint8_t kind __attribute__((packed)); uint64_t id __attribute__((packed)); };\n"}) {
+        if (!strings.Contains(h, want)) t.Error("header lacks ", want, "\n", h);
+    }
+}
+
+func TestCHeaderUniqueNames(t *testing.T) {
+    // é and è both become _ in C, and class becomes class_ beside a class_ field
+    h := headerFor(t, []string{
+        "ocean.mod", "module example.com/h\n",
+        "lib.oc", "package lib;\nstruct N { é i32; è i32; class i32; class_ i32; }\nextern func pick(n N, é i32, è i32) {}\n"});
+    for (_, want := range []string{"struct N { int32_t __; int32_t ___2; int32_t class_; int32_t class__2; };\n",
+            "void pick(struct N n, int32_t __, int32_t ___2);\n"}) {
+        if (!strings.Contains(h, want)) t.Error("header lacks ", want, "\n", h);
+    }
+}
+
+func TestCHeaderInt128(t *testing.T) {
+    h := headerFor(t, []string{
+        "ocean.mod", "module example.com/h\n",
+        "lib.oc", "package lib;\nstruct W { x varint(128); }\nextern func take(x varuint(128), y varint(128), p *varuint(128), w W) {}\n"});
+    for (_, want := range []string{"struct W { __int128 x; };\n",
+            "void take(unsigned __int128 x, __int128 y, unsigned __int128 *p, struct W w);\n"}) {
+        if (!strings.Contains(h, want)) t.Error("header lacks ", want, "\n", h);
+    }
+}
+
+// headerOn is headerFor for a target.
+func headerOn(t *testing.T, system string, arch string, files []string) string {
+    oldOS, _ := util.Getenv("OCOS");
+    oldArch, _ := util.Getenv("OCARCH");
+    util.Setenv("OCOS", system);
+    util.Setenv("OCARCH", arch);
+    defer util.Setenv("OCOS", oldOS);
+    defer util.Setenv("OCARCH", oldArch);
+    return headerFor(t, files);
+}
+
+func TestCHeaderBlankFields(t *testing.T) {
+    // a blank field is padding to Ocean's calling convention; the header
+    // writes it as nothing when C pads the same bytes, else as padding of a
+    // type the target passes as padding, else leaves out by-value functions
+    files := []string{
+        "ocean.mod", "module example.com/h\n",
+        "lib.oc", "package lib;\n" +
+            "struct B { a u8; _ buffer<u8, 3>; b i32; }\n" +       // C pads 1-3 by itself
+            "struct F { x f32; _ u32; }\n" +                        // tail padding: no C spelling everywhere
+            "struct G { a u8; _ u32; }\n" +                         // the blank sets the alignment
+            "struct O { f F; n i32; }\n" +                          // F nested by value
+            "extern func eb(b B) B { return b; }\nextern func ef(f F) F { return f; }\nextern func eg(g G) {}\n" +
+            "extern func ep(f *F) {}\nextern func eo(o O) {}\n"};
+    type_ := func(h string, want string, target string) { if (!strings.Contains(h, want)) t.Error(target, ": header lacks ", want, "\n", h); };
+    h := headerOn(t, "linux", "x86_64", files);
+    type_(h, "struct B { uint8_t a; int32_t b; };\n", "x86_64");
+    type_(h, "struct F { float x; float _ocean_pad0; };\n", "x86_64");
+    type_(h, "struct F ef(struct F f);\n", "x86_64");
+    type_(h, "struct B eb(struct B b);\n", "x86_64");
+    type_(h, "struct G { uint8_t a __attribute__((aligned(4))); uint8_t _ocean_pad0[7]; };\n", "x86_64");
+    type_(h, "void eg(struct G g);\n", "x86_64");
+    h = headerOn(t, "linux", "aarch64", files);
+    type_(h, "struct F { float x; uint8_t _ocean_pad0[4]; };\n", "aarch64");
+    type_(h, "struct F ef(struct F f);\n", "aarch64");
+    h = headerOn(t, "linux", "riscv64", files);
+    // RISC-V passes one float in a float register, but any padding member as
+    // a second scalar: ef is left out, the struct stays for pointers
+    type_(h, "struct F { float x; uint8_t _ocean_pad0[4]; };\n", "riscv64");
+    type_(h, "/* ef is left out: C would pass F by value differently from Ocean on this target", "riscv64");
+    type_(h, "void ep(struct F *f);\n", "riscv64");
+    type_(h, "struct B eb(struct B b);\n", "riscv64");
+    if (strings.Contains(h, "struct F ef(")) t.Error("riscv64: ef was declared\n", h);
+}
+
+func TestCHeaderCallbacksBehindPointers(t *testing.T) {
+    // a callback reached through a pointer is called by C too: on RISC-V,
+    // where F with its blank field has no C spelling, the function is left out
+    h := headerOn(t, "linux", "riscv64", []string{
+        "ocean.mod", "module example.com/h\n",
+        "lib.oc", "package lib;\nstruct F { x f32; _ u32; }\nextern func reg(slot *extern func(F) F) {}\n" +
+            "extern func deep(slot **********extern func(F) F) {}\n"});
+    if (!strings.Contains(h, "/* reg is left out: C would pass F by value differently")) t.Error("a callback behind a pointer was declared\n", h);
+    if (!strings.Contains(h, "/* deep is left out: C would pass F by value differently")) t.Error("a callback behind ten pointers was declared\n", h);
+    // and one held in a struct the function reaches, even recursively
+    h = headerOn(t, "linux", "riscv64", []string{
+        "ocean.mod", "module example.com/h\n",
+        "lib.oc", "package lib;\nstruct F { x f32; _ u32; }\nstruct Ops { next *Ops; apply extern func(F) F; }\n" +
+            "extern func run(ops *Ops, x f32) f32 { return ops.apply(F{x: x}).x; }\n" +
+            "struct Ok { next *Ok; get extern func(i32) i32; }\nextern func fine(ok *Ok) {}\n"});
+    if (!strings.Contains(h, "/* run is left out: C would pass F by value differently")) t.Error("a callback in a struct was declared\n", h);
+    if (!strings.Contains(h, "void fine(struct Ok *ok);")) t.Error("a harmless callback struct was left out\n", h);
+}
+
+func TestCHeaderAvoidsIncludedNames(t *testing.T) {
+    // the header includes <stdint.h> and <stdbool.h>: their macros and types,
+    // and the compiler's, are escaped like keywords
+    dir, ok := util.MakeTempDir("ocean-header-std-");
+    if (!ok) t.Fatal("temporary directory");
+    defer util.RemoveAll(dir);
+    h := headerFor(t, []string{
+        "ocean.mod", "module example.com/h\n",
+        "lib.oc", "package lib;\nstruct INT8_C { UINT64_MAX i32; int8_t u8; __WORDSIZE i32; __linux i32; __unix i32; __x86_64 i32; " +
+            "__bool_true_false_are_defined i32; __cpp_constexpr i32; __cplusplus i32; __has_feature i32; __auto_type i32; }\n" +
+            "extern func UINT64_MAX(linux i32, uintptr_t i32, __x86_64__ i32) i32 { return linux; }\n" +
+            "extern func use(s *INT8_C) {}\nextern func INTMAX(x i32) i32 { return x; }\n"});
+    prefix := util.BuildTarget().system == "macos" ? "_" : "";
+    for (_, want := range []string{
+        // parameters named like keywords are left unnamed
+        "int32_t UINT64_MAX_(int32_t, int32_t, int32_t) __asm__(\"" + prefix + "UINT64_MAX\");\n",
+        "struct INT8_C_ { int32_t UINT64_MAX_; uint8_t int8_t_; int32_t __WORDSIZE_; int32_t __linux_; int32_t __unix_; int32_t __x86_64_; " +
+            "int32_t __bool_true_false_are_defined_; int32_t __cpp_constexpr_; int32_t __cplusplus_; int32_t ocean_has_feature; int32_t __auto_type_; };\n",
+        "int32_t INTMAX(int32_t x);\n"}) {
+        if (!strings.Contains(h, want)) t.Error("header lacks ", want, "\n", h);
+    }
+    // and C compiles it, with GNU extensions
+    util.WriteFile(dir + "/h.h", h);
+    util.WriteFile(dir + "/m.c", "#include \"h.h\"\nint main(void) { return 0; }\n");
+    cc, set := util.Getenv("OCEAN_CLANG");
+    if (!set || cc == "") cc = "clang";
+    st, out := util.RunCapture([]string{cc, "-std=gnu17", "-fsyntax-only", dir + "/m.c"}.array());
+    if (st.Failed || st.Code != 0) t.Error("the header does not compile:\n", out, "\n", h);
+    cx, cxout := util.RunCapture([]string{cc, "-x", "c++", "-std=c++17", "-fsyntax-only", dir + "/m.c"}.array());
+    if (cx.Failed || cx.Code != 0) t.Error("the header does not compile as C++:\n", cxout, "\n", h);
+}
+
+func TestCHeaderRecursivePointerAlias(t *testing.T) {
+    h := headerFor(t, []string{
+        "ocean.mod", "module example.com/h\n",
+        "lib.oc", "package lib;\ntype P *P;\nextern func take(p P) i32 { return 0; }\n"});
+    if (!strings.Contains(h, "int32_t take(void **p);"))
+        t.Error("recursive pointer alias lacks a finite C spelling\n", h);
+}
+
+func TestCHeaderSanitizesQualifiedTags(t *testing.T) {
+    h := headerFor(t, []string{
+        "ocean.mod", "module example.com/h\n",
+        "lib.oc", "package lib;\nimport \"example.com/h/sub\" as sub;\n" +
+            "struct include { x i32; }\nextern func own(p *include) {}\nfunc use_sub() { sub.Exported(); }\n",
+        "sub/lib.oc", "package __has;\nstruct include { x i32; }\n" +
+            "extern func foreign(p *include) {}\nfunc Exported() {}\n"});
+    if (!strings.Contains(h, "void foreign(struct ocean_has_include *p);"))
+        t.Error("the qualified tag collides with __has_include\n", h);
+}
+
+func TestCHeaderGuardAvoidsStandardMacros(t *testing.T) {
+    if (guardName("UINT32_MAX") != "OCEAN_UINT32_MAX")
+        t.Error("a standard macro can disable the header's include guard");
+    if (guardName("__lib.h") != "OCEAN___LIB_H")
+        t.Error("the include guard is in the C implementation namespace");
+    h := headerFor(t, []string{
+        "ocean.mod", "module example.com/h\n",
+        "lib.oc", "package lib;\nextern func MY_LIB_H() i32 { return 0; }\n"});
+    if (!strings.Contains(h, "#define MY_LIB_H_\n") || !strings.Contains(h, "int32_t MY_LIB_H(void);"))
+        t.Error("the include guard hides an exported symbol\n", h);
+}
+
+func TestCHeaderCNames(t *testing.T) {
+    // names C cannot spell: a keyword function is declared under another
+    // identifier bound to its symbol; keyword tags and fields are escaped,
+    // underscored keywords included; an anonymous struct in a signature
+    // gets one tag wherever it is spelled
+    files := []string{
+        "ocean.mod", "module example.com/h\n",
+        "lib.oc", "package lib;\nstruct class { _Bool i32; _Atomic u8; }\n" +
+            "extern func double(x i32) i32 { return x; }\nextern func use(c *class) {}\n" +
+            "extern func anon(x struct { a i32; }, y *struct { a i32; }) struct { b u8; } { return zero(struct { b u8; }); }\n" +
+            "struct Holder { inner struct { q i32; }; }\nextern func hold(h Holder) {}\n"};
+    h := headerOn(t, "linux", "x86_64", files);
+    for (_, want := range []string{
+        "int32_t double_(int32_t x) __asm__(\"double\");\n",
+        "struct class_ { int32_t _Bool_; uint8_t _Atomic_; };\n",
+        "void use(struct class_ *c);\n",
+        "struct ocean_anon { int32_t a; };\n",
+        "struct ocean_anon_2 anon(struct ocean_anon x, struct ocean_anon *y);\n",
+        "struct Holder { struct { int32_t q; } inner; };\n"}) {
+        if (!strings.Contains(h, want)) t.Error("header lacks ", want, "\n", h);
+    }
+    // a Mach-O symbol carries the C underscore
+    m := headerOn(t, "macos", "aarch64", files);
+    if (!strings.Contains(m, "int32_t double_(int32_t x) __asm__(\"_double\");\n")) t.Error("macOS label lacks its underscore\n", m);
+}
+
+func TestCHeaderOrderAndConstArrays(t *testing.T) {
+    // B holds A by value and A points to B: A's definition must come first,
+    // with B declared before it; a read-only array of pointers keeps its
+    // pointers const, not what they point to
+    h := headerOn(t, "linux", "x86_64", []string{
+        "ocean.mod", "module example.com/h\n",
+        "lib.oc", "package lib;\nstruct A { b *B; }\nstruct B { a A; }\nextern func take(p *A) {}\n" +
+            "extern func ro(p *const buffer<*i32, 2>, q *const buffer<i32, 2>) {}\n"});
+    a := strings.Index(h, "struct A { struct B *b; };");
+    b := strings.Index(h, "struct B { struct A a; };");
+    fb := strings.Index(h, "struct B;\n");
+    if (a < 0 || b < 0 || fb < 0 || !(fb < a && a < b)) t.Error("structs out of dependency order\n", h);
+    if (!strings.Contains(h, "void ro(int32_t *const (*p)[2], const int32_t (*q)[2]);\n")) t.Error("read-only array elements misqualified\n", h);
+    // the header compiles as C and as C++
+    dir, ok := util.MakeTempDir("ocean-header-cc-");
+    if (!ok) t.Fatal("temporary directory");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/h.h", h);
+    util.WriteFile(dir + "/t.c", "#include \"h.h\"\n");
+    cc, set := util.Getenv("OCEAN_CLANG");
+    if (!set || cc == "") cc = "clang";
+    for (_, lang := range []string{"c", "c++"}) {
+        st, out := util.RunCapture([]string{cc, "--target=x86_64-unknown-linux-gnu", "-ffreestanding", "-fsyntax-only", "-x", lang, dir + "/t.c"}.array());
+        if (st.Failed) t.Skip("needs clang");
+        if (st.Code != 0) t.Error("the header does not compile as ", lang, ":\n", out, "\n", h);
+    }
+}

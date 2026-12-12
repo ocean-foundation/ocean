@@ -69,9 +69,14 @@ func argCheckOne(c *Checker, a *ast.Node, ft *ast.Type, i int, isExtern bool, pr
     params := ft.params;
     if (isExtern) {
         if (i < len(params)) {
+            saved := c.cDataOK;
+            if (a.kind == ast.NK.Member && a.name == "data") c.cDataOK = a;
             if (!prechecked) expr(c, a, params[i]);
+            c.cDataOK = saved;
             coerce(c, a, params[i], a);
-            checkExternArg(c, a);
+            checkPackedSizedArg(c, a, params[i]);
+            checkConstSizedArg(c, a, params[i]);
+            checkExternArg(c, a, params[i]);
         } else {
             t := prechecked ? defaultType(c, a, a.ty) : valueExpr(c, a);
             checkCVariadic(c, a, t);
@@ -92,19 +97,56 @@ func argCheckOne(c *Checker, a *ast.Node, ft *ast.Type, i int, isExtern bool, pr
         return;
     }
     coerce(c, a, pt, a);
+    if (!(ft.variadic && i >= len(params) - 1)) checkPackedSizedArg(c, a, pt);
 }
 
-func checkExternArg(c *Checker, a *ast.Node) {
+// checkPackedSizedArg rejects a sized buffer stored below its alignment (in a
+// packed field) passed to a sized buffer parameter: the parameter borrows the
+// caller's storage, and the callee would access it at a misaligned address.
+func checkPackedSizedArg(c *Checker, a *ast.Node, pt *ast.Type) {
+    if (nilT(pt)) return;
+    pu := Underlying(paramBound(pt));
+    if (pu.kind != ast.TK.Buffer || pu.len <= 0) return;
+    if (lf := lowField(c, a); lf != "") err(c, a, "cannot pass a buffer in packed field " + lf + " to a sized buffer parameter, which borrows its storage; copy it to a local first");
+}
+
+// checkConstSizedArg rejects const sized-buffer storage passed to a C sized
+// buffer parameter with mutable elements: C receives a pointer to the
+// caller's storage and may write through it (§11.4).
+func checkConstSizedArg(c *Checker, a *ast.Node, pt *ast.Type) {
+    if (nilT(pt)) return;
+    pu := Underlying(pt);
+    if (pu.kind != ast.TK.Buffer || pu.len <= 0 || IsReadOnly(pt)) return;
+    if (constPath(a)) err(c, a, "cannot pass " + constRoot(a) + " to a C parameter of type " + TypeString(pt) + ", which C may write through; copy it first");
+}
+
+func checkExternArg(c *Checker, a *ast.Node, param *ast.Type) {
     t := a.ty;
+    if (!nilT(param) && Underlying(param).kind == ast.TK.Int && Underlying(param).bits == 128) return;   // an __int128 parameter
     if (!nilT(t) && Underlying(t).kind == ast.TK.Int && Underlying(t).bits > 64) err(c, a, "integers wider than 64 bits require an explicit narrowing cast for C interoperability");
 }
 
 func checkCVariadic(c *Checker, a *ast.Node, t *ast.Type) {
     u := Underlying(t);
     if (u.kind == ast.TK.Int && u.bits > 64) { err(c, a, "integers wider than 64 bits require an explicit narrowing cast for C interoperability"); return; }
-    if (u.kind == ast.TK.Int || u.kind == ast.TK.Float || u.kind == ast.TK.Bool || u.kind == ast.TK.Ptr || u.kind == ast.TK.Buffer) return;
+    if (u.kind == ast.TK.Float) { checkCFloat(c, a, t); return; }
+    if (u.kind == ast.TK.Int || u.kind == ast.TK.Bool || u.kind == ast.TK.Ptr) return;
+    if (u.kind == ast.TK.Buffer) {
+        if (u.len > 0) {
+            if (constPath(a)) err(c, a, "cannot pass " + constRoot(a) + " as a C variadic argument; copy it or pass a const pointer");
+            if (lf := lowField(c, a); lf != "") err(c, a, "cannot use a buffer in packed field " + lf + " as a pointer or unsized buffer");
+        }
+        return;
+    }
     if (u.kind == ast.TK.String || u.kind == ast.TK.Interface || u.kind == ast.TK.Union) return;
-    err(c, a, "C variadic arguments must be scalars or pointers");
+    if (u.kind == ast.TK.Struct) {
+        // passed as C passes a struct variadic argument (§11.6)
+        why := CStructProblem(c, t);
+        if (why == "") why = cAlignedParamProblem(c, t);
+        if (why != "") err(c, a, TypeString(t) + " cannot be a C variadic argument: " + why + "; pass a pointer instead");
+        return;
+    }
+    err(c, a, "C variadic arguments must be scalars, pointers, or C-compatible structs");
 }
 
 // callSite gives the location used for call diagnostics: the callee name.
@@ -133,27 +175,20 @@ func callExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     if (f.kind == ast.NK.Ident) {
         s := lookup(c, f.name);
         if (!nilS(s) && s.kind == ast.SK.BuiltinFunc && f.name != "true" && f.name != "false") return builtinCall(c, n, f.name);
+        if (!nilS(s) && s == c.complexSym) return complexCall(c, n, expected);
         if (nilS(s) && (f.name == "compilerReflectFields" || f.name == "compilerReflectIsStruct" || f.name == "compilerReflectIsEnum" || f.name == "compilerReflectEnumVariant" || f.name == "compilerReflectVarInteger" || f.name == "compilerThreadSpawn" || f.name == "compilerThreadReturn")) return intrinsicCall(c, n, f.name);
     }
+    if (f.kind == ast.NK.Member) pkgExternRef(c, f);
     if (f.kind == ast.NK.ExternRef) {
-        ex := zero(*ast.Symbol);
-        if (!nilSrc(c.src)) { e, ok := c.src.externs[f.name]; if (ok) ex = e; }
-        if (nilS(ex) && !nilPkg(c.pkg) && !ast.NilScope(c.pkg.scope)) {
-            // an extern func of this package is called through its C symbol
-            s := c.pkg.scope.LookupLocal(f.name);
-            if (!nilS(s) && s.kind == ast.SK.Func && s.cexport) {
-                resolveSymType(c, s);
-                refSym(c, f, f.nameLine, f.nameCol, s, zero(*ast.Type));
-                f.sym = s;
-                n.sem = ast.Sem.CallExtern;
-                n.sym = s;
-                checkArgs(c, n, s.ty, n.list, n.flag, true);
-                return resultType(c, s.ty);
-            }
+        ex := externTarget(c, f);
+        if (nilS(ex)) { for (_, a := range n.list) valueExpr(c, a); return tInvalid; }
+        if (isExternVar(ex)) {
+            // a C global holding a function pointer
+            f.sem = ast.Sem.ExternGlobal;
+            f.ty = ex.ty;
+            if (!IsCFunc(Underlying(ex.ty))) { err(c, f, externSpell(f) + " is a C variable of type " + TypeString(ex.ty) + ", not a function"); for (_, a := range n.list) valueExpr(c, a); return tInvalid; }
+            return valueCall(c, n, ex.ty);
         }
-        if (nilS(ex)) { diagPkg(c, f, "extern function is not declared in this file: " + f.name); for (_, a := range n.list) valueExpr(c, a); return tInvalid; }
-        resolveExtern(c, ex);
-        f.sym = ex;
         n.sem = ast.Sem.CallExtern;
         n.sym = ex;
         checkArgs(c, n, ex.ty, n.list, n.flag, true);
@@ -163,7 +198,7 @@ func callExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         s := lookup(c, f.name);
         if (!nilS(s) && s.kind == ast.SK.Extern) { err(c, f, "extern functions must be called with extern.name(...)"); return tInvalid; }
         if (!nilS(s) && s.kind == ast.SK.Func && s.cexport) {
-            err(c, f, "extern func " + f.name + " uses the C calling convention: call it with extern." + f.name + "(...)");
+            err(c, f, cexportMisuse(c, s, f.name));
             for (_, a := range n.list) valueExpr(c, a);
             return tInvalid;
         }
@@ -226,6 +261,12 @@ func pkgOf(c *Checker, n *ast.Node) *ast.Symbol {
 func valueCall(c *Checker, n *ast.Node, ft *ast.Type) *ast.Type {
     if (ft.kind == ast.TK.Invalid) { for (_, a := range n.list) valueExpr(c, a); return tInvalid; }
     ft = Underlying(ft);
+    if (IsCFunc(ft)) {
+        // a C function pointer: called with the C calling convention (§6.13)
+        n.sem = ast.Sem.CallCFunc;
+        checkArgs(c, n, ft.elem, n.list, n.flag, true);
+        return resultType(c, ft.elem);
+    }
     // a pointer to a function value (e.g. from new(func())) is callable (§9.7)
     if (ft.kind == ast.TK.Ptr && !nilT(ft.elem) && Underlying(ft.elem).kind == ast.TK.Func) ft = Underlying(ft.elem);
     if (ft.kind != ast.TK.Func) { err(c, n, "value is not callable"); for (_, a := range n.list) valueExpr(c, a); return tInvalid; }
@@ -254,15 +295,23 @@ func genericCall(c *Checker, n *ast.Node, inst *ast.Node, s *ast.Symbol) *ast.Ty
 // receiverOK checks a method receiver's addressability for pointer methods.
 func receiverOK(c *Checker, recv *ast.Node, m *ast.Symbol) {
     if (!m.recvPtr) return;
-    t := recv.ty;
-    if (!nilT(t) && Underlying(t).kind == ast.TK.Ptr) return;
+    t := paramBound(recv.ty);
+    if (!nilT(t) && Underlying(t).kind == ast.TK.Ptr) {
+        if (IsReadOnly(memberPtr(t))) err(c, recv, "pointer method " + m.name + " cannot be called through a " + TypeString(memberPtr(t)));
+        return;
+    }
+    if (constPath(recv)) { err(c, recv, "pointer method " + m.name + " cannot be called on " + constRoot(recv)); return; }
+    lf := lowField(c, recv);
+    if (lf != "") { err(c, recv, "pointer method " + m.name + " cannot be called on packed field " + lf); return; }
     switch (recv.kind) {
+    case ast.NK.ExternRef:
+        if (recv.sem == ast.Sem.ExternGlobal) return;
     case ast.NK.Ident:
         if (recv.sem != ast.Sem.LocalVar && recv.sem != ast.Sem.GlobalVar) { err(c, recv, "pointer receiver requires an addressable value"); return; }
         return;
     case ast.NK.Index:
         if (!nilT(recv.a.ty)) {
-            au := Underlying(recv.a.ty);
+            au := Underlying(paramBound(recv.a.ty));
             if (au.kind == ast.TK.Map) { err(c, recv, "cannot take the address of a map entry"); return; }
             if (au.kind == ast.TK.Buffer || au.kind == ast.TK.Ptr) return;
         }
@@ -272,7 +321,7 @@ func receiverOK(c *Checker, recv *ast.Node, m *ast.Symbol) {
         if (recv.sem == ast.Sem.BitField) { err(c, recv, "cannot take the address of a bitfield"); return; }
         if (recv.sem == ast.Sem.PkgMember) return;
         if (recv.sem == ast.Sem.Field) {
-            bt := recv.a.ty;
+            bt := paramBound(recv.a.ty);
             deref := false;
             for (!nilT(bt) && Underlying(bt).kind == ast.TK.Ptr) { bt = Underlying(bt).elem; deref = true; }
             if (!nilT(bt) && Underlying(bt).kind == ast.TK.Struct) {
@@ -320,6 +369,7 @@ func methodCall(c *Checker, n *ast.Node, f *ast.Node, mem *ast.Node, ft *ast.Typ
         }
         n.targs = args;
         ft = Subst(ft, makeEnv(m.typeParams, args));
+        f.ty = ft;
     } else if (f.kind == ast.NK.Inst) { err(c, f, "this type does not accept type arguments"); return tInvalid; }
     c.CheckLayoutSize(n, ft);
     checkInstanceBitfields(c, n, ft);
@@ -363,7 +413,7 @@ func ifaceCall(c *Checker, n *ast.Node, f *ast.Node, mem *ast.Node, ft *ast.Type
 func collectionMethod(c *Checker, n *ast.Node, mem *ast.Node) *ast.Type {
     n.sem = ast.Sem.CallBuiltin;
     n.text = mem.text;
-    t := mem.a.ty;
+    t := paramBound(mem.a.ty);
     deref := false;
     for (!nilT(t) && Underlying(t).kind == ast.TK.Ptr) { t = Underlying(t).elem; deref = true; }
     u := Underlying(t);
@@ -402,6 +452,7 @@ func collectionMethod(c *Checker, n *ast.Node, mem *ast.Node) *ast.Type {
         return tBool;
     }
     if (!deref) checkWritable(c, mem.a, "dynamic array mutation requires a writable dynamic array");
+    else if (IsReadOnly(memberPtr(mem.a.ty))) err(c, mem.a, "cannot modify " + constRoot(mem));
     if (name == "pop") {
         if (len(n.list) != 0) err(c, n, "remove requires exactly one index; pop requires no arguments");
         return elem;
@@ -437,6 +488,32 @@ func collectionMethod(c *Checker, n *ast.Node, mem *ast.Node) *ast.Type {
     return tVoid;
 }
 
+// complexCall checks complex(re, im): both parts take the destination's
+// float type, or the type of a typed part, or float.
+func complexCall(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
+    n.sem = ast.Sem.CallBuiltin;
+    n.text = "complex";
+    if (len(n.list) != 2) { err(c, n, "complex requires a real and an imaginary part: complex(re, im)"); for (_, a := range n.list) valueExpr(c, a); return tInvalid; }
+    et := zero(*ast.Type);
+    if (!nilT(expected) && IsComplex(expected)) et = ComplexElem(expected);
+    ta := expr(c, n.list[0], et);
+    tb := expr(c, n.list[1], et);
+    if (ta.kind == ast.TK.Invalid || tb.kind == ast.TK.Invalid) return tInvalid;
+    if (nilT(et)) {
+        if (!isUntyped(ta)) et = ta;
+        else if (!isUntyped(tb)) et = tb;
+        else et = tFloat;
+        if (!isUntyped(ta) && !isUntyped(tb) && !Identical(Underlying(ta), Underlying(tb))) {
+            // the wider of two float types
+            if (IsFloating(ta) && IsFloating(tb) && FloatWidens(Underlying(ta), Underlying(tb))) et = tb;
+        }
+    }
+    u := Underlying(et);
+    if (u.kind != ast.TK.Float || u.bfloat) { err(c, n, "complex parts must be f16, f32, float, f80 or f128, not " + TypeString(et)); return tInvalid; }
+    if (!coerce(c, n.list[0], u, n.list[0]) || !coerce(c, n.list[1], u, n.list[1])) return tInvalid;
+    return instantiate(c, n, c.complexSym, []*ast.Type{u});
+}
+
 func supportsLen(c *Checker, t *ast.Type) bool {
     terms := constraintTermInfos(c, t);
     if (len(terms) == 0) return false;
@@ -450,6 +527,13 @@ func supportsLen(c *Checker, t *ast.Type) bool {
 func builtinCall(c *Checker, n *ast.Node, name string) *ast.Type {
     n.sem = ast.Sem.CallBuiltin;
     n.text = name;
+    if (name == "real" || name == "imag") {
+        if (len(n.list) != 1) { err(c, n, name + " requires exactly one complex argument"); return tInvalid; }
+        t := valueExpr(c, n.list[0]);
+        if (t.kind == ast.TK.Invalid) return tInvalid;
+        if (!IsComplex(t)) { err(c, n, name + " requires a complex argument, not " + TypeString(t)); return tInvalid; }
+        return ComplexElem(t);
+    }
     if (name == "len") {
         if (len(n.list) != 1) { err(c, n, "len requires exactly one array argument"); return tInt; }
         t := valueExpr(c, n.list[0]);
@@ -468,6 +552,9 @@ func builtinCall(c *Checker, n *ast.Node, name string) *ast.Type {
         u := Underlying(t);
         if (u.kind != ast.TK.Dyn && u.kind != ast.TK.String && u.kind != ast.TK.Ptr && t.kind != ast.TK.Invalid) { err(c, n, "free requires a dynamic array or pointer"); return tVoid; }
         a := n.list[0];
+        if (IsCFunc(u)) { err(c, a, "free cannot release an extern func value"); return tVoid; }
+        if ((u.kind == ast.TK.Dyn || u.kind == ast.TK.String) && constPath(a)) { err(c, a, "cannot free " + constRoot(a)); return tVoid; }
+        if (u.kind == ast.TK.Ptr && u.ro) { err(c, a, "cannot free through a " + TypeString(u) + "; convert it to " + TypeString(PtrTo(u.elem)) + " first"); return tVoid; }
         if (u.kind == ast.TK.Ptr && isStackOrGlobalAddr(a)) {
             err(c, a, "cannot free address of a local or global variable");
             return tVoid;
@@ -566,7 +653,9 @@ func enumConstruct(c *Checker, n *ast.Node, mem *ast.Node, et *ast.Type, expecte
 
 func indexExpr(c *Checker, n *ast.Node) *ast.Type {
     if (legacyIndexType(c, n)) return tInvalid;
+    saved := c.dataOK; c.dataOK = n.a;
     t := paramBound(valueExpr(c, n.a));
+    c.dataOK = saved;
     if (t.kind == ast.TK.Invalid) { valueExpr(c, n.b); return tInvalid; }
     u := Underlying(t);
     if (u.kind == ast.TK.Map) {
@@ -656,12 +745,15 @@ func assignExpr(c *Checker, n *ast.Node) *ast.Type {
     }
     // plain assignment re-creates a freed variable rather than using it
     c.assignTarget = n.op == scanner.Kind.Assign && target.kind == ast.NK.Ident;
+    saved := c.dataOK; c.dataOK = target;
     tt := expr(c, target, zero(*ast.Type));
+    c.dataOK = saved;
     c.assignTarget = false;
     if (tt.kind == ast.TK.Invalid) { valueExpr(c, n.b); return tInvalid; }
     // .data copy assignment
     if (target.kind == ast.NK.Member && target.sem == ast.Sem.ArrayData) {
         if (isCompoundOp(n.op)) { err(c, n, "array.data supports copy assignment with =, not compound assignment"); return tVoid; }
+        if (constPath(target)) { err(c, target, "cannot modify " + constRoot(target)); return tVoid; }
         return dataAssign(c, n, target);
     }
     if (isCompoundOp(n.op)) {
@@ -674,15 +766,18 @@ func assignExpr(c *Checker, n *ast.Node) *ast.Type {
             return tt;
         }
         if (n.op == scanner.Kind.PlusEq && u.kind == ast.TK.Dyn) {
-            vt := expr(c, n.b, u.elem);
+            exp := untypedLiteral(n.b) ? literalOperand(scanner.Kind.Plus, tt, n.b) : u.elem;
+            vt := expr(c, n.b, exp);
             if (isUntyped(vt)) { coerce(c, n.b, u.elem, n.b); vt = n.b.ty; }
-            if (!Identical(vt, tt) && !c.Assignable(vt, u.elem) && !(vt.kind == ast.TK.Array && Identical(vt.elem, u.elem)) && !(vt.kind == ast.TK.Dyn && Identical(vt.elem, u.elem))) {
+            if (!Identical(vt, tt) && c.Assignable(vt, u.elem)) checkBufferToPointer(c, n.b, vt, u.elem, n.b);
+            else if (!Identical(vt, tt) && !(vt.kind == ast.TK.Array && Identical(vt.elem, u.elem)) && !(vt.kind == ast.TK.Dyn && Identical(vt.elem, u.elem))) {
                 err(c, n, "array addition requires matching arrays or a compatible element");
             }
             return tt;
         }
-        vt := expr(c, n.b, zero(*ast.Type));
-        if (vt.kind == ast.TK.UntypedFloat && Underlying(tt).kind == ast.TK.Float) { setLitType(c, n.b, tt); checkF32Literal(c, n.b, Underlying(tt)); vt = tt; }
+        want := complexCallNode(c, n.b) && IsComplex(tt) && tt.kind != ast.TK.Named ? tt : zero(*ast.Type);
+        vt := expr(c, n.b, want);
+        if (vt.kind == ast.TK.UntypedFloat && Underlying(tt).kind == ast.TK.Float) { setLitType(c, n.b, tt); vt = tt; }
         else if (isUntyped(vt)) vt = unifyLiteral(c, n.b, tt);
         if (u.kind == ast.TK.Ptr) {
             bop := compoundBase(n.op);
@@ -711,6 +806,8 @@ func isStackOrGlobalAddr(n *ast.Node) bool {
         switch (cur.kind) {
         case ast.NK.Ident:
             return cur.sem == ast.Sem.LocalVar || cur.sem == ast.Sem.GlobalVar;
+        case ast.NK.ExternRef:
+            return cur.sem == ast.Sem.ExternGlobal;
         case ast.NK.Member:
             if (cur.sem == ast.Sem.PkgMember) return true;
             if (cur.sem == ast.Sem.Field) {
@@ -722,7 +819,7 @@ func isStackOrGlobalAddr(n *ast.Node) bool {
         case ast.NK.Index:
             if (!nilN(cur.a) && !nilT(cur.a.ty)) {
                 au := Underlying(cur.a.ty);
-                if (au.kind == ast.TK.Array && au.len >= 0) { cur = cur.a; continue; }
+                if ((au.kind == ast.TK.Array && au.len >= 0) || (au.kind == ast.TK.Buffer && au.len > 0)) { cur = cur.a; continue; }
             }
             return false;
         default:
@@ -825,4 +922,66 @@ func commaOk(c *Checker, v *ast.Node) *ast.Type {
         if (at.kind != ast.TK.Map && at.kind != ast.TK.Array && at.kind != ast.TK.Dyn && at.kind != ast.TK.Invalid) err(c, v, "two-value indexing requires an array, dynamic array, or map");
     }
     return t;
+}
+
+// externTarget resolves extern.name: the package's extern declaration, or else
+// an extern func of this package, reached through its C symbol. It reports an
+// undeclared name and returns null. A pkg.name reference to another package's
+// exported extern arrives here already resolved (see pkgExternRef).
+// isExternVar reports an extern declaration of a C global variable.
+func isExternVar(s *ast.Symbol) bool { return s.kind == ast.SK.Extern && !nilN(s.node) && s.node.kind == ast.NK.Extern && s.node.flag3; }
+
+// pkgExternRef rewrites pkg.name naming another package's `export extern`
+// declaration or extern func into an extern reference (keeping the package in
+// n.a), so it is called, read, assigned and addressed like extern.name.
+func pkgExternRef(c *Checker, n *ast.Node) bool {
+    if (n.kind != ast.NK.Member || n.a.kind != ast.NK.Ident) return false;
+    ps := lookup(c, n.a.name);
+    if (nilS(ps) || ps.kind != ast.SK.Package) return false;
+    s := ps.importPkg.scope.LookupLocal(n.name);
+    if (nilS(s)) { ex, ok := ps.importPkg.externs[n.name]; if (ok) s = ex; }
+    if (nilS(s) || !s.exported || !(s.kind == ast.SK.Extern || (s.kind == ast.SK.Func && s.cexport))) return false;
+    n.a.sym = ps; n.a.sem = ast.Sem.PackageName;
+    refSym(c, n.a, n.a.line, n.a.col, ps, zero(*ast.Type));
+    refSym(c, n, n.nameLine, n.nameCol, s, zero(*ast.Type));
+    n.kind = ast.NK.ExternRef;
+    n.sym = s;
+    return true;
+}
+
+// externSpell is how an ExternRef was written: extern.name, or pkg.name for
+// another package's exported extern.
+func externSpell(n *ast.Node) string {
+    if (!nilN(n.a) && n.a.kind == ast.NK.Ident) return n.a.name + "." + n.name;
+    return "extern." + n.name;
+}
+
+// cexportMisuse explains a bare-name use of an extern func: in its own
+// package it is called through extern.name; another package's (reached by a
+// dot import) only through the package name.
+func cexportMisuse(c *Checker, s *ast.Symbol, name string) string {
+    if (!nilPkg(s.pkg) && !nilPkg(c.pkg) && s.pkg != c.pkg) {
+        return "extern func " + name + " uses the C calling convention and is not reachable through a dot import; import package " + s.pkg.name + " by name and call " + s.pkg.name + "." + name + "(...)";
+    }
+    return "extern func " + name + " uses the C calling convention: call it with extern." + name + "(...)";
+}
+
+func externTarget(c *Checker, f *ast.Node) *ast.Symbol {
+    ex := zero(*ast.Symbol);
+    if (!nilN(f.a) && !nilS(f.sym)) return f.sym;   // pkg.name, rewritten by pkgExternRef
+    if (!nilPkg(c.pkg)) { e, ok := c.pkg.externs[f.name]; if (ok) ex = e; }
+    if (nilS(ex) && !nilPkg(c.pkg) && !ast.NilScope(c.pkg.scope)) {
+        s := c.pkg.scope.LookupLocal(f.name);
+        if (!nilS(s) && s.kind == ast.SK.Func && s.cexport) {
+            resolveSymType(c, s);
+            refSym(c, f, f.nameLine, f.nameCol, s, zero(*ast.Type));
+            f.sym = s;
+            return s;
+        }
+    }
+    if (nilS(ex)) { diagPkg(c, f, "extern " + f.name + " is not declared in this package"); return ex; }
+    resolveExtern(c, ex);
+    refSym(c, f, f.nameLine, f.nameCol, ex, zero(*ast.Type));
+    f.sym = ex;
+    return ex;
 }

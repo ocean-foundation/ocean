@@ -213,6 +213,171 @@ func TestCacheVersionPaths(t *testing.T) {
     if (!strings.Contains(problem, "missing ocean.sum entry")) t.Error("verification leaked across checksum manifests");
 }
 
+func TestLinkDirectives(t *testing.T) {
+    root := writeTree(t, []string{
+        "ocean.mod", "module example.com/app\nlink m\nlink libs/ray.o shim.bc\nlink (\n  curl\n  libs/ray.o\n  ocean\n  module\n)\nlink support consumer support support\nrequire example.com/dep v1.0.0\nreplace example.com/dep => ./dep\n",
+        "libs/ray.o", "", "shim.bc", "",
+        "main.oc", "package main; import \"example.com/dep\"; func main() {}",
+        "dep/ocean.mod", "module example.com/dep\nlink z\n",
+        "dep/d.oc", "package dep;"});
+    b := NewBuild(quiet());
+    if (!b.LoadPackage(root)) t.Fatal("load failed: ", b.diags.items[0].message);
+    got := strings.Join(b.LinkInputs(), " ");
+    // a library written again repeats (consumer needs support after it), an object file does not
+    want := "-lm " + root + "/libs/ray.o " + root + "/shim.bc -lcurl -locean -lmodule -lsupport -lconsumer -lsupport -lz";
+    if (got != want) t.Error("link inputs\n got: ", got, "\nwant: ", want);
+    util.RemoveAll(root);
+    if (!util.Windows()) {
+        sym := writeTree(t, []string{
+            "ocean.mod", "module example.com/sym\nlink shim.ll\n",
+            "shim.txt", "",
+            "main.oc", "package main; func main() {}"});
+        util.Run([...]string{"ln", "-s", "shim.txt", sym + "/shim.ll"});
+        bs := NewBuild(quiet());
+        if (!bs.LoadPackage(sym)) t.Fatal("symlink load failed: ", bs.diags.items[0].message);
+        ins := bs.LinkInputs();
+        if (len(ins) != 1 || !strings.HasSuffix(ins[0], "/shim.ll")) t.Error("symlink lost .ll extension: ", ins);
+        util.RemoveAll(sym);
+    }
+
+    bad := writeTree(t, []string{
+        "ocean.mod", "module m\nlink -Wl,--wrap=malloc\nlink ../outside.o\nlink /usr/lib/libz.a\nlink missing.o\nlink libs/x.txt\nlink bad$name\n",
+        "libs/x.txt", "", "a.oc", "package a;"});
+    d := quiet();
+    NewBuild(d).LoadPackage(bad);
+    msgs := "";
+    for (_, it := range d.items) msgs += it.message + "\n";
+    for (_, w := range []string{
+        "invalid link -Wl,--wrap=malloc: linker options are not allowed; give a library name or a file in the module",
+        "invalid link ../outside.o: files must be inside the module",
+        "invalid link /usr/lib/libz.a: files must be relative to the module root",
+        "invalid link missing.o: no such file in the module",
+        "invalid link libs/x.txt: files must end in .o, .obj, .a, .lib, .so, .dylib, .bc or .ll",
+        "invalid link bad$name: library names may contain only letters, digits, '_', '-', '+' and '.'"}) {
+        if (!strings.Contains(msgs, w)) t.Error("missing error: ", w, "\ngot:\n", msgs);
+    }
+    // each error is reported at its directive's line
+    for (i, it := range d.items) {
+        if (it.line != i + 2) t.Error("error ", it.message, " reported at line ", it.line, ", want ", i + 2);
+    }
+    util.RemoveAll(bad);
+}
+
+func TestArchiveNamedLikeObjectRepeats(t *testing.T) {
+    // an ar archive is a library whatever its name: it repeats where it is
+    // written again, while an object file is listed once
+    root := writeTree(t, []string{
+        "ocean.mod", "module example.com/app\nlink libs/arc.o consumer libs/arc.o\nlink libs/obj.o consumer2 libs/obj.o\n",
+        "libs/arc.o", "!<arch>\n", "libs/obj.o", "\x7fELF",
+        "main.oc", "package main; func main() {}"});
+    b := NewBuild(quiet());
+    if (!b.LoadPackage(root)) t.Fatal("load failed: ", b.diags.items[0].message);
+    got := strings.Join(b.LinkInputs(), " ");
+    want := root + "/libs/arc.o -lconsumer " + root + "/libs/arc.o " + root + "/libs/obj.o -lconsumer2";
+    if (got != want) t.Error("link inputs\n got: ", got, "\nwant: ", want);
+    util.RemoveAll(root);
+}
+
+func TestHardLinkedObjectListedOnce(t *testing.T) {
+    if (util.Windows()) t.Skip("uses ln");
+    root := writeTree(t, []string{
+        "ocean.mod", "module example.com/app\nlink a.o b.obj copy.o\nrequire example.com/dep v1.0.0\nreplace example.com/dep => ./dep\n",
+        "a.o", "\x7fELF object",
+        "copy.o", "\x7fELF object",
+        "main.oc", "package main; import \"example.com/dep\"; func main() { dep.F(); }",
+        "dep/ocean.mod", "module example.com/dep\nlink c.o\n",
+        "dep/d.oc", "package dep; func F() {}"});
+    for (_, path := range []string{"/b.obj", "/dep/c.o"}) {
+        status := util.Run([...]string{"ln", root + "/a.o", root + path});
+        if (status.Failed || status.Code != 0) t.Fatal("could not create hard link ", path);
+    }
+    b := NewBuild(quiet());
+    if (!b.LoadPackage(root)) t.Fatal("load failed: ", b.diags.items[0].message);
+    got := b.LinkInputs();
+    if (strings.Join(got, " ") != root + "/a.o " + root + "/copy.o")
+        t.Error("expected the first hard link and the byte-identical copy: ", strings.Join(got, " "));
+    util.RemoveAll(root);
+}
+
+func TestLinkInputsRepeatAroundDependencies(t *testing.T) {
+    // app/main imports dep, which imports app/low: app's library is used both
+    // above and under dep's, so it is listed on both sides
+    root := writeTree(t, []string{
+        "ocean.mod", "module example.com/app\nlink a\nrequire example.com/dep v1.0.0\nreplace example.com/dep => ./dep\nreplace example.com/app => .\n",
+        "main.oc", "package main; import \"example.com/dep\"; func main() { dep.F(); }",
+        "low/low.oc", "package low; func G() {}",
+        "dep/ocean.mod", "module example.com/dep\nlink b\nrequire example.com/app v1.0.0\n",   // resolved by the root's replace
+        "dep/d.oc", "package dep; import \"example.com/app/low\"; func F() { low.G(); }"});
+    b := NewBuild(quiet());
+    if (!b.LoadPackage(root)) t.Fatal("load failed: ", b.diags.items[0].message);
+    got := strings.Join(b.LinkInputs(), " ");
+    if (got != "-la -lb -la") t.Error("link inputs: got ", got, ", want -la -lb -la");
+    util.RemoveAll(root);
+}
+
+func TestSharedLinkInputFollowsBothModules(t *testing.T) {
+    // app and dep both link z, and dep's archive uses it: -lz also goes after dep's
+    root := writeTree(t, []string{
+        "ocean.mod", "module example.com/app\nlink z a\nrequire example.com/dep v1.0.0\nreplace example.com/dep => ./dep\n",
+        "main.oc", "package main; import \"example.com/dep\"; func main() { dep.F(); }",
+        "dep/ocean.mod", "module example.com/dep\nlink lib/d.a z\n",
+        "dep/lib/d.a", "",
+        "dep/d.oc", "package dep; func F() {}"});
+    b := NewBuild(quiet());
+    if (!b.LoadPackage(root)) t.Fatal("load failed: ", b.diags.items[0].message);
+    got := strings.Join(b.LinkInputs(), " ");
+    want := "-lz -la " + root + "/dep/lib/d.a -lz";
+    if (got != want) t.Error("link inputs\n got: ", got, "\nwant: ", want);
+    util.RemoveAll(root);
+}
+
+func TestLinkInputsFollowEveryDependent(t *testing.T) {
+    // the root imports b/x, then b/y, which imports a/helper: B's library is
+    // needed above A's (b/y uses it), so it comes first, and again after for
+    // b/x; an object file is listed once, at its first position
+    root := writeTree(t, []string{
+        "ocean.mod", "module example.com/app\nrequire example.com/b v1.0.0\nrequire example.com/a v1.0.0\nreplace example.com/b => ./b\nreplace example.com/a => ./a\n",
+        "main.oc", "package main; import \"example.com/b/x\"; import \"example.com/b/y\"; func main() { x.F(); y.G(); }",
+        "b/ocean.mod", "module example.com/b\nlink bb shim.o\nrequire example.com/a v1.0.0\nreplace example.com/a => ../a\n",
+        "b/shim.o", "",
+        "b/x/x.oc", "package x; func F() {}",
+        "b/y/y.oc", "package y; import \"example.com/a/helper\"; func G() { helper.H(); }",
+        "a/ocean.mod", "module example.com/a\nlink aa\n",
+        "a/helper/h.oc", "package helper; func H() {}"});
+    b := NewBuild(quiet());
+    if (!b.LoadPackage(root)) t.Fatal("load failed: ", b.diags.items[0].message);
+    got := strings.Join(b.LinkInputs(), " ");
+    want := "-lbb " + root + "/b/shim.o -laa -lbb";
+    if (got != want) t.Error("link inputs\n got: ", got, "\nwant: ", want);
+    util.RemoveAll(root);
+}
+
+func TestLinkerFlagLibraries(t *testing.T) {
+    saved := linkFlags;
+    linkFlags = make([]string);
+    if (!SetLinkerFlags("-lraylib -L /opt/lib -Lrel -l m -X a.b=c")) t.Error("rejected valid flags");
+    if (strings.Join(LinkFlags(), " ") != "-lraylib -L/opt/lib -Lrel -lm") t.Error("got ", strings.Join(LinkFlags(), " "));
+    if (SetLinkerFlags("-l") || SetLinkerFlags("-l -x") || SetLinkerFlags("-Wl,--foo")) t.Error("accepted invalid flags");
+    linkFlags = saved;
+    injections = make([]*Injection);
+}
+
+func TestManifestBlockKeywords(t *testing.T) {
+    root := writeTree(t, []string{
+        "ocean.mod", "module m\nlink (\n  z\n)\nreplace (\n  require => ./dep\n)\nrequire (\n  link v1.0.0\n", "a.oc", "package a;"});
+    d := quiet();
+    b := NewBuild(d);
+    b.LoadPackage(root);
+    found := false;
+    for (_, it := range d.items) {
+        if (it.message == "unterminated directive block") { found = true; if (it.line != 8) t.Error("unterminated block reported at line ", it.line, ", want 8"); }
+        if (it.message == "invalid module directive") t.Error("a module named require inside a replace block was misread");
+    }
+    if (!found) t.Error("unterminated block not reported");
+    for (_, l := range b.LinkInputs()) { if (l == "-lv1.0.0") t.Error("link inside a require block was read as a link directive"); }
+    util.RemoveAll(root);
+}
+
 func TestModuleSecurityAndValidation(t *testing.T) {
     for (_, path := range []string{".git", ".GIT", ".git.", "example.com/.git", "example.com/.GiT../sub", "example.com/.GiT/sub"}) {
         if (ValidModulePath(path)) t.Error("ValidModulePath accepted a .git segment: ", path);

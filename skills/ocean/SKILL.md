@@ -46,7 +46,8 @@ Override the bootstrap compiler or version with `make OCEAN=/path/to/ocean VERSI
 version, full Git commit hash, commit date, UTC build date, and copyright year from
 the commit date; `ocean logo` prints only the logo. Metadata is injected via
 `-ldflags "-X importpath.name=value"` (supported by `ocean build` and `ocean run` to
-set package-level `string` variables). `SOURCE_DATE_EPOCH` can fix the build timestamp
+set package-level `string` variables). `-ldflags "-lname -Ldir"` links C
+libraries for one build (`ocean build -ldflags "-lraylib -L/opt/raylib/lib"`). `SOURCE_DATE_EPOCH` can fix the build timestamp
 for reproducible builds. The top-level `-v` does not change `ocean test -v` (verbose test reporting).
 
 The compiler repository also contains an interactive release installer in
@@ -302,6 +303,22 @@ branches. `replace` accepts a local module directory with its own `ocean.mod`, o
 another module and version. Single-line and parenthesized directives, quoted
 paths, and `//` comments work. A `go <version>` directive is an error.
 
+`link` adds C libraries and prebuilt files to the final link of any executable
+using the module's packages (including as a dependency):
+
+```text
+link raylib m            // -lraylib -lm
+link libs/ray.o shim.bc  // files inside the module (.o .obj .a .lib .so .dylib .bc .ll)
+link (
+    curl
+)
+```
+
+Words containing `/` or with those extensions are module-relative files that
+must exist inside the module; other words are library names. Linker options
+(`-Wl,...`, `-L...`) are rejected; pass per-build flags on the command line.
+Library builds ignore `link`.
+
 ```ocean
 package main;
 import "codeberg.org/example/application/helper";
@@ -326,8 +343,8 @@ also applies to editor overlays and test discovery; it does not select individua
 native OS/architecture combinations. Use inline assembly selectors for those.
 
 Capitalized names are exported (including types, globals, and receiver methods);
-lowercase names remain package-private. Extern declarations are file-scoped and
-are not exported. Import cycles and conflicting declarations fail.
+lowercase names remain package-private. Extern declarations are package-wide
+and exported only with `export extern` (under their C name, any case). Import cycles and conflicting declarations fail.
 
 Unknown external modules are **not** automatically fetched during compilation
 (`ocean build`, `ocean check`, or `ocean test`); declare and fetch remote
@@ -398,7 +415,14 @@ func main() int {
 ```
 
 Types: `int`/`i64`, `i32`, `i16`, `i8`, `uint`/`u64`, `u32`, `u16`, `u8`,
-`float`/`f64`, `f32`, `bool`, and `string`. Ocean `int` is signed 64-bit,
+`float`/`f64`, `f32`, `f16`, `bf16`, `f128` (IEEE binary128), `f80` (x87
+extended, x86 targets only), `bool`, and `string`. Literals for `f80`/`f128`
+round once from their exact decimal value, and a literal beside one takes its
+type. `complex<T>` (for those float types but `bf16`; `complex64` and
+`complex128`) is a pair of floats: `z := complex(1.0, 2.0)`, `real(z)`,
+`imag(z)`, `+ - * /`, unary `-`, `==`/`!=`, a real operand of its part type
+promoted, and `z -> complex64` part by part; it is C's `T _Complex` at
+`extern` boundaries. Ocean `int` is signed 64-bit,
 not C `int`. Strings are immutable bytes; indexing reads a signed byte and `len`
 counts bytes. Character literals decode Unicode scalars. Identifiers support
 Unicode; exported names begin with Unicode uppercase letters.
@@ -484,6 +508,83 @@ An explicitly written `varint(n)` field with a smaller bitfield size produces a
 warning and still compiles: `struct Small { num varint(6) : 5; }`. This warning
 does not apply to named types or aliases backed by `varint`, such as
 `type nibble varint(4); struct Packed { low nibble : 3; }`.
+
+`union` declares a C-style untagged union (`union` is a keyword): every field
+starts at offset 0, the size is the largest field's rounded up to the strictest
+field alignment, and writing one field changes what the others read.
+
+```ocean
+union intOrFloat {
+    integer int;    // 64-bit int
+    floating float; // 64-bit float
+}
+x := intOrFloat{floating: 1.0};
+bits := x.integer;  // the same bytes as an int
+```
+
+Fields must be plain data: scalars, pointers, `buffer<T>`, `buffer<T, N>` of
+plain data, and structs/unions of those. Strings, dynamic arrays, maps,
+interfaces, functions, enums and `[N]T` (use `buffer<T, N>`) are rejected. No
+type/value parameters or bitfields. A literal sets at most one field (keyed, or
+positionally the first) and zeroes the rest. Unions are otherwise used like
+structs (methods, pointers, `any`); `==` and map hashing compare their bytes.
+Keep a separate tag, or use an enum, to know which field is meaningful.
+
+Anonymous `struct { ... }` and `union { ... }` types work anywhere a type
+does, with structural identity (same kind, field names, types and order are
+the same type, across packages). `type Name struct { ... }` is the same as
+`struct Name { ... }` (no type/value parameters in that form).
+
+```ocean
+v := struct { a int; b string; }{a: 1, b: "x"};
+w: struct { a int; b string; } = {a: 2, b: "y"};
+w = v;
+struct Outer { tag int; val union { i i32; f f32; }; }   // nested, as in C
+```
+
+Anonymous fields may use an enclosing generic's type parameters (the
+anonymous type is then generic over them); anonymous types have no methods.
+
+`pack name T;` gives a field alignment 1 (no padding before it), and
+`align(n) name T;` raises it to at least `n` (a constant power of two up to
+4096; `pack align(n)` makes it exactly `n`; alignments above 16 align every
+heap block of the program). `pack struct Name { ... }`, `pack union`, and
+`pack struct { ... }` pack every field. These match C's `packed`/`aligned(n)`,
+and such structs pass by value through `extern` functions as C passes them,
+except that on AArch64 Linux a struct of at most 16 bytes that `align(n)`
+makes 16-aligned cannot be a by-value parameter or variadic argument (C
+passes it differently depending on where its `aligned` attribute is); it may
+still be a result.
+A packed field may have any type (strings, arrays, maps, interfaces, type
+parameters); a field placed below its natural alignment cannot have its
+address taken (no `&`, no pointer-receiver calls, no sized buffer to
+`buffer<T>`), and a deferred `delete`, `free` or dynamic-array method on it
+is an error. `pack` and `align` are contextual, so they still work as field
+names.
+
+```ocean
+struct Header { tag u8; pack length u32; align(16) data buffer<u8, 16>; }
+pack struct Wire { kind u8; id u64; }   // size 9
+```
+
+`const` makes a global variable immutable. `X: const T = v;` (and
+`extern const T x;`) cannot be assigned, incremented, appended
+to, deleted from, freed, or borrowed by pointer-receiver methods, including
+fields and elements held by value. `&constVar` is a `*const T` and `.data`
+of a const array or string a `buffer<const T>` (a string passed straight to
+an extern call gives C a copy). `*const T` and `buffer<const T>` (C's
+`const T *`) are read-only pointers: nothing can be assigned, appended or
+freed through them and pointer-receiver methods cannot be called; `*T`
+converts implicitly to `*const T` (and any pointer to `*const void`), and
+dropping const takes a cast (`p -> (*T)`). `p: const *T` is an immutable
+pointer variable whose pointee stays mutable; const is shallow through
+pointers. `n := constVar;` gives a mutable copy. Locals, parameters, struct
+fields, results, elements and type arguments cannot be `const T`.
+
+```ocean
+Limit: const int = 10;
+Primes: const []int = {2, 3, 5, 7};   // Primes[0] = 1 is an error
+```
 
 Integer variables convert implicitly only when the destination represents the full
 source range: `i8` to `i32`, `u8` to `u16`, and `u8` to `i16` work. Narrowing,
@@ -601,7 +702,8 @@ call returns, even if the call overwrites the value it was called through.
 Type modifiers are prefixes, so arrays of functions need no alias:
 `callbacks: [3]func() int;` holds three functions, while `func() [3]int` is a
 function returning an array. An uninitialized function value panics if called. Function values use an
-Ocean closure ABI and cannot be passed directly as native C function pointers.
+Ocean closure ABI and cannot be passed directly as native C function pointers;
+use an `extern func(P) R` type (below) for those.
 Calls through interface methods dispatch to the boxed concrete receiver. Bound method values remain unsupported.
 
 ```ocean
@@ -704,6 +806,9 @@ Choose the collection explicitly; these types have different storage and APIs:
 fixed: [3]int = {1, 2, 3};
 counted := [...]int{4, 5};       // [2]int
 inferred := {6, 7};             // [2]int, not a dynamic array
+total := sumAll({1, 2, 3});     // with func sumAll(xs []int) int: untyped {...} takes
+                                // a known destination type: arguments, returns,
+                                // cases, map keys, p == {1, 2}
 n := 4;
 runtime: [n]int;
 items := make([]int);
@@ -1066,13 +1171,82 @@ func hello() { extern.puts("Hello, Ocean!\0".data); }
 ```
 
 Extern declarations use return-type-first and parameter-type-first syntax,
-end with `;`, and are called as `extern.name(...)`. Redeclare in each calling
-file. Match the host C ABI: use `i32` for typical C `int`, raw buffers for C
+end with `;`, and are called as `extern.name(...)` from any file of the
+package (redeclarations must agree). `export extern i32 abs(i32 x);` also lets
+other packages use it as `pkg.abs(...)` (and `export extern i32 opterr;` as
+`pkg.opterr`); `export` is only a keyword there. Match the host C ABI: use `i32` for typical C `int`, raw buffers for C
 strings, and explicit NUL terminators when required. Ocean collection headers
 are not C pointers; pass `.data`. Use `*void` for C void pointers; conversion
-back to a typed pointer requires a cast. Struct-by-value extern calls are
-unsupported; use pointers. C variadic forwarding uses libffi; manually linking
-saved IR/objects using it requires `-lffi`.
+back to a typed pointer requires a cast. C variadic forwarding uses libffi;
+manually linking saved IR/objects using it requires `-lffi`.
+
+C-compatible structs pass and return by value, lowered exactly as the target's
+C compiler passes the same struct (registers, stack, or pointer to a copy);
+on AArch64 Linux, a struct of at most 16 bytes made 16-aligned by `align(n)`
+cannot be a parameter or variadic argument this way (results are fine).
+Every field must be `bool`, a float, an 8/16/32/64/128-bit integer, a pointer, an
+unsized `buffer<T>`, a `buffer<T, N>` of those (C's `T[N]`; Ocean `[N]T` has a
+header and is rejected), or another such struct or union (C-compatible unions
+pass by value too), with `pack`, `align(n)` and blank `_` padding as C's
+attributes and padding. Bitfields, empty structs, `f80`/`f128` fields (except
+in `complex<T>`), strings, dynamic arrays, maps, interfaces, functions and
+enums are rejected with the offending field named; pass a pointer instead.
+Variadic externs may take and return structs, as C passes them. A call that
+expands its arguments at run time (an `any` extra, or `xs...`) goes through
+libffi, which cannot pass a struct with packed, aligned or padded fields, a
+union, an empty struct, or a 16-bit float, `f80` or `f128` field: such a call
+panics; pass a pointer for these structs there.
+
+C global variables are declared `extern T name;` and used as `extern.name`
+(read, assign, `&extern.name`):
+
+```ocean
+extern i32 opterr;
+extern *void stdout;          // glibc; macOS names it __stdoutp
+extern extern func(i32) i32 hook;
+func quiet() { extern.opterr = 0; }
+```
+
+`extern thread_local T name;` declares a C thread-local variable (each thread
+reads and writes its own). `errno` is a macro, not a variable: `ocean cgen`
+translates it as an accessor (`Errno_ptr()`).
+
+```ocean
+struct DivT { quot, rem i32; }
+extern DivT div(i32 numerator, i32 denominator);
+func split() int { d := extern.div(17, 5); return d.quot->int; } // 3
+```
+
+### Generating bindings: `ocean cgen`
+
+`ocean cgen -o zlib/zlib.oc zlib.h` translates C headers into checked-in Ocean
+source using Clang: structs, typedef aliases, enum and constant-macro
+variables, and `export extern` declarations (no wrappers).
+
+```ocean
+// generated
+Z_OK: const i32 = 0;
+export extern i32 compress2(buffer<u8> dest, *u64 destLen, buffer<u8> source, u64 sourceLen, i32 level);
+```
+
+Put the output in its own package and add `link z` to `ocean.mod`; other
+packages call C functions and use C globals under their C names
+(`zlib.compress2(...)`). Type and constant names are capitalized to export
+them (`--raw` keeps all C names and exports nothing). Options: `-p package`, `-I dir`, `-D name=value`, and
+`--targets x86_64-linux,aarch64-macos` (or `native`, `all`, or `installed`
+for the targets whose headers are available), which writes
+shared declarations once and target blocks for the differences (each
+non-host target needs its headers: `ocean target <name>` or `OCEAN_SYSROOT`). Declarations
+come from the named headers, plus their directory for header paths and for
+names like `SDL2/SDL.h`. C unions become Ocean unions (anonymous members get
+named types like `Outer_member`); packed and aligned fields get `pack` and
+`align(n)`; bitfield records get packed bitfields checked against Clang's layout; function pointers become `extern func` types (or
+`*void` if variadic); globals become `export extern T name;`
+(`cstdio.stdout`); `const T *` becomes `*const T` (`const char *` is
+`buffer<const i8>`); `long double` becomes `f80` on x86-64, `f128` on AArch64
+Linux, RISC-V and wasm, and `f64` on ARM64 Windows and macOS; `_Complex`
+types become `complex<T>`; C names that are Ocean keywords get a `_` suffix
+and an `asm("...")` label.
 
 ### Exporting functions to C: `extern func`
 
@@ -1090,20 +1264,42 @@ extern func exported(arg i32) float {
 
 - Use it to give a library (non-`main` root package) its C entry points, or to
   export symbols from an executable that C code linked into it calls by name. A
-  C caller just declares `double exported(int);` and links the object. Ocean
-  code cannot take an extern func's address, so it cannot hand one to C as a
-  callback (no `&extern.f` for `qsort`/`pthread_create`).
+  C caller just declares `double exported(int);` and links the object;
+  `ocean build --header lib.h` (or `-h lib.h`) writes those declarations, with
+  the structs they pass, to a C header.
+- `&extern.f` is its C function pointer, typed `extern func(...)` with its
+  signature (assignable to `*void`), for C callbacks such as a `qsort`
+  comparator or `pthread_create` start routine (it also works on a file's
+  `extern` declaration). Callbacks may run on threads C created; `threads` APIs
+  needing the current thread ID panic there.
+- `extern func(P) R` is a C function pointer type: no environment, C calling
+  convention, null by default. Call it like a function (`f(x)`; null panics),
+  store it in C structs and globals, receive it from C, and convert from
+  `*void` with `->`. Write a void result as `void` (or omit it):
+  `extern void atexit(extern func() void fn);`. Not variadic, not deferrable
+  directly, distinct from closure `func` types.
+
+```ocean
+extern void qsort(*void base, u64 count, u64 size, extern func(*void, *void) i32 compare);
+extern func byValue(a *void, b *void) i32 {
+    x := *(a -> (*i32)); y := *(b -> (*i32));
+    return x < y ? -1 : (x > y ? 1 : 0);
+}
+// extern.qsort(xs -> (*void), 5, 4, &extern.byValue);
+```
 - Call an `extern func` only as `extern.name(...)`, even in its own package
   (no `extern` declaration needed there): `extern.exported(4)`. A bare
   `exported(4)` or `f := exported` is an error, so every C-convention call is
   explicit. `defer extern.exported(4);` works.
-- `extern func`s are **never visible to other packages**, even when
-  capitalized; another package can only reach one through a matching
-  `extern float exported(i32 arg);` declaration (the C symbol).
-- Only C ABI scalars cross the boundary: `bool`, floats, 8/16/32/64-bit
-  integers, pointers (`*void`, `*T`), and unsized `buffer<T>` (a C pointer).
-  At most one result; no methods, generics, or variadics. Strings, arrays,
-  maps, structs, and interfaces are rejected; pass `.data` or pointers.
+- `extern func`s are **not visible to other packages**, even when
+  capitalized, unless declared `export extern func name(...)`: then other
+  packages call it as `pkg.name(...)`. Otherwise another package can only
+  reach one through a matching `extern float exported(i32 arg);` declaration.
+- Only C ABI scalars and C-compatible structs (above) cross the boundary:
+  `bool`, floats, 8/16/32/64-bit integers, pointers (`*void`, `*T`), unsized
+  `buffer<T>` (a C pointer), and structs of those. At most one result; no
+  methods, generics, or variadics. Strings, arrays, maps, other structs, enums
+  and interfaces are rejected; pass `.data` or pointers.
 - Names are program-wide C symbols. The checker rejects duplicates, `main`,
   `init`, `oc_*`/`ocean_*`, C-reserved `__x`/`_X` names, and any C function the
   compiler, LLVM, or runtime use (`exit`, `memcpy`, `malloc`, `free`, `getenv`,
@@ -1114,15 +1310,15 @@ extern func exported(arg i32) float {
 - Allowed in `*_test.oc` files, but never as a test: an
   `extern func TestX(t *testing.T)` is an error (tests are ordinary `func`s).
 - A library with `extern func`s initializes its globals from a load-time
-  constructor, so they are ready by the time the host's `main` runs. There is
-  no per-call initialization check: C code calling an extern func from its own
-  constructors may see zero-valued globals, so call into Ocean from `main` or
-  later. On WebAssembly they are also module exports.
-- Library limits when called from C: `os.Args()` is empty; `threads.Return()`
-  on the C main thread exits the process; the constructor's thread is the
-  threads runtime's main thread; only one Ocean library per C program (each
-  embeds the runtime, whose symbols clash); ELF executables need `-rdynamic`
-  for `dlsym` to see extern funcs.
+  constructor, and each extern func also initializes the library on its first
+  call, so C constructors may call into Ocean. On WebAssembly they are also
+  module exports.
+- Library limits when called from C: `os.Args()` holds the host's command
+  line (empty on Wasm); `threads.Return()` on the C main thread exits the process; the constructor's thread is the
+  threads runtime's main thread. Each library carries a private runtime (its
+  only global symbols are its extern funcs, using `llvm-link` and `opt`), so
+  several Ocean libraries link into one C program. A dynamically linked executable's
+  extern funcs are in its dynamic symbol table, so `dlsym` finds them.
 
 Idiomatic style: keep the behavior in a normal Ocean function (usable from
 other packages and tests) and make the `extern func` a thin wrapper that only
@@ -1492,6 +1688,30 @@ the existing system-call based I/O has no JavaScript implementation.
 WebAssembly host instead. `asm wasm { nop }` selects a Wasm assembly block;
 `asm wasm/js` is an error. Wasm `${variable}` assembly operands are not yet
 supported. Module/package resolution and build inputs otherwise stay the same.
+
+### Target blocks
+
+`target` blocks keep per-platform code in one file. At file scope they hold
+declarations and imports; inside functions, statements. They open no scope,
+so blocks for different targets may declare the same name:
+
+```ocean
+target linux { extern *i32 __errno_location(); O_CREAT := 64; }
+target macos { extern *i32 __error(); O_CREAT := 512; }
+func f() {
+    target windows { sep := '\\'; }
+    target !windows { sep := '/'; }
+    use(sep);
+}
+```
+
+Selectors: `x86_64`, `aarch64`, `riscv64`, `wasm`, `linux`, `macos`,
+`windows`, `js`, `native` (every non-Wasm target), or `arch/platform` such as
+`aarch64/linux`. A comma list matches any positive selector and no `!`
+selector (`target linux, macos, !aarch64`). Non-matching blocks must parse but
+are not checked, so run `ocean check --all-targets` (checker and IR generation
+for every supported target, no toolchains needed) to check them all.
+`target` is an ordinary identifier unless followed by a selector.
 
 ## Native threads and synchronization
 

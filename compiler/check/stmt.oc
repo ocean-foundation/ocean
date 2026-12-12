@@ -71,8 +71,12 @@ func predeclare(c *Checker, stmts []*ast.Node) {
             localSyms.append(s);
         }
     }
+    prevResolving := c.resolvingDecls;
+    c.resolvingDecls = true;
     for (_, s := range localSyms) resolveSymType(c, s);
     checkValueCycles(c, localSyms);
+    c.resolvingDecls = prevResolving;
+    if (!prevResolving) { flushPendingDeclChecks(c); flushPendingConstraints(c); }
     for (_, s := range localSyms) {
         if (!nilT(s.ty) && s.ty.kind != ast.TK.Family) {
             c.CheckLayoutSize(s.node, s.ty);
@@ -174,7 +178,16 @@ func stmt(c *Checker, n *ast.Node) {
         c.deferredCall = call;
         valueExpr(c, call);
         c.deferredCall = previous;
+        if (call.sem == ast.Sem.CallCFunc) err(c, call, "defer cannot call an extern func value directly; wrap the call in a function literal");
         if (call.sem == ast.Sem.CallEnum) err(c, call, "enum constructor cannot be deferred");
+        // a deferred operation on a dynamic array or map keeps its storage's
+        // address, which in a packed field is misaligned
+        if (call.sem == ast.Sem.CallBuiltin && (call.text == "delete" || call.text == "free") && len(call.list) > 0 && lowField(c, call.list[0]) != "")
+            err(c, call, "defer cannot " + call.text + " through packed field " + lowField(c, call.list[0]) + "; copy it to a local first");
+        // a value-receiver method copies its receiver when the defer runs, so
+        // only pointer receivers and the collection methods keep the address
+        if (!nilN(call.a) && call.a.kind == ast.NK.Member && call.a.sem == ast.Sem.Method && (nilS(call.a.sym) || call.a.sym.recvPtr) && lowField(c, call.a.a) != "")
+            err(c, call, "defer cannot call " + call.a.name + " on packed field " + lowField(c, call.a.a) + "; copy it to a local first");
         if (call.sem == ast.Sem.CallBuiltin && call.text == "delete" && len(call.list) == 2 && hasMovableIndex(call.list[0])) {
             warn(c, call.list[0], "deferred delete captures a map slot that can become invalid if its container moves");
         }
@@ -658,7 +671,9 @@ func asmStmt(c *Checker, n *ast.Node) {
         s := lookup(c, op.name);
         if (nilS(s) || s.kind != ast.SK.Var) { err(c, n, "unresolved asm operand: " + op.name); continue; }
         op.sym = s;
+        // resolve a global first: a later global's constness is known only then
         t := s.global ? resolveSymType(c, s) : s.ty;
+        if (s.constVar) { err(c, n, "asm operands require mutable variables; " + op.name + " is const"); continue; }
         u := Underlying(t);
         if (u.kind != ast.TK.Int && u.kind != ast.TK.Float && u.kind != ast.TK.Bool && u.kind != ast.TK.Ptr && !(u.kind == ast.TK.Buffer && u.len == -2 && !nilT(u.elem))) {
             err(c, n, "asm operands require mutable scalar variables or pointers");
@@ -874,7 +889,7 @@ func checkInstanceBitfieldsWalk(c *Checker, at *ast.Node, t *ast.Type, seen *map
     case ast.TK.Struct:
         if (!nilS(t.sym) && t.sym.state != 2) return false;
         for (_, a := range t.args) { if (checkInstanceBitfieldsWalk(c, at, a, seen, depth)) return true; }
-        if (len(t.args) > 0) {
+        if (len(t.args) > 0 || (!nilS(t.sym) && t.sym.anon)) {
             for (_, f := range c.FieldsOf(t)) {
                 if (f.bits <= 0) continue;
                 ft := Underlying(f.ty);

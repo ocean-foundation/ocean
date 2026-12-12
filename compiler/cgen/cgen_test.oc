@@ -1,0 +1,1406 @@
+package cgen;
+import "testing";
+import "github.com/ocean-foundation/ocean/compiler/util";
+import "strconv";
+import "strings";
+
+func TestParseCType(t *testing.T) {
+    cases := []string{
+        "int", "int",
+        "const char *", "char*",
+        "unsigned long long", "ullong",
+        "int (*)(void *, const char *, ...)", "int(void*,char*,...)*",
+        "float [4]", "float[4]",
+        "int [2][3]", "int[3][2]",
+        "struct Foo *", "struct Foo*",
+        "union S::(anonymous at /x/t.h:4:19)", "union ",
+        "struct (unnamed struct at t.h:3:9)", "struct ",
+        "void (*(*)(int))(double)", "void(double)*(int)*",
+        "size_t", "size_t",
+        "char *const *restrict", "char**",
+        "long double", "ldouble",
+        "_Atomic(int)", "int",
+        "_Atomic(double *)", "double*"};
+    for (i := 0; i + 1 < len(cases); i += 2) {
+        got := ctString(parseCType(cases[i]));
+        if (got != cases[i + 1]) t.Error(cases[i], ": got ", got, ", want ", cases[i + 1]);
+    }
+    for (_, bad := range []string{"", "const", "__attribute__((__vector_size__(16))) int", "int __attribute__((ext_vector_type(4)))"}) {
+        if (parseCType(bad).kind != '?') t.Error("expected parse failure for ", bad);
+    }
+    // a path containing "const" inside an unnamed struct spelling must not set cnst
+    ct := parseCType("struct (unnamed struct at /tmp/const/foo.h:3:9) *");
+    if (ct.kind != 'p' || ct.elem.cnst) t.Error("const in file path marked pointee const");
+    ct2 := parseCType("const struct (unnamed struct at /tmp/foo.h:3:9) *");
+    if (ct2.kind != 'p' || !ct2.elem.cnst) t.Error("const before struct was lost");
+}
+
+func TestLiterals(t *testing.T) {
+    // the bounds of f64, and glibc's spellings of DBL_MAX, LDBL_MAX and the
+    // smallest subnormals; past them a literal overflows or rounds to zero
+    bounds := []string{"f64", "4.9e-324", "ok", "f64", "4.94065645841246544176568792868221372e-324", "ok", "f64", "2e-324", "",
+        "f64", "1.7976931348623157e308", "ok", "f64", "1.79769313486231570814527423731704357e+308", "ok", "f64", "1.8e308", "", "f64", "1e-325", "",
+        "f80", "1.18973149535723176502126385303097021e+4932L", "ok", "f80", "1.19e4932", "", "f80", "3.64519953188247460253e-4951L", "ok", "f80", "1e-4951", "",
+        "f128", "1.18973149535723176508575932662800702e+4932L", "ok", "f128", "6.47517511943802511092443895822764655e-4966L", "ok", "f128", "3e-4966", "", "f128", "0.0", "ok"};
+    for (i := 0; i + 2 < len(bounds); i += 3) {
+        got := floatLiteralIn(bounds[i + 1], bounds[i]);
+        if ((got != "") != (bounds[i + 2] == "ok")) t.Error(bounds[i], " ", bounds[i + 1], ": got \"", got, "\"");
+    }
+    if (floatLiteral("1.5f") != "1.5" || floatLiteral("(-.25)") != "-0.25" || floatLiteral("1e10") != "1.0e10" || floatLiteral("0x1p3") != "")
+        t.Error("floatLiteral: ", floatLiteral("1.5f"), " ", floatLiteral("(-.25)"), " ", floatLiteral("1e10"));
+    if (stringLiteral("\"a\\\"b\" \"\\n\\x41\\101\"") != "\"a\\\"b\\nAA\"") t.Error("stringLiteral: ", stringLiteral("\"a\\\"b\" \"\\n\\x41\\101\""));
+    if (stringLiteral("u8\"a\" \"b\"") != "\"ab\"") t.Error("stringLiteral u8: ", stringLiteral("u8\"a\" \"b\""));
+    if (!wideString("(L\"w\")") || !wideString("u\"w\"") || !wideString("U\"w\"") || wideString("u8\"w\"") || wideString("LEN")) t.Error("wideString");
+    if (stringLiteral("L\"wide\"") != "" || stringLiteral("FOO") != "") t.Error("stringLiteral accepted a non-literal");
+    if (exported("deflate") != "Deflate" || exported("__va_x") != "Va_x" || exported("3d") != "X3d") t.Error("exported");
+    if (!balanced("(a + (b))") || balanced("foo(") || balanced("{1, 2}") || balanced("x; y")) t.Error("balanced");
+}
+
+func TestParseLayouts(t *testing.T) {
+    l := parseLayouts("\n*** Dumping AST Record Layout\nType: struct S::(anonymous at /x/a.h:1:20)\n\nLayout: <ASTRecordLayout\n  Size:64\n  DataSize:64\n  Alignment:32\n  FieldOffsets: [0, 32]>\n\n" +
+        "*** Dumping AST Record Layout\nType: struct S\n\nLayout: <ASTRecordLayout\n  Size:96\n  Alignment:32\n  FieldOffsets: [0, 32]>\n");
+    a, ok := l["(anonymous at /x/a.h:1:20)"];
+    if (!ok || a.size != 64 || a.align != 32 || len(a.offsets) != 2 || a.offsets[1] != 32) t.Error("anonymous layout not read");
+    s, sok := l["struct S"];
+    if (len(l) != 2 || !sok || s.size != 96) t.Error("a named record was not keyed by its type");
+    if (anonKey("struct (unnamed struct at a.h:1:9)::(anonymous at a.h:2:5)") != "(anonymous at a.h:2:5)" || anonKey("struct S") != "") t.Error("anonKey");
+}
+
+func TestSelectors(t *testing.T) {
+    all := util.KnownTargets();
+    if (selectors(all, []int{0, 1, 2}) != "linux") t.Error("linux: ", selectors(all, []int{0, 1, 2}));
+    if (selectors(all, []int{1, 4, 6}) != "aarch64") t.Error("aarch64: ", selectors(all, []int{1, 4, 6}));
+    if (selectors(all, []int{0, 1, 2, 4, 7}) != "linux, aarch64/macos, wasm") t.Error("mixed: ", selectors(all, []int{0, 1, 2, 4, 7}));
+}
+
+func noHeaderProblem(target util.Target) string { return ""; }
+
+func clangHost(target util.Target) []string {
+    c, _ := util.Getenv("OCEAN_CLANG");
+    return []string{c == "" ? "clang" : c};
+}
+
+// clangFor runs Clang for target itself, freestanding so that Clang's own
+// stddef.h, stdint.h and stdarg.h stand in for a sysroot the host lacks.
+func clangFor(target util.Target) []string {
+    args := clangHost(target);
+    triple := target.Triple();
+    if (triple != "") args.append("--target=" + triple);
+    args.append("-ffreestanding");
+    return args;
+}
+
+func TestGenerate(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-test-");
+    if (!ok) t.Fatal("tempdir");
+    util.WriteFile(dir + "/demo.h",
+        "#include <stdint.h>\n" +
+        "#define DEMO_FLAG (1u << 4)\n#define DEMO_NAME \"demo\"\n#define DEMO_SCALE 2.5\n#define DEMO_MAX(a, b) ((a) > (b) ? (a) : (b))\n" +
+        "typedef struct { float x, y; } demo_vec;\n" +
+        "struct demo_node { int32_t id; struct demo_node *next; demo_vec pos; unsigned char tag[4]; };\n" +
+        "struct demo_bits { unsigned a : 3; unsigned b : 5; };\n" +
+        "union demo_val { int i; double d; };\n" +
+        "struct demo_tagged { int kind; union { float f; demo_vec v; } val; };\n" +
+        "union demo_val demo_twice(union demo_val v);\n" +
+        "typedef enum { DEMO_A, DEMO_B = 7 } demo_kind;\n" +
+        "typedef struct demo_opaque *demo_handle;\n" +
+        "demo_vec demo_add(demo_vec a, demo_vec b);\n" +
+        "int demo_log(const char *fmt, ...);\n" +
+        "void demo_bits_set(struct demo_bits b);\n" +
+        "static inline int demo_inline(void) { return 1; }\n" +
+        "demo_handle demo_open(demo_kind kind);\n" +
+        "typedef int (*demo_cmp)(const void *, const void *);\n" +
+        "void demo_sort(void *base, int n, demo_cmp cmp, void (*done)(int code), int (*vfmt)(const char *, ...));\n" +
+        "extern int demo_count;\nextern demo_vec demo_origin;\nextern _Thread_local int demo_tls;\n" +
+        "#include <stddef.h>\nsize_t demo_len(const char *s);\n" +
+        "enum { DEMO_SELF };\n#define DEMO_SELF DEMO_SELF\n" +
+        "struct demo_flex { int n; int data[]; };\n" +
+        "uint64_t u64(uint64_t x);\n" +
+        "#define DEMO_HUGE 1e400\n#define DEMO_CH ((char)200)\n" +
+        "#define DEMO_HEXF 0x1p3\n#define DEMO_TWICE (DEMO_SCALE * 2)\n#define DEMO_FULL DEMO_NAME \"-x\"\n" +
+        "typedef int demo_fn_t(int);\ndemo_fn_t demo_declared;\n" +
+        "struct demo_hold { struct { int p; } *ptr; };\n" +
+        "int demo_redecl();\nint demo_redecl(int named);\n" +
+        "enum demo_big { DEMO_BIGU = 0xffffffffu };\nenum demo_small : unsigned char { DEMO_S255 = 255 };\n" +
+        "enum demo_neg { DEMO_NEG = -1, DEMO_WIDE = 0x7fffffffffffLL };\nenum { DEMO_ANON_BIG = 0x100000000LL };\n" +
+        "struct demo_hasenum { enum demo_small s; int x; };\n" +
+        "struct demo_al { char a; char b __attribute__((aligned(2))); double d; };\n" +
+        "struct demo_pk { char a; __attribute__((packed)) int b; int c; };\n" +
+        "struct demo_a16 { _Alignas(16) char x[16]; };\nstruct demo_in { int n; struct demo_a16 a; };\n" +
+        "struct __attribute__((packed)) demo_pn { char a; char b; short c; };\n" +
+        "void demo_by_value(struct demo_al v);\n" +
+        "typedef struct _demo_om *demo_om;\ndemo_om demo_om_open(void);\n" +
+        "struct demo_deep { struct { union { int i; float f; } b; int n; } a; struct { long long q; }; };\n" +
+        "struct demo_bitm { struct { unsigned u : 3; } m; };\n" +
+        "struct demo_anal { char c; struct { char x; int y __attribute__((aligned(16))); }; char tail; };\n" +
+        "struct demo_named { union { int x; }; int anon1; };\nvoid demo_named_use(struct demo_named *p);\n" +
+        "struct demo_mal { char c; struct { char x; int y __attribute__((aligned(16))); } m; };\n" +
+        "struct demo_padn { char a; short b __attribute__((aligned(4))); char _pad0; };\n" +
+        "struct demo_inen { enum demo_color { DEMO_CA, DEMO_CWIDE = 0x100000000 } c; enum { DEMO_Q1 } q; };\n" +
+        "enum demo_fe;\ntypedef enum demo_fe demo_fwd;\nenum demo_fe { DEMO_FE1 = 1 };\ndemo_fwd demo_get_fwd(void);\n" +
+        "typedef struct { int a; } demo_img, *demo_imgp;\nvoid demo_take_img(demo_imgp p);\n" +
+        "typedef struct _demo_joy { int x; } demo_joy;\ntypedef enum _demo_mode { DEMO_M0 } demo_mode;\nstruct _demo_lone { int y; };\n" +
+        "struct _demo_hid { int z; };\ntypedef int demo_hid;\nvoid demo_use_hid(struct _demo_hid *h);\n" +
+        "#define DEMO_LD 1.0L\n#define DEMO_LSTR L\"w\"\n#define DEMO_U8 u8\"u8\"\n" +
+        "struct demo_ab { int x; struct { unsigned a : 3; }; };\n" +
+        "struct demo_lead { char c; struct { unsigned a : 3; int y; }; char t; };\n" +
+        "struct demo_apk { char c; struct __attribute__((packed)) { char p; int q; }; char t; };\n" +
+        "union _demo_hu { int i; };\ntypedef int demo_hu;\nenum _demo_he { DEMO_HE0 };\ntypedef int demo_he;\nvoid demo_use_hu(union _demo_hu u, enum _demo_he e);\n");
+    out := dir + "/demo.oc";
+    // expectations are x86-64 Linux's: symbol names without a prefix, a 32-bit wchar_t
+    if (Main([]string{"-o", out, "--targets", "x86_64-linux", dir + "/demo.h"}, clangFor, noHeaderProblem) != 0) { util.RemoveAll(dir); t.Fatal("cgen failed"); }
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{
+        "package demo;",
+        "struct Demo_vec {\n    x f32;\n    y f32;\n}",
+        "struct Demo_node {\n    id i32;\n    next *Demo_node;\n    pos Demo_vec;\n    tag buffer<u8, 4>;\n}",
+        "struct Demo_bits {\n    pack align(4) a u32 : 3;\n    pack b u32 : 5;\n}",
+        "union Demo_val {\n    i i32;\n    d f64;\n}",
+        "struct Demo_tagged {\n    kind i32;\n    val union {\n        f f32;\n        v Demo_vec;\n    };\n}",
+        "export extern Demo_val demo_twice(Demo_val v);",
+        "struct Demo_opaque { _opaque u8; }",
+        "type Demo_handle = *Demo_opaque;",
+        "type Demo_kind = u32;",
+        "DEMO_A: const Demo_kind = 0;", "DEMO_B: const Demo_kind = 7;",
+        "DEMO_FLAG: const u32 = 16;", "DEMO_NAME: const string = \"demo\";", "DEMO_SCALE: const f64 = 2.5;",
+        "export extern Demo_vec demo_add(Demo_vec a, Demo_vec b);",
+        "export extern i32 demo_log(buffer<const i8> fmt, ...);",
+        "export extern Demo_handle demo_open(Demo_kind kind);",
+        "function demo_bits_set: parameter 1: a record whose C layout or calling convention Ocean cannot reproduce by value",
+        "func Demo_inline() i32 {",
+        "type Demo_cmp = extern func(*const void, *const void) i32;",
+        "export extern void demo_sort(*void base, i32 n, Demo_cmp cmp, extern func(i32) void done, *void vfmt);",
+        "export extern i32 demo_count;",
+        "export extern Demo_vec demo_origin;",
+        "export extern thread_local i32 demo_tls;",
+        "export extern u64 demo_len(buffer<const i8> s);",
+        "struct Demo_flex {\n    n i32;\n    // flexible array member data follows\n}",
+        "export extern u64 u64_(u64 x) asm(\"u64\");",
+        "DEMO_CH: const i8 = -56;",
+        "export extern i32 demo_declared(i32 a0);",
+        "struct Demo_hold {\n    ptr *struct {\n        p i32;\n    };\n}",
+        "struct Demo_deep {\n    a struct {\n        b union {\n            i i32;\n            f f32;\n        };\n        n i32;\n    };\n    anon1 struct {\n        q i64;\n    };\n}",
+        "struct Demo_bitm {\n    m Demo_bitm_m;\n}", "// struct Demo_bitm_m is opaque: it has bitfields\nstruct Demo_bitm_m { _opaque buffer<u32, 1>; }",
+        "struct Demo_anal {\n    c i8;\n    anon1 struct {\n        x i8;\n        align(16) y i32;\n    };\n    tail i8;\n}",
+        // a synthesized name skips one a field already has
+        "struct Demo_named {\n    anon2 union {\n        x i32;\n    };\n    anon1 i32;\n}",
+        "struct Demo_ab {\n    x i32;\n    anon1 Demo_ab_anon1;\n}", "// struct Demo_ab_anon1 is opaque: it has bitfields\nstruct Demo_ab_anon1 { _opaque buffer<u32, 1>; }",
+        "struct Demo_lead {\n    c i8;\n    anon1 Demo_lead_anon1;\n    t i8;\n}", "struct Demo_lead_anon1 { _opaque buffer<u32, 2>; }",
+        "struct Demo_apk {\n    c i8;\n    anon1 struct {\n        p i8;\n        pack q i32;\n    };\n    t i8;\n}",
+        "struct Demo_mal {\n    c i8;\n    m struct {\n        x i8;\n        align(16) y i32;\n    };\n}",
+        "struct Demo_padn {\n    a i8;\n    align(4) b i16;\n    _pad0 i8;\n}",
+        "struct Demo_inen {\n    c Demo_color;\n    q i32;\n}", "DEMO_CWIDE: const Demo_color = 4294967296;",
+        "type Demo_fwd = Demo_fe;", "type Demo_fe = u32;",
+        "type Demo_imgp = *Demo_img;",
+        "export extern i32 demo_redecl(i32 named);",
+        "type Demo_big = u32;", "DEMO_BIGU: const Demo_big = 4294967295;",
+        "type Demo_small = u8;", "DEMO_S255: const Demo_small = 255;",
+        "type Demo_neg = i64;", "DEMO_NEG: const Demo_neg = -1;",
+        "DEMO_ANON_BIG: const u64 = 4294967296;",
+        "struct Demo_hasenum {\n    s Demo_small;\n    x i32;\n}",
+        "struct Demo_al {\n    a i8;\n    align(2) b i8;\n    d f64;\n}",
+        "struct Demo_pk {\n    a i8;\n    pack b i32;\n    c i32;\n}",
+        "struct Demo_a16 {\n    align(16) x buffer<i8, 16>;\n}", "struct Demo_in {\n    n i32;\n    a Demo_a16;\n}",
+        "struct Demo_pn {\n    a i8;\n    b i8;\n    pack c i16;\n}",
+        "export extern void demo_by_value(Demo_al v);",
+        "struct _Demo_om { _opaque u8; }", "type Demo_om = *_Demo_om;", "export extern Demo_om demo_om_open(",
+        "struct _Demo_joy {\n    x i32;\n}", "type Demo_joy = _Demo_joy;",
+        "type _Demo_mode = u32;", "type Demo_mode = _Demo_mode;", "DEMO_M0: const _Demo_mode = 0;",
+        "struct Demo_lone {\n    y i32;\n}",
+        "struct S_Demo_hid {\n    z i32;\n}", "export extern void demo_use_hid(*S_Demo_hid h);",
+        "union S_Demo_hu {\n    i i32;\n}",
+        "DEMO_U8: const string = \"u8\";", "type S_Demo_he = u32;", "DEMO_HE0: const S_Demo_he = 0;"}) {
+        if (!strings.Contains(text, want)) t.Error("missing:\n", want, "\n--- output:\n", text);
+    }
+    if (strings.Contains(text, "DEMO_MAX")) t.Error("function-like macro translated");
+    if (strings.Count(text, "\nfunc ") != 1) t.Error("wrappers generated beyond the static inline function");
+    if (strings.Count(text, "DEMO_SELF:") != 1) t.Error("enum constant re-#defined as itself emitted twice");
+    if (strings.Contains(text, "DEMO_HUGE: const")) t.Error("out-of-range float macro translated");
+    // a long double constant takes the target's long double (f80 on x86-64)
+    if (!strings.Contains(text, "DEMO_LD: const f80 = 1.0;") && !strings.Contains(text, "DEMO_LD: const f128 = 1.0;") && !strings.Contains(text, "DEMO_LD: const f64 = 1.0;")) t.Error("long double macro not translated:\n", text);
+    for (_, want := range []string{"macro DEMO_HUGE: a float constant", "macro DEMO_HEXF: a float constant", "macro DEMO_TWICE: a float constant", "macro DEMO_FULL: a string constant"}) {
+        if (!strings.Contains(text, "//   " + want)) t.Error("dropped macro not listed as not translated: ", want);
+    }
+    // a wide string is its wchar_t code units (int, or unsigned int on some targets)
+    if (!strings.Contains(text, "DEMO_LSTR: const buffer<") || !strings.Contains(text, "32, 2> = {119, 0};")) t.Error("wide string macro not translated:\n", text);
+    util.RemoveAll(dir);
+}
+
+func TestWideLiterals(t *testing.T) {
+    cases := []string{
+        "L\"hi\"", "32", "104 105 0",
+        "(L\"a\" \"b\")", "32", "97 98 0",
+        "L\"\\x41\\101\\u00e9\\n\"", "32", "65 65 233 10 0",
+        "u\"a\xf0\x9f\x98\x80\"", "16", "97 55357 56832 0",
+        "U\"\xc3\xa9\xe2\x82\xac\\U0001F600\"", "32", "233 8364 128512 0"};
+    for (i := 0; i + 2 < len(cases); i += 3) {
+        bits := cases[i + 1] == "16" ? 16 : 32;
+        units, ok := wideLiteral(cases[i], bits);
+        got := "";
+        for (k, u := range units) { if (k > 0) got += " "; got += strconv.Itoa(u); }
+        if (!ok || got != cases[i + 2]) t.Error(cases[i], ": got ", got, " (", ok, "), want ", cases[i + 2]);
+    }
+    for (_, bad := range []string{"\"plain\"", "L\"x\" u\"y\"", "u\"\\x10000\"", "L\"\\ud800\"", "L\"open", "LX"}) {
+        _, ok := wideLiteral(bad, 16);
+        if (ok) t.Error("accepted ", bad);
+    }
+}
+
+// C gives no size for `extern int t[];`: cgen declares one element, and a
+// later declaration with a size wins.
+func TestUnsizedArrays(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-test-");
+    if (!ok) t.Fatal("temp dir");
+    util.WriteFile(dir + "/arr.h", "extern int arr_table[];\nextern const char *arr_names[];\nextern double arr_sized[];\ndouble arr_sized[4];\n");
+    out := dir + "/arr.oc";
+    if (Main([]string{"-o", out, dir + "/arr.h"}, clangHost, noHeaderProblem) != 0) { util.RemoveAll(dir); t.Fatal("cgen failed"); }
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{"export extern buffer<i32, 1> arr_table;", "export extern buffer<buffer<const i8>, 1> arr_names;",
+            "export extern buffer<f64, 4> arr_sized;", "(&extern.arr_table) -> buffer<T>"}) {
+        if (!strings.Contains(text, want)) t.Error("missing:\n", want, "\n--- output:\n", text);
+    }
+    if (strings.Contains(text, "unknown size")) t.Error("an unsized array was not translated:\n", text);
+    util.RemoveAll(dir);
+}
+
+func TestNotTranslatedNamesTargets(t *testing.T) {
+    all := util.KnownTargets();
+    o := new(Options); o.pkg = "demo";
+    gens := make([]*Gen);
+    for (_, i := range []int{0, 1, 2}) {
+        g := new(Gen); g.target = all[i]; g.skipped = make([]string); g.out = make([]*Decl);
+        g.skipped.append("function both: va_list");
+        if (i == 0) g.skipped.append("function only0: inline function");
+        gens.append(g);
+    }
+    text := render(o, gens, []string{"demo.h"});
+    if (!strings.Contains(text, "//   function both: va_list\n")) t.Error("an entry for every target was labeled: ", text);
+    want := "//   (" + selectors(all, []int{0}) + ") function only0: inline function\n";
+    if (!strings.Contains(text, want)) t.Error("a single-target entry was not labeled; want ", want, " in ", text);
+}
+
+func onlyLinuxHeaders(target util.Target) string { return target.system == "linux" ? "" : "no C headers"; }
+
+func TestTargetsInstalled(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-test-");
+    if (!ok) t.Fatal("temp dir");
+    util.WriteFile(dir + "/demo.h", "int demo(int x);\n");
+    out := dir + "/demo.oc";
+    if (Main([]string{"-o", out, "--targets", "installed", dir + "/demo.h"}, clangHost, onlyLinuxHeaders) != 0) { util.RemoveAll(dir); t.Fatal("cgen failed"); }
+    text, _ := util.ReadFile(out);
+    if (!strings.Contains(text, "// Generated for x86_64-linux, aarch64-linux, riscv64-linux.\n")) t.Error("installed did not pick the targets with headers: ", text);
+    if (Main([]string{"-o", out, "--targets", "native", dir + "/demo.h"}, clangHost, onlyLinuxHeaders) == 0) t.Error("native succeeded with targets missing their headers");
+    // installed also needs each target's Clang to preprocess these headers:
+    // here wasm-js stands for a target without the libc they include, and
+    // Windows for one whose Clang cannot run
+    util.WriteFile(dir + "/libc.h", "#ifdef __wasm__\n#error no libc\n#endif\nint libc_demo(int x);\n");
+    if (Main([]string{"-o", out, "--targets", "installed", dir + "/libc.h"}, clangNoWindows, noHeaderProblem) != 0) { util.RemoveAll(dir); t.Fatal("cgen failed with some targets unusable"); }
+    text, _ = util.ReadFile(out);
+    if (!strings.Contains(text, "// Generated for x86_64-linux, aarch64-linux, riscv64-linux, x86_64-macos, aarch64-macos.\n")) t.Error("installed picked targets that cannot preprocess the headers: ", text);
+    util.RemoveAll(dir);
+}
+
+func clangNoWindows(target util.Target) []string {
+    if (target.system == "windows") return []string{"/nonexistent/clang"};
+    return clangFor(target);
+}
+
+// clangDefining marks each target with a macro, so one header can declare
+// different things per target.
+func clangDefining(target util.Target) []string {
+    c := clangHost(target);
+    c.append("-DOC_ARCH_" + target.arch);
+    return c;
+}
+
+func TestNamesAcrossTargets(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-test-");
+    if (!ok) t.Fatal("temp dir");
+    util.WriteFile(dir + "/nm.h",
+        "#ifdef OC_ARCH_aarch64\nint Foo(void);\ntypedef int Bar;\n#endif\n" +
+        "struct foo { int x; };\nstruct bar { int y; };\nvoid nm_use(struct foo *f, struct bar *b);\n");
+    out := dir + "/nm.oc";
+    if (Main([]string{"-o", out, "--targets", "x86_64-linux,aarch64-linux", dir + "/nm.h"}, clangDefining, noHeaderProblem) != 0) { util.RemoveAll(dir); t.Fatal("cgen failed"); }
+    text, _ := util.ReadFile(out);
+    // one target's function Foo and typedef Bar rename the structs on both
+    for (_, want := range []string{"struct Foo_ {\n    x i32;\n}", "struct Bar_ {\n    y i32;\n}", "export extern void nm_use(*Foo_ f, *Bar_ b);",
+            "target aarch64/linux {\n    type Bar = i32;\n    export extern i32 Foo();\n}"}) {
+        if (!strings.Contains(text, want)) t.Error("missing:\n", want, "\n--- output:\n", text);
+    }
+    if (strings.Contains(text, "struct Foo {")) t.Error("a struct was named differently per target:\n", text);
+    util.RemoveAll(dir);
+}
+
+// A system header named without a directory owns what it declares through
+// bits/ headers, and a header that only includes another owns that one; the
+// reserved names in those included files are left out.
+func TestIncludedBitsHeaders(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-test-");
+    if (!ok) t.Fatal("temp dir");
+    util.MkdirAll(dir + "/inc/sys");
+    util.MkdirAll(dir + "/inc/bits");
+    util.WriteFile(dir + "/inc/fwd.h", "#include <sys/real.h>\n");
+    util.WriteFile(dir + "/inc/sys/real.h", "#include <other.h>\n#include <bits/calls.h>\nint real_fn(void);\n");
+    util.WriteFile(dir + "/inc/bits/calls.h",
+        "#include <bits/types.h>\n#define BITS_CONST 7\n#define _BITS_GUARD 1\nint bits_fn(void);\nint __hidden_fn(void);\n" +
+        "typedef struct _BITS_FILE { int fd; } bits_file;\nbits_file *bits_open(void);\n");
+    util.WriteFile(dir + "/inc/bits/types.h", "typedef unsigned int __bits_u32;\ntypedef __bits_u32 bits_u32;\n");
+    util.WriteFile(dir + "/inc/other.h", "int other_fn(void);\n#define OTHER_CONST 3\n");
+    out := dir + "/fwd.oc";
+    if (Main([]string{"-o", out, "-I", dir + "/inc", "fwd.h"}, clangHost, noHeaderProblem) != 0) { util.RemoveAll(dir); t.Fatal("cgen failed"); }
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{"export extern i32 real_fn();", "export extern i32 bits_fn();", "BITS_CONST: const i32 = 7;",
+            "struct Bits_file { _opaque ", "export extern *Bits_file bits_open();", "type Bits_u32 = u32;"}) {
+        if (!strings.Contains(text, want)) t.Error("missing:\n", want, "\n--- output:\n", text);
+    }
+    for (_, bad := range []string{"other_fn", "OTHER_CONST", "__hidden_fn", "_BITS_GUARD", "__bits_u32"}) {
+        if (strings.Contains(text, bad)) t.Error("declared ", bad, "\n--- output:\n", text);
+    }
+    util.RemoveAll(dir);
+}
+
+func TestAsmLabels(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-label-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/lab.h",
+        "int lab_plain(int x);\nint lab_fn(int x) __asm__(\"lab_real\");\nint lab_late(int x);\nint lab_late(int x) __asm__(\"lab_late2\");\n" +
+        "extern int lab_var __asm__(\"lab_vreal\");\n");
+    out := dir + "/lab.oc";
+    if (Main([]string{"-o", out, dir + "/lab.h"}, clangHost, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{
+        "export extern i32 lab_plain(i32 x);",
+        "export extern i32 lab_fn(i32 x) asm(\"lab_real\");",
+        "export extern i32 lab_late(i32 x) asm(\"lab_late2\");",
+        "export extern i32 lab_var asm(\"lab_vreal\");"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+}
+
+func TestKeywordSymbols(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-kw-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    // C names that are Ocean keywords or type names get another Ocean name
+    // and an asm label naming the C symbol; match_ is already a C name
+    util.WriteFile(dir + "/kw.h",
+        "int match(int x);\nint match_(int x);\ndouble buffer(double v);\nextern int string;\nint range(void) __asm__(\"range_impl\");\n" +
+        "extern int *map;\n#define CUR_STRING string\n#define MATCH(x) match(x)\n");
+    out := dir + "/kw.oc";
+    if (Main([]string{"-o", out, "--targets", "x86_64-linux", dir + "/kw.h"}, clangFor, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{
+        "export extern i32 match__(i32 x) asm(\"match\");",
+        "export extern i32 match_(i32 x);",
+        "export extern f64 buffer_(f64 v) asm(\"buffer\");",
+        "export extern i32 string_ asm(\"string\");",
+        "export extern i32 range_() asm(\"range_impl\");",
+        "export extern *i32 map;",   // map is not reserved, so it keeps its name
+        "{ return &extern.string_; }",   // macros reach the renamed symbols
+        "extern.match__("}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+    if (strings.Contains(text, "Ocean keyword") || strings.Contains(text, "Ocean type name")) t.Error("a keyword-named symbol was skipped:\n", text);
+    // on Mach-O the label carries the assembler's leading underscore
+    if (Main([]string{"-o", out, "-p", "kw", "--targets", "aarch64-macos", dir + "/kw.h"}, clangFor, noHeaderProblem) != 0) t.Fatal("cgen failed for aarch64-macos");
+    mac, _ := util.ReadFile(out);
+    if (!strings.Contains(mac, "match__(i32 x) asm(\"_match\")")) t.Error("Mach-O label lacks its underscore:\n", mac);
+}
+
+func TestLongDouble(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-ld-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/ld.h",
+        "long double ld_sqrt(long double x);\n#define LD_PI 3.14159265358979323846L\n#define LD_HUGE 1e4933L\n" +
+        "struct ld_s { long double v; };\nvoid ld_take(struct ld_s s);\nvoid ld_ptr(struct ld_s *s);\nextern long double ld_table[2];\n" +
+        "#ifdef __SIZEOF_FLOAT128__\n__float128 ld_quad(__float128 q);\n#endif\n");
+    out := dir + "/ld.oc";
+    if (Main([]string{"-o", out, dir + "/ld.h"}, clangHost, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    // long double is the target's: f80 on x86-64, f128 on AArch64 Linux, RISC-V and wasm, f64 on Apple and Windows ARM64
+    host := newGen(util.HostTarget(), false).longDouble();
+    for (_, want := range []string{
+        "export extern " + host + " ld_sqrt(" + host + " x);",
+        "LD_PI: const " + host + " = 3.14159265358979323846;",
+        "export extern void ld_ptr(*Ld_s s);",
+        "export extern buffer<" + host + ", 2> ld_table;"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+    if (host != "f64") {
+        // a struct holding a long double wider than double does not cross by value
+        if (strings.Contains(text, "export extern void ld_take(")) t.Error("a struct holding a long double was passed by value:\n", text);
+        if (!strings.Contains(text, "function ld_take:")) t.Error("ld_take not listed as not translated:\n", text);
+    }
+    if (strings.Contains(text, "LD_HUGE: const")) t.Error("an out-of-range long double constant was translated");
+    if (strings.Contains(text, "ld_quad") && !strings.Contains(text, "export extern f128 ld_quad(f128 q);")) t.Error("__float128 is not f128:\n", text);
+    // per target: x87 on every x86-64 (MinGW too), double on Apple and Windows ARM64
+    want := map[string]string{"x86_64-linux": "f80", "x86_64-windows": "f80", "x86_64-macos": "f80", "aarch64-linux": "f128", "riscv64-linux": "f128", "wasm-js": "f128", "aarch64-windows": "f64", "aarch64-macos": "f64"};
+    for (_, tg := range util.KnownTargets()) {
+        w, ok := want[tg.Name()];
+        if (ok && newGen(tg, false).longDouble() != w) t.Error(tg.Name(), ": long double is not ", w);
+    }
+}
+
+func TestComplexTypes(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-cx-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/cx.h",
+        "double _Complex cx_d(double _Complex z);\nfloat _Complex cx_f(float _Complex z);\nlong double _Complex cx_l(long double _Complex z);\n" +
+        "struct cx_pair { double _Complex a; float _Complex b; };\nstruct cx_pair cx_make(void);\n");
+    out := dir + "/cx.oc";
+    if (Main([]string{"-o", out, dir + "/cx.h"}, clangHost, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    ld := newGen(util.HostTarget(), false).longDouble();
+    lc := ld == "f64" ? "complex128" : "complex<" + ld + ">";
+    for (_, want := range []string{
+        "export extern complex128 cx_d(complex128 z);",
+        "export extern complex64 cx_f(complex64 z);",
+        "export extern " + lc + " cx_l(" + lc + " z);",
+        "    a complex128;\n    b complex64;",
+        "export extern Cx_pair cx_make();"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+}
+
+func TestConstPointees(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-const-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    // a const pointee becomes *const T, buffer<const i8> or *const void; a
+    // const pointer (char *const) does not make its pointee const
+    util.WriteFile(dir + "/cp.h",
+        "struct cp_item { const char *name; int n; };\ntypedef const struct cp_item cp_citem;\n" +
+        "unsigned long cp_len(const char *s);\nint cp_cmp(const void *a, const void *b);\nint cp_get(const struct cp_item *it);\n" +
+        "void cp_set(struct cp_item *it, char const *name);\nint cp_count(const char *const *names);\nvoid cp_fill(char *const buf);\n" +
+        "int cp_view(cp_citem *it);\nextern const int cp_limit;\nextern const int cp_table[3];\nextern int cp_mutable;\n" +
+        "typedef int (*cp_cb)(const void *);\nvoid cp_walk(cp_cb cb);\n" +
+        "typedef const int cp_ci;\nextern cp_ci cp_tlimit;\nextern cp_ci cp_ttable[2];\n" +
+        "typedef cp_ci cp_ci2;\nextern cp_ci2 *cp_tptr;\n" +
+        "extern const int cp_grid[2][3];\ntypedef const int cp_row[3];\nextern cp_row cp_rows[2];\nextern const char *cp_names[2];\n" +
+        "const int (*cp_arr_get(void))[2];\nconst char *(*cp_parr_get(void))[2];\n" +
+        "#define CP_LIMIT cp_limit\n#define CP_TABLE cp_table\n#define CP_MUT cp_mutable\n");
+    out := dir + "/cp.oc";
+    if (Main([]string{"-o", out, "--targets", "x86_64-linux", dir + "/cp.h"}, clangFor, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{
+        "    name buffer<const i8>;",
+        "export extern u64 cp_len(buffer<const i8> s);",
+        "export extern i32 cp_cmp(*const void a, *const void b);",
+        "export extern i32 cp_get(*const Cp_item it);",
+        "export extern void cp_set(*Cp_item it, buffer<const i8> name);",
+        "export extern i32 cp_count(*const buffer<const i8> names);",
+        "export extern void cp_fill(buffer<i8> buf);",
+        "export extern i32 cp_view(*const Cp_citem it);",   // through typedef const struct cp_item cp_citem
+        "export extern const i32 cp_limit;",
+        "export extern const buffer<i32, 3> cp_table;",
+        "export extern i32 cp_mutable;",
+        "export extern const Cp_ci cp_tlimit;",               // const through typedef const int cp_ci
+        "export extern const buffer<Cp_ci, 2> cp_ttable;",
+        "export extern *const Cp_ci2 cp_tptr;",                // const through two typedefs
+        "export extern const buffer<buffer<i32, 3>, 2> cp_grid;",   // const below two array layers
+        "export extern const buffer<Cp_row, 2> cp_rows;",         // and through a typedef of an array
+        "export extern buffer<buffer<const i8>, 2> cp_names;",    // pointers to const data stay writable
+        "export extern *const buffer<i32, 2> cp_arr_get();",      // pointer to array of const elements is read-only
+        "export extern *buffer<buffer<const i8>, 2> cp_parr_get();",   // pointer to array of pointers to const stays writable
+        "func CP_LIMIT_ptr() *const i32 { return &extern.cp_limit; }",
+        "func CP_TABLE_ptr() *const buffer<i32, 3> { return &extern.cp_table; }",
+        "func CP_MUT_ptr() *i32 { return &extern.cp_mutable; }",
+        "extern func(*const void) i32"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+}
+
+func TestPackedRecordsByValue(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-packed-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/pk.h",
+        "struct pk_two { char a; __attribute__((packed)) int b; };\nvoid pk_take(struct pk_two v);\nstruct pk_two pk_make(void);\n" +
+        "struct pk_wide { char a; _Alignas(32) int b; };\nvoid pk_wide_take(struct pk_wide v);\n" +
+        "struct __attribute__((aligned(8))) pk_gap { unsigned :32; char x; };\nvoid pk_gap_ptr(struct pk_gap *p);\n" +
+        // a callback taking its own record, asked about while it is planned
+        "struct pk_self { void (*cb)(struct pk_self); int n; };\nvoid pk_self_use(struct pk_self *s);\n");
+    out := dir + "/pk.oc";
+    if (Main([]string{"-o", out, dir + "/pk.h"}, clangHost, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{
+        "struct Pk_two {\n    a i8;\n    pack b i32;\n}",
+        "export extern void pk_take(Pk_two v);",
+        "export extern Pk_two pk_make();",
+        // aligned to 32 as C aligns it, so it passes as C passes it
+        "struct Pk_wide {\n    a i8;\n    align(32) b i32;\n}",
+        "export extern void pk_wide_take(Pk_wide v);",
+        // the record's alignment goes on its first line, at offset 0, so x stays at 4
+        "struct Pk_gap {\n    align(8) _ buffer<u8, 4>;\n    x i8;\n}",
+        "struct Pk_self {\n    cb *void;\n    n i32;\n}"} ) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+}
+
+func TestAliasMacros(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-alias-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/al.h",
+        "#define AL_VERSION \"1.2\"\n#define AL_LEVEL 6\n" +
+        "typedef struct { int x; } al_stream;\n" +
+        "int al_init_(al_stream *s, int level, const char *ver, int size);\n" +
+        "#define al_init(s, level) al_init_((s), (level), AL_VERSION, (int)sizeof(al_stream))\n" +
+        "#define al_init_default(s) al_init_(s, AL_LEVEL, \"x\", 0)\n" +
+        "int al_plus(int a, int b);\n" +
+        "#define al_plus1(x) al_plus(x, 1)\n#define al_oct(x) (al_plus(0755, (x)))\n#define al_twice(x) al_plus(x, x)\n" +
+        "#define al_neg(x) al_plus(x, -2L)\n#define al_wide(x) al_plus((int)(x), 3)\n" +
+        "void al_take(void *p);\n#define al_clear() al_take(NULL)\n" +
+        "#define al_unused(x, y) al_plus(x, 2)\n#define al_expr(x) al_plus(x + 1, 2)\n#define al_math(x) ((x) * 2)\n" +
+        "int al_log(const char *fmt, ...);\n#define al_say(s) al_log(s)\n#define al_gone(x) al_plus(x, 9)\n#undef al_gone\n" +
+        "#define al_narrow() al_plus((unsigned char)256, (signed char)-1)\n#define al_kw(match, a0) al_plus(match, a0)\n" +
+        // the first pass translates al_huge before the alignment rules it out
+        "struct __attribute__((aligned(8192))) al_big { int x; };\nint al_huge(struct al_big b);\n#define al_big_call(b) al_huge(b)\n");
+    out := dir + "/al.oc";
+    if (Main([]string{"-o", out, dir + "/al.h"}, clangHost, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{
+        "func Al_init(s *Al_stream, level i32) i32 { return extern.al_init_(s, level, AL_VERSION.data, sizeof(Al_stream) -> i32); }",
+        "func Al_init_default(s *Al_stream) i32 { return extern.al_init_(s, AL_LEVEL, \"x\".data, 0); }",
+        "func Al_plus1(x i32) i32 { return extern.al_plus(x, 1); }",
+        "func Al_oct(x i32) i32 { return extern.al_plus(0o755, x); }",
+        "func Al_twice(x i32) i32 { return extern.al_plus(x, x); }",
+        "func Al_neg(x i32) i32 { return extern.al_plus(x, -2); }",
+        "func Al_clear() { extern.al_take(zero(*void)); }",
+        "macro al_unused: parameter y is not passed straight to al_plus, so it has no type",
+        "macro al_expr: argument 1 (x + 1): not a parameter",
+        "func Al_wide(x i32) i32 { return extern.al_plus(x, 3); }",
+        "macro al_say: it calls variadic function al_log",
+        "macro al_big_call: it calls al_huge, which is not translated",
+        "func Al_narrow() i32 { return extern.al_plus(((256) -> u8) -> i32, ((-1) -> i8) -> i32); }",
+        "func Al_kw(a0_0 i32, a0 i32) i32 { return extern.al_plus(a0_0, a0); }"}) {   // match renamed past the kept a0
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+    for (_, bad := range []string{"Al_math", "Al_gone", "extern.al_huge"}) {
+        if (strings.Contains(text, bad)) t.Error("translated or listed: " + bad + "\n" + text);
+    }
+}
+
+func TestVaList(t *testing.T) {
+    // each target's va_list, as Clang defines __builtin_va_list
+    want := map[string]string{
+        "x86_64-linux": "buffer<u64, 3>", "x86_64-macos": "buffer<u64, 3>", "x86_64-windows": "*void",
+        "aarch64-linux": "struct { stack *void; gr_top *void; vr_top *void; gr_offs i32; vr_offs i32; }",
+        "aarch64-macos": "*void", "aarch64-windows": "*void", "riscv64-linux": "*void", "wasm-js": "*void"};
+    for (_, tg := range util.KnownTargets()) {
+        w, ok := want[tg.Name()];
+        if (!ok) continue;
+        if (got := newGen(tg, false).vaList(); got != w) t.Error(tg.Name() + ": va_list is " + got + ", want " + w);
+    }
+    dir, dok := util.MakeTempDir("ocean-cgen-va-");
+    if (!dok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/va.h",
+        "#include <stdarg.h>\nint va_vlog(const char *fmt, va_list ap);\n" +
+        "typedef void (*va_cb)(void *ud, const char *fmt, va_list ap);\nstruct va_saved { int n; va_list ap; };\n");
+    out := dir + "/va.oc";
+    // va_list is x86-64 Linux's array of one record (decayed to *void as a parameter)
+    if (Main([]string{"-o", out, "--targets", "x86_64-linux", dir + "/va.h"}, clangFor, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, s := range []string{
+        "export extern i32 va_vlog(buffer<const i8> fmt, *void ap);",
+        "type Va_cb = extern func(*void, buffer<const i8>, *void) void;",
+        "struct Va_saved {\n    n i32;\n    ap "} ) {
+        if (!strings.Contains(text, s)) t.Error("missing: " + s + "\n" + text);
+    }
+    if (strings.Contains(text, "va_list")) t.Error("a va_list was not translated\n" + text);
+}
+
+func TestWideAndHalfTypes(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-wide-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/w.h",
+        "__int128 w_mul(__int128 a, unsigned __int128 b);\n_Float16 w_half(_Float16 x);\n__bf16 w_brain(__bf16 x);\n" +
+        "struct w_rec { _Float16 h; __bf16 b; __int128 n; };\n");
+    out := dir + "/w.oc";
+    if (Main([]string{"-o", out, dir + "/w.h"}, clangHost, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{
+        "export extern varint(128) w_mul(varint(128) a, varuint(128) b);",
+        "export extern f16 w_half(f16 x);",
+        "export extern bf16 w_brain(bf16 x);",
+        "struct W_rec {\n    h f16;\n    b bf16;\n    n varint(128);\n}"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+}
+
+func TestThreadLocalsAndVariableMacros(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-tls-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/v.h",
+        "extern _Thread_local int v_count;\nextern int v_plain;\nint *v_where(void);\nint v_two(int x);\n" +
+        "#define v_err (*v_where())\n#define v_alias v_plain\n#define v_self v_self\n#define v_bad (*v_two())\n#define v_tls v_count\n");
+    out := dir + "/v.oc";
+    if (Main([]string{"-o", out, dir + "/v.h"}, clangHost, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{
+        "export extern thread_local i32 v_count;",
+        "func V_err_ptr() *i32 { return extern.v_where(); }",
+        "func V_alias_ptr() *i32 { return &extern.v_plain; }",
+        "macro v_bad: it dereferences v_two, which does not return a pointer without arguments",
+        "macro v_tls: it names v_count, which is not a translated variable"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+    if (strings.Contains(text, "V_self")) t.Error("a self-referential macro was translated\n" + text);
+}
+
+func TestBitfieldRecords(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-bits-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/b.h",
+        "struct b_flags { unsigned a:3, b:5; unsigned char c; };\nstruct b_jump { int a:30; int b:4; };\n" +
+        "struct b_zero { int a:3; int :0; int b:2; };\nstruct b_wide { unsigned long long a:40, b:40; };\n" +
+        "union b_u { int x:3; int y; };\n" +
+        "struct b_gap { unsigned long long a:8; unsigned long long :56; unsigned long long :64; unsigned long long b:1; };\n");
+    out := dir + "/b.oc";
+    // the System V bitfield layout; Windows packs bitfields by their declared type
+    if (Main([]string{"-o", out, "--targets", "x86_64-linux", dir + "/b.h"}, clangFor, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{
+        "struct B_flags {\n    pack align(4) a u32 : 3;\n    pack b u32 : 5;\n    c u8;\n}",
+        "struct B_jump {\n    pack align(4) a i32 : 30;\n    pack _ u8 : 2;\n    pack b i32 : 4;\n}",
+        "struct B_zero {\n    pack align(4) a i32 : 3;\n    pack _ u32 : 29;\n    pack b i32 : 2;\n}",
+        "struct B_wide {\n    pack align(8) a u64 : 40;\n    pack _ u32 : 24;\n    pack b u64 : 40;\n}",
+        // padding wider than 64 bits is split into blank bitfields of at most 64
+        "struct B_gap {\n    pack align(8) a u64 : 8;\n    pack _ u64 : 56;\n    pack _ u64 : 64;\n    pack b u64 : 1;\n}",
+        // Ocean unions cannot hold bitfields
+        "// union b_u is opaque: it has bitfields"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+}
+
+func TestStaticInlineFunctions(t *testing.T) {
+    host := util.HostTarget();
+    prefix := host.system == "macos" ? "_" : "";
+    section := host.system == "macos" ? "__DATA,OceanState" : "OceanState";
+    dir, ok := util.MakeTempDir("ocean-cgen-inline-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/in.h",
+        "struct in_v { float x, y; };\n" +
+        "static inline double in_scale(double x) { return x * 3.14159; }\n" +
+        "static inline int in_counter(void) { static int n; return ++n; }\n" +
+        "static inline struct in_v in_add(struct in_v a, struct in_v b) { struct in_v r = { a.x + b.x, a.y + b.y }; return r; }\n" +
+        "static int in_helper(int x) { return x * 7 + 1; }\n" +
+        "static inline int in_sum(int n, ...) { return n; }\n" +
+        // storage two wrappers share, and a helper Clang does not inline
+        "static volatile int in_shared;\nstatic inline void in_set(int x) { in_shared = x; }\nstatic inline int in_get(void) { return in_shared; }\n" +
+        "static volatile int in_custom __attribute__((section(\"" + section + "\"))) = 1;\nstatic inline void in_cset(int x) { in_custom = x; }\nstatic inline int in_cget(void) { return in_custom; }\n" +
+        "__attribute__((noinline)) static int in_slow(int x) { return x * 3; }\nstatic inline int in_calls_slow(int x) { return in_slow(x) + 1; }\n" +
+        "static inline int in_calls_helper(int x) { return in_helper(x) + 1; }\n");
+    out := dir + "/in.oc";
+    if (Main([]string{"-o", out, dir + "/in.h"}, clangHost, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{
+        "func In_scale(x f64) f64 {",
+        "    v0 := x;\n    r: f64 = zero(f64);\n    args: buffer<*void, 2>;\n    args[0] = (&v0) -> (*void);\n    args[1] = (&r) -> (*void);\n    p: *void = (&args) -> (*void);\n    asm " + host.arch + " {",
+        "func In_counter() i32 {",
+        "func In_add(a In_v, b In_v) In_v {",
+        "func In_helper(x i32) i32 {",
+        "function in_sum: variadic static inline function",
+        "function in_set: it shares static storage (" + prefix + "in_shared) with another static inline function",
+        "function in_get: it shares static storage (" + prefix + "in_shared) with another static inline function",
+        "function in_cset: it shares static storage (" + prefix + "in_custom) with another static inline function",
+        "function in_cget: it shares static storage (" + prefix + "in_custom) with another static inline function",
+        "function in_calls_slow: it calls " + prefix + "in_slow, a static function Clang did not inline",
+        "func In_calls_helper(x i32) i32 {"}) {   // in_helper was inlined into it
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+    if (host.arch == "x86_64" && host.system == "linux") {
+        for (_, want := range []string{"mov rdi, ${p}", "call .Locw_in.in_scale_body", ".pushsection .rodata.cst8", ".popsection", ".local .Locw_in.in_counter_", ".comm .Locw_in.in_counter_"}) {
+            if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+        }
+    }
+    // WebAssembly cannot run the assembly
+    for (_, tg := range util.KnownTargets()) {
+        if (!tg.Wasm()) continue;
+        g := newGen(tg, false);
+        f := new(Inline); f.name = "w";
+        g.inlines.append(f);
+        probeInlines(g, zero(*Options), dir, make([]string));
+        if (!strings.Contains(f.why, "WebAssembly")) t.Error("a static inline function was not skipped on WebAssembly: " + f.why);
+    }
+}
+
+func TestStaticInlineAsmLabels(t *testing.T) {
+    // a named label inside inline assembly belongs to the function; it used
+    // to end the extracted body there, dropping the return
+    host := util.HostTarget();
+    if (host.arch != "x86_64" || host.Wasm()) return;
+    dir, ok := util.MakeTempDir("ocean-cgen-asmlabel-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/al.h",
+        "static inline int al_spin(int x) {\n" +
+        "    __asm__ volatile(\"al_loop%=:\\n\\t.Lfunc_end_loop%=:\\n\\tdec %0\\n\\tjnz al_loop%=\" : \"+r\"(x));\n" +
+        "    return x + 7;\n}\n");
+    out := dir + "/al.oc";
+    if (Main([]string{"-o", out, dir + "/al.h"}, clangHost, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    start := strings.Index(text, "func Al_spin(x i32) i32 {");
+    if (start < 0) t.Fatal("missing Al_spin\n" + text);
+    body := text[start:];
+    loop := strings.Index(body, "dec");
+    ret := strings.Index(body, "ret\n");
+    if (loop < 0 || ret < loop || !strings.Contains(body[loop:ret], "7")) t.Error("the body after the asm label was lost:\n" + text);
+}
+
+func TestRawInlineParametersDoNotShadowTypes(t *testing.T) {
+    // with --raw, struct rp_pt keeps its name, so the parameter rp_pt would
+    // hide the type the wrapper spells
+    host := util.HostTarget();
+    if (host.Wasm()) return;
+    dir, ok := util.MakeTempDir("ocean-cgen-rawparam-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/rp.h",
+        "struct rp_pt { int x; };\n" +
+        "static inline int rp_get(struct rp_pt *rp_pt) { return rp_pt->x; }\n" +
+        // the body spells the result type: r: *rp_pt
+        "static inline struct rp_pt *rp_id(struct rp_pt *rp_pt) { return rp_pt; }\n");
+    out := dir + "/rp.oc";
+    if (Main([]string{"--raw", "-o", out, dir + "/rp.h"}, clangHost, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{"func rp_get(a0 *rp_pt) i32 {", "func rp_id(a0 *rp_pt) *rp_pt {"}) {
+        if (!strings.Contains(text, want)) t.Error("parameter shadows its type: missing " + want + "\n" + text);
+    }
+}
+
+func TestAtomicTypesKeepClangLayout(t *testing.T) {
+    // Clang widens _Atomic(struct { char x[3]; }) to 4 bytes, aligned to 4;
+    // the plain record has stride 3
+    dir, ok := util.MakeTempDir("ocean-cgen-atomic-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/at.h",
+        "struct at_tiny { char x[3]; };\nstruct at_four { int x; };\n" +
+        "typedef _Atomic(struct at_tiny) at_atiny;\ntypedef _Atomic struct at_four at_afour;\n" +
+        "extern at_atiny at_a[2];\nextern at_afour at_b[2];\nextern _Atomic(struct at_tiny) at_c;\n" +
+        "extern _Atomic int at_d[2];\nextern _Atomic(_Complex float) at_e;\nextern int *_Atomic at_p;\n" +
+        "struct at_holder { char c; _Atomic(struct at_tiny) t; char d; };\nextern struct at_holder at_h;\n" +
+        "int at_take(struct at_holder v);\nstruct at_scalar { _Atomic int i; };\nstruct at_scalar at_return(void);\n" +
+        "struct at_float { _Atomic float f; };\nstruct at_float at_pass_float(struct at_float v);\n" +
+        "struct at_inner { float f; };\nstruct at_outer { struct at_inner n; };\n" +
+        "typedef _Atomic(struct at_outer) at_atomic;\ntypedef _Atomic struct { float f; } at_anon;\n" +
+        "struct at_box { at_anon n; };\nat_atomic at_echo(at_atomic v);\n" +
+        "void at_take_box(struct at_box v);\nextern struct at_box at_box_global;\n" +
+        "struct at_scalar at_scalar_echo(struct at_scalar v);\n");
+    out := dir + "/at.oc";
+    if (Main([]string{"-o", out, "--targets", "x86_64-linux", dir + "/at.h"}, clangFor, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{
+        "type At_afour = At_four;",
+        "function at_take: parameter 1: a record whose C layout or calling convention Ocean cannot reproduce by value",
+        "function at_return: result: a record whose C layout or calling convention Ocean cannot reproduce by value",
+        "export extern buffer<At_afour, 2> at_b;",
+        "export extern buffer<i32, 2> at_d;",
+        "export extern *i32 at_p;",
+        // a lone atomic field: C's offsets place it and the next field
+        "    align(4) t At_tiny;\n    align(2) d i8;",
+        "typedef at_atiny: an _Atomic type Clang lays out wider or more aligned than At_tiny",
+        "variable at_c: an _Atomic type Clang lays out wider or more aligned than At_tiny",
+        "variable at_e: an _Atomic type Clang lays out wider or more aligned than complex64"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+    if (strings.Contains(text, "type At_atiny")) t.Error("a widened atomic typedef was aliased to the plain record\n" + text);
+    for (_, target := range []string{"aarch64-linux", "riscv64-linux"}) {
+        if (Main([]string{"-o", out, "--targets", target, dir + "/at.h"}, clangFor, noHeaderProblem) != 0) t.Fatal("cgen failed for ", target);
+        generated, _ := util.ReadFile(out);
+        for (_, want := range []string{
+            "function at_pass_float: result: a record whose C layout or calling convention Ocean cannot reproduce by value",
+            "function at_echo: result: a record whose C layout or calling convention Ocean cannot reproduce by value",
+            "function at_take_box: parameter 1: a record whose C layout or calling convention Ocean cannot reproduce by value",
+            "export extern At_box at_box_global;",
+            "export extern At_scalar at_scalar_echo(At_scalar v);"}) {
+            if (!strings.Contains(generated, want)) t.Error(target, ": missing ", want, "\n", generated);
+        }
+    }
+}
+
+func TestAnonymousAtomicTypedefsKeepNamesWhenLayoutMatches(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-atomic-anon-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/an.h",
+        "typedef _Atomic struct { int n; } anon_record;\n" +
+        "typedef _Atomic enum { ANON_ZERO, ANON_ONE } anon_enum;\n" +
+        "typedef _Atomic struct { char data[3]; } anon_wide;\n" +
+        "struct holder { anon_record r; anon_enum e; };\n" +
+        "extern anon_record a;\nextern anon_wide b;\n");
+    out := dir + "/an.oc";
+    if (Main([]string{"-o", out, "--targets", "x86_64-linux", dir + "/an.h"}, clangFor, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{
+        "struct Anon_record {", "struct Holder {", "r Anon_record;", "e Anon_enum;",
+        "type Anon_enum = u32;", "ANON_ONE: const Anon_enum = 1;",
+        "export extern Anon_record a;", "variable b:"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: ", want, "\n", text);
+    }
+    if (strings.Contains(text, "struct Anon_wide")) t.Error("emitted a widened atomic typedef as its plain record\n", text);
+}
+
+func TestAtomicNarrowResultsRequireMatchingRegisterExtension(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-atomic-result-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/n.h",
+        "typedef _Atomic(unsigned char) atomic_byte;\n" +
+        "typedef atomic_byte byte_alias;\n" +
+        "byte_alias get_byte(long long v);\n" +
+        "_Atomic(unsigned int) get_word(long long v);\n" +
+        "void take_byte(atomic_byte v);\nunsigned char get_plain(long long v);\n");
+    out := dir + "/n.oc";
+    for (_, target := range []string{"riscv64-linux", "aarch64-macos"}) {
+        if (Main([]string{"-o", out, "--targets", target, dir + "/n.h"}, clangFor, noHeaderProblem) != 0)
+            t.Fatal("cgen failed for ", target);
+        generated, _ := util.ReadFile(out);
+        if (!strings.Contains(generated, "function get_byte: result: an _Atomic integer result") ||
+            !strings.Contains(generated, "take_byte(Atomic_byte v)") ||
+            !strings.Contains(generated, "u8 get_plain(i64 v)")) t.Error(target, ": unexpected bindings\n", generated);
+        if (strings.Contains(generated, "function get_word: result: an _Atomic integer result") != (target == "riscv64-linux"))
+            t.Error(target, ": incorrect 32-bit result handling\n", generated);
+    }
+}
+
+func TestEnumTypeProbeIgnoresLaterMacros(t *testing.T) {
+    // a later #define of the enum's tag or typedef name must not break the
+    // probe of its C integer type
+    dir, ok := util.MakeTempDir("ocean-cgen-shenum-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/sh.h",
+        "enum sh_e { SH_A = 0x80000000u };\nenum sh_e sh_get(void);\n" +
+        "typedef enum { SH_B = 0xffffffffu } sh_t;\nsh_t sh_t_get(void);\n" +
+        "#define sh_e 7\n#define sh_t 8\n");
+    out := dir + "/sh.oc";
+    if (Main([]string{"-o", out, "--targets", "x86_64-linux", dir + "/sh.h"}, clangFor, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{"type Sh_e = u32;", "type Sh_t = u32;"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+}
+
+func TestCharEnumKeepsPlainCharSignedness(t *testing.T) {
+    // enum : char is unsigned where plain char is (AArch64 and RISC-V Linux)
+    dir, ok := util.MakeTempDir("ocean-cgen-charenum-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/ce.h", "enum ce_e : char { CE_LOW = 1, CE_HIGH = (char)-1 };\nenum ce_e ce_get(void);\nenum ce_signed : signed char { CE_NEG = -1 };\n");
+    for (_, target := range []string{"aarch64-linux", "riscv64-linux", "x86_64-linux", "aarch64-macos"}) {
+        out := dir + "/ce.oc";
+        if (Main([]string{"-o", out, "--targets", target, dir + "/ce.h"}, clangFor, noHeaderProblem) != 0) t.Fatal("cgen failed for ", target);
+        text, _ := util.ReadFile(out);
+        if (!strings.Contains(text, "type Ce_signed = i8;") || !strings.Contains(text, "CE_NEG: const Ce_signed = -1;")) t.Error(target, ": signed char enum changed signedness\n", text);
+        unsigned := target == "aarch64-linux" || target == "riscv64-linux";
+        for (_, want := range unsigned ? []string{"type Ce_e = u8;", "CE_HIGH: const Ce_e = 255;"} : []string{"type Ce_e = i8;", "CE_HIGH: const Ce_e = -1;"}) {
+            if (!strings.Contains(text, want)) t.Error(target, ": missing ", want, "\n", text);
+        }
+    }
+}
+
+func TestStaticInlineSharedConstData(t *testing.T) {
+    // each translation carries its own copy of the data it uses: a static
+    // const table two functions return pointers into would have two
+    // addresses, while Clang's constant pools and string literals may
+    host := util.HostTarget();
+    if (host.Wasm()) return;
+    prefix := host.system == "macos" ? "_" : "";
+    dir, ok := util.MakeTempDir("ocean-cgen-sharedconst-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/sc.h",
+        "static const int sc_tbl[64] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};\n" +
+        "static inline const int *sc_a(void) { return sc_tbl; }\nstatic inline const int *sc_b(void) { return sc_tbl; }\n" +
+        "static inline double sc_c(double x) { return x * 3.14159; }\nstatic inline double sc_d(double x) { return x * 3.14159; }\n" +
+        "static inline const char *sc_e(void) { return \"hi\"; }\nstatic inline const char *sc_f(void) { return \"hi\"; }\n");
+    out := dir + "/sc.oc";
+    if (Main([]string{"-o", out, dir + "/sc.h"}, clangHost, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{
+        "function sc_a: it shares static storage (" + prefix + "sc_tbl) with another static inline function",
+        "function sc_b: it shares static storage (" + prefix + "sc_tbl) with another static inline function",
+        "func Sc_c(x f64) f64 {", "func Sc_d(x f64) f64 {", "func Sc_e() buffer<const i8> {", "func Sc_f() buffer<const i8> {"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+}
+
+func TestStaticInlineNamedLikeWrapperParameter(t *testing.T) {
+    // the C wrapper's parameter must not hide a function or type named a
+    if (util.HostTarget().Wasm()) return;
+    dir, ok := util.MakeTempDir("ocean-cgen-wrapname-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/a.h",
+        "static inline int a(int x) { return x + 1; }\n" +
+        "typedef int b;\nstatic inline int b_twice(b x) { return x * 2; }\n");
+    out := dir + "/a.oc";
+    if (Main([]string{"-o", out, "-p", "wn", dir + "/a.h"}, clangHost, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{"func A(x i32) i32 {", "func B_twice(x B) i32 {"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+}
+
+func TestAArch64LinuxSkipsAlignRaisedRecordParameters(t *testing.T) {
+    // checker rule: a by-value parameter of a 16-byte record made 16-aligned by
+    // an aligned attribute is rejected on AArch64 Linux; results stay
+    dir, ok := util.MakeTempDir("ocean-cgen-align-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/al.h",
+        "typedef struct { char x; } __attribute__((aligned(16))) al_rec;\n" +
+        "typedef struct { al_rec in; } al_nest;\n" +
+        "int al_take(int a, al_rec s, int b);\nal_rec al_make(void);\nint al_nested(al_nest n);\n" +
+        "typedef int (*al_cb)(al_rec);\nvoid al_walk(al_cb cb);\n");
+    for (_, target := range []string{"aarch64-linux", "x86_64-linux"} ) {
+        out := dir + "/al.oc";
+        if (Main([]string{"-o", out, "--targets", target, dir + "/al.h"}, clangFor, noHeaderProblem) != 0) t.Fatal("cgen failed for ", target);
+        text, _ := util.ReadFile(out);
+        skipped := strings.Contains(text, "function al_take: parameter 2: on AArch64 Linux");
+        if (skipped != (target == "aarch64-linux")) t.Error(target, ": al_take skipped = ", skipped, "\n", text);
+        // a callback taking the record has no extern func form there: *void
+        cb := target == "aarch64-linux" ? "type Al_cb = *void;" : "type Al_cb = extern func(Al_rec) i32;";
+        if (!strings.Contains(text, cb)) t.Error(target, ": missing ", cb, "\n", text);
+        for (_, want := range []string{"extern Al_rec al_make();", "extern i32 al_nested(Al_nest n);", "extern void al_walk("}) {
+            if (!strings.Contains(text, want)) t.Error(target, ": missing ", want, "\n", text);
+        }
+    }
+}
+
+func TestCallingConventions(t *testing.T) {
+    // a convention that changes how Clang calls the function on the target is
+    // skipped (Ocean calls with the default), and a function pointer with one
+    // is *void; the default and ignored conventions translate
+    dir, ok := util.MakeTempDir("ocean-cgen-cc-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/cc.h",
+        "int cc_ms(int x) __attribute__((ms_abi));\nint cc_sysv(int x) __attribute__((sysv_abi));\n" +
+        "int __attribute__((stdcall)) cc_std(int x);\nint __attribute__((preserve_most)) cc_pm(int x);\n" +
+        "int __attribute__((vectorcall)) cc_vec(int x);\nint cc_plain(int x);\n" +
+        "typedef int (__attribute__((ms_abi)) *cc_cb)(int);\nstruct cc_holder { int (__attribute__((ms_abi)) *cb)(int); };\n" +
+        "void cc_use(struct cc_holder *h);\n");
+    // target -> {translated functions, skipped functions}
+    cases := map[string][][]string{
+        "x86_64-linux": {{"cc_sysv", "cc_std", "cc_plain"}, {"cc_ms", "cc_pm", "cc_vec"}},
+        "x86_64-windows": {{"cc_ms", "cc_std", "cc_plain"}, {"cc_sysv", "cc_pm", "cc_vec"}},
+        "aarch64-linux": {{"cc_sysv", "cc_std", "cc_vec", "cc_plain"}, {"cc_ms", "cc_pm"}}};
+    for (target, c := range cases) {
+        out := dir + "/cc.oc";
+        if (Main([]string{"-o", out, "--targets", target, dir + "/cc.h"}, clangFor, noHeaderProblem) != 0) t.Fatal("cgen failed for ", target);
+        text, _ := util.ReadFile(out);
+        for (_, f := range c[0]) { if (!strings.Contains(text, " " + f + "(i32 x);")) t.Error(target, ": ", f, " was not translated\n", text); }
+        for (_, f := range c[1]) { if (!strings.Contains(text, "function " + f + ": calling convention ")) t.Error(target, ": ", f, " was not skipped\n", text); }
+        msDefault := target == "x86_64-windows";
+        cb := msDefault ? "type Cc_cb = extern func(i32) i32;" : "type Cc_cb = *void;";
+        field := msDefault ? "cb extern func(i32) i32;" : "cb *void;";
+        if (!strings.Contains(text, cb) || !strings.Contains(text, field)) t.Error(target, ": function pointers: want ", cb, " and ", field, "\n", text);
+    }
+}
+
+func TestPackedSixteenByteScalars(t *testing.T) {
+    // long double and __int128 (also through a typedef) are 16-aligned in
+    // Ocean, so a packed one below 16 needs pack (C: value at 8, v at 1)
+    if (util.HostTarget().arch != "x86_64") t.Skip("long double is f80 on x86-64");
+    dir, ok := util.MakeTempDir("ocean-cgen-wide-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/w.h",
+        "struct w_ld { unsigned long tag; long double value; } __attribute__((packed, aligned(8)));\nvoid w_use(struct w_ld *p);\n" +
+        "typedef __int128 w_i128;\nstruct w_i { char c; w_i128 v; } __attribute__((packed));\nvoid w_usei(struct w_i *p);\n");
+    out := dir + "/w.oc";
+    if (Main([]string{"-o", out, dir + "/w.h"}, clangHost, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{"    pack value f80;\n", "    pack v W_i128;\n"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+}
+
+func TestRenamedFieldsAvoidOtherFields(t *testing.T) {
+    // match is an Ocean keyword: it gets _ appended, more while that names
+    // another field, as functions are renamed
+    dir, ok := util.MakeTempDir("ocean-cgen-fields-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/f.h", "struct f_s { int match; int match_; };\nextern struct f_s f_v;\n" +
+        "struct f_b { unsigned match : 3; unsigned match_ : 3; };\nextern struct f_b f_bv;\n");
+    out := dir + "/f.oc";
+    if (Main([]string{"-o", out, dir + "/f.h"}, clangHost, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{"    match__ i32;\n    match_ i32;\n", "match__ u32 : 3;", "match_ u32 : 3;"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+}
+
+func TestEmptyStructs(t *testing.T) {
+    // a GNU empty struct has size 0 in C: a record holding one is opaque
+    // storage of its C size, and neither passes by value
+    dir, ok := util.MakeTempDir("ocean-cgen-empty-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/e.h", "struct e_e {};\nstruct e_g { struct e_e e; float f; };\nstruct e_g e_echo(struct e_g g);\nvoid e_take(struct e_e e);\nvoid e_ptr(struct e_g *g);\n");
+    out := dir + "/e.oc";
+    if (Main([]string{"-o", out, dir + "/e.h"}, clangHost, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{"function e_echo: result: ", "function e_take: parameter 1: an empty struct", "export extern void e_ptr(*E_g g);"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+    if (strings.Contains(text, "    f f32;")) t.Error("a record holding an empty struct kept a field layout\n", text);
+}
+
+func TestRISCVPlainCharValues(t *testing.T) {
+    // char is unsigned on RISC-V and passed zero-extended: by-value chars
+    // (also through a typedef) become u8 there, and stay i8 elsewhere
+    dir, ok := util.MakeTempDir("ocean-cgen-char-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/c.h", "int c_take(char c);\nchar c_give(void);\ntypedef char c_ch;\nc_ch c_echo(c_ch x);\nint c_str(const char *s);\nstruct c_s { char tag; };\nvoid c_rec(struct c_s *p);\n");
+    for (_, target := range []string{"riscv64-linux", "x86_64-linux"}) {
+        out := dir + "/c.oc";
+        if (Main([]string{"-o", out, "--targets", target, dir + "/c.h"}, clangFor, noHeaderProblem) != 0) t.Fatal("cgen failed for ", target);
+        text, _ := util.ReadFile(out);
+        rv := target == "riscv64-linux";
+        for (_, want := range []string{rv ? "extern i32 c_take(u8 c);" : "extern i32 c_take(i8 c);", rv ? "extern u8 c_give();" : "extern i8 c_give();",
+                rv ? "extern u8 c_echo(u8 x);" : "extern C_ch c_echo(C_ch x);", "extern i32 c_str(buffer<const i8> s);", "    tag i8;\n"}) {
+            if (!strings.Contains(text, want)) t.Error(target, ": missing ", want, "\n", text);
+        }
+    }
+}
+
+func clangBlocks(target util.Target) []string {
+    args := clangFor(target);
+    args.append("-fblocks");   // Apple's Clang enables Blocks by default
+    return args;
+}
+
+func TestBlocksAreOpaque(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-blocks-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/bk.h", "typedef int (^bk_handler)(int);\nvoid bk_reg(bk_handler h);\nvoid bk_each(void (^body)(int));\n" +
+        "typedef int (*bk_fn)(int);\nvoid bk_call(bk_fn f);\n");
+    out := dir + "/bk.oc";
+    if (Main([]string{"-o", out, "--targets", "x86_64-linux", dir + "/bk.h"}, clangBlocks, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{"type Bk_handler = *void;", "export extern void bk_each(*void body);", "type Bk_fn = extern func(i32) i32;"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+}
+
+func TestPackageNames(t *testing.T) {
+    // the default package name is an Ocean identifier: keywords and type names get _
+    for (_, c := range [][2]string{{"demo.h", "demo"}, {"/x/match.h", "match_"}, {"string.h", "string_"}, {"9p.h", "c9p"}, {"my-lib.h", "my_lib"}}) {
+        if (packageName(c[0]) != c[1]) t.Error(c[0], ": ", packageName(c[0]), ", want ", c[1]);
+    }
+}
+
+func TestFloatMacroRanges(t *testing.T) {
+    // a float macro is checked against the range of the type it has in C
+    dir, ok := util.MakeTempDir("ocean-cgen-fl-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/fl.h", "#define FL_BIG 3.4e38f\n#define FL_OVER 1e40f\n#define FL_D 1e40\n");
+    out := dir + "/fl.oc";
+    if (Main([]string{"-o", out, "--targets", "x86_64-linux", dir + "/fl.h"}, clangFor, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{"FL_BIG: const f32 = 3.4e38;", "FL_D: const f64 = 1.0e40;", "macro FL_OVER: a float constant that is not a decimal literal in range"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+}
+
+func TestScanPreprocessedWindowsPathsAndCRLF(t *testing.T) {
+    g := newGen(util.HostTarget(), false);
+    o := new(Options);
+    o.headers = []string{"demo.h"};
+    pre := "# 1 \"C:\\\\tmp\\\\main.c\"\r\n" +
+        "# 1 \"C:\\\\work\\\\demo.h\" 1\r\n" +
+        "#define WIN_VAL 42\r\n" +
+        "#define WIN_FN(x) foo(x)\r\n" +
+        "# 2 \"C:\\\\tmp\\\\main.c\" 2\r\n";
+    scanPreprocessed(g, o, "C:\\tmp\\main.c", pre);
+    if (!isSet(g.ownFiles, "C:/work/demo.h")) t.Error("expected normalized own file C:/work/demo.h");
+    if (len(g.macros) != 1 || g.macros[0].name != "WIN_VAL" || g.macros[0].body != "42") t.Error("expected WIN_VAL=42 without CR");
+    if (len(g.fmacros) != 1 || g.fmacros[0].name != "WIN_FN" || g.fmacros[0].body != "foo(x)") t.Error("expected WIN_FN without CR");
+}
+
+func TestVectorTypesRejected(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-vec-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/v.h",
+        "typedef int v4i __attribute__((vector_size(16)));\n" +
+        "v4i vec_add(v4i a, v4i b);\n" +
+        "static inline v4i vec_id(v4i a) { return a; }\n");
+    out := dir + "/v.oc";
+    if (Main([]string{"-o", out, "--targets", "x86_64-linux", dir + "/v.h"}, clangFor, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    if (strings.Contains(text, "extern V4i") || strings.Contains(text, "extern i32 vec_add") || strings.Contains(text, "func Vec_id("))
+        t.Error("vector type was emitted as scalar:\n", text);
+    for (_, want := range []string{"typedef v4i:", "function vec_add:", "function vec_id:"}) {
+        if (!strings.Contains(text, want)) t.Error("expected skip for ", want, "\n", text);
+    }
+}
+
+func TestFlexArrayRecordsNotByValue(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-flex-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/fl.h",
+        "struct fl_s { int n; double data[]; };\n" +
+        "struct fl_s fl_echo(struct fl_s s);\n" +
+        "void fl_ptr(struct fl_s *s);\n" +
+        "typedef void (*fl_cb)(struct fl_s);\n");
+    out := dir + "/fl.oc";
+    if (Main([]string{"-o", out, "--targets", "x86_64-linux", dir + "/fl.h"}, clangFor, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{
+        "export extern void fl_ptr(*Fl_s s);",
+        "type Fl_cb = *void;",
+        "function fl_echo: result: a record with a flexible array member by value"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+    if (strings.Contains(text, "extern Fl_s fl_echo(")) t.Error("flexible-array record passed by value:\n", text);
+}
+
+func TestExtractWrapperEdgeCases(t *testing.T) {
+    // Mach-O: a following static function stops inFn and is recorded in code;
+    // alignment persists across consecutive data labels in a section
+    mac := util.Target{arch: "aarch64", system: "macos", explicit: true};
+    g := newGen(mac, false);
+    g.pkg = "pkg_a";
+    asmText := ".section __TEXT,__text,regular,pure_instructions\n" +
+        "___oc_w_foo:\n" +
+        "    b _helper\n" +
+        "    ret\n" +
+        "_helper:\n" +
+        "    mov w0, #1\n" +
+        "    ret\n";
+    _, why, _ := extractWrapper(g, asmText, "foo");
+    if (!strings.Contains(why, "static function Clang did not inline")) t.Error("expected Mach-O static helper rejection, got: ", why);
+
+    // Distinct packages get distinct asm labels, and second constant keeps .p2align
+    lin := util.Target{arch: "x86_64", system: "linux", explicit: true};
+    g1 := newGen(lin, false); g1.pkg = "alpha";
+    g2 := newGen(lin, false); g2.pkg = "beta";
+    linAsm := ".section .rodata.cst16,\"aM\",@progbits,16\n" +
+        ".p2align 4\n" +
+        ".LCPI0_0:\n" +
+        "    .long 1, 2, 3, 4\n" +
+        ".LCPI0_1:\n" +
+        "    .long 5, 6, 7, 8\n" +
+        ".text\n" +
+        "__oc_w_same:\n" +
+        "    movaps xmm0, xmmword ptr [rip + .LCPI0_1]\n" +
+        "    ret\n";
+    c1, w1, _ := extractWrapper(g1, linAsm, "same");
+    c2, w2, _ := extractWrapper(g2, linAsm, "same");
+    if (w1 != "" || w2 != "") t.Error("unexpected extract error: ", w1, " / ", w2);
+    if (!strings.Contains(c1, ".Locw_alpha.same_body") || !strings.Contains(c2, ".Locw_beta.same_body"))
+        t.Error("expected package-qualified labels:\n", c1, "\n---\n", c2);
+    // package a_b's function c and package a's function b_c
+    g3 := newGen(lin, false); g3.pkg = "a_b";
+    g4 := newGen(lin, false); g4.pkg = "a";
+    c3, _, _ := extractWrapper(g3, strings.ReplaceAll(linAsm, "__oc_w_same", "__oc_w_c"), "c");
+    c4, _, _ := extractWrapper(g4, strings.ReplaceAll(linAsm, "__oc_w_same", "__oc_w_b_c"), "b_c");
+    for (_, line := range strings.Split(c3, "\n")) {
+        if (strings.HasSuffix(line, ":") && strings.Contains(c4, line)) t.Error("packages a_b and a share label " + line + ":\n" + c3 + "\n---\n" + c4);
+    }
+    if (!strings.Contains(c1, ".p2align 4\n")) t.Error("second constant lost .p2align 4:\n", c1);
+}
+
+func TestNamingCollisionsAndSecondaryTypedefs(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-naming-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/nm.h",
+        // secondary typedefs of untagged struct and untagged enum
+        "typedef struct { int x; } nm_a, nm_b;\n" +
+        "typedef enum { NM_E0 } nm_ea, nm_eb;\n" +
+        // enum tag vs untagged enum typedef with the same name
+        "enum nm_dup { NM_D1 };\n" +
+        "typedef enum { NM_D2 } nm_dup;\n" +
+        // uppercase static inline must not self-collide into Upper_
+        "static inline int NM_Upper(int r, int a0) { return r + a0; }\n" +
+        // builtin type/function names in C declarations and parameters
+        "int f128(int real, int complex);\n" +
+        "int nm_kw_param(int match, int a0);\n");
+    out := dir + "/nm.oc";
+    if (Main([]string{"-o", out, "--targets", "x86_64-linux", dir + "/nm.h"}, clangFor, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{
+        "struct Nm_a {\n    x i32;\n}",
+        "type Nm_b = Nm_a;",
+        "type Nm_ea = u32;",
+        "type Nm_eb = Nm_ea;",
+        "type Nm_dup = u32;",
+        "type Nm_dup_ = u32;",
+        "func NM_Upper(a0_0 i32, a0 i32) i32 {",
+        "export extern i32 f128_(i32 a0, i32 a1) asm(\"f128\");",
+        "export extern i32 nm_kw_param(i32 a0_0, i32 a0);"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+    if (strings.Contains(text, "func NM_Upper_(")) t.Error("uppercase static inline self-collided:\n", text);
+}
+
+func TestBitfieldAndLayoutEdgeCases(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-bfedge-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/bf.h",
+        // >64-bit bitfield becomes opaque (not invalid buffer<u8, 0> + : 65)
+        "struct bf_wide128 { unsigned __int128 value : 65; };\n" +
+        // unnamed enum bitfield resolves enum type through hint
+        "struct bf_uenum { enum { BF_U0, BF_U1 } kind : 2; };\n" +
+        // struct with only unnamed bitfields keeps its C alignment on padding
+        "struct __attribute__((aligned(8))) bf_onlypad { unsigned : 32; };\n" +
+        // packed field after unnamed bitfield pads and packs cleanly
+        "struct __attribute__((packed)) bf_pkpad { unsigned : 8; int x; };\n" +
+        // packed anonymous bitfield-only member uses its probed bit offset
+        "struct __attribute__((packed)) bf_pkab { char c; struct { unsigned a : 3; }; };\n" +
+        // flex array with no fixed fields does not put align(n) on a comment
+        "struct __attribute__((aligned(8))) bf_flexonly { double data[]; };\n");
+    out := dir + "/bf.oc";
+    if (Main([]string{"-o", out, "--targets", "x86_64-linux", dir + "/bf.h"}, clangFor, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{
+        "// struct bf_wide128 is opaque: bitfield value has unsupported width 65",
+        "struct Bf_wide128 { align(16) _opaque buffer<u64, 2>; }",
+        "pack align(4) kind i32 : 2;",
+        "struct Bf_onlypad {\n    align(8) _ buffer<u8, 8>;\n}",
+        "struct Bf_pkpad {\n    _ buffer<u8, 1>;\n    pack x i32;\n}",
+        "struct Bf_pkab {\n    c i8;\n    pack anon1 Bf_pkab_anon1;\n}",
+        "// struct bf_flexonly is opaque: it has no fixed fields"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+    if (strings.Contains(text, "buffer<u8, 0>") || strings.Contains(text, "align(8) //")) t.Error("invalid Ocean emitted:\n", text);
+}
+
+func TestAsmLabelValidationEnumShadowAndWideSigned(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-misc-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/m.h",
+        // invalid Ocean asm label must be skipped, not emitted unparsable
+        "int m_odd(void) __asm__(\"odd-name\");\n" +
+        "extern int m_oddv __asm__(\"bad space\");\n" +
+        // later macro redefining an enum constant must not corrupt the enum constant
+        "enum m_small : unsigned char { M_X = 1 };\n" +
+        "#define M_X 1000\n" +
+        // signed 32-bit wchar_t wide string escape > INT32_MAX must wrap to i32
+        "#define M_WIDE L\"\\x80000000\"\n");
+    out := dir + "/m.oc";
+    if (Main([]string{"-o", out, "--targets", "x86_64-linux", dir + "/m.h"}, clangFor, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{
+        "function m_odd: asm label \"odd-name\"",
+        "variable m_oddv: asm label \"bad space\"",
+        "M_X: const M_small = 1;",
+        "macro M_X: redefines enum constant M_X with a different value",
+        "M_WIDE: const buffer<i32, 2> = {-2147483648, 0};"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+    if (strings.Contains(text, "asm(\"odd-name\")") || strings.Contains(text, "M_X: const M_small = 1000"))
+        t.Error("invalid asm label or corrupted enum emitted:\n", text);
+}
+
+func TestMacroAliasConversionsAndTyping(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-cgen-macroconv-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.WriteFile(dir + "/mc.h",
+        "#define MC_U32 7u\n" +
+        "#define sizeof_val 5\n" +
+        "double mc_dbl(double x);\n" +
+        "int mc_i32(int x);\n" +
+        "void mc_u8p(unsigned char *p);\n" +
+        "void mc_bool(_Bool b);\n" +
+        "void mc_i128(__int128 x);\n" +
+        "void mc_long(long x);\nvoid mc_u64(unsigned long long x);\n" +
+        // a negated unsigned literal wraps in its own type, and a cast float
+        // literal rounds to the cast's type
+        "#define mc_neg_u() mc_long(-1u)\n#define mc_neg_ull() mc_u64(-1ull)\n#define mc_neg_hex() mc_long(-0x80000000)\n" +
+        "#define mc_neg_narrow() mc_i32(-1u)\n#define mc_neg_int() mc_long(-1)\n#define mc_cast_neg() mc_long((long)-1u)\n#define mc_float_cast() mc_dbl((float)1.1f)\n" +
+        // float literal passed to double must preserve f32 rounding first
+        "#define mc_f32_to_f64() mc_dbl(16777217.0f)\n" +
+        // explicit cast to parameter type must not be dropped when inner type differs
+        "#define mc_cast_const() mc_i32((int)MC_U32)\n" +
+        "#define mc_cast_float() mc_i32((int)2.5)\n" +
+        // identifier starting with sizeof must not be misread as sizeof operator
+        "#define mc_sizeof_ident() mc_i32(sizeof_val)\n" +
+        // multi-token cast target must be parenthesized
+        "#define mc_sizeof_i128() mc_i128(sizeof(int))\n" +
+        // mismatched constant, string to non-char buffer, number to bool must be skipped
+        // an arithmetic constant converts to the parameter's type, both ways
+        "#define MC_HALF 0.5\n" +
+        "#define mc_conv_const() mc_i32(MC_U32)\n" +
+        "#define mc_conv_float() mc_dbl(MC_U32)\n" +
+        "#define mc_conv_trunc() mc_i32(MC_HALF)\n" +
+        "#define mc_bad_const() mc_u8p(MC_U32)\n" +
+        "#define mc_bad_str() mc_u8p(\"hi\")\n" +
+        "#define mc_bad_bool() mc_bool(1)\n");
+    out := dir + "/mc.oc";
+    if (Main([]string{"-o", out, "--targets", "x86_64-linux", dir + "/mc.h"}, clangFor, noHeaderProblem) != 0) t.Fatal("cgen failed");
+    text, _ := util.ReadFile(out);
+    for (_, want := range []string{
+        "func Mc_f32_to_f64() f64 { return extern.mc_dbl((16777217.0 -> f32) -> f64); }",
+        "func Mc_cast_const() i32 { return extern.mc_i32((MC_U32) -> i32); }",
+        "func Mc_neg_u() { extern.mc_long(4294967295); }",
+        "func Mc_neg_ull() { extern.mc_u64(18446744073709551615); }",
+        "func Mc_neg_hex() { extern.mc_long(2147483648); }",
+        "func Mc_neg_narrow() i32 { return extern.mc_i32((4294967295) -> i32); }",
+        "func Mc_neg_int() { extern.mc_long(-1); }",
+        "func Mc_cast_neg() { extern.mc_long(4294967295); }",
+        "func Mc_float_cast() f64 { return extern.mc_dbl((1.1 -> f32) -> f64); }",
+        "func Mc_cast_float() i32 { return extern.mc_i32((2.5 -> f64) -> i32); }",
+        "func Mc_sizeof_ident() i32 { return extern.mc_i32(Sizeof_val); }",
+        "func Mc_sizeof_i128() { extern.mc_i128(sizeof(i32) -> (varint(128))); }",
+        "func Mc_conv_const() i32 { return extern.mc_i32((MC_U32) -> i32); }",
+        "func Mc_conv_float() f64 { return extern.mc_dbl((MC_U32) -> f64); }",
+        "func Mc_conv_trunc() i32 { return extern.mc_i32((MC_HALF) -> i32); }",
+        "macro mc_bad_const: argument 1 (MC_U32): constant MC_U32 has type u32, not buffer<u8>",
+        "macro mc_bad_str: argument 1 (\"hi\"): a string passed as buffer<u8>",
+        "macro mc_bad_bool: argument 1 (1): a number passed as bool"}) {
+        if (!strings.Contains(text, want)) t.Error("missing: " + want + "\n" + text);
+    }
+}
+
+func TestParseTargetsDeduplicates(t *testing.T) {
+    o := new(Options);
+    if (!parseTargets(o, "x86_64-linux,x86_64-linux,native")) t.Fatal("parseTargets failed");
+    if (len(o.targets) != 7) t.Error("expected 7 deduplicated native targets, got ", len(o.targets));
+}
+
+func TestCgenRefusesToOverwriteAnInputHeader(t *testing.T) {
+    if (util.HostTarget().Wasm()) t.Skip("needs native file identity");
+    dir, ok := util.MakeTempDir("ocean-cgen-overwrite-");
+    if (!ok) t.Fatal("temporary directory");
+    defer util.RemoveAll(dir);
+    header := dir + "/demo.h";
+    body := "int demo_add(int a, int b);\n";
+    if (!util.WriteFile(header, body)) t.Fatal("write header");
+    outs := []string{header};
+    if (!util.Windows()) {
+        if (util.Run([...]string{"ln", header, dir + "/hard.h"}).Code != 0 || util.Run([...]string{"ln", "-s", header, dir + "/soft.h"}).Code != 0) t.Fatal("create links");
+        outs.append(dir + "/hard.h");
+        outs.append(dir + "/soft.h");
+    }
+    for (_, out := range outs) {
+        if (Main([]string{"-o", out, header}, clangHost, noHeaderProblem) == 0) t.Error("cgen overwrote its input through ", out);
+    }
+    // a header named through an include directory
+    if (Main([]string{"-o", header, "-I", dir, "demo.h"}, clangHost, noHeaderProblem) == 0) t.Error("cgen overwrote a header found in an -I directory");
+    if (Main([]string{"-o", header, "-I" + dir, "demo.h"}, clangHost, noHeaderProblem) == 0) t.Error("cgen overwrote a header found in an -Idir directory");
+    text, _ := util.ReadFile(header);
+    if (text != body) t.Error("the input header changed: ", text);
+}

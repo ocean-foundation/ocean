@@ -43,6 +43,8 @@ struct Fn {
     hasDefer bool;
     terminated bool;
     locals map[int]string;     // symbol id -> storage pointer
+    low map[string]bool;       // addresses below their type's alignment (packed fields)
+    backs []string;            // rtSlot write-backs pending: field address, aligned copy, size
     loops []*Loop;
     labels map[string]string;
     labelDepths map[string]int;
@@ -72,6 +74,7 @@ struct Fn {
     escapeResults []string; // slots of function-typed named results (copied on exit, §11.8)
     allLocals []*Local;
     lastLoop *Loop;
+    csig *CSig;            // extern func: its C lowering
     bufLens map[int]string; // symbol id -> i64 slot holding runtime buffer cast length
 }
 
@@ -101,6 +104,7 @@ struct Gen {
     siteKeys map[string]int;
     names map[string]string;   // interned method names
     globalNames map[int]string;
+    cSyms map[string]string;   // interned C IR symbol name per check.CSymbolKey
     nlit int;
     matchers []*Matcher;
     matcherKeys map[string]string;
@@ -176,6 +180,9 @@ func newLocalSpecSym(g *Gen, orig *ast.Symbol) *ast.Symbol {
     s.id = -g.nextLocalSpec;
     s.state = 2;
     s.builtin = orig.builtin;
+    s.isUnion = orig.isUnion;
+    s.packed = orig.packed;
+    s.anon = orig.anon;
     s.valueSyms = orig.valueSyms;
     s.methods = orig.methods;
     s.methodList = orig.methodList;
@@ -216,7 +223,7 @@ func localNamedWalk(g *Gen, t *ast.Type, memo *map[int]*ast.Type) *ast.Type {
             if (t.kind == ast.TK.Struct) {
                 for (_, f := range t.sym.fields) {
                     nf := new(ast.FieldInfo);
-                    nf.name = f.name; nf.bits = f.bits; nf.valueParam = f.valueParam; nf.node = f.node;
+                    nf.name = f.name; nf.bits = f.bits; nf.pack = f.pack; nf.align = f.align; nf.valueParam = f.valueParam; nf.node = f.node;
                     nf.ty = localNamedWalk(g, check.Subst(f.ty, g.env), memo);
                     s.fields.append(nf);
                 }
@@ -296,7 +303,7 @@ func localNamedWalk(g *Gen, t *ast.Type, memo *map[int]*ast.Type) *ast.Type {
         if (nilT(t.elem)) return t;
         e := localNamedWalk(g, t.elem, memo);
         if (e == t.elem) return t;
-        n := ast.NewType(t.kind); n.elem = e; n.len = t.len; n.isMixed = t.isMixed; n.lenNode = t.lenNode;
+        n := ast.NewType(t.kind); n.elem = e; n.len = t.len; n.isMixed = t.isMixed; n.lenNode = t.lenNode; n.ro = t.ro;
         if (t.autoMixed && check.IsInterface(e)) n.isMixed = true;
         else n.autoMixed = t.autoMixed;
         (*memo)[t -> int] = n;
@@ -311,6 +318,7 @@ func localNamedWalk(g *Gen, t *ast.Type, memo *map[int]*ast.Type) *ast.Type {
     case ast.TK.Func, ast.TK.Tuple:
         n := ast.NewType(t.kind);
         n.variadic = t.variadic;
+        n.cconv = t.cconv;
         (*memo)[t -> int] = n;
         changed := false;
         for (_, p := range t.params) { q := localNamedWalk(g, p, memo); if (q != p) changed = true; n.params.append(q); }
@@ -365,7 +373,11 @@ func ll(t *ast.Type) string {
     switch (u.kind) {
     case ast.TK.Bool: return "i1";
     case ast.TK.Int: return "i" + itoa(u.bits);
-    case ast.TK.Float: return u.bits == 32 ? "float" : "double";
+    case ast.TK.Float:
+        if (u.bits == 16) return u.bfloat ? "bfloat" : "half";
+        if (u.bits == 80) return "x86_fp80";
+        if (u.bits == 128) return "fp128";
+        return u.bits == 32 ? "float" : "double";
     case ast.TK.Interface, ast.TK.Func, ast.TK.Union, ast.TK.Family: return "{ptr, ptr}";
     case ast.TK.Void: return "void";
     }
@@ -376,12 +388,25 @@ func ll(t *ast.Type) string {
 func sizeOf(g *Gen, t *ast.Type) int { return g.c.SizeOf(under(t)); }
 func alignOf(g *Gen, t *ast.Type) int { return g.c.AlignOf(under(t)); }
 
+// floatLit spells 0.0 or 1.0 (one) of float type t as LLVM IR: decimal for
+// float and double, and the hexadecimal forms for half, bfloat, x86_fp80 and
+// fp128, which LLVM versions before 20 accept only in hexadecimal.
+func floatLit(t *ast.Type, one bool) string {
+    u := under(t);
+    switch (u.bits) {
+    case 16: return u.bfloat ? (one ? "0xR3F80" : "0xR0000") : (one ? "0xH3C00" : "0xH0000");
+    case 80: return one ? "0xK3FFF8000000000000000" : "0xK00000000000000000000";
+    case 128: return one ? "0xL00000000000000003FFF000000000000" : "0xL00000000000000000000000000000000";
+    }
+    return one ? "1.0" : "0.0";
+}
+
 func zeroLit(t *ast.Type) string {
     u := under(t);
     switch (u.kind) {
     case ast.TK.Bool: return "false";
     case ast.TK.Int: return "0";
-    case ast.TK.Float: return "0.0";
+    case ast.TK.Float: return floatLit(u, false);
     case ast.TK.Interface, ast.TK.Func, ast.TK.Union, ast.TK.Family: return "zeroinitializer";
     }
     if (u.kind == ast.TK.Buffer && nilT(u.elem)) return "zeroinitializer";
@@ -515,19 +540,19 @@ func gep(g *Gen, p string, off int) string {
     if (off == 0) return p;
     r := tmp(g);
     emit(g, r + " = getelementptr inbounds i8, ptr " + p + ", i64 " + itoa(off));
+    if (isLow(g, p)) g.fn.low[r] = true;   // inside a packed value
     markVolDerived(g, r, p);
     return r;
 }
 func gepDyn(g *Gen, p string, idx string, scale int) string {
     r := tmp(g);
-    if (scale == 1) {
-        emit(g, r + " = getelementptr inbounds i8, ptr " + p + ", i64 " + idx);
-        markVolDerived(g, r, p);
-        return r;
+    if (scale == 1) emit(g, r + " = getelementptr inbounds i8, ptr " + p + ", i64 " + idx);
+    else {
+        off := tmp(g);
+        emit(g, off + " = mul i64 " + idx + ", " + itoa(scale));
+        emit(g, r + " = getelementptr inbounds i8, ptr " + p + ", i64 " + off);
     }
-    off := tmp(g);
-    emit(g, off + " = mul i64 " + idx + ", " + itoa(scale));
-    emit(g, r + " = getelementptr inbounds i8, ptr " + p + ", i64 " + off);
+    if (isLow(g, p)) g.fn.low[r] = true;
     markVolDerived(g, r, p);
     return r;
 }
@@ -551,7 +576,7 @@ func load(g *Gen, t *ast.Type, p string) V {
     v.t = t;
     if (isAgg(t)) { v.r = p; return v; }
     r := tmp(g);
-    emit(g, r + " = load " + (isVol(g, p) ? "volatile " : "") + ll(t) + ", ptr " + p);
+    emit(g, r + " = load " + (isVol(g, p) ? "volatile " : "") + ll(t) + ", ptr " + p + lowAlign(g, p));
     v.r = r;
     return v;
 }
@@ -563,11 +588,30 @@ func store(g *Gen, t *ast.Type, p string, v V) {
 }
 func storeRaw(g *Gen, t *ast.Type, p string, v V) {
     if (isAgg(t)) { memcpy(g, p, v.r, sizeOf(g, t)); return; }
-    emit(g, "store " + (isVol(g, p) ? "volatile " : "") + ll(t) + " " + v.r + ", ptr " + p);
+    emit(g, "store " + (isVol(g, p) ? "volatile " : "") + ll(t) + " " + v.r + ", ptr " + p + lowAlign(g, p));
+}
+
+// lowAlign gives the alignment clause for an access through p: packed
+// storage may be below its type's alignment, which LLVM otherwise assumes.
+func lowAlign(g *Gen, p string) string { return isLow(g, p) ? ", align 1" : ""; }
+
+// fieldAddr gives the address of a field at place in the struct at base,
+// marking it when the field or the struct is below its alignment.
+func fieldAddr(g *Gen, base string, place *check.FieldPlace) string {
+    r := gep(g, base, place.offset);
+    if (place.low && !isLow(g, base) && r == base) {
+        // a packed field at offset 0 gets its own register: marking the
+        // struct's would make every later field of it look packed
+        r = tmp(g);
+        emit(g, r + " = getelementptr inbounds i8, ptr " + base + ", i64 0");
+        markVolDerived(g, r, base);
+    }
+    if (place.low || isLow(g, base)) g.fn.low[r] = true;
+    return r;
 }
 func storeVolatile(g *Gen, t *ast.Type, p string, v V) {
     if (isAgg(t)) memcpyFlags(g, p, v.r, sizeOf(g, t), true);
-    else emit(g, "store volatile " + ll(t) + " " + v.r + ", ptr " + p);
+    else emit(g, "store volatile " + ll(t) + " " + v.r + ", ptr " + p + lowAlign(g, p));
     consume(g, v);
 }
 
@@ -615,10 +659,13 @@ func trackTemp(g *Gen, slot string, t *ast.Type) int {
 // tempSlot is a zero-initialized (at function entry) slot for a temporary.
 func tempSlot(g *Gen, t *ast.Type) string {
     r := tmp(g);
-    g.fn.allocas.Add("  ").Add(r).Add(" = alloca ").Add(ll(t)).Add(", align ").AddInt(slotAlign(g, t)).Add("\n");
+        g.fn.allocas.Add("  ").Add(r).Add(" = alloca ").Add(ll(t)).Add(", align ").AddInt(slotAlign(g, t)).Add("\n");
     g.fn.allocas.Add("  store ").Add(ll(t)).Add(" ").Add(zeroLit(t)).Add(", ptr ").Add(r).Add("\n");
     return r;
 }
+
+// scalarAlign is a scalar slot's alignment: at least 8, and 16 for fp128,
+// x86_fp80 and i128, whose loads and stores assume it.
 
 func consume(g *Gen, v V) {
     if (v.tmp <= 0 || v.tmp > len(g.fn.temps)) return;
@@ -812,7 +859,7 @@ func ownedLocal(g *Gen, s *ast.Symbol, t *ast.Type) string {
 
 // storeReplace releases the value held at p, then moves v into it.
 func storeReplace(g *Gen, t *ast.Type, p string, v V) {
-    if (g.trackTemps && owned(g, t)) emit(g, "call void @oc_drop(ptr " + p + ", ptr " + desc(g, t) + ")");
+    if (g.trackTemps && owned(g, t)) emit(g, "call void @oc_drop(ptr " + rtView(g, p, t) + ", ptr " + desc(g, t) + ")");
     store(g, t, p, v);
 }
 // stored is the value of an assignment expression: it aliases the target.
@@ -820,7 +867,7 @@ func stored(v V) V { return mkV(v.r, v.t); }
 
 // spill materializes a scalar into memory and returns its address.
 func spill(g *Gen, v V) string {
-    if (isAgg(v.t)) return v.r;
+    if (isAgg(v.t)) return rtView(g, v.r, v.t);   // the runtime reads a packed value from an aligned copy
     p := alloca(g, v.t);
     storeRaw(g, v.t, p, v);
     return p;
@@ -828,8 +875,8 @@ func spill(g *Gen, v V) string {
 
 // zeroInto writes the zero value of t to p.
 func zeroInto(g *Gen, t *ast.Type, p string) {
-    if (!isAgg(t)) { emit(g, "store " + (isVol(g, p) ? "volatile " : "") + ll(t) + " " + zeroLit(t) + ", ptr " + p); return; }
-    if (needsInit(g, t)) { emit(g, "call void @oc_zero(ptr " + p + ", ptr " + desc(g, t) + ")"); return; }
+    if (!isAgg(t)) { emit(g, "store " + (isVol(g, p) ? "volatile " : "") + ll(t) + " " + zeroLit(t) + ", ptr " + p + lowAlign(g, p)); return; }
+    if (needsInit(g, t)) { q := rtSlot(g, p, t); emit(g, "call void @oc_zero(ptr " + q + ", ptr " + desc(g, t) + ")"); rtFlush(g); return; }
     memset0(g, p, sizeOf(g, t));
 }
 func zeroV(g *Gen, t *ast.Type) V {
@@ -878,7 +925,7 @@ func copyV(g *Gen, v V) V {
         return freshV(g, r, t);
     }
     p := alloca(g, t);
-    emit(g, "call void @oc_copy(ptr " + p + ", ptr " + v.r + ", ptr " + desc(g, t) + ")");
+    emit(g, "call void @oc_copy(ptr " + p + ", ptr " + rtView(g, v.r, t) + ", ptr " + desc(g, t) + ")");
     return freshV(g, p, t);
 }
 
@@ -1001,7 +1048,7 @@ func homogeneous(t *ast.Type) bool {
 // homCheckSlot verifies a homogeneous array stored at slot (range [start, start+count)).
 func homCheckSlot(g *Gen, t *ast.Type, slot string, start string, count string) {
     if (!homogeneous(t)) return;
-    a := tmp(g); emit(g, a + " = load ptr, ptr " + slot);
+    a := tmp(g); emit(g, a + " = load ptr, ptr " + slot + lowAlign(g, slot));
     emit(g, "call void @oc_hom_range(ptr " + a + ", i64 " + start + ", i64 " + count + ")");
 }
 
@@ -1012,4 +1059,66 @@ func tmpSlotCopy(g *Gen, t *ast.Type, p string) string {
     r := tmp(g);
     emit(g, r + " = load {ptr, ptr}, ptr " + q);
     return r;
+}
+
+func isLow(g *Gen, p string) bool { v, ok := g.fn.low[p]; return ok && v; }
+
+func emitAlloc(g *Gen, r string, size int, align int) {
+    if (align > 16) {
+        declare(g, "@oc_alloc_aligned", "declare ptr @oc_alloc_aligned(i64, i64)");
+        emit(g, r + " = call ptr @oc_alloc_aligned(i64 " + itoa(size) + ", i64 " + itoa(align) + ")");
+        return;
+    }
+    emit(g, r + " = call ptr @oc_alloc(i64 " + itoa(size) + ")");
+}
+
+func emitArrNew(g *Gen, r string, count string, elem *ast.Type, siteID string) {
+    es := sizeOf(g, elem); al := alignOf(g, elem);
+    if (al > 16) {
+        declare(g, "@oc_arr_new_aligned", "declare ptr @oc_arr_new_aligned(i64, i64, i64, i64)");
+        emit(g, r + " = call ptr @oc_arr_new_aligned(i64 " + count + ", i64 " + itoa(es) + ", i64 " + itoa(al) + ", i64 " + siteID + ")");
+        return;
+    }
+    emit(g, r + " = call ptr @oc_arr_new(i64 " + count + ", i64 " + itoa(es) + ", i64 " + siteID + ")");
+}
+
+func emitArrPush(g *Gen, r string, slot string, elem *ast.Type) {
+    es := sizeOf(g, elem); al := alignOf(g, elem);
+    if (al > 16) {
+        declare(g, "@oc_arr_push_aligned", "declare ptr @oc_arr_push_aligned(ptr, i64, i64)");
+        emit(g, r + " = call ptr @oc_arr_push_aligned(ptr " + slot + ", i64 " + itoa(es) + ", i64 " + itoa(al) + ")");
+        return;
+    }
+    emit(g, r + " = call ptr @oc_arr_push(ptr " + slot + ", i64 " + itoa(es) + ")");
+}
+
+func emitArrInsert(g *Gen, r string, slot string, index string, count string, elem *ast.Type, siteID string) {
+    es := sizeOf(g, elem); al := alignOf(g, elem);
+    if (al > 16) {
+        declare(g, "@oc_arr_insert_aligned", "declare ptr @oc_arr_insert_aligned(ptr, i64, i64, i64, i64, i64)");
+        emit(g, r + " = call ptr @oc_arr_insert_aligned(ptr " + slot + ", i64 " + index + ", i64 " + count + ", i64 " + itoa(es) + ", i64 " + itoa(al) + ", i64 " + siteID + ")");
+        return;
+    }
+    emit(g, r + " = call ptr @oc_arr_insert(ptr " + slot + ", i64 " + index + ", i64 " + count + ", i64 " + itoa(es) + ", i64 " + siteID + ")");
+}
+
+// The runtime never sees a value below its alignment (in a packed field):
+// rtView gives it an aligned copy of the value of type t at p (p itself when
+// aligned), and rtSlot one that rtFlush writes back after the runtime has
+// changed it.
+func rtView(g *Gen, p string, t *ast.Type) string {
+    if (!isLow(g, p)) return p;
+    n := sizeOf(g, t); al := alignOf(g, t);
+    q := allocaBytes(g, n < 1 ? 1 : n, al > 8 ? al : 8);
+    memcpy(g, q, p, n);
+    return q;
+}
+func rtSlot(g *Gen, p string, t *ast.Type) string {
+    q := rtView(g, p, t);
+    if (q != p) { g.fn.backs.append(p); g.fn.backs.append(q); g.fn.backs.append(itoa(sizeOf(g, t))); }
+    return q;
+}
+func rtFlush(g *Gen) {
+    for (i := 0; i + 2 < len(g.fn.backs); i += 3) emit(g, "call void @llvm.memcpy.p0.p0.i64(ptr " + g.fn.backs[i] + ", ptr " + g.fn.backs[i + 1] + ", i64 " + g.fn.backs[i + 2] + ", i1 false)");
+    g.fn.backs = make([]string);
 }

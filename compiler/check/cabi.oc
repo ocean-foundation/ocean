@@ -1,0 +1,206 @@
+package check;
+import "github.com/ocean-foundation/ocean/compiler/ast";
+import "github.com/ocean-foundation/ocean/compiler/util";
+
+// C-compatible structs (SPEC §6.7, §11.6, §11.9) may be passed and returned by
+// value through C-convention functions. Their Ocean layout must be exactly C's
+// layout with the same attributes, so each field is a C scalar (bool, a float,
+// an 8/16/32/64/128-bit integer, a pointer or an unsized buffer), an inline
+// buffer<T, N> of one, or another C-compatible struct, and pack, align(n) and
+// blank padding fields describe C's packed and aligned attributes and padding.
+// Such a struct owns nothing, so it is copied bytewise at the boundary.
+
+// CStructProblem explains why struct t cannot cross a C boundary by value, or
+// returns "" when it can.
+func CStructProblem(c *Checker, t *ast.Type) string { return cStructProblem(c, Underlying(t), 0, false); }
+
+// cStorageProblem is CStructProblem for C storage that Ocean shares rather
+// than passes (an extern variable): bitfields are allowed there, laid out by
+// Ocean's rules (SPEC §6.7.1), which are C's only where they place each
+// bitfield as C does (as ocean cgen does with pack, align(n) and blank fields).
+func cStorageProblem(c *Checker, t *ast.Type) string { return cStructProblem(c, Underlying(t), 0, true); }
+
+func cStructProblem(c *Checker, u *ast.Type, depth int, storage bool) string {
+    if (depth > 64) return "it nests structs too deeply";
+    if (IsComplex(u)) {
+        // C's _Complex of the same float type, where the target's C has that type
+        why := cFloatProblem(u);
+        return why == "" ? "" : "it is " + TypeString(u) + ", and " + why;
+    }
+    fields := c.FieldsOf(u);
+    if (len(fields) == 0) return "it has no fields, and C has no empty structs";
+    for (_, f := range fields) {
+        if (f.valueParam) return "it has value parameter " + f.name + ", which is immutable and a C function could change it";
+        if (f.bits > 0) {
+            if (storage) continue;   // an integer or bool: checked by the bitfield rules
+            return "field " + f.name + " is a bitfield, and Ocean lays out bitfields differently from C";
+        }
+        why := cFieldProblem(c, f.ty, depth, storage);
+        if (why != "") return "field " + f.name + " " + why;
+    }
+    return "";
+}
+
+func cFieldProblem(c *Checker, t *ast.Type, depth int, storage bool) string {
+    u := Underlying(t);
+    switch (u.kind) {
+    case ast.TK.Invalid, ast.TK.Bool, ast.TK.Ptr: return "";
+    case ast.TK.Float:
+        if (why := cFloatProblem(u); why != "") return "has type " + TypeString(t) + ", and " + why;   // f16 on WebAssembly
+        return "";
+    case ast.TK.Int:
+        if (CIntWidth(u.bits)) return "";
+        return "has type " + TypeString(t) + ", and C has no " + itoa(u.bits) + "-bit integer type";
+    case ast.TK.Buffer:
+        if (!nilT(u.elem) && u.len == -2) return "";
+        if (!nilT(u.elem) && u.len > 0) {
+            why := cFieldProblem(c, u.elem, depth, storage);
+            if (why != "") return "has type " + TypeString(t) + ", whose element " + why;
+            return "";
+        }
+    case ast.TK.Struct:
+        why := cStructProblem(c, u, depth + 1, storage);
+        if (why != "") return "has type " + TypeString(t) + ", in which " + why;
+        return "";
+    case ast.TK.Array:
+        if (u.len >= 0) return "has type " + TypeString(t) + ", whose layout is not a C array's (use buffer<" + TypeString(u.elem) + ", " + itoa(u.len) + ">)";
+    }
+    return "has type " + TypeString(t) + ", which has no C equivalent";
+}
+
+// checkCStruct reports a struct or enum that cannot cross a C boundary by value.
+func checkCStruct(c *Checker, n *ast.Node, t *ast.Type) {
+    u := Underlying(t);
+    if (u.kind == ast.TK.Enum) { err(c, n, "enums cannot be passed or returned by value through extern functions; pass a pointer instead"); return; }
+    if (u.kind != ast.TK.Struct) return;
+    why := CStructProblem(c, t);
+    if (why != "") err(c, n, TypeString(t) + " cannot be passed or returned by value through extern functions: " + why + "; pass a pointer instead");
+}
+
+// cAlignedParamProblem explains why struct t cannot be a by-value C
+// parameter on the build target, or returns "". AArch64 Linux (AAPCS64)
+// passes a struct of at most 16 bytes in an even register pair only when a
+// member's alignment is 16. C's aligned attribute on the struct itself makes
+// the struct 16-aligned without that, and Ocean's align(n) cannot tell the
+// two apart (cgen writes the struct's attribute on its first field), so a
+// struct whose 16-byte alignment comes from align(n) on its own fields is
+// rejected there. Results are unaffected: both come back in x0 and x1.
+func cAlignedParamProblem(c *Checker, t *ast.Type) string {
+    tg := util.BuildTarget();
+    if (tg.arch != "aarch64" || tg.system != "linux") return "";
+    u := Underlying(t);
+    if (u.kind != ast.TK.Struct || IsComplex(u) || c.SizeOf(u) > 16 || c.AlignOf(u) != 16) return "";
+    natural := 1;   // the alignment its fields have without align(n)
+    for (_, f := range c.FieldsOf(u)) {
+        a := f.pack ? 1 : c.AlignOf(f.ty);
+        if (a > natural) natural = a;
+    }
+    if (natural >= 16) return "";
+    return "on AArch64 Linux, a struct of at most 16 bytes made 16-aligned by align(n) cannot be passed by value, since C passes it in different registers when the alignment comes from an aligned attribute on the struct rather than on a field";
+}
+
+// cFloatProblem explains why float type t (or complex<t>) has no C type on
+// the build target, or returns "": C has no binary128 type on macOS or on
+// Windows on ARM64 (long double is binary64 or x87 there, and Clang has no
+// __float128), and no 16-bit float types on WebAssembly.
+func CFloatProblem(t *ast.Type) string { return cFloatProblem(t); }
+
+func cFloatProblem(t *ast.Type) string {
+    u := Underlying(t);
+    if (IsComplex(u)) u = Underlying(ComplexElem(u));
+    if (u.kind != ast.TK.Float) return "";
+    tg := util.BuildTarget();
+    if (u.bits == 16 && tg.Wasm()) return "C has no 16-bit float type on WebAssembly";
+    if (u.bits == 128 && (tg.system == "macos" || (tg.system == "windows" && tg.arch == "aarch64"))) return "C has no binary128 type on " + tg.Name();
+    return "";
+}
+
+// checkCFloat reports a float type with no C type on the build target in a
+// C signature or an extern variable (cFloatProblem).
+func checkCFloat(c *Checker, n *ast.Node, t *ast.Type) {
+    why := cFloatProblem(t);
+    if (why != "") err(c, n, TypeString(t) + " cannot cross a C boundary here: " + why);
+}
+
+// checkCParam reports a struct that cannot be a by-value C parameter on the
+// build target (cAlignedParamProblem).
+func checkCParam(c *Checker, n *ast.Node, t *ast.Type) {
+    why := cAlignedParamProblem(c, t);
+    if (why != "") err(c, n, TypeString(t) + " cannot be passed by value to or from C here: " + why + "; pass a pointer instead");
+}
+
+// SyntheticStruct returns a struct (or union) type with these fields, which
+// no program declares: ocean build --header lays out and lowers the struct it
+// writes for C this way, to compare it with the Ocean struct. Its symbol is
+// fresh, so it shares no memoized layout with a declared type.
+func (c *Checker) SyntheticStruct(name string, isUnion bool, fields []*ast.FieldInfo) *ast.Type {
+    s := newSym(c, ast.SK.Struct, name, zero(*ast.Node));
+    s.isUnion = isUnion;
+    s.fields = fields;
+    s.state = 2;
+    s.ty = selfType(c, s);
+    return s.ty;
+}
+
+// IsUnion reports whether t is (a defined type over) a C-style union.
+func IsUnion(t *ast.Type) bool {
+    if (nilT(t)) return false;
+    u := Underlying(t);
+    return u.kind == ast.TK.Struct && !nilS(u.sym) && u.sym.isUnion;
+}
+
+// Union fields overlap, so a union cannot know which one to copy or release, and
+// zeroing one field must not disturb another. Every field must therefore be plain
+// data: scalars, pointers, raw buffers (buffer<T> or buffer<T, N> of plain data),
+// and structs or unions made only of plain data.
+func checkUnionFields(c *Checker, s *ast.Symbol) {
+    if (c.resolvingDecls) {
+        c.pendingDeclChecks.append(PendingDeclCheck{kind: 1, sym: s, node: s.node});
+        return;
+    }
+    checkUnionFieldsNow(c, s);
+}
+
+func checkUnionFieldsNow(c *Checker, s *ast.Symbol) {
+    if (len(s.fields) == 0) { err(c, s.node, s.anon ? "union has no fields" : "union " + s.name + " has no fields"); return; }
+    for (_, f := range s.fields) {
+        why := plainProblem(c, f.ty, 0);
+        if (why != "") err(c, f.node, "union field " + f.name + " " + why);
+    }
+}
+
+func plainProblem(c *Checker, t *ast.Type, depth int) string {
+    seen := make(map[string]bool);
+    return plainProblemWalk(c, t, depth, seen);
+}
+
+func plainProblemWalk(c *Checker, t *ast.Type, depth int, seen map[string]bool) string {
+    if (depth > 64) return "nests structs too deeply";
+    u := Underlying(t);
+    switch (u.kind) {
+    case ast.TK.Invalid, ast.TK.Bool, ast.TK.Int, ast.TK.Float, ast.TK.Ptr: return "";
+    case ast.TK.Buffer:
+        if (!nilT(u.elem) && u.len == -2) return "";
+        if (!nilT(u.elem) && u.len > 0) {
+            why := plainProblemWalk(c, u.elem, depth + 1, seen);
+            if (why != "") return "has type " + TypeString(t) + ", whose element " + why;
+            return "";
+        }
+    case ast.TK.Struct:
+        if (!nilS(u.sym)) {
+            key := TypeKey(u);
+            _, busy := seen[key];
+            if (busy) return "";
+            seen[key] = true;
+        }
+        for (_, f := range c.FieldsOf(u)) {
+            if (f.valueParam) return "has type " + TypeString(t) + ", which has value parameters";
+            why := plainProblemWalk(c, f.ty, depth + 1, seen);
+            if (why != "") return "has type " + TypeString(t) + ", whose field " + f.name + " " + why;
+        }
+        return "";
+    case ast.TK.Array:
+        if (u.len >= 0) return "has type " + TypeString(t) + ", which carries a length header (use buffer<" + TypeString(u.elem) + ", " + itoa(u.len) + ">)";
+    }
+    return "has type " + TypeString(t) + ", which owns or tracks data; union and blank fields must be plain data (scalars, pointers, buffers, and structs or unions of them)";
+}

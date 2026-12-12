@@ -1,4 +1,5 @@
 package check;
+import "github.com/ocean-foundation/ocean/compiler/util";
 import "strings";
 import "testing";
 
@@ -46,4 +47,228 @@ func TestExternCallsRejectMultiValueArguments(t *testing.T) {
     want := "multi-value call cannot supply the arguments of an extern call";
     if (!hasError(t, "package p; " + pair + "extern func add(x, y i32) i32 { return x + y; } func f() i32 { return extern.add(pair()); }", want)) t.Error("multi-value argument to an extern func accepted");
     if (!hasError(t, "package p; " + pair + "extern i32 cadd(i32 x, i32 y); func f() i32 { return extern.cadd(pair()); }", want)) t.Error("multi-value argument to a declared extern accepted");
+}
+
+func TestExternStructsByValue(t *testing.T) {
+    ok := "struct V { x, y f32; } struct N { v V; p *void; b buffer<i8>; flag bool; xs buffer<i16, 3>; } struct G<T> { value T; } ";
+    if (d := checkFixture(t, "package p; " + ok + "extern N f(V v, N n, G<i64> g);"); d.errors != 0) t.Error("C-compatible structs rejected in an extern declaration: ", d.items[0].message);
+    if (d := checkFixture(t, "package p; " + ok + "extern func g(v V, n N) N { return n; }"); d.errors != 0) t.Error("C-compatible structs rejected in an extern func: ", d.items[0].message);
+    rejected := []string{
+        "struct S { s string; }", "field s has type string",
+        "struct S { xs []i32; }", "field xs has type []i32",
+        "struct S { xs [2]i32; }", "use buffer<i32, 2>",
+        "struct S { a u8 : 4; b u8 : 4; }", "field a is a bitfield",
+        "struct S { }", "it has no fields",
+        "struct S { w varint(24); }", "C has no 24-bit integer type",
+        "struct I { s string; } struct S { i I; }", "in which field s has type string",
+        "struct S { xs buffer<string, 2>; }", "whose element has type string",
+        "struct S { f func(); }", "which has no C equivalent",
+        "struct S(n i32) { x i32; }", "it has value parameter n, which is immutable",
+        "struct W(n i32) { x i32; } struct S { w W; }", "in which it has value parameter n",
+    };
+    for (i := 0; i < len(rejected); i += 2) {
+        decl := "package p; " + rejected[i] + " ";
+        if (!hasError(t, decl + "extern void f(S s);", rejected[i + 1])) t.Error("extern declaration accepted " + rejected[i]);
+        if (!hasError(t, decl + "extern func g() S { s: S; return s; }", rejected[i + 1])) t.Error("extern func accepted " + rejected[i]);
+    }
+    if (!hasError(t, "package p; enum E { a, b } extern void f(E e);", "enums cannot be passed")) t.Error("enum parameter accepted");
+    if (!hasError(t, "package p; enum E { a, b } extern func g(e E) {}", "enums cannot be passed")) t.Error("enum extern func parameter accepted");
+    // structs in variadic externs: fixed, result, and variadic arguments
+    d := checkFixture(t, "package p; struct V { x i32; } extern V f(V v, ...); func h() V { v: V; return extern.f(v, v, 1.5); }");
+    if (d.errors != 0) t.Error("structs in a variadic extern rejected: ", d.items[0].message);
+    if (!hasError(t, "package p; struct V { s string; } extern i32 printf(buffer<i8> f, ...); func h() { v: V; extern.printf(\"\\0\".data, v); }", "V cannot be a C variadic argument: field s has type string")) t.Error("a struct that is not C-compatible was accepted as a C variadic argument");
+    if (!hasError(t, "package p; enum E { a } extern i32 printf(buffer<i8> f, ...); func h() { extern.printf(\"\\0\".data, E.a); }", "C variadic arguments must be scalars, pointers, or C-compatible structs")) t.Error("an enum was accepted as a C variadic argument");
+}
+
+func TestExternFuncAddress(t *testing.T) {
+    base := "package p; extern func cmp(a *void, b *void) i32 { return 0; } extern void qsort(*void base, u64 n, u64 size, *void compare); ";
+    if (hasError(t, base + "func f(p *void) { extern.qsort(p, 0, 4, &extern.cmp); }", "")) t.Error("&extern.cmp passed as a C function pointer was rejected");
+    if (hasError(t, base + "func f() *void { return &extern.qsort; }", "")) t.Error("address of a declared extern was rejected");
+    if (!hasError(t, base + "func f() *int { return &extern.cmp; }", "")) t.Error("&extern.cmp accepted as *int");
+    if (!hasError(t, base + "func f() *void { return &extern.missing; }", "extern missing is not declared in this package")) t.Error("address of an undeclared extern accepted");
+    if (!hasError(t, base + "func f() { g := extern.cmp; }", "&extern.cmp is its C function pointer")) t.Error("extern.cmp used as a value");
+}
+
+func TestExternFuncTypes(t *testing.T) {
+    base := "package p; extern func cmp(a *void, b *void) i32 { return 0; } extern i32 printf(buffer<i8> f, ...); type Cmp = extern func(*void, *void) i32; ";
+    ok := []string{
+        "func f() Cmp { return &extern.cmp; }",
+        "func f(c Cmp, p *void) i32 { return c(p, p); }",
+        "func f(c Cmp) *void { return c; }",
+        "func f(p *void) Cmp { return p -> Cmp; }",
+        "func f(c Cmp) bool { return c == (&extern.cmp); }",
+        "func f() *void { return &extern.printf; }",
+        "struct S { cb Cmp; } extern void take(S s); func f(s S) { extern.take(s); }",
+        "extern Cmp get(); func f(p *void) i32 { return extern.get()(p, p); }",
+        "extern func run(c Cmp, p *void) i32 { return c(p, p); }",
+        "extern void atexit(extern func() void fn); extern func bye() {} func f() { extern.atexit(&extern.bye); }",
+        "func f(g extern func() void) extern func() { return g; }"};
+    for (_, src := range ok) { if (hasError(t, base + src, "")) t.Error("rejected: ", src); }
+    bad := []string{
+        "func f(c Cmp) func(*void, *void) i32 { return c; }", "type mismatch",
+        "func f(c Cmp) { x := *c; }", "cannot dereference an extern func value",
+        "func f(c Cmp, p *void) { defer c(p, p); }", "defer cannot call an extern func value",
+        "func f(x extern func(string)) {}", "must be C ABI scalars",
+        "func f(x extern func(...int)) {}", "cannot be variadic",
+        "func f(x extern func() (i32, i32)) {}", "at most one result",
+        "func f() extern func(i32) { return &extern.cmp; }", "type mismatch"};
+    for (i := 0; i + 1 < len(bad); i += 2) { if (!hasError(t, base + bad[i], bad[i + 1])) t.Error("accepted: ", bad[i]); }
+}
+
+func TestExternVariables(t *testing.T) {
+    base := "package p; struct V { x, y f32; } extern i32 count; extern V origin; extern buffer<i32, 4> table; extern buffer<i8> name; extern extern func(i32) i32 hook; ";
+    ok := []string{
+        "func f() i32 { extern.count += 1; return extern.count; }",
+        "func f() *i32 { return &extern.count; }",
+        "func f() f32 { extern.origin.x = 1.0; return extern.origin.y; }",
+        "func f() i32 { extern.table[1] = 2; return extern.table[0]; }",
+        "func f() i8 { return extern.name[0]; }",
+        "func f() i32 { return extern.hook(1); }",
+        "extern i32 count; func f() i32 { return extern.count; }"};
+    for (_, src := range ok) { if (hasError(t, base + src, "")) t.Error("rejected: ", src); }
+    bad := []string{
+        "extern string s;", "extern variables must have a C type",
+        "extern [3]i32 a;", "extern variables must have a C type",
+        "extern i64 count;", "conflicting extern declarations: count",
+        "func f() { extern.count(1); }", "extern.count is a C variable of type i32, not a function",
+        "func f() { extern.missing = 1; }", "extern missing is not declared in this package"};
+    for (i := 0; i + 1 < len(bad); i += 2) { if (!hasError(t, base + bad[i], bad[i + 1])) t.Error("accepted: ", bad[i]); }
+}
+
+func TestExternFuncValueMisuse(t *testing.T) {
+    base := "package p; extern i32 abs(i32 x); ";
+    if (!hasError(t, base + "func f() { g := &extern.abs; free(g); }", "free cannot release an extern func value")) t.Error("free of an extern func accepted");
+    if (!hasError(t, base + "func f() { g := &extern.abs; g++; }", "invalid pointer arithmetic operands")) t.Error("extern func increment accepted");
+    if (!hasError(t, base + "func f() { g := &extern.abs; h := g + 1; }", "invalid pointer arithmetic operands")) t.Error("extern func arithmetic accepted");
+}
+
+// withTarget runs f with OCOS and OCARCH selecting a target.
+func withTarget(system string, arch string, f func()) {
+    oldOS, _ := util.Getenv("OCOS");
+    oldArch, _ := util.Getenv("OCARCH");
+    util.Setenv("OCOS", system);
+    util.Setenv("OCARCH", arch);
+    defer util.Setenv("OCOS", oldOS);
+    defer util.Setenv("OCARCH", oldArch);
+    f();
+}
+
+func TestAArch64LinuxRejectsAlignRaisedStructParameters(t *testing.T) {
+    // C passes a 16-byte struct aligned by an attribute on the struct and one
+    // aligned by an attribute on a field in different registers there, and
+    // align(n) cannot say which it is (SPEC §11.6)
+    base := "package p; struct A { align(16) x i8; } struct B { align(16) a i64; b i64; } struct N { in A; } " +
+        "struct Big { align(16) a i64; b, c i64; } struct W { x varint(128); } ";
+    bad := []string{
+        "extern void take(A a);",
+        "extern func give(b B) {}",
+        "extern void call(extern func(A) i32 cb);",
+        "extern i32 printf(buffer<const i8> f, ...); func f() { a: A; extern.printf(\"\\0\".data, a); }"};
+    good := "extern A ret(); extern void nested(N n); extern void big(Big b); extern void wide(W w);";
+    withTarget("linux", "aarch64", func() {
+        for (_, src := range bad) {
+            if (!hasError(t, base + src, "made 16-aligned by align(n)")) t.Error("accepted on aarch64-linux: ", src);
+        }
+        d := checkFixture(t, base + good);
+        if (d.errors != 0) t.Error("rejected on aarch64-linux: ", d.items[0].message);
+    });
+    for (_, tg := range []string{"macos aarch64", "windows aarch64", "linux x86_64", "linux riscv64"}) {
+        parts := strings.Split(tg, " ");
+        withTarget(parts[0], parts[1], func() {
+            d := checkFixture(t, base + bad[0] + bad[1] + bad[2] + good);
+            if (d.errors != 0) t.Error("rejected on ", tg, ": ", d.items[0].message);
+        });
+    }
+}
+
+func TestBitfieldStructsAsExternVariables(t *testing.T) {
+    // an extern variable shares C storage rather than passing it, so its
+    // struct may have bitfields (laid out by SPEC §6.7.1, as cgen pins them)
+    base := "package p; struct S { pack align(4) enabled u32 : 1; pack mode u32 : 3; } struct O { s S; n i32; } ";
+    d := checkFixture(t, base + "extern S settings; extern O outer; extern buffer<S, 4> table;");
+    if (d.errors != 0) t.Error("bitfield struct extern variables rejected: ", d.items[0].message);
+    if (!hasError(t, base + "extern void take(S s);", "field enabled is a bitfield")) t.Error("a bitfield struct was accepted by value");
+    if (!hasError(t, base + "struct V(size i32) { n i32; } extern V v;", "value parameter")) t.Error("a struct with value parameters was accepted as an extern variable");
+}
+
+func TestFloatTypesCHasNoTypeFor(t *testing.T) {
+    // C has no binary128 type on macOS or Windows on ARM64, and no 16-bit
+    // floats on WebAssembly: such extern signatures are errors there only
+    q := "extern f128 q(f128 x);";
+    qf := "extern func qf(x complex<f128>) {}";
+    h := "extern f16 h(bf16 x);";
+    qv := "extern f128 qv;";
+    cases := map[string][]string{
+        "macos aarch64": {q, qf, qv}, "macos x86_64": {q}, "windows aarch64": {q, qf},
+        // one unsupported type per declaration, so each is checked on its own
+        "js wasm": {"extern f32 hp(bf16 x);", "extern f16 hr(f32 x);", "extern func hf(x f16) {}", "extern func hb(x bf16) {}"}};
+    for (tg, bad := range cases) {
+        parts := strings.Split(tg, " ");
+        withTarget(parts[0], parts[1], func() {
+            for (_, src := range bad) {
+                if (!hasError(t, "package p; " + src, "cannot cross a C boundary here: C has no")) t.Error("accepted on ", tg, ": ", src);
+            }
+        });
+    }
+    for (_, tg := range []string{"linux x86_64", "linux aarch64", "linux riscv64", "windows x86_64"}) {
+        parts := strings.Split(tg, " ");
+        withTarget(parts[0], parts[1], func() {
+            d := checkFixture(t, "package p; " + q + qf + h + qv);
+            if (d.errors != 0) t.Error("rejected on ", tg, ": ", d.items[0].message);
+        });
+    }
+}
+
+func TestStructFieldsTheTargetsCLacks(t *testing.T) {
+    // a struct passed to C may not hold a float type the target's C lacks
+    // either: f16 on WebAssembly, binary128 (also in complex<f128>) on macOS
+    withTarget("js", "wasm", func() {
+        if (!hasError(t, "package p; struct Half { x f16; } extern void take(Half x);", "C has no 16-bit float type on WebAssembly")) t.Error("an f16 field passed to C on wasm");
+        d := checkFixture(t, "package p; struct W { x f32; } extern void take(W x);");
+        if (d.errors != 0) t.Error("an f32 field rejected on wasm: ", d.items[0].message);
+    });
+    withTarget("macos", "aarch64", func() {
+        if (!hasError(t, "package p; struct C { z complex<f128>; } extern void take(C x);", "C has no binary128 type")) t.Error("a complex<f128> field passed to C on macOS");
+        d := checkFixture(t, "package p; struct C { z complex<f32>; h f16; } extern void take(C x);");
+        if (d.errors != 0) t.Error("complex<f32> or f16 fields rejected on macOS: ", d.items[0].message);
+    });
+}
+
+func TestExternGlobalOfDefinedFuncType(t *testing.T) {
+    // a C global of a defined extern func type is callable; an integer is not
+    d := checkFixture(t, "package p; type Hook extern func(i32) i32; extern Hook hook; func f() i32 { return extern.hook(1); }");
+    if (d.errors != 0) t.Error("a defined C function pointer type was not callable: ", d.items[0].message);
+    if (!hasError(t, "package p; type Num i32; extern Num n; func f() { extern.n(1); }", "is a C variable of type Num, not a function"))
+        t.Error("an integer C global was called");
+}
+
+func TestLocalDeclConstraintAndDeferredExternCheck(t *testing.T) {
+    // Block-local type declarations must still flush generic constraints.
+    if (!hasError(t, "package p; struct Box<T i32> { v T; } func f() { type Bad = Box<string>; _ = zero(Bad); }", "does not satisfy"))
+        t.Error("local type alias bypassed generic constraint");
+    if (!hasError(t, "package p; struct Box<T int> { v T; } func f() { struct L { b Box<string>; } _ = zero(L); }", "does not satisfy"))
+        t.Error("local struct field bypassed generic constraint");
+    // Struct resolved via sizeof(&extern.take) must validate all fields after declaration resolution finishes.
+    if (!hasError(t, "package p; struct Bad { x i32; n buffer<u8, sizeof(&extern.take)>; name string; } extern void take(Bad b);", "field name"))
+        t.Error("extern function missed non-C field declared after sizeof(&extern.take)");
+    d := checkFixture(t, "package p; struct Good { n buffer<u8, sizeof(&extern.take)>; x i32; } extern void take(Good g);");
+    if (d.errors != 0) t.Error("valid C struct with leading sizeof(&extern.take) rejected: ", d.items[0].message);
+    if (!hasError(t, "package p; extern [1]i32 c_result();", "Ocean arrays cannot be passed or returned through extern C declarations"))
+        t.Error("extern declaration returning fixed Ocean array accepted");
+}
+
+func TestConstSizedBufferToMutableExternParameter(t *testing.T) {
+    base := "package p; g: const buffer<i32, 4> = {1, 2, 3, 4}; struct H { b buffer<i32, 4>; } h: const H = H{}; extern void fill(buffer<i32, 4> b); extern void look(buffer<const i32> b); ";
+    want := "which C may write through";
+    bad := []string{
+        "func f() { extern.fill(g); }",
+        "func f() { extern.fill(h.b); }",
+        "func f() { defer extern.fill(g); }",
+        "func f() { p := &extern.fill; p(g); }"};
+    for (_, src := range bad) { if (!hasError(t, base + src, want)) t.Error("const buffer passed to a mutable C parameter: ", src); }
+    ok := []string{
+        "func f() { extern.look(g); }",
+        "func f() { b := g; extern.fill(b); }",
+        "func f() { b := zero(buffer<i32, 4>); extern.fill(b); }"};
+    for (_, src := range ok) { if (hasError(t, base + src, "")) t.Error("rejected: ", src); }
 }

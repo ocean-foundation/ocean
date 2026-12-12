@@ -1,0 +1,649 @@
+package driver;
+import "github.com/ocean-foundation/ocean/compiler/ast";
+import "github.com/ocean-foundation/ocean/compiler/backend";
+import "github.com/ocean-foundation/ocean/compiler/check";
+import "github.com/ocean-foundation/ocean/compiler/util";
+import "path" as filepath;
+import "strconv";
+import "strings";
+
+// A C header (ocean build --header, SPEC §15) declares the program's extern
+// funcs (SPEC §11.9) for C callers, with the structs they pass by value.
+
+struct header {
+    c *check.Checker;
+    tags map[string]string;      // struct type key -> C tag
+    owners map[string]string;    // C tag -> struct type key
+    defined map[string]bool;     // struct type key -> definition emitted
+    defining map[string]bool;    // struct type key -> definition currently being built
+    views map[string]*view;      // struct type key -> how it is written for C
+    structs util.Buf;            // struct definitions, dependencies first
+    ptrDepth int;                // > 0 while spelling a pointee: a declaration suffices
+    declarators map[int]bool;    // pointer or buffer types in the current declarator
+    forward map[string]bool;     // struct type key -> forward declaration emitted
+    pending []*ast.Type;         // structs declared forward, still to define
+}
+
+// cKeyword reports a name the header cannot use as an identifier: a C or
+// C++ keyword, or a name its includes or the compiler define (stdHeaderName).
+func cKeyword(name string) bool {
+    if (stdHeaderName(name)) return true;
+    for (_, k := range []string{"auto", "break", "case", "char", "const", "continue", "default", "do", "double",
+        "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict",
+        "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned",
+        "void", "volatile", "while", "bool", "true", "false", "class", "delete", "new", "this", "template",
+        "typename", "namespace", "operator", "private", "protected", "public", "virtual", "friend", "using",
+        "catch", "throw", "try", "explicit", "mutable", "export", "nullptr", "alignas", "alignof",
+        // C23
+        "constexpr", "static_assert", "thread_local", "typeof", "typeof_unqual",
+        // C++ (operator spellings, casts, character types, coroutines, concepts)
+        "and", "and_eq", "bitand", "bitor", "compl", "not", "not_eq", "or", "or_eq", "xor", "xor_eq",
+        "asm", "char8_t", "char16_t", "char32_t", "wchar_t", "const_cast", "dynamic_cast",
+        "reinterpret_cast", "static_cast", "decltype", "noexcept", "typeid", "concept", "requires",
+        "consteval", "constinit", "co_await", "co_return", "co_yield",
+        // C's reserved spellings, and the GNU ones Clang and GCC treat as keywords
+        "_Alignas", "_Alignof", "_Atomic", "_BitInt", "_Bool", "_Complex", "_Decimal128", "_Decimal32", "_Decimal64",
+        "_Float128", "_Float16", "_Float32", "_Float64", "_Generic", "_Imaginary", "_Noreturn", "_Static_assert",
+        "_Thread_local", "__asm", "__asm__", "__attribute__", "__bf16", "__builtin_va_list", "__complex__",
+        "__declspec", "__extension__", "__float128", "__fp16", "__inline", "__inline__", "__int128", "__label__",
+        "__alignof", "__attribute", "__auto_type", "__imag", "__real",
+        "__restrict", "__restrict__", "__thread", "__typeof", "__typeof__", "__volatile__"}) {
+        if (name == k) return true;
+    }
+    return false;
+}
+
+// stdHeaderName reports a name <stdint.h> and <stdbool.h> define, as a macro
+// (UINT64_MAX, INT8_C, bool) or a type (int8_t), or one reserved to the
+// compiler's macros (__x86_64__, _WIN32) or predefined in GNU C (linux, unix).
+func stdHeaderName(n string) bool {
+    if ((len(n) > 4 && strings.HasPrefix(n, "__") && strings.HasSuffix(n, "__") && strings.Trim(n, "_") != "") ||
+        (len(n) > 1 && n[0] == '_' && n[1] >= 'A' && n[1] <= 'Z')) return true;
+    if (strings.HasPrefix(n, "__riscv_") || strings.HasPrefix(n, "__cpp_") || strings.HasPrefix(n, "__int_least") ||
+        strings.HasPrefix(n, "__uint_least")) return true;
+    for (_, k := range []string{"linux", "unix", "i386", "__linux", "__unix", "__i386", "__amd64", "__k8", "__x86_64",
+        "__arm64", "__riscv", "__wasm", "__wasm32", "__WORDSIZE", "__WORDSIZE_TIME64_COMPAT32",
+        "__cplusplus", "__bool_true_false_are_defined", "__int8_t_defined", "__uint32_t_defined", "__intptr_t_defined", "__stdint_join3",
+        "__seg_fs", "__seg_gs", "__block", "__nonnull", "__null_unspecified", "__nullable", "__strong",
+        "__unsafe_unretained", "__weak", "__cdecl", "__fastcall", "__pascal", "__stdcall", "__thiscall",
+        "PTRDIFF_MIN", "PTRDIFF_MAX", "PTRDIFF_WIDTH", "SIG_ATOMIC_MIN",
+        "SIG_ATOMIC_MAX", "SIG_ATOMIC_WIDTH", "SIZE_MAX", "SIZE_WIDTH", "WCHAR_MIN", "WCHAR_MAX", "WCHAR_WIDTH",
+        "WINT_MIN", "WINT_MAX", "WINT_WIDTH"}) {
+        if (n == k) return true;
+    }
+    // [U]INT{8,16,32,64,PTR,MAX}, with _LEAST or _FAST for the sizes, then
+    // _MIN, _MAX, _WIDTH or _C; and the types [u]int..._t
+    upper := strings.HasPrefix(n, "INT") || strings.HasPrefix(n, "UINT");
+    lower := strings.HasPrefix(n, "int") || strings.HasPrefix(n, "uint");
+    if (!upper && !lower) return false;
+    s := n[(n[0] == 'U' || n[0] == 'u') ? 4 : 3:];
+    core := "";
+    for (_, c := range []string{"8", "16", "32", "64", "PTR", "MAX", "_LEAST8", "_LEAST16", "_LEAST32", "_LEAST64", "_FAST8", "_FAST16", "_FAST32", "_FAST64"}) {
+        if (lower) c = strings.ToLower(c);
+        if (strings.HasPrefix(s, c) && len(c) > len(core)) core = c;
+    }
+    if (core == "") return false;
+    rest := s[len(core):];
+    if (lower) return rest == "_t";
+    return rest == "_MIN" || rest == "_MAX" || rest == "_WIDTH" || rest == "_C";
+}
+
+// cIdent makes an Ocean identifier a C one: non-ASCII bytes become '_'.
+func cIdent(name string) string {
+    b: util.Buf;
+    for (i := 0; i < len(name); i++) {
+        ch := name[i];
+        ok := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || (i > 0 && ch >= '0' && ch <= '9');
+        b.Addc(ok ? ch : '_');
+    }
+    return b.String();
+}
+
+// C and C++ implementations reserve names beginning with double underscores.
+// Leave spellings consisting only of underscores to ordinary collision handling.
+func cImplementationName(n string) bool {
+    return strings.HasPrefix(n, "__") && strings.Trim(n, "_") != "";
+}
+
+// cDeclarationName spells a field, tag or function name outside reserved names.
+func cDeclarationName(name string) string {
+    n := cIdent(name);
+    if (cKeyword(n)) return n + "_";
+    if (cImplementationName(n)) return "ocean_" + strings.TrimLeft(n, "_");
+    return n;
+}
+
+// declarator spells t in C around inner (a name, or "" for an abstract type).
+func (h *header) declarator(t *ast.Type, inner string) string {
+    u := check.Underlying(t);
+    if (u.kind == ast.TK.Ptr || u.kind == ast.TK.Buffer) {
+        key := u -> int;
+        // A pointer alias can name itself without a struct tag to break the
+        // cycle. Use the ordinary opaque pointer spelling at that edge.
+        if (_, had := h.declarators[key]; had) return join("void", "*" + inner);
+        h.declarators[key] = true;
+        defer delete(h.declarators, key);
+    }
+    switch (u.kind) {
+    case ast.TK.Bool: return join("bool", inner);
+    case ast.TK.Int:
+        // <stdint.h> has no 128-bit types: C spells them __int128
+        if (u.bits == 128) return join(u.signed ? "__int128" : "unsigned __int128", inner);
+        return join((u.signed ? "int" : "uint") + strconv.Itoa(u.bits) + "_t", inner);
+    case ast.TK.Float:
+        if (u.bits == 16) return join(u.bfloat ? "__bf16" : "_Float16", inner);
+        if (u.bits == 80) return join("long double", inner);
+        if (u.bits == 128) {
+            // binary128 is long double on AArch64 Linux, RISC-V and wasm
+            tg := util.BuildTarget();
+            if (tg.arch == "riscv64" || tg.Wasm() || (tg.arch == "aarch64" && tg.system == "linux")) return join("long double", inner);
+            return join("__float128", inner);
+        }
+        return join(u.bits == 32 ? "float" : "double", inner);
+    case ast.TK.Ptr:
+        if (check.IsCFunc(u)) return h.funcPointer(u.elem, inner);
+        return h.pointer(u.elem, inner, u.ro);
+    case ast.TK.Buffer:
+        if (u.len == -2) return h.pointer(u.elem, inner, u.ro);
+        if (u.len > 0) return h.declarator(u.elem, inner + "[" + strconv.Itoa(u.len) + "]");
+    case ast.TK.Struct:
+        // the builtin complex<T> is C's T _Complex
+        if (check.IsComplex(u)) return h.declarator(check.ComplexElem(u), "") + " _Complex" + (inner == "" ? "" : " " + inner);
+        return join(h.structRef(u), inner);
+    }
+    return join("void", inner);
+}
+
+func join(base string, inner string) string { return inner == "" ? base : base + " " + inner; }
+
+// pointer spells a pointer to elem; one to a type C cannot spell is void *.
+// A read-only pointee (*const T, buffer<const T>) is const: const T *, or
+// T *const * when it is itself a pointer.
+func (h *header) pointer(elem *ast.Type, inner string, ro bool) string {
+    // a struct behind a pointer needs only a declaration (struct B;), so
+    // its definition can follow the structs that hold this one by value
+    h.ptrDepth++;
+    defer func() { h.ptrDepth--; }();
+    if (check.IsCFunc(elem)) return h.funcPointer(check.Underlying(elem).elem, (ro ? "const *" : "*") + inner);
+    e := check.Underlying(elem);
+    c := ro ? "const " : "";
+    if (!h.spellable(e, 0)) return c + join("void", "*" + inner);
+    // read-only array elements are const at their own level: int32_t
+    // *const (*p)[2] for pointers, const int32_t (*p)[2] for scalars.
+    // C requires an array's element type to be complete even behind a pointer.
+    if (e.kind == ast.TK.Buffer && e.len > 0) {
+        if (h.incompleteArrayElem(e, 0)) return c + join("void", "*" + inner);
+        saved := h.ptrDepth;
+        h.ptrDepth = 0;
+        res := ro ? h.roDeclarator(e, "(*" + inner + ")") : h.declarator(e, "(*" + inner + ")");
+        h.ptrDepth = saved;
+        return res;
+    }
+    if (ro && (e.kind == ast.TK.Ptr || (e.kind == ast.TK.Buffer && e.len == -2))) return h.declarator(e, "const *" + inner);
+    return c + h.declarator(e, "*" + inner);
+}
+
+func (h *header) incompleteArrayElem(t *ast.Type, depth int) bool {
+    if (depth > 64) return false;
+    u := check.Underlying(t);
+    for (u.kind == ast.TK.Buffer && u.len > 0) u = check.Underlying(u.elem);
+    if (u.kind != ast.TK.Struct || check.IsComplex(u)) return false;
+    key := check.TypeKey(u);
+    if (isSetBool(h.defining, key)) return true;
+    for (_, f := range h.c.FieldsOf(u)) {
+        fu := check.Underlying(f.ty);
+        if (fu.kind == ast.TK.Struct && h.incompleteArrayElem(fu, depth + 1)) return true;
+        if (fu.kind == ast.TK.Buffer && fu.len > 0 && h.incompleteArrayElem(fu, depth + 1)) return true;
+    }
+    return false;
+}
+
+// roDeclarator spells read-only storage of type t around inner: const goes
+// on the elements of arrays, and after the * of a pointer.
+func (h *header) roDeclarator(t *ast.Type, inner string) string {
+    u := check.Underlying(t);
+    if (u.kind == ast.TK.Buffer && u.len > 0) return h.roDeclarator(u.elem, inner + "[" + strconv.Itoa(u.len) + "]");
+    if (u.kind == ast.TK.Ptr || (u.kind == ast.TK.Buffer && u.len == -2)) return h.declarator(t, "const " + inner);
+    return "const " + h.declarator(t, inner);
+}
+
+// spellable reports whether C has a type with t's layout.
+func (h *header) spellable(t *ast.Type, depth int) bool {
+    u := check.Underlying(t);
+    switch (u.kind) {
+    case ast.TK.Bool, ast.TK.Ptr: return true;
+    case ast.TK.Float: return check.CFloatProblem(u) == "";
+    case ast.TK.Int: return check.CIntWidth(u.bits);
+    case ast.TK.Buffer: return u.len == -2 || (u.len > 0 && depth < 64 && h.spellable(u.elem, depth + 1));
+    case ast.TK.Struct: return check.CStructProblem(h.c, u) == "";
+    }
+    return false;
+}
+
+// funcPointer spells a C function pointer of signature ft.
+func (h *header) funcPointer(ft *ast.Type, inner string) string {
+    h.ptrDepth++;
+    defer func() { h.ptrDepth--; }();
+    return h.result(ft, "(*" + inner + ")(" + h.params(ft, make([]*ast.Node)) + ")");
+}
+
+func (h *header) result(ft *ast.Type, inner string) string {
+    if (len(ft.results) == 0) return "void " + inner;
+    return h.declarator(ft.results[0], inner);
+}
+
+func (h *header) params(ft *ast.Type, names []*ast.Node) string {
+    if (len(ft.params) == 0) return "void";
+    b: util.Buf;
+    used := make(map[string]bool);
+    for (i, p := range ft.params) {
+        if (i > 0) b.Add(", ");
+        name := "";
+        if (i < len(names) && names[i].name != "" && names[i].name != "_") {
+            name = cIdent(names[i].name);
+            if (cKeyword(name) || cImplementationName(name)) name = "";
+            else name = uniqueName(&used, name);
+        }
+        b.Add(h.declarator(p, name));
+    }
+    return b.String();
+}
+
+// structRef is "struct tag" (or "union tag") for a C-compatible struct,
+// defining it (and the structs it holds) the first time.
+func (h *header) structRef(u *ast.Type) string {
+    key := check.TypeKey(u);
+    kw := u.sym.isUnion ? "union " : "struct ";
+    tag, ok := h.tags[key];
+    if (!ok) {
+        // an anonymous struct outside a field (a parameter, a result, behind
+        // a pointer) gets a tag: C++ rejects a definition in a parameter, and
+        // in C two spellings of it would be different types
+        tag = u.sym.anon ? "ocean_anon" : cDeclarationName(check.TypeString(u));
+        _, taken := h.owners[tag];
+        if (taken && !u.sym.anon && !strings.HasPrefix(tag, cIdent(u.sym.pkg.name) + "_"))
+            tag = cDeclarationName(u.sym.pkg.name + "_" + tag);
+        base := tag;
+        for (n := 2; ; n++) {
+            _, clash := h.owners[tag];
+            if (!clash) break;
+            tag = base + "_" + strconv.Itoa(n);
+        }
+        h.tags[key] = tag;
+        h.owners[tag] = key;
+    }
+    if (isSetBool(h.defining, key)) {
+        if (!isSetBool(h.forward, key)) {
+            h.forward[key] = true;
+            h.structs.Add(kw).Add(tag).Add(";\n\n");
+        }
+        return kw + tag;
+    }
+    if (!isSetBool(h.defined, key)) {
+        if (h.ptrDepth > 0) {
+            if (!isSetBool(h.forward, key)) {
+                h.forward[key] = true;
+                h.structs.Add(kw).Add(tag).Add(";\n\n");
+                h.pending.append(u);
+            }
+            return kw + tag;
+        }
+        h.defined[key] = true;
+        h.defining[key] = true;
+        saved := h.ptrDepth;
+        h.ptrDepth = 0;   // its fields are held by value
+        body := h.body(u);
+        h.ptrDepth = saved;
+        delete(h.defining, key);
+        h.structs.Add(kw).Add(tag).Add(" ").Add(body).Add(";\n\n");
+    }
+    return kw + tag;
+}
+
+// definePending defines the structs declared forward, and those they lead to.
+func (h *header) definePending() {
+    for (i := 0; i < len(h.pending); i++) {
+        saved := h.ptrDepth;
+        h.ptrDepth = 0;
+        h.structRef(h.pending[i]);
+        h.ptrDepth = saved;
+    }
+    h.pending = make([]*ast.Type);
+}
+
+func isSetBool(m map[string]bool, k string) bool { v, ok := m[k]; return ok && v; }
+
+// uniqueName returns name, or name_2, name_3, ... when an earlier member of
+// the same struct or parameter list already has its C spelling, and records
+// it in used (a pointer: maps are values) (cIdent turns
+// é and è both into _, and cDeclarationName turns class into class_).
+func uniqueName(used *map[string]bool, name string) string {
+    n := name;
+    for (k := 2; isSetBool(*used, n); k++) n = name + "_" + strconv.Itoa(k);
+    (*used)[n] = true;
+    return n;
+}
+
+// body is a struct's field list in braces; an unnamed field of an anonymous
+// struct type is a C11 anonymous member. A blank padding field is a named
+// member (C has no unnamed fields other than bitfields), and pack and
+// align(n) are GCC and Clang's packed and aligned member attributes, which
+// they match (SPEC §6.7.4).
+func (h *header) body(u *ast.Type) string {
+    b: util.Buf;
+    b.Add("{");
+    used := make(map[string]bool);
+    for (_, m := range h.view(u).members) {
+        name := m.name;
+        if (name != "" && !m.pad) name = cDeclarationName(name);
+        if (name != "") name = uniqueName(&used, name);
+        mu := check.Underlying(m.ty);
+        if (mu.kind == ast.TK.Struct && mu.sym.anon && !check.IsComplex(mu)) {
+            // a field of an anonymous struct type is defined in place (a C11
+            // anonymous member when the field is unnamed too)
+            b.Add(" ").Add(mu.sym.isUnion ? "union " : "struct ").Add(h.body(mu));
+            if (name != "") b.Add(" ").Add(name);
+        } else b.Add(" ").Add(h.declarator(m.ty, name));
+        if (name != "") b.Add(memberAttrs(m.pack, m.align));
+        b.Add(";");
+    }
+    b.Add(" }");
+    return b.String();
+}
+
+// memberAttrs spells a field's pack and align(n) as C member attributes:
+// packed gives alignment 1, which aligned(n) then raises to exactly n.
+func memberAttrs(pack bool, align int) string {
+    if (pack && align > 0) return " __attribute__((packed, aligned(" + strconv.Itoa(align) + ")))";
+    if (pack) return " __attribute__((packed))";
+    if (align > 0) return " __attribute__((aligned(" + strconv.Itoa(align) + ")))";
+    return "";
+}
+
+// ---- blank fields ----
+//
+// A blank field is padding to Ocean, which the C convention ignores when it
+// passes a struct, but C has no unnamed members: a padding member would be
+// passed as data. So the header writes a struct's blank fields as nothing
+// when C pads the same bytes by itself, and otherwise as padding members of
+// types the target passes as Ocean passes the padding: bytes, or on x86-64
+// float types, which keep an eightbyte of floats SSE. Each way is checked by laying out
+// and lowering the C struct (check.SyntheticStruct, backend.CFootprint); when
+// none passes the struct as Ocean does, its definition keeps bytes (for use
+// through pointers) and extern funcs passing it by value are left out.
+
+// member is one member the header writes for a struct: an Ocean field, or
+// padding standing for blank fields.
+struct member {
+    name string;
+    ty *ast.Type;    // the type written
+    syn *ast.Type;   // its C view: nested structs as the header writes them
+    pack bool;
+    align int;
+    off int;         // the Ocean offset (a field's)
+    pad bool;
+}
+
+// view is how the header writes a struct: its members, a synthetic type laid
+// out and passed as C will, and whether C passes it by value differently.
+struct view { members []*member; ty *ast.Type; mismatch bool; }
+
+func sameType(a *ast.Type, b *ast.Type) bool { return (a -> int) == (b -> int); }
+
+func (h *header) view(u *ast.Type) *view {
+    key := check.TypeKey(u);
+    if (v, ok := h.views[key]; ok) return v;
+    v := new(view);
+    h.views[key] = v;
+    fields := h.c.FieldsOf(u);
+    places := h.c.StructLayoutOf(u).places;
+    isUnion := u.sym.isUnion;
+    real := make([]*member);
+    blanks := false; changed := false;
+    for (i, f := range fields) {
+        if (check.IsBlankField(f)) { blanks = true; continue; }
+        m := new(member);
+        m.name = f.name; m.ty = f.ty; m.pack = f.pack; m.align = f.align;
+        m.off = i < len(places) ? places[i].offset : 0;
+        m.syn = h.synType(f.ty);
+        if (!sameType(m.syn, f.ty)) changed = true;
+        real.append(m);
+    }
+    v.members = real; v.ty = u;
+    if (!blanks && !changed) return v;
+    size := h.c.SizeOf(u); align := h.c.AlignOf(u);
+    tg := util.BuildTarget();
+    // the plainest first: no padding, bytes, then (x86-64 only) float types
+    ways := []string{"natural", "bytes"};
+    if (!isUnion && tg.arch == "x86_64" && tg.system != "windows") ways.append("float");
+    found := false;
+    for (_, way := range ways) {
+        ms := h.padded(real, way, isUnion, size, align);
+        syn, ok := h.synthesize(u, ms, isUnion, size, align);
+        if (!ok) continue;
+        same := backend.CFootprint(h.c, u, false) == backend.CFootprint(h.c, syn, false) &&
+            backend.CFootprint(h.c, u, true) == backend.CFootprint(h.c, syn, true);
+        if (same || !found) { v.members = ms; v.ty = syn; v.mismatch = !same; found = true; }
+        if (same) return v;
+    }
+    return v;
+}
+
+// synType is t as the header writes it: a struct (or a buffer of them) holding
+// blank fields becomes its C view; pointers and scalars stay.
+func (h *header) synType(t *ast.Type) *ast.Type {
+    u := check.Underlying(t);
+    if (u.kind == ast.TK.Struct && !check.IsComplex(u)) return h.view(u).ty;
+    if (u.kind == ast.TK.Buffer && u.len > 0) {
+        e := h.synType(u.elem);
+        if (sameType(e, u.elem)) return t;
+        return check.BufferOf(e, u.len);
+    }
+    return t;
+}
+
+// padded lists the members for one way of writing the blank fields:
+// "natural" leaves them out, "float" pads with float types where they fit and
+// bytes elsewhere, "bytes" pads with bytes.
+func (h *header) padded(real []*member, way string, isUnion bool, size int, align int) []*member {
+    ms := make([]*member);
+    k := 0;
+    if (isUnion) {
+        for (_, m := range real) ms.append(cloneMember(m));
+        if (way != "natural") ms.append(padMember(&k, check.BufferOf(check.TU8(), size), 0));
+        return ms;
+    }
+    // pad only what C does not: a gap the next field's alignment explains,
+    // or tail padding to the struct's alignment, is left to C
+    cur := 0;
+    for (_, m := range real) {
+        if (way != "natural" && m.off > cur && roundUp(cur, h.cFieldAlign(m)) != m.off) ms.append(padRun(&k, cur, m.off, way, align)...);
+        ms.append(cloneMember(m));
+        if (m.off + h.c.SizeOf(m.ty) > cur) cur = m.off + h.c.SizeOf(m.ty);
+    }
+    if (way != "natural" && roundUp(cur, align) != size) ms.append(padRun(&k, cur, size, way, align)...);
+    return ms;
+}
+
+// cFieldAlign is the alignment C gives a member with its attributes: its
+// type's, 1 when packed, raised (or set, when packed) by aligned(n).
+func (h *header) cFieldAlign(m *member) int {
+    a := m.pack ? 1 : h.c.AlignOf(m.syn);
+    if (m.align > 0 && (m.pack || m.align > a)) a = m.align;
+    return a;
+}
+
+func roundUp(n int, a int) int { return a <= 1 ? n : (n + a - 1) / a * a; }
+
+func cloneMember(m *member) *member {
+    n := new(member);
+    n.name = m.name; n.ty = m.ty; n.syn = m.syn; n.pack = m.pack; n.align = m.align; n.off = m.off; n.pad = m.pad;
+    return n;
+}
+
+func padMember(k *int, t *ast.Type, off int) *member {
+    m := new(member);
+    m.name = "_ocean_pad" + strconv.Itoa(*k);
+    *k = *k + 1;
+    m.ty = t; m.syn = t; m.off = off; m.pad = true;
+    return m;
+}
+
+// padRun pads bytes [from, to): with "float", doubles, floats and 16-bit
+// floats where their alignment (within the struct's) fits, which an x86-64
+// eightbyte of floats keeps SSE; bytes elsewhere.
+func padRun(k *int, from int, to int, way string, align int) []*member {
+    out := make([]*member);
+    p := from; run := -1;
+    for (p < to) {
+        t := zero(*ast.Type); n := 0;
+        if (way == "float") {
+            if (p % 8 == 0 && to - p >= 8 && align >= 8) { t = check.TFloat(); n = 8; }
+            else if (p % 4 == 0 && to - p >= 4 && align >= 4) { t = check.TF32(); n = 4; }
+            else if (p % 2 == 0 && to - p >= 2 && align >= 2) { t = check.TF16(); n = 2; }
+        }
+        if (n == 0) { if (run < 0) run = p; p++; continue; }
+        if (run >= 0) { out.append(bytePad(k, run, p)); run = -1; }
+        out.append(padMember(k, t, p));
+        p += n;
+    }
+    if (run >= 0) out.append(bytePad(k, run, p));
+    return out;
+}
+
+func bytePad(k *int, from int, to int) *member {
+    if (to - from == 1) return padMember(k, check.TU8(), from);
+    return padMember(k, check.BufferOf(check.TU8(), to - from), from);
+}
+
+// synthesize makes the C view of members and checks that C lays it out as
+// Ocean lays out the struct: the same size and alignment (raising the first
+// member's alignment when blank fields set the struct's), and every field at
+// its Ocean offset.
+func (h *header) synthesize(u *ast.Type, ms []*member, isUnion bool, size int, align int) (*ast.Type, bool) {
+    if (len(ms) == 0) return u, false;
+    syn := h.synStruct(u, ms, isUnion);
+    if (h.c.AlignOf(syn) < align) {
+        f := ms[0];
+        if (f.pack || f.align < align) f.align = align;
+        syn = h.synStruct(u, ms, isUnion);
+    }
+    if (h.c.SizeOf(syn) != size || h.c.AlignOf(syn) != align) return syn, false;
+    places := h.c.StructLayoutOf(syn).places;
+    for (i, m := range ms) {
+        if (i >= len(places) || (!isUnion && places[i].offset != m.off)) return syn, false;
+    }
+    return syn, true;
+}
+
+func (h *header) synStruct(u *ast.Type, ms []*member, isUnion bool) *ast.Type {
+    fs := make([]*ast.FieldInfo);
+    for (_, m := range ms) {
+        f := new(ast.FieldInfo);
+        f.name = m.name == "" ? "_ocean_anon" : m.name;
+        f.ty = m.syn; f.pack = m.pack; f.align = m.align;
+        fs.append(f);
+    }
+    return h.c.SyntheticStruct(u.sym.name + "_c", isUnion, fs);
+}
+
+// byValueProblem explains why C callers using the header would pass a struct
+// parameter or result of ft differently from Ocean (also through extern func
+// types it takes or returns), or returns "".
+func (h *header) byValueProblem(ft *ast.Type, seen *map[int]bool) string {
+    if (_, had := (*seen)[ft -> int]; had) return "";
+    (*seen)[ft -> int] = true;
+    all := make([]*ast.Type);
+    all.append(ft.params...);
+    all.append(ft.results...);
+    for (_, t := range all) {
+        u := check.Underlying(t);
+        if (u.kind == ast.TK.Struct && !check.IsComplex(u) && h.view(u).mismatch)
+            return "C would pass " + check.TypeString(t) + " by value differently from Ocean on this target, since no C spelling of the padding its blank fields stand for is passed as padding here; pass a pointer";
+        if (why := h.callbackProblem(t, seen); why != "") return why;
+    }
+    return "";
+}
+
+// callbackProblem applies byValueProblem to the callbacks t reaches: itself,
+// behind pointers and buffers (*extern func(F) F), or in struct fields
+// (ops *Ops holding apply extern func(F) F). C calls each with F by value.
+func (h *header) callbackProblem(t *ast.Type, seen *map[int]bool) string {
+    u := check.Underlying(t);
+    if (_, had := (*seen)[u -> int]; had) return "";
+    (*seen)[u -> int] = true;
+    if (check.IsCFunc(u)) return h.byValueProblem(check.Underlying(u.elem), seen);
+    if ((u.kind == ast.TK.Ptr || u.kind == ast.TK.Buffer) && (u.elem -> int) != 0)
+        return h.callbackProblem(u.elem, seen);
+    if (u.kind != ast.TK.Struct || check.IsComplex(u)) return "";
+    for (_, f := range h.c.FieldsOf(u)) {
+        if (why := h.callbackProblem(f.ty, seen); why != "") return why;
+    }
+    return "";
+}
+
+// guardName is the include guard for a header path: FOO_H for out/foo.h.
+func guardName(path string) string {
+    base := filepath.Base(path);
+    b: util.Buf;
+    for (i := 0; i < len(base); i++) {
+        ch := base[i];
+        if (ch >= 'a' && ch <= 'z') b.Addc(ch - 32);
+        else if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) b.Addc(ch);
+        else b.Addc('_');
+    }
+    g := b.String();
+    if (len(g) == 0 || (g[0] >= '0' && g[0] <= '9') || stdHeaderName(g) || strings.HasPrefix(g, "__"))
+        g = "OCEAN_" + g;
+    return g;
+}
+
+// CHeader is a C header declaring the extern funcs of the program's
+// non-standard packages, importers before the packages they import.
+func CHeader(p *Program, path string) string {
+    h := new(header);
+    h.c = p.checker;
+    h.tags = make(map[string]string);
+    h.owners = make(map[string]string);
+    h.defined = make(map[string]bool);
+    h.defining = make(map[string]bool);
+    h.views = make(map[string]*view);
+    h.forward = make(map[string]bool);
+    h.declarators = make(map[int]bool);
+    h.pending = make([]*ast.Type);
+    decls: util.Buf;
+    declared := make(map[string]bool);   // the C names of the functions declared
+    // the built package first, so its structs keep their own names
+    for (i := len(p.order) - 1; i >= 0; i--) {
+        pkg := p.order[i];
+        if (pkg.std) continue;
+        for (_, s := range pkg.syms) {
+            if (s.kind != ast.SK.Func || !s.cexport || s.ty.kind != ast.TK.Func) continue;
+            seen := make(map[int]bool);
+            if (why := h.byValueProblem(s.ty, &seen); why != "") { decls.Add("/* ").Add(s.name).Add(" is left out: ").Add(why).Add(". */\n"); continue; }
+            // a name C cannot spell (double, or one with non-ASCII letters), or
+            // a symbol other than the name, is declared under a C identifier
+            // bound to the symbol by an assembler label
+            label := "";
+            ident := cDeclarationName(s.name);
+            ident = uniqueName(&declared, ident);
+            if (ident != s.name || s.cname != "") label = " __asm__(\"" + check.CSymbolKey(s) + "\")";
+            decls.Add(h.result(s.ty, ident + "(" + h.params(s.ty, s.node.list) + ")")).Add(label).Add(";\n");
+            h.definePending();
+        }
+    }
+    guard := guardName(path);
+    records := h.structs.String();
+    declarations := decls.String();
+    // A guard must also avoid names emitted by this header.
+    for (strings.Contains(records, guard) || strings.Contains(declarations, guard)) guard += "_";
+    out: util.Buf;
+    out.Add("/* Code generated by ocean build --header. DO NOT EDIT. */\n\n");
+    out.Add("#ifndef ").Add(guard).Add("\n#define ").Add(guard).Add("\n\n");
+    out.Add("#include <stdbool.h>\n#include <stdint.h>\n\n");
+    out.Add("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
+    out.Add(records);
+    out.Add(declarations);
+    out.Add("\n#ifdef __cplusplus\n}\n#endif\n\n#endif /* ").Add(guard).Add(" */\n");
+    return out.String();
+}

@@ -1,0 +1,254 @@
+package backend;
+import "github.com/ocean-foundation/ocean/compiler/ast";
+import "github.com/ocean-foundation/ocean/compiler/check";
+import "github.com/ocean-foundation/ocean/compiler/scanner";
+
+// ---- complex<T> (SPEC §6.2.2) ----
+//
+// complex<T> is the builtin struct { re T; im T; }, so it is stored, copied,
+// compared and passed to C as a struct of two floats. Its arithmetic is done
+// part by part in T, or in f32 for complex<f16> (rounded back, as f16 is):
+// the textbook product, and power-of-two prescaled Smith's quotient, which
+// avoids overflow and subnormal underflow without extra rounding on normal
+// inputs. NaN results are not recovered as C's Annex G does.
+
+// complexWork is the float type complex<T>'s arithmetic is done in.
+func complexWork(e *ast.Type) *ast.Type { return is16(e) ? check.TF32() : e; }
+
+// complexPartAddr is the address of part i (0 re, 1 im) of the complex at p.
+func complexPartAddr(g *Gen, p string, e *ast.Type, i int) string {
+    r := gep(g, p, i * sizeOf(g, e));
+    if (isLow(g, p)) g.fn.low[r] = true;
+    return r;
+}
+
+// complexParts gives v's real and imaginary parts in the work type of complex
+// type ct; a real v (of ct's part type) has no imaginary part.
+func complexParts(g *Gen, v V, ct *ast.Type) (string, string) {
+    e := check.ComplexElem(ct);
+    w := complexWork(e);
+    if (!check.IsComplex(v.t)) return numConv(g, v.r, v.t, w), floatLit(w, false);
+    re := load(g, e, complexPartAddr(g, v.r, e, 0)).r;
+    im := load(g, e, complexPartAddr(g, v.r, e, 1)).r;
+    return numConv(g, re, e, w), numConv(g, im, e, w);
+}
+
+// complexStore stores parts already in ct's component type e.
+func complexStore(g *Gen, ct *ast.Type, re string, im string) V {
+    e := check.ComplexElem(ct);
+    p := alloca(g, ct);
+    emit(g, "store " + ll(e) + " " + re + ", ptr " + complexPartAddr(g, p, e, 0));
+    emit(g, "store " + ll(e) + " " + im + ", ptr " + complexPartAddr(g, p, e, 1));
+    return freshV(g, p, ct);
+}
+
+// complexMake stores parts (in the work type) as a new complex of type ct.
+func complexMake(g *Gen, ct *ast.Type, re string, im string) V {
+    e := check.ComplexElem(ct);
+    w := complexWork(e);
+    return complexStore(g, ct, numConv(g, re, w, e), numConv(g, im, w, e));
+}
+
+func fop(g *Gen, op string, w *ast.Type, x string, y string) string {
+    r := tmp(g);
+    emit(g, r + " = " + op + " " + ll(w) + " " + x + ", " + y);
+    return r;
+}
+
+// fabsOf calls llvm.fabs for the work type w.
+func fabsOf(g *Gen, w *ast.Type, x string) string {
+    suffix := ll(w) == "float" ? "f32" : ll(w) == "double" ? "f64" : ll(w) == "x86_fp80" ? "f80" : "f128";
+    name := "llvm.fabs." + suffix;
+    declareSat(g, name, ll(w), ll(w));
+    r := tmp(g);
+    emit(g, r + " = call " + ll(w) + " @" + name + "(" + ll(w) + " " + x + ")");
+    return r;
+}
+
+// pow2Lit returns the exact LLVM IR floating-point literal for 2^exp in work type w.
+func pow2Lit(w *ast.Type, exp int) string {
+    t := ll(w);
+    if (t == "float" || t == "double") {
+        bits := ((exp + 1023) -> uint) << 52;
+        return "0x" + hex16(bits);
+    }
+    hex4 := func(v int) string {
+        out := make([]i8);
+        for (i := 3; i >= 0; i--) out.append("0123456789ABCDEF"[(v >> (i * 4)) & 15]);
+        return out -> string;
+    };
+    biased := exp + 16383;
+    if (t == "x86_fp80") return "0xK" + hex4(biased) + "8000000000000000";
+    return "0xL0000000000000000" + hex4(biased) + "000000000000";
+}
+
+// complexPrescale scales (x, y) by an exact power of two when max(|x|, |y|)
+// approaches subnormal underflow, and (when allowDown is true) overflow,
+// leaving normal values untouched (scale = 1.0). Returns (scaledX, scaledY,
+// scale, 1/scale, isHi).
+func complexPrescale(g *Gen, w *ast.Type, x string, y string, allowDown bool) (string, string, string, string, string) {
+    hiExp := 1021; loExp := -960; upExp := 64;
+    if (w.bits == 32) { hiExp = 125; loExp = -100; upExp = 32; }
+    else if (w.bits == 80) { hiExp = 16381; loExp = -16300; upExp = 80; }
+    else if (w.bits == 128) { hiExp = 16381; loExp = -16250; upExp = 128; }
+    ty := ll(w);
+    ax := fabsOf(g, w, x);
+    ay := fabsOf(g, w, y);
+    gt := tmp(g); emit(g, gt + " = fcmp ogt " + ty + " " + ax + ", " + ay);
+    mx := tmp(g); emit(g, mx + " = select i1 " + gt + ", " + ty + " " + ax + ", " + ty + " " + ay);
+    isHi := tmp(g); emit(g, isHi + " = fcmp ogt " + ty + " " + mx + ", " + pow2Lit(w, hiExp));
+    isPos := tmp(g); emit(g, isPos + " = fcmp ogt " + ty + " " + mx + ", " + floatLit(w, false));
+    isLt := tmp(g); emit(g, isLt + " = fcmp olt " + ty + " " + mx + ", " + pow2Lit(w, loExp));
+    isLo := tmp(g); emit(g, isLo + " = and i1 " + isPos + ", " + isLt);
+    one := pow2Lit(w, 0);
+    s1 := one;
+    i1 := one;
+    if (allowDown) {
+        s1 = tmp(g); emit(g, s1 + " = select i1 " + isHi + ", " + ty + " " + pow2Lit(w, -2) + ", " + ty + " " + one);
+        i1 = tmp(g); emit(g, i1 + " = select i1 " + isHi + ", " + ty + " " + pow2Lit(w, 2) + ", " + ty + " " + one);
+    }
+    sc := tmp(g); emit(g, sc + " = select i1 " + isLo + ", " + ty + " " + pow2Lit(w, upExp) + ", " + ty + " " + s1);
+    inv := tmp(g); emit(g, inv + " = select i1 " + isLo + ", " + ty + " " + pow2Lit(w, -upExp) + ", " + ty + " " + i1);
+    return fop(g, "fmul", w, x, sc), fop(g, "fmul", w, y, sc), sc, inv, isHi;
+}
+
+func fselect(g *Gen, w *ast.Type, cond string, a string, b string) string {
+    r := tmp(g);
+    emit(g, r + " = select i1 " + cond + ", " + ll(w) + " " + a + ", " + ll(w) + " " + b);
+    return r;
+}
+
+// isSubnormalOrZero tests for magnitudes below the minimum normal value.
+func isSubnormalOrZero(g *Gen, w *ast.Type, value string) string {
+    exp := -16382;
+    if (w.bits == 32) exp = -126;
+    else if (w.bits == 64) exp = -1022;
+    r := tmp(g);
+    emit(g, r + " = fcmp olt " + ll(w) + " " + fabsOf(g, w, value) + ", " + pow2Lit(w, exp));
+    return r;
+}
+
+// smithPart evaluates (a ± b*r)/den. If b*r loses precision to underflow
+// and |den| < 1, divide the ratio first so that the product keeps its bits.
+func smithPart(g *Gen, w *ast.Type, op string, a string, b string, r string, den string, ratioOverDen string, smallDen string) string {
+    product := fop(g, "fmul", w, b, r);
+    normal := fop(g, "fdiv", w, fop(g, op, w, a, product), den);
+    recoverProduct := tmp(g);
+    emit(g, recoverProduct + " = and i1 " + smallDen + ", " + isSubnormalOrZero(g, w, product));
+    scaled := fop(g, op, w, fop(g, "fdiv", w, a, den), fop(g, "fmul", w, b, ratioOverDen));
+    return fselect(g, w, recoverProduct, scaled, normal);
+}
+
+// complexDivOrdered computes (a + bi) / (c + di) assuming |d| <= |c|,
+// handling real divisors, subnormal ratios and products, and huge numerators
+// without downscaling a tiny partner component.
+func complexDivOrdered(g *Gen, w *ast.Type, a string, b string, c string, d string, numHi string) (string, string) {
+    ty := ll(w);
+    z := floatLit(w, false);
+    r := fop(g, "fdiv", w, d, c);
+    den := fop(g, "fadd", w, c, fop(g, "fmul", w, d, r));
+    denAbs := fabsOf(g, w, den);
+    one := pow2Lit(w, 0);
+    smallDen := tmp(g);
+    emit(g, smallDen + " = fcmp olt " + ty + " " + denAbs + ", " + one);
+    ratioOverDen := fop(g, "fdiv", w, r, den);
+    reN := smithPart(g, w, "fadd", a, b, r, den, ratioOverDen, smallDen);
+    imN := smithPart(g, w, "fsub", b, a, r, den, ratioOverDen, smallDen);
+    // Huge numerator: divide by den first to prevent a + b*r overflow
+    aDiv := fop(g, "fdiv", w, a, den);
+    bDiv := fop(g, "fdiv", w, b, den);
+    reH := fop(g, "fadd", w, aDiv, fop(g, "fmul", w, bDiv, r));
+    imH := fop(g, "fsub", w, bDiv, fop(g, "fmul", w, aDiv, r));
+    // Dividing first can overflow when |den| < 1, even if the two
+    // terms cancel enough to make their quotient finite.
+    largeDen := tmp(g);
+    emit(g, largeDen + " = fcmp oge " + ty + " " + denAbs + ", " + one);
+    divideFirst := tmp(g);
+    emit(g, divideFirst + " = and i1 " + numHi + ", " + largeDen);
+    reMain := fselect(g, w, divideFirst, reH, reN);
+    imMain := fselect(g, w, divideFirst, imH, imN);
+    // Real divisor (d == 0) and a ratio that lost bits to underflow.
+    aC := fop(g, "fdiv", w, a, c);
+    bC := fop(g, "fdiv", w, b, c);
+    dbC := fop(g, "fmul", w, d, bC);
+    daC := fop(g, "fmul", w, d, aC);
+    reUN := fop(g, "fdiv", w, fop(g, "fadd", w, a, dbC), c);
+    imUN := fop(g, "fdiv", w, fop(g, "fsub", w, b, daC), c);
+    reUH := fop(g, "fadd", w, aC, fop(g, "fdiv", w, dbC, c));
+    imUH := fop(g, "fsub", w, bC, fop(g, "fdiv", w, daC, c));
+    reU := fselect(g, w, numHi, reUH, reUN);
+    imU := fselect(g, w, numHi, imUH, imUN);
+    dZero := tmp(g); emit(g, dZero + " = fcmp oeq " + ty + " " + d + ", " + z);
+    // the ratio lost bits only when a large |c| shrank d: with |c| <= 1,
+    // d / c is no smaller than d and the main path keeps every bit
+    rTiny := tmp(g);
+    cLarge := tmp(g);
+    emit(g, cLarge + " = fcmp ogt " + ty + " " + fabsOf(g, w, c) + ", " + one);
+    emit(g, rTiny + " = and i1 " + isSubnormalOrZero(g, w, r) + ", " + cLarge);
+    re := fselect(g, w, dZero, aC, fselect(g, w, rTiny, reU, reMain));
+    im := fselect(g, w, dZero, bC, fselect(g, w, rTiny, imU, imMain));
+    return re, im;
+}
+
+// complexArith computes a op b (+ - * /) for complex result type ct.
+func complexArith(g *Gen, op scanner.Kind, a V, b V, ct *ast.Type) V {
+    w := complexWork(check.ComplexElem(ct));
+    ar, ai := complexParts(g, a, ct);
+    br, bi := complexParts(g, b, ct);
+    switch (op) {
+    case scanner.Kind.Plus: return complexMake(g, ct, fop(g, "fadd", w, ar, br), fop(g, "fadd", w, ai, bi));
+    case scanner.Kind.Minus: return complexMake(g, ct, fop(g, "fsub", w, ar, br), fop(g, "fsub", w, ai, bi));
+    case scanner.Kind.Star:
+        // (a + bi)(c + di) = (ac - bd) + (ad + bc)i
+        re := fop(g, "fsub", w, fop(g, "fmul", w, ar, br), fop(g, "fmul", w, ai, bi));
+        im := fop(g, "fadd", w, fop(g, "fmul", w, ar, bi), fop(g, "fmul", w, ai, br));
+        return complexMake(g, ct, re, im);
+    }
+    // Power-of-two prescaled Baudin-Smith division: prescale subnormal
+    // numerators up only (preserving tiny partner components alongside huge
+    // ones), and prescale divisors against overflow/underflow.
+    sar, sai, _, invNum, numHi := complexPrescale(g, w, ar, ai, false);
+    sbr, sbi, sDen, _, _ := complexPrescale(g, w, br, bi, true);
+    ge := tmp(g); emit(g, ge + " = fcmp oge " + ll(w) + " " + fabsOf(g, w, sbr) + ", " + fabsOf(g, w, sbi));
+    re1, im1 := complexDivOrdered(g, w, sar, sai, sbr, sbi, numHi);
+    nsar := tmp(g); emit(g, nsar + " = fneg " + ll(w) + " " + sar);
+    nsbr := tmp(g); emit(g, nsbr + " = fneg " + ll(w) + " " + sbr);
+    re2, im2 := complexDivOrdered(g, w, sai, nsar, sbi, nsbr, numHi);
+    re0 := fselect(g, w, ge, re1, re2);
+    im0 := fselect(g, w, ge, im1, im2);
+    scaleOut := fop(g, "fmul", w, sDen, invNum);
+    return complexMake(g, ct, fop(g, "fmul", w, re0, scaleOut), fop(g, "fmul", w, im0, scaleOut));
+}
+
+// complexNeg negates both parts.
+func complexNeg(g *Gen, v V, ct *ast.Type) V {
+    w := complexWork(check.ComplexElem(ct));
+    re, im := complexParts(g, v, ct);
+    nr := tmp(g); emit(g, nr + " = fneg " + ll(w) + " " + re);
+    ni := tmp(g); emit(g, ni + " = fneg " + ll(w) + " " + im);
+    return complexMake(g, ct, nr, ni);
+}
+
+// complexConv converts v (a complex of any part type, or a real number) to
+// complex type ct, part by part.
+func complexConv(g *Gen, v V, ct *ast.Type) V {
+    e := check.ComplexElem(ct);
+    if (!check.IsComplex(v.t)) return complexStore(g, ct, numConv(g, v.r, v.t, e), floatLit(e, false));
+    se := check.ComplexElem(v.t);
+    re := load(g, se, complexPartAddr(g, v.r, se, 0)).r;
+    im := load(g, se, complexPartAddr(g, v.r, se, 1)).r;
+    return complexStore(g, ct, numConv(g, re, se, e), numConv(g, im, se, e));
+}
+
+// complexBuiltin lowers complex(re, im), real(z) and imag(z).
+func complexBuiltin(g *Gen, n *ast.Node, t *ast.Type) V {
+    if (n.text == "complex") {
+        e := check.ComplexElem(t);
+        re := conv(g, genExpr(g, n.list[0]), e);
+        im := conv(g, genExpr(g, n.list[1]), e);
+        return complexStore(g, t, re.r, im.r);
+    }
+    z := genExpr(g, n.list[0]);
+    e := check.ComplexElem(z.t);
+    return load(g, e, complexPartAddr(g, z.r, e, n.text == "real" ? 0 : 1));
+}

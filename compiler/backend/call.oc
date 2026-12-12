@@ -29,7 +29,9 @@ func argValues(g *Gen, n *ast.Node, ft *ast.Type) []V {
         }
         return out;
     }
-    for (i := 0; i < fixed && i < len(n.list); i++) out.append(argValue(g, n.list[i], params[i]));
+    for (i := 0; i < fixed && i < len(n.list); i++) {
+        out.append(argValue(g, n.list[i], params[i]));
+    }
     if (ft.variadic) {
         vt := params[len(params) - 1];
         extra := make([]V);
@@ -45,9 +47,19 @@ func argValues(g *Gen, n *ast.Node, ft *ast.Type) []V {
 
 // argValue evaluates one argument. Sized buffers are raw storage passed by
 // address (the callee aliases the caller's elements); others are owned copies.
+// Const storage is passed as a copy, since the callee may write its buffer
+// and the caller can never see a const change. The checker rejects a buffer
+// in a packed field below its alignment, so the address is always aligned.
 func argValue(g *Gen, a *ast.Node, pt *ast.Type) V {
     if (isSizedBuffer(pt)) {
-        v := isLvalue(a) ? mkV(addrOf(g, a), pt) : genExpr(g, a);
+        v: V;
+        lvalue := isLvalue(a);
+        if (lvalue) v = mkV(addrOf(g, a), pt);
+        else v = genExpr(g, a);
+        if (isLow(g, v.r) && alignOf(g, pt) > 1) {
+            fail(g, a, "cannot pass a buffer in a packed field to a sized buffer parameter, which borrows its storage; copy it to a local first");
+        }
+        if (lvalue && check.ConstPath(a)) v = copyV(g, v);
         v.borrowed = true;
         return v;
     }
@@ -64,7 +76,7 @@ func packVariadic(g *Gen, vt *ast.Type, items []V, spread *ast.Node) V {
     elem := under(vt).elem;
     es := sizeOf(g, elem);
     arr := tmp(g);
-    emit(g, arr + " = call ptr @oc_arr_new(i64 " + itoa(len(items)) + ", i64 " + itoa(es) + ", i64 0)");
+    emitArrNew(g, arr, itoa(len(items)), elem, "0");
     if (len(items) > 0) {
         data := tmp(g);
         emit(g, data + " = call ptr @oc_arr_data(ptr " + arr + ")");
@@ -102,7 +114,7 @@ func packVariadicConverted(g *Gen, slot string, data string, count string, sourc
     ep := gepDyn(g, data, i, sizeOf(g, source));
     ev := copyV(g, conv(g, load(g, source, ep), elem));
     dst := tmp(g);
-    emit(g, dst + " = call ptr @oc_arr_push(ptr " + slot + ", i64 " + itoa(sizeOf(g, elem)) + ")");
+    emitArrPush(g, dst, slot, elem);
     store(g, elem, dst, ev);
     i2 := tmp(g); emit(g, i2 + " = add i64 " + i + ", 1");
     emit(g, "store i64 " + i2 + ", ptr " + idx);
@@ -175,6 +187,7 @@ func genCall(g *Gen, n *ast.Node, t *ast.Type) V {
         if (pin != "") emit(g, "call void @oc_drop(ptr " + pin + ", ptr @oc_type_envpin)");
         return r;
     case ast.Sem.CallExtern: return genExternCall(g, n, t);
+    case ast.Sem.CallCFunc: return genCFuncCall(g, n, t);
     case ast.Sem.CallBuiltin: return genBuiltin(g, n, t);
     case ast.Sem.CallEnum: return genEnumCall(g, n, t);
     }
@@ -310,74 +323,102 @@ func genIfaceCall(g *Gen, n *ast.Node, t *ast.Type) V {
 
 func cParam(t *ast.Type) string {
     u := under(t);
-    if (u.kind == ast.TK.Bool) return "i1 zeroext";
-    if (u.kind == ast.TK.Int && u.bits < 32) return ll(u) + (u.signed ? " signext" : " zeroext");
+    if (u.kind == ast.TK.Bool) return cNarrowExt() == "none" ? "i1" : "i1 zeroext";
+    if (u.kind == ast.TK.Int && u.bits < 32) return ll(u) + (cNarrowExt() != "all" ? "" : u.signed ? " signext" : " zeroext");
+    if (u.kind == ast.TK.Int && u.bits == 32 && cABI() == "riscv") return ll(u) + " signext"; // RV64 sign-extends every 32-bit int
     return ll(u);
 }
-// cRet is the C result with its extension attribute first, as call sites and
-// declarations require (e.g. "zeroext i1").
-func cRet(results []*ast.Type) string {
-    if (len(results) == 0) return "void";
-    return cExt(results[0]) + ll(under(results[0]));
-}
-
 func genExternCall(g *Gen, n *ast.Node, t *ast.Type) V {
     s := n.sym;
     ft := s.ty;
-    sig := cRet(ft.results) + " (";
-    for (i, p := range ft.params) { if (i > 0) sig += ", "; sig += ll(under(p)); } // no attributes in a function type
-    if (ft.variadic) sig += len(ft.params) > 0 ? ", ..." : "...";
-    sig += ")";
     declareExtern(g, s);
     if (ft.variadic && needsFFI(g, n, ft)) return genFFICall(g, n, t);
+    sig := cSigOf(g, ft);
+    args, dups := cCallArgs(g, n, ft, sig);
+    setSite(g, n);
+    res := cEmitCall(g, s, sig, args, t);
+    cdupRelease(g, dups);
+    return res;
+}
+
+// genCFuncCall calls through an extern func value (§6.13), panicking like an
+// uninitialized function value when it is null.
+func genCFuncCall(g *Gen, n *ast.Node, t *ast.Type) V {
+    fv := genExpr(g, n.a);
+    ft := under(fv.t).elem;
+    c := tmp(g); emit(g, c + " = icmp eq ptr " + fv.r + ", null");
+    bad := newLabel(g, "nocfn"); ok := newLabel(g, "cfn");
+    condBr(g, c, bad, ok);
+    label(g, bad);
+    setSite(g, n);
+    emit(g, "call void @oc_uninit_func(i64 " + itoa(site(g, n)) + ")");
+    term(g, "unreachable");
+    label(g, ok);
+    sig := cSigOf(g, ft);
+    args, dups := cCallArgs(g, n, ft, sig);
+    setSite(g, n);
+    res := cEmitCallTo(g, fv.r, sig, args, t);
+    cdupRelease(g, dups);
+    return res;
+}
+
+// CDups is the cell list holding the scratch copies of string data a C call
+// receives (C may write through them), registered for unwind cleanup so a
+// panic during the call releases them too; cdupRelease frees them after.
+struct CDups { slot string; unwind string; }
+
+// cdupPush copies string sv's data for C and records the copy in d.
+func cdupPush(g *Gen, d *CDups, sv V) string {
+    for (sv.t.kind == ast.TK.Ptr) sv = load(g, sv.t.elem, sv.r);
+    r := tmp(g); emit(g, r + " = call ptr @oc_str_cdup(ptr " + sv.r + ")");
+    if (d.slot == "") {
+        d.slot = allocaBytes(g, g.c.PtrSize(), 8);
+        g.fn.allocas.Add("  store ptr null, ptr ").Add(d.slot).Add("\n");
+        if (g.fn.frame != "") {
+            d.unwind = "%loctab." + itoa(len(g.fn.allLocals));
+            l := new(Local); l.slot = "null"; l.isCellList = true;
+            g.fn.allLocals.append(l);
+            emit(g, "store ptr " + d.slot + ", ptr " + d.unwind);
+        }
+    }
+    emit(g, "call void @oc_cell_push(ptr " + d.slot + ", ptr " + r + ", ptr null)");
+    return r;
+}
+
+func cdupRelease(g *Gen, d *CDups) {
+    if (d.slot == "") return;
+    emit(g, "call void @oc_cell_drop(ptr " + d.slot + ")");
+    clearUnwindSlot(g, d.unwind);
+}
+
+// cCallArgs lowers the arguments of a C-convention call; the string copies
+// in the cell list it returns are released after the call (cdupRelease).
+func cCallArgs(g *Gen, n *ast.Node, ft *ast.Type, sig *CSig) (string, *CDups) {
     args := "";
-    cdupSlot := "";
-    cdupUnwind := "";
+    dups := new(CDups);
+    gpr := sig.gpr; fpr := sig.fpr;
     for (i, a := range n.list) {
         if (n.flag && i == len(n.list) - 1 && ft.variadic) { fail(g, a, "expanding arrays into C variadic calls is not supported"); break; }
         v: V;
         if (i < len(ft.params)) {
-            if (a.kind == ast.NK.Member && a.sem == ast.Sem.ArrayData && under(derefType(typeOf(g, a.a))).kind == ast.TK.String) {
-                // C may write through string data: pass a scratch copy registered for unwind cleanup
-                sv := genExpr(g, a.a);
-                for (sv.t.kind == ast.TK.Ptr) sv = load(g, sv.t.elem, sv.r);
-                r := tmp(g); emit(g, r + " = call ptr @oc_str_cdup(ptr " + sv.r + ")");
-                if (cdupSlot == "") {
-                    cdupSlot = allocaBytes(g, g.c.PtrSize(), 8);
-                    g.fn.allocas.Add("  store ptr null, ptr ").Add(cdupSlot).Add("\n");
-                    if (g.fn.frame != "") {
-                        cdupUnwind = "%loctab." + itoa(len(g.fn.allLocals));
-                        l := new(Local); l.slot = "null"; l.isCellList = true;
-                        g.fn.allLocals.append(l);
-                        emit(g, "store ptr " + cdupSlot + ", ptr " + cdupUnwind);
-                    }
-                }
-                emit(g, "call void @oc_cell_push(ptr " + cdupSlot + ", ptr " + r + ", ptr null)");
+            if (stringData(g, a)) {
+                // C may write through string data: pass a scratch copy
+                r := cdupPush(g, dups, genExpr(g, a.a));
                 if (args != "") args += ", ";
-                args += cParam(ft.params[i]) + " " + r;
+                args += cArgText(g, sig.params[i], mkV(r, ft.params[i]));
                 continue;
             }
             v = conv(g, genExpr(g, a), ft.params[i]);
             if (args != "") args += ", ";
-            args += cParam(ft.params[i]) + " " + v.r;
+            args += cArgText(g, sig.params[i], v);
             continue;
         }
-        v = genExpr(g, a);
-        v = promoteVariadic(g, v);
+        if (stringData(g, a)) v = mkV(cdupPush(g, dups, genExpr(g, a.a)), typeOf(g, a));   // a scratch copy, as for fixed arguments
+        else v = genExpr(g, a);
         if (args != "") args += ", ";
-        args += ll(v.t) + " " + v.r;
+        args += cExtraArg(g, v, &gpr, &fpr);
     }
-    setSite(g, n);
-    res: V;
-    res.t = t;
-    callee := ft.variadic ? sig + " @\"" + s.name + "\"" : cRet(ft.results) + " @\"" + s.name + "\"";
-    if (len(ft.results) == 0) emit(g, "call " + callee + "(" + args + ")");
-    else { r := tmp(g); emit(g, r + " = call " + callee + "(" + args + ")"); res.r = r; res.t = ft.results[0]; }
-    if (cdupSlot != "") {
-        emit(g, "call void @oc_cell_drop(ptr " + cdupSlot + ")");
-        clearUnwindSlot(g, cdupUnwind);
-    }
-    return res;
+    return args, dups;
 }
 
 func needsFFI(g *Gen, n *ast.Node, ft *ast.Type) bool {
@@ -401,6 +442,7 @@ func slotKind(t *ast.Type) int {
         return 2;
     }
     if (u.kind == ast.TK.Bool) return 8;
+    if (u.kind == ast.TK.Struct) return 11;   // by address, typed by its descriptor
     return 5;
 }
 
@@ -420,14 +462,41 @@ func slotBits(g *Gen, v V) string {
     return r;
 }
 
-// genFFICall performs a C variadic call through libffi.
-// ffiCapture evaluates the fixed arguments and boxes every extra one.
-func ffiCapture(g *Gen, n *ast.Node) []V {
+// stringData reports whether a is `s.data` of a string, which a C call
+// receives as an isolated copy (§11.6).
+func stringData(g *Gen, a *ast.Node) bool {
+    return a.kind == ast.NK.Member && a.sem == ast.Sem.ArrayData && under(derefType(typeOf(g, a.a))).kind == ast.TK.String;
+}
+
+// ffiCapture evaluates the fixed arguments and boxes every extra one. A
+// string's .data is passed as a scratch copy, returned to be freed after the
+// call; a deferred call captures a copy of the string itself instead, which
+// the thunk converts (ffiStringData).
+func ffiCapture(g *Gen, n *ast.Node, deferred bool) ([]V, *CDups) {
     s := n.sym;
     ft := s.ty;
     nfixed := len(ft.params);
     out := make([]V);
-    for (i := 0; i < nfixed; i++) out.append(conv(g, genExpr(g, n.list[i]), ft.params[i]));
+    dups := new(CDups);
+    for (i := 0; i < nfixed; i++) {
+        a := n.list[i];
+        if (stringData(g, a)) {
+            sv := genExpr(g, a.a);
+            if (deferred) {
+                for (sv.t.kind == ast.TK.Ptr) sv = load(g, sv.t.elem, sv.r);
+                out.append(copyV(g, sv));
+                continue;
+            }
+            out.append(mkV(cdupPush(g, dups, sv), ft.params[i]));
+            continue;
+        }
+        if (deferred && isSizedBuffer(ft.params[i])) { out.append(deferredSizedArg(g, a, ft.params[i])); continue; }
+        v := conv(g, genExpr(g, a), ft.params[i]);
+        // Snapshot by-value structs before evaluating later arguments.
+        // A fixed buffer is passed as a pointer to its original storage.
+        if (isCStruct(v.t) || (deferred && isAgg(v.t))) v = copyV(g, v);
+        out.append(v);
+    }
     anyT := check.TAny();
     extras := alloca(g, check.DynOf(anyT));
     emit(g, "store ptr null, ptr " + extras);
@@ -442,7 +511,7 @@ func ffiCapture(g *Gen, n *ast.Node) []V {
             boxedUnwind := "";
             if (su.kind == ast.TK.Dyn && isBoxed(su.elem)) boxed = sv.r;
             else {
-                src := su.kind == ast.TK.Array ? sv.r : spill(g, sv);
+                src := su.kind == ast.TK.Array ? rtView(g, sv.r, sv.t) : spill(g, sv);
                 b := tmp(g);
                 emit(g, b + " = call ptr @oc_box_elements(ptr " + desc(g, sv.t) + ", ptr " + src + ")");
                 boxed = b;
@@ -458,7 +527,14 @@ func ffiCapture(g *Gen, n *ast.Node) []V {
             }
             continue;
         }
-        bv := copyV(g, conv(g, genExpr(g, a), anyT));
+        ev: V;
+        if (stringData(g, a)) {
+            sv := genExpr(g, a.a);
+            for (sv.t.kind == ast.TK.Ptr) sv = load(g, sv.t.elem, sv.r);
+            if (deferred) ev = sv;   // copy the string when the defer runs
+            else ev = mkV(cdupPush(g, dups, sv), typeOf(g, a));   // a scratch copy
+        } else ev = genExpr(g, a);
+        bv := copyV(g, conv(g, ev, anyT));
         slot := tmp(g);
         emit(g, slot + " = call ptr @oc_arr_push(ptr " + extras + ", i64 16)");
         store(g, anyT, slot, bv);
@@ -468,27 +544,136 @@ func ffiCapture(g *Gen, n *ast.Node) []V {
     res := freshNoTemp(ex, check.DynOf(anyT));
     res.tmp = temp;
     out.append(res);
+    return out, dups;
+}
+
+// ffiStringData converts the strings a deferred call captured for .data
+// arguments to scratch copies for C, in d, released after the call.
+func ffiStringData(g *Gen, n *ast.Node, vals []V, d *CDups) []V {
+    ft := n.sym.ty;
+    nfixed := len(ft.params);
+    out := make([]V);
+    for (i, v := range vals) {
+        if (i < nfixed && stringData(g, n.list[i])) {
+            out.append(mkV(cdupPush(g, d, v), ft.params[i]));
+            continue;
+        }
+        out.append(v);
+    }
+    if (nfixed < len(vals)) {
+        anyT := check.TAny();
+        extras := vals[nfixed];
+        for (i := nfixed; i < len(n.list); i++) {
+            if (n.flag && i == len(n.list) - 1) break;
+            if (!stringData(g, n.list[i])) continue;
+            slot := gep(g, arrayDataPtr(g, extras), (i - nfixed) * 16);
+            boxData := tmp(g); emit(g, boxData + " = load ptr, ptr " + gep(g, slot, 8));
+            sv := load(g, check.TString(), boxData);
+            dup := cdupPush(g, d, sv);
+            emit(g, "call void @oc_drop(ptr " + slot + ", ptr " + desc(g, anyT) + ")");
+            bv := copyV(g, conv(g, mkV(dup, typeOf(g, n.list[i])), anyT));
+            store(g, anyT, slot, bv);
+        }
+    }
     return out;
 }
 
 // ffiCall calls extern s through libffi with captured values (fixed..., extras).
+// ffiFieldProblem names a field of struct t, at any depth (nested structs,
+// sized buffers), that libffi has no type for, or returns "".
+func ffiFieldProblem(g *Gen, t *ast.Type, depth int) string {
+    u := under(t);
+    if (u.kind != ast.TK.Struct || depth > 64) return "";
+    for (_, f := range g.c.FieldsOf(u)) {
+        if (check.IsBlankField(f)) continue;
+        e := under(f.ty);
+        for (k := 0; k < 64 && e.kind == ast.TK.Buffer && e.len > 0; k++) e = under(e.elem);   // C's T[N]
+        if (e.kind == ast.TK.Float && e.bits == 16) return "an f16 or bf16 field (" + f.name + ")";
+        if (e.kind == ast.TK.Float && (e.bits == 80 || e.bits == 128)) return "an f80 or f128 field (" + f.name + ")";
+        if (e.kind == ast.TK.Int && e.bits > 64) return "a 128-bit integer field (" + f.name + ")";
+        if (why := ffiFieldProblem(g, e, depth + 1); why != "") return why;
+    }
+    return "";
+}
+
+// ffiLayoutProblem describes what keeps libffi, which lays members out
+// naturally, from passing t as the runtime builds it (struct_type in ffi.c):
+// a union, or a struct whose fields are off their natural offsets (pack,
+// align(n), blank padding), at any depth; or returns "".
+func ffiLayoutProblem(g *Gen, t *ast.Type, depth int) string {
+    u := under(t);
+    if (check.IsUnion(u)) return "a union";
+    if (u.kind != ast.TK.Struct) return "";
+    if (depth > 64) return "a struct nested too deeply";   // as struct_type in ffi.c counts levels
+    fields := g.c.FieldsOf(u);
+    l := g.c.StructLayoutOf(u);
+    off := 0; al := 1; named := 0;
+    for (i, f := range fields) {
+        if (check.IsBlankField(f)) continue;
+        named++;
+        if (f.bits > 0 || f.valueParam) return "a struct with bitfields or value parameters";
+        if (why := ffiMemberProblem(g, f.ty, l.places[i].offset, &off, &al, depth); why != "") return why;
+    }
+    if (named == 0) return "a struct with no fields";
+    if ((off + al - 1) / al * al != sizeOf(g, u) || alignOf(g, u) != al) return "a struct with packed, aligned or padded fields";
+    return "";
+}
+
+// ffiMemberProblem places member t (a sized buffer's elements one by one) at
+// the next natural offset, as add_member in ffi.c does, and checks it against
+// its offset in the struct.
+func ffiMemberProblem(g *Gen, t *ast.Type, offset int, off *int, al *int, depth int) string {
+    u := under(t);
+    if (u.kind == ast.TK.Buffer && u.len > 0) {
+        if (why := ffiMemberProblem(g, u.elem, offset, off, al, depth + 1); why != "") return why;
+        es := sizeOf(g, u.elem);
+        ea := alignOf(g, u.elem);
+        if (ea < 1) ea = 1;
+        if (u.len > 1 && es % ea != 0) return "a struct with packed, aligned or padded fields";
+        *off = offset + u.len * es;
+        return "";
+    }
+    if (check.IsUnion(u)) return "a struct with a union field";
+    if (why := ffiLayoutProblem(g, u, depth + 1); why != "") return why;
+    a := alignOf(g, t);
+    if (a < 1) a = 1;
+    if ((*off + a - 1) / a * a != offset) return "a struct with packed, aligned or padded fields";
+    *off = offset + sizeOf(g, t);
+    if (a > *al) *al = a;
+    return "";
+}
+
 func ffiCall(g *Gen, s *ast.Symbol, vals []V, t *ast.Type) V {
     g.usesFFI = true;
     ft := s.ty;
     nfixed := len(ft.params);
+    for (_, p := range ft.params + ft.results) {
+        if (is16(p)) { fail(g, s.node, "an f16 or bf16 parameter or result cannot be passed through libffi (no 16-bit floats there); call " + s.name + " without expanding arguments at run time"); break; }
+        if (check.IsWideFloat(p)) { fail(g, s.node, "an f80 or f128 parameter or result cannot be passed through libffi; call " + s.name + " without expanding arguments at run time"); break; }
+        if (under(p).kind == ast.TK.Int && under(p).bits > 64) { fail(g, s.node, "a 128-bit integer parameter or result cannot be passed through libffi (only some versions have 128-bit integers); call " + s.name + " without expanding arguments at run time"); break; }
+        if (why := ffiFieldProblem(g, p, 0); why != "") { fail(g, s.node, "a struct parameter or result with " + why + " cannot be passed through libffi; call " + s.name + " without expanding arguments at run time"); break; }
+        if (why := ffiLayoutProblem(g, p, 0); why != "") { fail(g, s.node, "a parameter or result of type " + check.TypeString(p) + " (" + why + ") cannot be passed through libffi, which lays out only natural structs; call " + s.name + " without expanding arguments at run time"); break; }
+    }
     kinds := allocaBytes(g, 8 * (nfixed + 1), 8);
     slots := allocaBytes(g, 8 * (nfixed + 1), 8);
+    descs := allocaBytes(g, 8 * (nfixed + 1), 8);
     for (i := 0; i < nfixed; i++) {
-        emit(g, "store i64 " + itoa(slotKind(ft.params[i])) + ", ptr " + gep(g, kinds, i * 8));
+        k := slotKind(ft.params[i]);
+        emit(g, "store i64 " + itoa(k) + ", ptr " + gep(g, kinds, i * 8));
         emit(g, "store i64 " + slotBits(g, vals[i]) + ", ptr " + gep(g, slots, i * 8));
+        emit(g, "store ptr " + (k == 11 ? desc(g, ft.params[i]) : "null") + ", ptr " + gep(g, descs, i * 8));
     }
     rk := len(ft.results) == 0 ? 0 : slotKind(ft.results[0]);
-    declare(g, "@oc_cvar_call", "declare i64 @oc_cvar_call(ptr, i64, i64, i64, ptr, ptr, ptr)");
+    rdesc := "null"; rslot := "null";
+    if (rk == 11) { rdesc = desc(g, ft.results[0]); rslot = alloca(g, ft.results[0]); }
+    declare(g, "@oc_cvar_call", "declare i64 @oc_cvar_call(ptr, i64, i64, i64, ptr, ptr, ptr, ptr, ptr, ptr)");
     r := tmp(g);
-    emit(g, r + " = call i64 @oc_cvar_call(ptr @\"" + s.name + "\", i64 " + itoa(rk) + ", i64 " + itoa(nfixed) + ", i64 " + itoa(nfixed) + ", ptr " + kinds + ", ptr " + slots + ", ptr " + vals[nfixed].r + ")");
+    emit(g, r + " = call i64 @oc_cvar_call(ptr " + cSymRef(g, s) + ", i64 " + itoa(rk) + ", i64 " + itoa(nfixed) + ", i64 " + itoa(nfixed) + ", ptr " + kinds + ", ptr " + slots + ", ptr " + vals[nfixed].r +
+        ", ptr " + descs + ", ptr " + rdesc + ", ptr " + rslot + ")");
     res: V; res.t = t;
     if (len(ft.results) == 0) return res;
     rt := ft.results[0];
+    if (rk == 11) return freshV(g, rslot, rt);
     u := under(rt);
     if (u.kind == ast.TK.Int) return mkV(intConv(g, r, check.TInt(), u), rt);
     if (u.kind == ast.TK.Float) {
@@ -507,9 +692,10 @@ func ffiCall(g *Gen, s *ast.Symbol, vals []V, t *ast.Type) V {
 
 // genFFICall performs a C variadic call through libffi.
 func genFFICall(g *Gen, n *ast.Node, t *ast.Type) V {
-    vals := ffiCapture(g, n);
+    vals, dups := ffiCapture(g, n, false);
     setSite(g, n);
     result := ffiCall(g, n.sym, vals, t);
+    cdupRelease(g, dups);
     nfixed := len(vals) - 1;
     if (g.trackTemps) {
         exSlot := alloca(g, vals[nfixed].t);
@@ -521,22 +707,19 @@ func genFFICall(g *Gen, n *ast.Node, t *ast.Type) V {
 }
 
 func declareExtern(g *Gen, s *ast.Symbol) {
-    _, defined := g.cexports[s.name];
-    if (defined) return; // defined in this module by an extern func
+    _, defined := g.cexports[check.CSymbolKey(s)];
+    if (defined) return; // defined in this module by an extern func, under this interned IR name
     if (len(s.name) >= 5 && s.name[0:5] == "curl_") g.usesCurl = true;
-    ft := s.ty;
-    dsig := cRet(ft.results) + " @\"" + s.name + "\"(";
-    for (i, p := range ft.params) { if (i > 0) dsig += ", "; dsig += cParam(p); }
-    if (ft.variadic) dsig += len(ft.params) > 0 ? ", ..." : "...";
-    dsig += ")";
-    declare(g, "@\"" + s.name + "\"", "declare " + dsig);
+    sig := cSigOf(g, s.ty);
+    sym := cSymRef(g, s);
+    declare(g, sym, "declare " + cRetText(sig) + " " + sym + "(" + cDeclParams(sig, true) + ")");
 }
 
 func promoteVariadic(g *Gen, v V) V {
     u := under(v.t);
     if (u.kind == ast.TK.Bool) { r := tmp(g); emit(g, r + " = zext i1 " + v.r + " to i32"); return mkV(r, check.TI32()); }
     if (u.kind == ast.TK.Int && u.bits < 32) { return mkV(intConv(g, v.r, u, u.signed ? check.TI32() : uintT(32)), check.TI32()); }
-    if (u.kind == ast.TK.Int && u.bits != 32 && u.bits != 64) {
+    if (u.kind == ast.TK.Int && u.bits != 32 && u.bits != 64 && u.bits != 128) {
         w := u.bits < 32 ? 32 : 64;
         nt := ast.NewType(ast.TK.Int); nt.bits = w; nt.signed = u.signed;
         return mkV(intConv(g, v.r, u, nt), nt);
@@ -553,11 +736,18 @@ func uintT(bits int) *ast.Type { t := ast.NewType(ast.TK.Int); t.bits = bits; re
 func arraySlot(g *Gen, recv *ast.Node) string {
     rt := typeOf(g, recv);
     if (rt.kind == ast.TK.Ptr) return derefChain(g, genExpr(g, recv)).r;
-    return lvalueAddr(g, recv);
+    return rtSlot(g, lvalueAddr(g, recv), rt);
 }
 
 func genBuiltin(g *Gen, n *ast.Node, t *ast.Type) V {
+    v := genBuiltin0(g, n, t);
+    rtFlush(g);   // write packed slots back
+    return v;
+}
+
+func genBuiltin0(g *Gen, n *ast.Node, t *ast.Type) V {
     name := n.text;
+    if (name == "complex" || name == "real" || name == "imag") return complexBuiltin(g, n, t);
     if (name == "len") {
         v := genExpr(g, n.list[0]);
         return mkV(collectionLen(g, v), t);
@@ -565,9 +755,9 @@ func genBuiltin(g *Gen, n *ast.Node, t *ast.Type) V {
     if (name == "free") {
         a := n.list[0];
         at := under(typeOf(g, a));
-        if (at.kind == ast.TK.Dyn) { emit(g, "call void @oc_arr_free(ptr " + lvalueAddr(g, a) + ", ptr " + desc(g, at.elem) + ")"); return mkV("", t); }
+        if (at.kind == ast.TK.Dyn) { emit(g, "call void @oc_arr_free(ptr " + rtSlot(g, lvalueAddr(g, a), at) + ", ptr " + desc(g, at.elem) + ")"); return mkV("", t); }
         if (at.kind == ast.TK.String) {
-            if (isLvalue(a) && g.trackTemps) emit(g, "call void @oc_drop(ptr " + lvalueAddr(g, a) + ", ptr " + desc(g, at) + ")");
+            if (isLvalue(a) && g.trackTemps) emit(g, "call void @oc_drop(ptr " + rtSlot(g, lvalueAddr(g, a), at) + ", ptr " + desc(g, at) + ")");
             else genExpr(g, a);
             return mkV("", t);
         }
@@ -581,8 +771,9 @@ func genBuiltin(g *Gen, n *ast.Node, t *ast.Type) V {
         mt := under(typeOf(g, n.list[0]));
         lp := captureLPath(g, n.list[0]);
         k := genAs(g, n.list[1], mt.key);
-        slot := resolveLPath(g, lp);
+        slot := rtSlot(g, resolveLPath(g, lp), mt);
         emit(g, "call void @oc_map_delete(ptr " + slot + ", ptr " + spill(g, k) + ", ptr " + desc(g, mt.key) + ")");
+        rtFlush(g);   // write a packed slot back before the path is released
         dropLPath(g, lp);
         return mkV("", t);
     }
@@ -681,12 +872,17 @@ func genBuiltin(g *Gen, n *ast.Node, t *ast.Type) V {
     snapUnwind := "";
     if (rt.kind == ast.TK.Dyn && impureArgs(n, recv)) { snap, snapUnwind = snapshotSlot(g, recv, elem); }
     if (name == "pop" || name == "remove") {
-        slot := snap != "" ? "" : arraySlot(g, recv);
         out := alloca(g, elem);
-        if (name == "pop") emit(g, "call void @oc_arr_pop(ptr " + slot + ", i64 " + itoa(es) + ", ptr " + out + ", i64 " + itoa(site(g, n)) + ")");
-        else {
+        if (name == "pop") {
+            slot := snap != "" ? snap : arraySlot(g, recv);
+            emit(g, "call void @oc_arr_pop(ptr " + slot + ", i64 " + itoa(es) + ", ptr " + out + ", i64 " + itoa(site(g, n)) + ")");
+        } else {
+            rawSlot := "";
+            if (snap == "") {
+                rawSlot = rt.kind == ast.TK.Ptr ? derefChain(g, genExpr(g, recv)).r : lvalueAddr(g, recv);
+            }
             idx := genI64Index(g, n.list[0]);
-            if (snap != "") slot = snap;
+            slot := snap != "" ? snap : (rt.kind == ast.TK.Ptr ? rawSlot : rtSlot(g, rawSlot, rt));
             emit(g, "call void @oc_arr_remove(ptr " + slot + ", i64 " + idx.r + ", i64 " + itoa(es) + ", ptr " + out + ", i64 " + itoa(site(g, n)) + ")");
         }
         if (snap != "") writeBack(g, recv, snap, snapUnwind, rt);
@@ -714,7 +910,7 @@ func genBuiltin(g *Gen, n *ast.Node, t *ast.Type) V {
     if (name == "prepend") index = "0";
     if (len(vals) > 0) {
         p := tmp(g);
-        emit(g, p + " = call ptr @oc_arr_insert(ptr " + slot + ", i64 " + index + ", i64 " + itoa(len(vals)) + ", i64 " + itoa(es) + ", i64 " + itoa(site(g, n)) + ")");
+        emitArrInsert(g, p, slot, index, itoa(len(vals)), elem, itoa(site(g, n)));
         for (i, v := range vals) store(g, elem, gep(g, p, i * es), v);
         if (homogeneous(rt)) homCheckSlot(g, rt, slot, index, itoa(len(vals)));
         if (hasSpread) { ni := tmp(g); emit(g, ni + " = add i64 " + index + ", " + itoa(len(vals))); index = ni; }
@@ -737,7 +933,7 @@ func insertArraySpread(g *Gen, rt *ast.Type, slot string, index string, spread V
     } else {
         elemSize := sizeOf(g, elem);
         dest := tmp(g);
-        emit(g, dest + " = call ptr @oc_arr_insert(ptr " + slot + ", i64 " + index + ", i64 " + count + ", i64 " + itoa(elemSize) + ", i64 " + siteID + ")");
+        emitArrInsert(g, dest, slot, index, count, elem, siteID);
         idx := alloca(g, check.TInt());
         emit(g, "store i64 0, ptr " + idx);
         head := newLabel(g, "sp"); body := newLabel(g, "spb"); done := newLabel(g, "spd");
@@ -815,7 +1011,10 @@ func unusedKind(k scanner.Kind) bool { return k == scanner.Kind.EOF; }
 // snapshotSlot copies the receiver array into a private slot, so arguments with
 // side effects on the receiver do not affect the operation (it is written back).
 func snapshotSlot(g *Gen, recv *ast.Node, elem *ast.Type) (string, string) {
-    s0 := arraySlot(g, recv);
+    // only read: an aligned view of a packed slot, with no write-back queued,
+    // which a builtin among the arguments would flush over a newer pointer
+    rt := typeOf(g, recv);
+    s0 := rt.kind == ast.TK.Ptr ? derefChain(g, genExpr(g, recv)).r : rtView(g, lvalueAddr(g, recv), rt);
     cur := tmp(g); emit(g, cur + " = load ptr, ptr " + s0);
     cp := tmp(g); emit(g, cp + " = call ptr @oc_arr_copy(ptr " + cur + ", ptr " + desc(g, elem) + ")");
     snap := alloca(g, check.TVoidPtr());

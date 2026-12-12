@@ -1,0 +1,1741 @@
+package cgen;
+import "github.com/ocean-foundation/ocean/compiler/scanner";
+import "github.com/ocean-foundation/ocean/compiler/util";
+import "sort";
+import "strconv";
+import "strings";
+
+// A Rec is a C struct or union, an Enm a C enum, a Tdef a typedef.
+struct Rec {
+    id string;
+    tag string;
+    isUnion bool;
+    node *J;            // the defining RecordDecl, or nil when incomplete
+    own bool;
+    order int;
+    alias string;       // typedef naming an unnamed record
+    probe int;          // probe index for sizeof/_Alignof, or -1
+    size int;           // probed C size and alignment (when probe >= 0 and probed)
+    align int;
+    probed bool;
+    needed bool;        // referenced by the current generation pass
+    full bool;          // its fields are needed (by value, or declared in an own header)
+    offs map[string]int;   // probed C offset of each named, non-bitfield field
+    bitOffs []int;      // a record with bitfields: each FieldDecl's C offset in bits (Clang's layout dump)
+    fieldOffs []int;    // a record with anonymous members: each FieldDecl's C offset in bits (Clang's layout dump)
+    member bool;        // an unnamed record declared in a field: emitted inline as struct { ... }
+    cexpr string;       // a member record's C type, through its parent (__typeof__(((P *)0)->field)), for probes
+    qual string;        // an anonymous member's C type, "S::(anonymous at file:line:col)"
+    lead int;           // an anonymous member's offset of its first named field (firstLeaf)
+}
+
+// A Plan is how a record is emitted: its field lines (with explicit padding
+// where aligned/packed attributes move fields), or why it must be opaque.
+// mods and nats parallel lines: a field's modifiers and natural alignment
+// (0 for padding and comment lines).
+struct Plan { lines []string; mods []string; nats []int; why string; align int; padded bool; modified bool; names map[string]bool; }
+
+// fieldMods spells the modifiers that give a field of natural alignment a
+// the alignment e: pack, align(n), or both.
+func fieldMods(e int, a int) string {
+    if (e == a) return "";
+    if (e > a) return "align(" + strconv.Itoa(e) + ") ";
+    return e == 1 ? "pack " : "pack align(" + strconv.Itoa(e) + ") ";
+}
+
+// placeAlign is the alignment that puts a field of natural alignment a
+// right after cur at offset o, within a record aligned to ra: a itself when
+// it does, else the smallest that does (0 if none up to 4096 does).
+func placeAlign(cur int, o int, a int, ra int) int {
+    if (roundUp(cur, a) == o && a <= ra) return a;
+    for (e := 1; e <= 4096 && e <= ra; e *= 2) { if (roundUp(cur, e) == o) return e; }
+    return 0;
+}
+
+struct Enm { id string; tag string; node *J; own bool; order int; alias string; needed bool; kind int; }   // kind: probed C integer type (macroType codes), 0 = unknown (int)
+struct Tdef { name string; qual string; node *J; own bool; order int; recId string; enumId string; }
+
+// A Macro is an object-like #define from an own header.
+struct Macro { name string; body string; kind int; value string; ok bool; units int; }   // units: a wide string's length
+
+// Decl is one generated declaration; key identifies it across targets.
+struct Decl { key string; section int; order int; text string; }
+
+struct Gen {
+    target util.Target;
+    raw bool;
+    pkg string;
+    ptrSize int;
+    recs map[string]*Rec;       // by id
+    recTags map[string]*Rec;    // "s:tag" / "u:tag" -> the defining record (or first declaration)
+    enums map[string]*Enm;
+    enumTags map[string]*Enm;
+    tdefs map[string]*Tdef;
+    funcs []*J;
+    vars []*J;
+    consts []*Macro;            // enum constants (kind 6) in order, with their enum alias in body
+    macros []*Macro;
+    order int;
+    // naming
+    names map[string]string;    // entity key -> Ocean name
+    taken map[string]bool;
+    aliasedTags map[string]bool;  // "s:", "u:", or "e:" + tag of each tag an own typedef aliases
+    out []*Decl;
+    skipped []string;
+    file string;                // current file while replaying Clang's locations
+    ownFiles map[string]bool;
+    innerFiles map[string]bool;  // own through a header that includes them (bits/, forwarders)
+    definedMacros map[string]bool; // all macro names active at the end of preprocessing
+    labels map[string]string;  // asm label (assembler symbol) of each function or variable that has one
+    fmacros []*FMacro;          // function-like macros of own headers
+    fsigs map[string]*FSig;     // translated functions, for macros that alias them
+    ctypes map[string]string;   // translated constants' Ocean types, for macro aliases
+    aliasTypes map[string]string; // emitted type aliases (Name -> target Ocean type)
+    vtypes map[string]string;   // translated (non-thread-local) variables' Ocean types, for macro accessors
+    vconst map[string]bool;     // which of them are const
+    planning map[string]bool;   // records whose plan is being made (by id)
+    inlines []*Inline;          // own static (inline) functions with bodies, compiled per target
+    base []string;              // the Clang command for this target
+    shared *Naming;             // names chosen for every target, or nil
+}
+
+// A Naming holds the names chosen across targets: each entity key's name,
+// the key owning each name, and the C function and global names of every
+// target (which generated names avoid).
+struct Naming { names map[string]string; owner map[string]string; externs map[string]bool; }
+
+func newNaming() *Naming {
+    n := new(Naming);
+    n.names = make(map[string]string);
+    n.owner = make(map[string]string);
+    n.externs = make(map[string]bool);
+    return n;
+}
+
+// record keeps the names a target chose, for the targets after it.
+func (n *Naming) record(g *Gen) {
+    for (k, v := range g.names) {
+        _, had := n.names[k];
+        _, owned := n.owner[v];
+        if (had || owned) continue;
+        n.names[k] = v; n.owner[v] = k;
+    }
+}
+
+func noneNaming(n *Naming) bool { return (n -> int) == 0; }
+
+// nameTaken reports whether a name is used in this target, or is another
+// entity's name in an earlier target.
+func (g *Gen) nameTaken(name string, key string) bool {
+    if (isSet(g.taken, name)) return true;
+    if (noneNaming(g.shared)) return false;
+    k, ok := g.shared.owner[name];
+    return ok && k != key;
+}
+
+func newGen(target util.Target, raw bool) *Gen {
+    g := new(Gen);
+    g.target = target;
+    g.raw = raw;
+    g.ptrSize = target.Wasm() ? 4 : 8;
+    g.labels = make(map[string]string);
+    g.fsigs = make(map[string]*FSig);
+    g.ctypes = make(map[string]string);
+    g.aliasTypes = make(map[string]string);
+    g.vtypes = make(map[string]string);
+    g.vconst = make(map[string]bool);
+    g.planning = make(map[string]bool);
+    return g;
+}
+
+// ---- collection ----
+
+// track replays a JSON subtree's printed locations to keep g.file current.
+func (g *Gen) track(j *J) {
+    if (none(j)) return;
+    if (j.kind == 'o') {
+        for (i, k := range j.keys) {
+            if (k == "file" && j.vals[i].kind == 's') g.file = normPath(j.vals[i].s);
+            else if (k != "includedFrom") g.track(j.vals[i]);
+        }
+    } else if (j.kind == 'a') { for (_, v := range j.vals) g.track(v); }
+}
+
+func (g *Gen) collect(tu *J) {
+    for (_, d := range tu.inner()) {
+        g.track(d.get("loc"));
+        own := isSet(g.ownFiles, g.file);
+        // reserved names in included bits/ headers are the C library's own
+        if (own && isSet(g.innerFiles, g.file) && reservedName(d.str("name"))) own = false;
+        g.collectDecl(d, own);
+        g.track(d);
+    }
+}
+
+func (g *Gen) collectDecl(d *J, own bool) {
+    if (d.flag("isImplicit")) return;
+    kind := d.str("kind");
+    g.order++;
+    if (kind == "RecordDecl") { g.collectRecord(d, own); return; }
+    if (kind == "EnumDecl") {
+        e := new(Enm);
+        e.id = d.str("id"); e.tag = d.str("name"); e.node = d; e.own = own; e.order = g.order;
+        prev, had := g.enumTags[e.tag];
+        if (e.tag != "" && had && !none(prev.node) && len(prev.node.inner()) > 0) { g.enums[e.id] = prev; return; }
+        if (e.tag != "" && had) {
+            // the definition completes an earlier forward declaration (enum E;)
+            if (len(d.inner()) == 0) { g.enums[e.id] = prev; return; }
+            prev.node = d; prev.own = prev.own || own;
+            g.enums[e.id] = prev;
+            e = prev;
+        } else {
+            g.enums[e.id] = e;
+            if (e.tag != "") g.enumTags[e.tag] = e;
+        }
+        if (own) {
+            for (_, c := range d.inner()) {
+                if (c.str("kind") != "EnumConstantDecl") continue;
+                m := new(Macro);
+                m.name = c.str("name"); m.kind = 6; m.body = e.id;
+                g.consts.append(m);
+            }
+        }
+        return;
+    }
+    if (kind == "TypedefDecl") {
+        t := new(Tdef);
+        t.name = d.str("name"); t.qual = d.qualType(); t.node = d; t.own = own; t.order = g.order;
+        decl := findDecl(d);
+        // only a typedef of the tag itself names it (not of a pointer to it)
+        // (an _Atomic one keeps its qualifier: Clang may widen it)
+        tq := parseCType(t.qual);
+        tk := tq.kind;
+        if (!none(decl) && !tq.atomic && (tk == 's' || tk == 'u' || tk == 'e')) {
+            k := decl.str("kind");
+            if (k == "RecordDecl") t.recId = decl.str("id");
+            if (k == "EnumDecl") t.enumId = decl.str("id");
+        }
+        _, had := g.tdefs[t.name];
+        if (!had) g.tdefs[t.name] = t;
+        return;
+    }
+    if (!own) return;
+    if (kind == "FunctionDecl" || kind == "VarDecl") g.noteLabel(d);
+    if (kind == "FunctionDecl" && hasBody(d) && (d.flag("inline") || d.str("storageClass") == "static")) g.noteInline(d);
+    if (kind == "FunctionDecl") g.funcs.append(d);
+    else if (kind == "VarDecl") g.vars.append(d);
+}
+
+// findDecl finds the tag declaration a typedef's type refers to.
+func findDecl(j *J) *J {
+    for (_, c := range j.inner()) {
+        d := c.get("decl");
+        if (!none(d)) return d;
+        r := findDecl(c);
+        if (!none(r)) return r;
+    }
+    return zero(*J);
+}
+
+func (g *Gen) collectRecord(d *J, own bool) {
+    r := new(Rec);
+    r.id = d.str("id"); r.tag = d.str("name"); r.isUnion = d.str("tagUsed") == "union";
+    r.own = own; r.order = g.order; r.probe = -1;
+    if (d.flag("completeDefinition")) r.node = d;
+    key := (r.isUnion ? "u:" : "s:") + r.tag;
+    if (r.tag != "") {
+        prev, had := g.recTags[key];
+        if (had) {
+            if (none(prev.node) && !none(r.node)) { prev.node = r.node; prev.own = prev.own || own; }
+            g.recs[r.id] = prev;
+        } else { g.recTags[key] = r; g.recs[r.id] = r; }
+    } else g.recs[r.id] = r;
+    // nested tag declarations are file scope in C
+    for (_, c := range d.inner()) {
+        if (c.str("kind") == "RecordDecl") { g.order++; g.collectRecord(c, own); }
+        else if (c.str("kind") == "EnumDecl") g.collectDecl(c, own);
+    }
+}
+
+// ---- naming ----
+
+func (g *Gen) sanitize(name string) string {
+    if (scanner.IsKeyword(name) || name == "_" || builtinTypeName(name)) return name + "_";
+    return name;
+}
+
+// fieldIdent names a C field in Ocean: sanitized, with more _ appended while
+// the name is another field's (C's match and match_ become match__ and
+// match_), as functions are renamed.
+func (g *Gen) fieldIdent(p *Plan, name string) string {
+    n := g.sanitize(name);
+    if (n == name) return n;
+    for (isSet(p.names, n)) n = n + "_";
+    p.names[n] = true;
+    return n;
+}
+
+// builtinTypeName reports predeclared Ocean type names, which a generated
+// package-level name must not take (it would hide the type in the package).
+func builtinTypeName(n string) bool {
+    for (_, b := range []string{"string", "bool", "int", "uint", "float", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
+        "f16", "bf16", "f32", "f64", "f80", "f128", "complex", "complex64", "complex128", "any", "void", "buffer", "array", "varint", "varuint"}) {
+        if (n == b) return true;
+    }
+    return false;
+}
+
+// exported turns a C name into an exported Ocean identifier.
+func exported(name string) string {
+    i := 0;
+    for (i < len(name) && name[i] == '_') i++;
+    s := name[i:];
+    if (s == "") return "X";
+    c := s[0];
+    if (c >= '0' && c <= '9') return "X" + s;
+    if (c < 'a' || c > 'z') return s;
+    b: util.Buf;
+    b.Addc(c - 32);
+    b.Add(s[1:]);
+    return b.String();
+}
+
+// nameFor assigns the Ocean name of an entity once, avoiding collisions. A
+// name whose leading underscores were stripped keeps them when the stripped
+// name is taken (`struct _XOM` beside `typedef struct _XOM *XOM;`).
+func (g *Gen) nameFor(key string, cname string) string {
+    n, ok := g.names[key];
+    if (ok) return n;
+    if (!noneNaming(g.shared)) {
+        s, sok := g.shared.names[key];
+        if (sok && !isSet(g.taken, s)) { g.taken[s] = true; g.names[key] = s; return s; }
+    }
+    base := g.raw ? g.sanitize(cname) : g.sanitize(exported(cname));
+    if (!g.raw && g.nameTaken(base, key) && len(cname) > 0 && cname[0] == '_') {
+        i := 0;
+        for (i < len(cname) && cname[i] == '_') i++;
+        // a tag keeps its underscores (`_Foo` beside `typedef int Foo`); one
+        // that no typedef alias reaches gets an exported name (`S_Foo`) so
+        // other packages can name it
+        if (i < len(cname)) base = g.sanitize((g.tagAliased(key) ? "" : "S") + cname[0:i] + exported(cname[i:]));
+    }
+    n = base;
+    for (g.nameTaken(n, key)) n += "_";
+    g.taken[n] = true;
+    g.names[key] = n;
+    return n;
+}
+
+// tagAliased reports whether the struct, union, or enum named by a nameFor
+// key is reached through an own typedef alias (`typedef struct _X *X;`).
+func (g *Gen) tagAliased(key string) bool {
+    if (strings.HasPrefix(key, "s:") || strings.HasPrefix(key, "u:") || strings.HasPrefix(key, "e:")) return isSet(g.aliasedTags, key);
+    if (strings.HasPrefix(key, "ea:")) return false;   // an untagged enum named by its typedef
+    return true;
+}
+
+func (g *Gen) recName(r *Rec) string {
+    if (r.tag != "") return g.nameFor((r.isUnion ? "u:" : "s:") + r.tag, r.alias != "" && !r.own ? r.alias : r.tag);
+    return g.nameFor("r:" + (r.alias != "" ? r.alias : r.id), r.alias != "" ? r.alias : "anon_" + r.id);
+}
+
+// ---- type mapping ----
+
+// cLong reports whether C long is 32 bits on the target.
+func (g *Gen) long32() bool { return g.target.system == "windows" || g.target.Wasm(); }
+
+// longDouble is the Ocean type of C's long double on the target: the x87
+// format on x86-64 (MinGW's too), binary128 on AArch64 Linux, RISC-V and
+// WebAssembly, and double on Windows on ARM64 and Apple's ARM64.
+func (g *Gen) longDouble() string {
+    if (g.target.arch == "x86_64") return "f80";
+    if (g.target.arch == "aarch64" && (g.target.system == "windows" || g.target.system == "macos")) return "f64";
+    return "f128";
+}
+
+// wideFloatField reports a C type holding a long double wider than double or
+// a _Float128, which Ocean does not pass inside a struct by value.
+func (g *Gen) wideFloatField(t *CT) bool {
+    for (t.kind == 'a') t = t.elem;
+    if (t.kind == 'n') { td, ok := g.typedefType(t.name); if (ok && td.recId == "" && td.enumId == "") return g.wideFloatField(parseCType(td.qual)); }
+    return t.kind == 'b' && ((t.name == "ldouble" && g.longDouble() != "f64") || t.name == "_Float128" || t.name == "__float128");
+}
+
+func (g *Gen) builtin(name string) (string, string) {
+    switch (name) {
+    case "bool": return "bool", "";
+    case "char", "schar": return "i8", "";
+    case "uchar": return "u8", "";
+    case "short": return "i16", "";
+    case "ushort": return "u16", "";
+    case "int": return "i32", "";
+    case "uint": return "u32", "";
+    case "long": return g.long32() ? "i32" : "i64", "";
+    case "ulong": return g.long32() ? "u32" : "u64", "";
+    case "llong": return "i64", "";
+    case "ullong": return "u64", "";
+    case "float": return "f32", "";
+    case "double": return "f64", "";
+    case "ldouble": return g.longDouble(), "";
+    case "_Float128", "__float128": return "f128", "";
+    case "complex float": return "complex64", "";
+    case "complex double": return "complex128", "";
+    case "complex ldouble": return g.longDouble() == "f64" ? "complex128" : "complex<" + g.longDouble() + ">", "";
+    case "complex _Float16": return "complex<f16>", "";
+    case "complex _Float128", "complex __float128": return "complex<f128>", "";
+    case "void": return "void", "";
+    case "va_list": return g.vaList(), "";
+    case "int128": return "varint(128)", "";
+    case "uint128": return "varuint(128)", "";
+    case "_Float16", "__fp16":
+        if (g.target.Wasm()) return "", "_Float16 is not supported on WebAssembly";
+        return "f16", "";
+    case "__bf16":
+        if (g.target.Wasm()) return "", "__bf16 is not supported on WebAssembly";
+        return "bf16", "";
+    }
+    return "", "C type " + name + " has no Ocean type";
+}
+
+// vaList is the target's C va_list (__builtin_va_list), which Ocean only
+// receives from C and passes on (to vprintf, say). Clang makes it an array
+// of one 24-byte struct on x86-64 (a pointer as a parameter), a 32-byte
+// struct passed by value on AArch64 Linux, and a pointer elsewhere.
+func (g *Gen) vaList() string {
+    if (g.target.arch == "x86_64" && g.target.system != "windows") return "buffer<u64, 3>";
+    if (g.target.arch == "aarch64" && g.target.system == "linux") return "struct { stack *void; gr_top *void; vr_top *void; gr_offs i32; vr_offs i32; }";
+    return "*void";
+}
+
+// constStorage reports a C object whose storage is const: a const type, or
+// an array of them at any depth (const int grid[2][3]), through typedefs. It
+// stops at a pointer: an array of pointers to const data is writable.
+func (g *Gen) constStorage(t *CT) bool {
+    for (depth := 0; depth < 64; depth++) {
+        if (t.cnst) return true;
+        if (t.kind == 'a') { t = t.elem; continue; }
+        if (t.kind != 'n') return false;
+        td, ok := g.typedefType(t.name);
+        if (!ok) return false;
+        t = parseCType(td.qual);
+    }
+    return false;
+}
+
+// resolve follows typedef names that are not emitted as aliases.
+func (g *Gen) typedefType(name string) (*Tdef, bool) { t, ok := g.tdefs[name]; return t, ok; }
+
+func (g *Gen) recordFor(t *CT, hint string) *Rec {
+    if (t.name == "") { r, ok := g.recs[hint]; if (ok) return r; return zero(*Rec); }
+    r, ok := g.recTags[(t.kind == 'u' ? "u:" : "s:") + t.name];
+    if (ok) return r;
+    // typedef struct { ... } T, *PT; spells PT as struct T *: the unnamed record T names
+    td, tok := g.tdefs[t.name];
+    if (tok && td.recId != "") { u, uok := g.recs[td.recId]; if (uok && u.tag == "" && u.isUnion == (t.kind == 'u')) return u; }
+    // a tag only ever used through pointers
+    r = new(Rec);
+    r.tag = t.name; r.isUnion = t.kind == 'u'; r.probe = -1; r.order = 1 << 40;
+    g.recTags[(r.isUnion ? "u:" : "s:") + r.tag] = r;
+    return r;
+}
+
+// oType maps a C type to Ocean. byValue marks records whose layout is needed.
+// hint names the record or enum id of an unnamed tag in t.
+func (g *Gen) oType(t *CT, hint string, byValue bool) (string, string) {
+    if (t.atomic) {
+        plain := *t;
+        plain.atomic = false;
+        s, why := g.oType(&plain, hint, byValue);
+        if (why != "") return s, why;
+        ps, pa, pok := g.sizeAlign(&plain, hint, 0);
+        ws, wa, wok := g.sizeAlign(t, hint, 0);
+        if (!pok || !wok || ps != ws || pa != wa) return "", "an _Atomic type Clang lays out wider or more aligned than " + s;
+        return s, "";
+    }
+    switch (t.kind) {
+    case '?': return "", "cannot parse C type " + t.name;
+    case 'b': return g.builtin(t.name);
+    case 'n':
+        td, ok := g.typedefType(t.name);
+        if (!ok) {
+            // Clang's predefined sugar for size_t and ptrdiff_t (implicit libc builtins)
+            if (t.name == "__size_t") return g.ptrSize == 8 ? "u64" : "u32", "";
+            if (t.name == "__signed_size_t" || t.name == "__ptrdiff_t") return g.ptrSize == 8 ? "i64" : "i32", "";
+            return "", "unknown type " + t.name;
+        }
+        if (td.own && g.aliasable(td)) return g.typedefRef(td, byValue);
+        if (td.recId != "") {
+            r, rok := g.recs[td.recId];
+            if (rok) { if (r.alias == "") r.alias = td.name; return g.useRec(r, byValue), ""; }
+        }
+        if (td.enumId != "") return g.enumType(td.enumId), "";
+        return g.oType(parseCType(td.qual), hint, byValue);
+    case 's', 'u':
+        r := g.recordFor(t, hint);
+        if (noneRec(r)) return "", "unnamed record";
+        return g.useRec(r, byValue), "";
+    case 'e':
+        if (t.name == "") return g.enumType(hint), "";
+        e, ok := g.enumTags[t.name];
+        if (!ok) return "i32", "";
+        return g.enumType(e.id), "";
+    case 'p':
+        e := t.elem;
+        // a const pointee (const T *, const T (*)[N], or through typedefs)
+        // is read-only: *const T, buffer<const i8>, *const void
+        ro := g.constStorage(e);
+        for (e.kind == 'n') {
+            td, ok := g.typedefType(e.name);
+            if (!ok) break;
+            q := parseCType(td.qual);
+            if (td.recId != "" || td.enumId != "") break;
+            if (td.own && g.aliasable(td) && q.kind != 'f') break;
+            e = q;
+        }
+        c := ro ? "const " : "";
+        if (e.kind == 'b' && (e.name == "char" || e.name == "schar")) return "buffer<" + c + "i8>", "";
+        if (e.kind == 'b' && e.name == "uchar") return "buffer<" + c + "u8>", "";
+        if (e.kind == 'b' && e.name == "void") return "*" + c + "void", "";
+        // a va_list parameter on x86-64, decayed from struct __va_list_tag[1]
+        if (e.kind == 's' && e.name == "__va_list_tag") return "*void", "";
+        if (e.kind == 'f') return g.funcPointer(e), "";
+        inner, why := g.oType(e, hint, false);
+        if (why != "" || inner == "void") return "*" + c + "void", "";
+        return "*" + c + inner, "";
+    case 'a':
+        if (t.n < 0) return "", "flexible or unsized array";
+        if (t.n == 0) return "", "zero-length array";
+        inner, why := g.oType(t.elem, hint, true);
+        if (why != "") return "", why;
+        return "buffer<" + inner + ", " + strconv.Itoa(t.n) + ">", "";
+    case 'f': return "", "function type";
+    }
+    return "", "unsupported C type";
+}
+
+// funcPointer maps a pointer to a C function to an extern func type, or
+// *void when its signature has no extern func form (variadic, or types with
+// no Ocean equivalent).
+func (g *Gen) funcPointer(f *CT) string {
+    if (f.variadic || f.noProto || g.conventionProblem(f.cc) != "") return "*void";
+    b: util.Buf;
+    b.Add("extern func(");
+    for (i, p := range f.params) {
+        t, why := g.cValue(p, false);
+        if (why != "") return "*void";
+        if (i > 0) b.Add(", ");
+        b.Add(t);
+    }
+    b.Add(")");
+    r, why := g.cValue(f.elem, true);
+    if (why != "") return "*void";
+    // an explicit void keeps a following C-style parameter name unambiguous
+    b.Add(" ").Add(r);
+    return b.String();
+}
+
+func noneRec(r *Rec) bool { return (r -> int) == 0; }
+
+func (g *Gen) useRec(r *Rec, byValue bool) string {
+    r.needed = true;
+    if (byValue) r.full = true;
+    if (g.inlined(r)) return g.inlineText(r);
+    return g.recName(r);
+}
+
+// inlined reports an unnamed member record emitted as an anonymous
+// struct { ... } or union { ... } type. One that must be opaque, or that C
+// aligns more strictly than its fields, keeps a generated name (and comment).
+func (g *Gen) inlined(r *Rec) bool {
+    if (!r.member || none(r.node)) return false;
+    p := g.plan(r, 0);
+    return p.why == "" && len(p.lines) > 0 && !(r.probed && r.align > p.align);
+}
+
+func (g *Gen) inlineText(r *Rec) string {
+    b: util.Buf;
+    b.Add(r.isUnion ? "union {\n" : "struct {\n");
+    for (_, f := range g.plan(r, 0).lines) b.Add("    ").Add(strings.ReplaceAll(f, "\n", "\n    ")).Add("\n");
+    b.Add("}");
+    return b.String();
+}
+
+// enumBase is the Ocean integer type of an enum's C type (int unless probed
+// otherwise: unsigned, 64-bit, or a fixed underlying type such as unsigned char).
+func (g *Gen) enumBase(e *Enm) string { return macroType(g, enumKind(e)); }
+func enumKind(e *Enm) int { return e.kind >= 1 && e.kind <= 11 ? e.kind : 6; }
+
+// enumSize is the size and alignment of an enum's C type.
+func (g *Gen) enumSize(e *Enm) (int, int) {
+    switch (enumKind(e)) {
+    case 1, 2, 3: return 1, 1;
+    case 4, 5: return 2, 2;
+    case 8, 9: if (g.long32()) return 4, 4; return 8, 8;
+    case 10, 11: return 8, 8;
+    }
+    return 4, 4;
+}
+
+func (g *Gen) enumType(id string) string {
+    e, ok := g.enums[id];
+    if (!ok) return "i32";
+    if (e.alias == "" && e.tag == "") return g.enumBase(e);   // an unnamed enum has no Ocean type name
+    e.needed = true;
+    return g.enumName(e);
+}
+
+func (g *Gen) enumName(e *Enm) string {
+    // keyed by tag or typedef (not Clang's id), which every target shares
+    if (e.alias != "") return g.nameFor("ea:" + e.alias, e.alias);
+    return g.nameFor("e:" + e.tag, e.tag);
+}
+
+// namesRec reports whether a typedef of record r names it instead of
+// aliasing it: r is untagged, or has a reserved tag in a header cgen does not
+// own (typedef struct _IO_FILE FILE; in a bits/ header).
+func (g *Gen) namesRec(r *Rec) bool { return r.tag == "" || (!r.own && reservedName(r.tag)); }
+
+// aliasable reports whether an own typedef is emitted as a `type` alias.
+func (g *Gen) aliasable(td *Tdef) bool {
+    if (td.recId != "") {
+        r, ok := g.recs[td.recId];
+        if (!ok) return false;
+        if (g.namesRec(r)) return r.alias != "" && r.alias != td.name;
+        return r.tag != "" && r.tag != td.name;
+    }
+    if (td.enumId != "") {
+        e, ok := g.enums[td.enumId];
+        if (!ok) return false;
+        if (e.tag == "") return e.alias != "" && e.alias != td.name;
+        return e.tag != td.name;
+    }
+    return true;
+}
+
+func (g *Gen) typedefRef(td *Tdef, byValue bool) (string, string) {
+    // the target must map for the alias to exist
+    t, why := g.typedefTarget(td, byValue);
+    if (why != "") return "", why;
+    if (t == "void") return "void", "";   // typedef void T: T* is *void
+    return g.nameFor("t:" + td.name, td.name), "";
+}
+
+func (g *Gen) typedefTarget(td *Tdef, byValue bool) (string, string) {
+    if (td.recId != "") { r, ok := g.recs[td.recId]; if (ok) return g.useRec(r, byValue), ""; }
+    if (td.enumId != "") return g.enumType(td.enumId), "";
+    ct := parseCType(td.qual);
+    if (ct.kind == 'f') return "", "function type";
+    if (ct.kind == 'n' && ct.name == td.name) return "", "self-referential typedef";
+    return g.oType(ct, "", byValue);
+}
+
+// ---- layout (C natural layout, which Ocean structs share) ----
+
+func roundUp(n int, a int) int { return a <= 1 ? n : (n + a - 1) / a * a; }
+
+func (g *Gen) sizeAlign(t *CT, hint string, depth int) (int, int, bool) {
+    if (depth > 64) return 0, 0, false;
+    if (t.atomic) {
+        // Clang rounds an atomic object up to a power-of-two size and aligns
+        // it to that size, up to the target's MaxAtomicPromoteWidth
+        plain := *t;
+        plain.atomic = false;
+        s, a, ok := g.sizeAlign(&plain, hint, depth + 1);
+        if (!ok || s == 0 || s > (g.target.Wasm() ? 8 : 16)) return s, a, ok;
+        p := 1;
+        for (p < s) p *= 2;
+        return p, p > a ? p : a, true;
+    }
+    switch (t.kind) {
+    case 'b':
+        switch (t.name) {
+        case "bool", "char", "schar", "uchar": return 1, 1, true;
+        case "short", "ushort": return 2, 2, true;
+        case "int", "uint", "float": return 4, 4, true;
+        case "long", "ulong": return g.long32() ? 4 : 8, g.long32() ? 4 : 8, true;
+        case "llong", "ullong", "double": return 8, 8, true;
+        case "ldouble": return g.longDouble() == "f64" ? 8 : 16, g.longDouble() == "f64" ? 8 : 16, true;
+        case "_Float128", "__float128": return 16, 16, true;
+        case "complex float": return 8, 4, true;
+        case "complex double": return 16, 8, true;
+        case "complex ldouble": return g.longDouble() == "f64" ? 16 : 32, g.longDouble() == "f64" ? 8 : 16, true;
+        case "complex _Float16": return 4, 2, true;
+        case "complex _Float128", "complex __float128": return 32, 16, true;
+        case "int128", "uint128": return 16, 16, true;
+        case "_Float16", "__fp16", "__bf16": return 2, 2, true;
+        case "va_list":
+            if (g.target.arch == "x86_64" && g.target.system != "windows") return 24, 8, true;
+            if (g.target.arch == "aarch64" && g.target.system == "linux") return 32, 8, true;
+            return g.ptrSize, g.ptrSize, true;
+        }
+        return 0, 0, false;
+    case 'p': return g.ptrSize, g.ptrSize, true;
+    case 'a':
+        if (t.n <= 0) return 0, 0, false;
+        s, a, ok := g.sizeAlign(t.elem, hint, depth + 1);
+        return s * t.n, a, ok;
+    case 'e':
+        e, eok := g.enumTags[t.name];
+        if (t.name == "" || !eok) { e2, ok2 := g.enums[hint]; if (!ok2) return 4, 4, true; e = e2; }
+        s, a := g.enumSize(e);
+        return s, a, true;
+    case 'n':
+        td, ok := g.typedefType(t.name);
+        if (!ok) {
+            if (t.name == "__size_t" || t.name == "__signed_size_t" || t.name == "__ptrdiff_t") return g.ptrSize, g.ptrSize, true;
+            return 0, 0, false;
+        }
+        if (td.recId != "") { r, rok := g.recs[td.recId]; if (rok) return g.recSizeAlign(r, depth + 1); }
+        if (td.enumId != "") { e, eok := g.enums[td.enumId]; if (!eok) return 4, 4, true; s, a := g.enumSize(e); return s, a, true; }
+        return g.sizeAlign(parseCType(td.qual), "", depth + 1);
+    case 's', 'u':
+        r := g.recordFor(t, hint);
+        if (noneRec(r)) return 0, 0, false;
+        return g.recSizeAlign(r, depth + 1);
+    }
+    return 0, 0, false;
+}
+
+func (g *Gen) recSizeAlign(r *Rec, depth int) (int, int, bool) {
+    if (r.probed) return r.size, r.align, true;
+    if (none(r.node)) return 0, 0, false;
+    size := 0; align := 1;
+    pending := "";
+    for (_, f := range r.node.inner()) {
+        k := f.str("kind");
+        if (k == "RecordDecl" || k == "EnumDecl") { pending = f.str("id"); continue; }
+        if (k != "FieldDecl") continue;
+        if (f.flag("isBitfield")) return 0, 0, false;
+        ct := parseCType(f.qualType());
+        if (ct.kind == 'a' && ct.n < 0) continue;   // flexible array member: no storage in the Ocean struct
+        s, a, ok := g.sizeAlign(ct, pending, depth + 1);
+        if (!ok) return 0, 0, false;
+        if (a > align) align = a;
+        if (r.isUnion) { if (s > size) size = s; }
+        else size = roundUp(size, a) + s;
+    }
+    return roundUp(size, align), align, true;
+}
+
+// ---- generation ----
+
+func (g *Gen) emit(key string, section int, order int, text string) {
+    d := new(Decl);
+    d.key = key; d.section = section; d.order = order; d.text = text;
+    g.out.append(d);
+}
+
+func (g *Gen) skip(what string, why string) { g.skipped.append(what + ": " + why); }
+
+func storage(size int, align int) string {
+    if (size <= 0) return "_opaque u8;";
+    a := storageAlign(size, align);
+    elem := a == 8 ? "u64" : a == 4 ? "u32" : a == 2 ? "u16" : "u8";
+    mods := opaqueAlign(size, align) > a ? "align(" + strconv.Itoa(opaqueAlign(size, align)) + ") " : "";
+    return mods + "_opaque buffer<" + elem + ", " + strconv.Itoa(size / a) + ">;";
+}
+
+// opaqueAlign is the alignment of opaque storage: its element's, raised by
+// align(n) to a C alignment above 8 (up to 4096).
+func opaqueAlign(size int, align int) int {
+    a := storageAlign(size, align);
+    if (align > a && align <= 4096 && size % align == 0) return align;
+    return a;
+}
+
+// storageAlign is the Ocean alignment of opaque storage of a size and C alignment.
+func storageAlign(size int, align int) int {
+    if (size <= 0) return 1;
+    a := align;
+    if (a > 8) a = 8;
+    for (a > 1 && size % a != 0) a /= 2;
+    return a < 1 ? 1 : a;
+}
+
+// atomicFieldABIProblem follows aliases and arrays without inspecting
+// pointees. Clang's classifier can distinguish these fields from the plain
+// types Ocean uses to reproduce their in-memory layout.
+func (g *Gen) atomicFieldABIProblem(t *CT, hint string) bool {
+    for (depth := 0; depth < 64; depth++) {
+        if (t.atomic) {
+            if (g.target.arch == "x86_64" && g.target.system != "windows") return true;
+            if (g.target.Wasm()) return !noneRec(g.recordOf(t, hint));
+            if (g.target.arch != "aarch64" && g.target.arch != "riscv64") return false;
+            return g.atomicFloatABI(t, hint, 0);
+        }
+        if (t.kind == 'a') { t = t.elem; continue; }
+        if (t.kind != 'n') return false;
+        td, ok := g.typedefType(t.name);
+        if (!ok) return false;
+        t = parseCType(td.qual);
+        if (td.recId != "") hint = td.recId;
+    }
+    return false;
+}
+
+// Clang does not flatten an atomic record's float fields into FP registers.
+// Look through the plain record Ocean uses, including nested fields and arrays.
+func (g *Gen) atomicFloatABI(t *CT, hint string, depth int) bool {
+    for (; depth < 64; depth++) {
+        if (t.kind == 'b') {
+            name, _ := g.builtin(t.name);
+            return isFloatOcean(name) || strings.HasPrefix(t.name, "complex ");
+        }
+        if (t.kind == 'a') { t = t.elem; continue; }
+        if (t.kind == 's' || t.kind == 'u') {
+            r := g.recordOf(t, hint);
+            if (noneRec(r) || none(r.node)) return false;
+            pending := "";
+            for (_, f := range r.node.inner()) {
+                kind := f.str("kind");
+                if (kind == "RecordDecl") pending = f.str("id");
+                if (kind == "FieldDecl" && g.atomicFloatABI(parseCType(f.qualType()), pending, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (t.kind != 'n') return false;
+        td, ok := g.typedefType(t.name);
+        if (!ok) return false;
+        if (td.recId != "") hint = td.recId;
+        t = parseCType(td.qual);
+    }
+    return false;
+}
+
+// abiSafe reports whether a record emitted with real fields passes by value
+// exactly as C passes it. Unions qualify: Ocean unions lower like C's, and
+// so do pack, align(n) and blank padding fields, which reproduce C's packed
+// and aligned layouts (the calling convention treats blank fields as
+// padding). Records stored as opaque bytes, or whose C alignment Ocean
+// cannot give them (above 4096), do not.
+func (g *Gen) abiSafe(r *Rec, depth int) bool {
+    if (none(r.node) || depth > 64) return false;
+    // a callback field taking its own record (struct S { void (*cb)(struct
+    // S); }) asks while S is being planned: unknown yet, so not safe, and
+    // the callback falls back to *void
+    busy, _ := g.planning[r.id];
+    if (busy) return false;
+    if (r.probed) {
+        p := g.plan(r, depth);
+        if (p.why != "" || p.align != r.align) return false;
+    }
+    pending := "";
+    for (_, f := range r.node.inner()) {
+        k := f.str("kind");
+        if (k == "RecordDecl" || k == "EnumDecl") { pending = f.str("id"); continue; }
+        if (k != "FieldDecl") continue;
+        if (f.flag("isBitfield")) return false;
+        ct := parseCType(f.qualType());
+        if (ct.kind == 'a' && ct.n < 0) return false;
+        if (g.atomicFieldABIProblem(ct, pending)) return false;
+        if (g.wideFloatField(ct)) return false;
+        for (ct.kind == 'a') ct = ct.elem;
+        rr := g.recordOf(ct, pending);
+        if (!noneRec(rr) && !g.abiSafe(rr, depth + 1)) return false;
+    }
+    return true;
+}
+
+// recordOf returns the record a (possibly typedef'd) C type names, or nil.
+func (g *Gen) recordOf(t *CT, hint string) *Rec {
+    for (depth := 0; depth < 64; depth++) {
+        if (t.kind == 's' || t.kind == 'u') return g.recordFor(t, hint);
+        if (t.kind != 'n') return zero(*Rec);
+        td, ok := g.typedefType(t.name);
+        if (!ok) return zero(*Rec);
+        if (td.recId != "") { r, rok := g.recs[td.recId]; if (rok) return r; return zero(*Rec); }
+        t = parseCType(td.qual);
+    }
+    return zero(*Rec);
+}
+
+// oceanAlign is the alignment Ocean gives the emitted type of a C type: the
+// C alignment for scalars, and for a record the alignment of its emitted
+// fields or opaque storage (which may be smaller than C's).
+func (g *Gen) oceanAlign(t *CT, hint string, depth int) int {
+    for (t.kind == 'a') t = t.elem;
+    r := g.recordOf(t, hint);
+    if (!noneRec(r) && depth < 64) return g.plan(r, depth + 1).align;
+    _, a, ok := g.sizeAlign(t, hint, depth + 1);
+    if (!ok || a < 1) return 1;
+    // varint(128), f80 and f128 (and complex<T> of the floats) are 16-aligned,
+    // as C's __int128, long double and _Float128 are; other scalars at most 8
+    b := t;
+    for (k := 0; k < 64 && b.kind == 'n'; k++) {
+        td, tok := g.typedefType(b.name);
+        if (!tok || td.recId != "" || td.enumId != "") break;
+        b = parseCType(td.qual);
+    }
+    if (b.kind == 'b' && (b.name == "int128" || b.name == "uint128")) return 16;
+    if (g.wideFloatField(b)) return 16;
+    if (b.kind == 'b' && strings.HasPrefix(b.name, "complex ") && g.wideFloatField(mk('b', b.name[len("complex "):]))) return 16;
+    return a > 8 ? 8 : a;
+}
+
+// plan lays out a record's fields. With probed C offsets, each field goes
+// at its C offset: `pack` and `align(n)` place fields that packed and
+// aligned attributes move, padding fills any other gap, and tail padding
+// reaches the C size. The first field's align(n) raises the record to a
+// stricter C alignment. Bitfields, anonymous members not at their natural
+// offsets, or a C size Ocean cannot round to make the record opaque storage
+// of the C size.
+func (g *Gen) plan(r *Rec, depth int) *Plan {
+    outer, _ := g.planning[r.id];
+    g.planning[r.id] = true;
+    defer func() { if (!outer) delete(g.planning, r.id); }();
+    p := new(Plan);
+    p.align = 1;
+    name := g.recName(r);
+    hasBits := false;
+    nfields := 0;
+    p.names = make(map[string]bool);   // every C field name, so a renamed field avoids them
+    for (_, f := range r.node.inner()) { if (f.str("kind") == "FieldDecl") { nfields++; p.names[f.str("name")] = true; if (f.flag("isBitfield")) hasBits = true; } }
+    // bitfields are emitted when Clang's layout gives their bit offsets
+    // (and checked against them); unions of bitfields stay opaque
+    if (hasBits && (r.isUnion || !r.probed || len(r.bitOffs) != nfields)) p.why = "it has bitfields";
+    bs: BitState;
+    fieldIndex := -1;
+    pending := "";
+    anon := 0;
+    cur := 0;
+    for (_, f := range r.node.inner()) {
+        if (p.why != "") break;
+        k := f.str("kind");
+        if (k == "RecordDecl" || k == "EnumDecl") { pending = f.str("id"); continue; }
+        if (k != "FieldDecl") continue;
+        fieldIndex++;
+        if (f.flag("isBitfield")) {
+            why := g.planBitfield(p, f, pending, r.bitOffs[fieldIndex], &bs, &cur);
+            if (why != "") { p.why = why; break; }
+            continue;
+        }
+        if (bs.active) { cur = bs.end(); bs.active = false; }
+        ct := parseCType(f.qualType());
+        if (ct.kind == 'a' && ct.n < 0) { p.lines.append("// flexible array member " + f.str("name") + " follows"); p.mods.append(""); p.nats.append(-2); continue; }
+        cname := f.str("name");
+        fname := cname;
+        if (fname == "" || f.flag("isImplicit")) {
+            // anon1, anon2, ...: past any a field already has, then reserved
+            for (fname == "" || isSet(p.names, fname)) { anon++; fname = "anon" + strconv.Itoa(anon); }
+            p.names[fname] = true;
+        }
+        hint := "";
+        if (strings.Contains(f.qualType(), "(unnamed") || strings.Contains(f.qualType(), "(anonymous")) {
+            hint = pending;
+            nested, ok := g.recs[pending];
+            if (ok && nested.alias == "") { nested.alias = name + "_" + fname; nested.member = true; }
+            if (ok && nested.member && cname != "" && g.cTypeName(r) != "") nested.cexpr = memberTypeExpr(g.cTypeName(r), cname, ct);
+        }
+        // a field of unknown size makes the record opaque before its type is
+        // used, so an anonymous member is not emitted as an unused named type
+        // a lone _Atomic field is its plain type: C's offsets place it, and
+        // the padding after it fills the widened slot
+        vt := ct;
+        if (ct.atomic) { plain := *ct; plain.atomic = false; vt = &plain; }
+        s := 0;
+        if (r.probed) {
+            s2, _, sok := g.sizeAlign(vt, hint, depth + 1);
+            if (!sok) { p.why = "field " + fname + " has no known size"; break; }
+            s = s2;
+            // a GNU empty struct has size 0 in C, but an Ocean struct takes a byte
+            if (s == 0 && !noneRec(g.recordOf(ct, hint))) { p.why = "field " + fname + " is an empty struct (size 0 in C, which Ocean has no struct for)"; break; }
+        }
+        t, w := g.oType(vt, hint, true);
+        if (w != "") { p.why = "field " + fname + ": " + w; break; }
+        a := g.oceanAlign(vt, hint, depth);
+        e := a;
+        if (r.probed) {
+            if (r.isUnion) {
+                if (s > cur) cur = s;
+                if (a > r.align) e = r.align;   // a packed union
+            } else {
+                o := roundUp(cur, a);
+                nested, isRec := g.recs[hint];
+                if (cname == "" && hint != "" && isRec) {
+                    // an anonymous member starts where its first named field is, less that
+                    // field's offset in it, and its fields must sit where its layout puts them
+                    key := firstLeaf(g, nested, 0);
+                    mo, mhas := r.offs[key];
+                    if (key != "" && mhas) {
+                        o = mo - nested.lead;
+                        if (!nested.probed && !g.naturalWithin(r, nested, o)) { p.why = "field " + fname + " (an anonymous member) has a packed or aligned layout"; break; }
+                    } else if (len(r.fieldOffs) == nfields && r.fieldOffs[fieldIndex] % 8 == 0) {
+                        o = r.fieldOffs[fieldIndex] / 8;
+                    } else {
+                        p.why = "field " + fname + " (an anonymous member) has no known offset"; break;
+                    }
+                } else {
+                    fo, has := r.offs[cname];
+                    if (cname != "" && has) o = fo;
+                }
+                if (o < cur) { p.why = "field " + fname + " overlaps the previous field"; break; }
+                e = placeAlign(cur, o, a, r.align);
+                if (e == 0) {
+                    // no alignment up to 4096 lands the field there: pad up to it
+                    p.lines.append("_ buffer<u8, " + strconv.Itoa(o - cur) + ">;");
+                    p.mods.append(""); p.nats.append(0);
+                    p.padded = true;
+                    e = o % a == 0 && a <= r.align ? a : 1;
+                }
+                cur = o + s;
+            }
+        }
+        if (e > p.align) p.align = e;
+        if (e != a) p.modified = true;
+        p.lines.append(g.fieldIdent(p, fname) + " " + t + ";");
+        p.mods.append(fieldMods(e, a)); p.nats.append(a);
+    }
+    if (bs.active) { cur = bs.end(); bs.active = false; }
+    // a stricter C alignment (an aligned attribute on the record, or a
+    // bitfield's declared type) goes on the first non-comment line, at offset 0,
+    // where raising it moves nothing: a later field would move to the alignment
+    first := -1;
+    for (i, na := range p.nats) { if (na != -2) { first = i; break; } }
+    if (p.why == "" && r.probed && p.align < r.align && r.align <= 4096 && first >= 0) {
+        fa := p.nats[first];
+        al := strconv.Itoa(r.align);
+        // a packed bitfield unit takes exactly that alignment, and so does padding
+        p.mods[first] = fa < 0 ? "pack align(" + al + ") " : fa == 0 ? "align(" + al + ") " : fieldMods(r.align, fa);
+        p.align = r.align;
+        p.modified = true;
+    }
+    if (p.why == "" && r.probed) {
+        if (r.size < cur || r.size % p.align != 0) p.why = "its C size does not fit its fields' alignment (packed)";
+        else if (roundUp(cur, p.align) != r.size) {
+            // trailing padding from aligned or packed attributes on the record
+            n := r.isUnion ? r.size : r.size - cur;
+            p.lines.append("_ buffer<u8, " + strconv.Itoa(n) + ">;");
+            padMod := "";
+            if (first < 0) {
+                first = len(p.mods);
+                if (p.align < r.align && r.align <= 4096 && r.size % r.align == 0) {
+                    padMod = "align(" + strconv.Itoa(r.align) + ") ";
+                    p.align = r.align;
+                    p.modified = true;
+                }
+            }
+            p.mods.append(padMod); p.nats.append(0);
+            p.padded = true;
+        }
+    }
+    if (p.why == "" && first < 0 && len(p.lines) > 0) p.why = "it has no fixed fields";
+    if (p.why != "") {
+        p.lines = make([]string);
+        s, a := r.size, r.align;
+        if (!r.probed) { s2, a2, ok := g.recSizeAlign(r, depth + 1); s = ok ? s2 : 0; a = ok ? a2 : 1; }
+        p.align = opaqueAlign(s, a);
+        return p;
+    }
+    // modifiers prefix their field lines
+    for (i, m := range p.mods) p.lines[i] = m + p.lines[i];
+    return p;
+}
+
+// BitState follows the bitfield unit being emitted, as Ocean lays it out: a
+// packed unit at byte start holding bits bits (§6.7.1, §6.7.4).
+struct BitState { active bool; start int; bits int; }
+
+func (b *BitState) end() int { return b.start + (b.bits + 7) / 8; }
+
+// place adds a bitfield of w bits to the unit, as Ocean does: one that
+// would take the unit past 64 bits starts the next unit, right after it.
+// It returns the bitfield's offset in bits.
+func (b *BitState) place(w int) int {
+    if (b.bits + w > 64) { b.start = b.end(); b.bits = 0; }
+    at := b.start * 8 + b.bits;
+    b.bits += w;
+    return at;
+}
+
+// planBitfield emits C bitfield f, at bit offset at, as a packed Ocean
+// bitfield, with blank padding bitfields for the bits C skips, and checks
+// that Ocean puts it where C does. cur is the byte offset after the fields
+// before the unit.
+func (g *Gen) planBitfield(p *Plan, f *J, hint string, at int, bs *BitState, cur *int) string {
+    width := 0;
+    for (_, c := range f.inner()) { if (c.str("kind") == "ConstantExpr") { r := strconv.Atoi(c.str("value")); if (!r.hasError()) width = r.unwrap(); } }
+    name := f.str("name");
+    if (width == 0 || name == "") return "";   // unnamed: padding (filled below), or :0 (a boundary C already applied)
+    if (width < 1 || width > 64) return "bitfield " + name + " has unsupported width " + strconv.Itoa(width);
+    ct := parseCType(f.qualType());
+    t, w := g.oType(ct, hint, true);
+    if (w != "") return "bitfield " + name + ": " + w;
+    if (t == "bool" && width > 1) return "bitfield " + name + " exceeds bool width";
+    if (s, _, sok := g.sizeAlign(ct, hint, 0); sok && width > s * 8) return "bitfield " + name + " exceeds its type width";
+    if (!bs.active) {
+        // a unit starts where the fields before it end; C may start it later
+        if (at < *cur * 8) return "bitfield " + name + " overlaps the previous field";
+        if (at - *cur * 8 + width > 64) {
+            gap := at / 8 - *cur;
+            if (gap > 0) {
+                p.lines.append("_ buffer<u8, " + strconv.Itoa(gap) + ">;"); p.mods.append(""); p.nats.append(0);
+                p.padded = true;
+                *cur = at / 8;
+            }
+        }
+        bs.active = true; bs.start = *cur; bs.bits = 0;
+    }
+    gap := at - (bs.start * 8 + bs.bits);
+    if (gap < 0) return "bitfield " + name + " overlaps the previous bitfield";
+    // padding bits, as blank bitfields of at most 64 bits, each within the
+    // unit being filled (a full unit is followed directly by the next)
+    for (gap > 0) {
+        room := 64 - bs.bits;
+        chunk := gap < room ? gap : room;
+        if (chunk <= 0) chunk = gap < 64 ? gap : 64;
+        bs.place(chunk);
+        p.lines.append("_ " + padBitsType(chunk) + " : " + strconv.Itoa(chunk) + ";"); p.mods.append("pack "); p.nats.append(-1);
+        gap -= chunk;
+    }
+    if (bs.place(width) != at) return "bitfield " + name + " cannot be placed at its C bit offset";
+    p.lines.append(g.fieldIdent(p, name) + " " + t + " : " + strconv.Itoa(width) + ";"); p.mods.append("pack "); p.nats.append(-1);
+    p.modified = true;
+    return "";
+}
+
+// padBitsType is the smallest unsigned type of at least n bits.
+func padBitsType(n int) string {
+    if (n <= 8) return "u8";
+    if (n <= 16) return "u16";
+    if (n <= 32) return "u32";
+    return "u64";
+}
+
+// memberTypeExpr spells the record type inside a field's C type through the
+// parent: __typeof__(((P *)0)->f), dereferencing pointers and indexing arrays
+// down to the record.
+func memberTypeExpr(parent string, field string, ct *CT) string {
+    e := "((" + parent + " *)0)->" + field;
+    for (t := ct; !noneCT(t) && t.kind != 's' && t.kind != 'u'; t = t.elem) {
+        if (t.kind == 'a') e = e + "[0]";
+        else if (t.kind == 'p') e = "*(" + e + ")";
+        else return "";
+    }
+    return "__typeof__(" + e + ")";
+}
+
+// cTypeName is a record's C type for probes: its tag, its typedef, or (for a
+// named member) its type through the parent; "" when it has none (an
+// anonymous member).
+func (g *Gen) cTypeName(r *Rec) string {
+    if (r.member) return r.cexpr;
+    if (r.tag != "") return (r.isUnion ? "union " : "struct ") + r.tag;
+    td, ok := g.tdefs[r.alias];
+    if (ok && td.recId == r.id && parseCType(td.qual).atomic) return "__typeof__(" + atomicTagExpr(r.alias) + ")";
+    return r.alias;
+}
+
+// firstLeaf is the first named field of a record, looking into anonymous
+// members (C11 makes their fields members of the enclosing record).
+func firstLeaf(g *Gen, r *Rec, depth int) string {
+    if (none(r.node) || depth > 16) return "";
+    pending := "";
+    for (_, f := range r.node.inner()) {
+        k := f.str("kind");
+        if (k == "RecordDecl" || k == "EnumDecl") { pending = f.str("id"); continue; }
+        if (k != "FieldDecl" || f.flag("isBitfield")) continue;
+        if (f.str("name") != "" && !f.flag("isImplicit")) return f.str("name");
+        n, ok := g.recs[pending];
+        if (ok) {
+            if (s := firstLeaf(g, n, depth + 1); s != "") return s;
+        }
+    }
+    return "";
+}
+
+// naturalWithin checks that an anonymous member's named fields have the
+// probed offsets their natural layout gives from the member's start.
+func (g *Gen) naturalWithin(parent *Rec, n *Rec, start int) bool {
+    if (none(n.node)) return true;
+    cur := 0; pending := "";
+    for (_, f := range n.node.inner()) {
+        k := f.str("kind");
+        if (k == "RecordDecl" || k == "EnumDecl") { pending = f.str("id"); continue; }
+        if (k != "FieldDecl") continue;
+        if (f.flag("isBitfield")) return true;   // opaque anyway
+        ct := parseCType(f.qualType());
+        if (ct.kind == 'a' && ct.n < 0) continue;
+        s, a, ok := g.sizeAlign(ct, pending, 1);
+        if (!ok) return true;
+        pos := n.isUnion ? 0 : roundUp(cur, a);
+        o, has := parent.offs[f.str("name")];
+        if (f.str("name") != "" && has && o != start + pos) return false;
+        if (!n.isUnion) cur = pos + s;
+    }
+    return true;
+}
+
+// recordText generates a struct declaration (bodies are generated last, once
+// every by-value use is known).
+func (g *Gen) recordText(r *Rec) string {
+    name := g.recName(r);
+    what := (r.isUnion ? "union " : "struct ") + (r.tag != "" ? r.tag : r.alias);
+    if (none(r.node)) return "// " + what + " is incomplete in C: use it only through pointers\nstruct " + name + " { _opaque u8; }";
+    if (!r.full && !r.own) return "// " + what + " (opaque here: only used through pointers)\nstruct " + name + " { " + g.opaqueBody(r) + " }";
+    p := g.plan(r, 0);
+    if (p.why != "") return "// " + what + " is opaque: " + p.why + "\nstruct " + name + " { " + g.opaqueBody(r) + " }";
+    if (len(p.lines) == 0) return "struct " + name + " { _opaque u8; }";
+    b: util.Buf;
+    if (r.probed && r.align > p.align) {
+        b.Add("// C aligns ").Add(what).Add(" to ").Add(strconv.Itoa(r.align)).Add(" bytes; this Ocean type is aligned to ").Add(strconv.Itoa(p.align)).Add("\n");
+    }
+    b.Add(r.isUnion ? "union " : "struct ").Add(name).Add(" {\n");
+    for (_, f := range p.lines) b.Add("    ").Add(strings.ReplaceAll(f, "\n", "\n    ")).Add("\n");
+    b.Add("}");
+    return b.String();
+}
+
+func (g *Gen) opaqueBody(r *Rec) string {
+    if (r.probed) return storage(r.size, r.align);
+    s, a, ok := g.recSizeAlign(r, 0);
+    if (!ok) return "_opaque u8;";
+    return storage(s, a);
+}
+
+// claimTypedefs starts naming over: the exported C names are taken, and own
+// typedef aliases claim their names first (records and enums follow). It
+// returns the own typedef names in declaration order.
+func (g *Gen) claimTypedefs() []string {
+    g.out = make([]*Decl);
+    g.skipped = make([]string);
+    // only what this pass emits may be aliased by macros: an earlier pass can
+    // have translated a function this one leaves out
+    g.fsigs = make(map[string]*FSig);
+    g.ctypes = make(map[string]string);
+    g.aliasTypes = make(map[string]string);
+    g.vtypes = make(map[string]string);
+    g.vconst = make(map[string]bool);
+    g.names = make(map[string]string);
+    g.taken = make(map[string]bool);
+    g.aliasedTags = make(map[string]bool);
+    for (_, r := range g.recs) { r.needed = false; r.full = false; }
+    for (_, r := range g.recTags) { r.needed = false; r.full = false; }
+    for (_, e := range g.enums) e.needed = false;
+    // exported externs keep their C names in the package scope, so generated
+    // type and constant names avoid them (static/inline functions do not emit
+    // extern declarations under their raw C name)
+    if (!g.raw) {
+        for (_, f := range g.funcs) {
+            if (f.str("storageClass") != "static" && !(f.flag("inline") && hasBody(f))) g.taken[f.str("name")] = true;
+        }
+        for (_, v := range g.vars) {
+            if (v.str("storageClass") != "static") g.taken[v.str("name")] = true;
+        }
+        if (!noneNaming(g.shared)) { for (n, _ := range g.shared.externs) g.taken[n] = true; }
+    }
+    tdNames := make([]string);
+    for (n, td := range g.tdefs) { if (td.own) tdNames.append(n); }
+    sort.Strings(&tdNames);
+    sortTdefs(g, &tdNames);
+    // assign the primary typedef name to untagged/reserved records and untagged
+    // enums first, so secondary typedefs (`typedef struct { ... } A, B;`) are
+    // recognized as aliasable
+    for (_, n := range tdNames) {
+        td := g.tdefs[n];
+        if (td.recId != "") {
+            r, ok := g.recs[td.recId];
+            if (ok && g.namesRec(r) && r.alias == "") r.alias = td.name;
+        }
+        if (td.enumId != "") {
+            e, ok := g.enums[td.enumId];
+            if (ok && e.tag == "" && e.alias == "") e.alias = td.name;
+        }
+    }
+    for (_, n := range tdNames) {
+        td := g.tdefs[n];
+        q := parseCType(td.qual);
+        // function and void typedefs are never emitted as aliases
+        if (g.aliasable(td) && q.kind != 'f' && !(q.kind == 'b' && q.name == "void")) {
+            g.nameFor("t:" + n, n);
+            for (q.kind == 'p') q = q.elem;
+            if ((q.kind == 's' || q.kind == 'u' || q.kind == 'e') && q.name != "") g.aliasedTags[(q.kind == 's' ? "s:" : q.kind == 'u' ? "u:" : "e:") + q.name] = true;
+        }
+    }
+    return tdNames;
+}
+
+// generate produces every declaration for the collected headers. It runs
+// twice: first to discover which records are used (and need probing), then
+// with probed layouts to produce the output.
+func (g *Gen) generate() {
+    tdNames := g.claimTypedefs();
+    recs := g.sortedRecs();
+    for (_, r := range recs) {
+        // member records are emitted only where their parent uses them
+        if (r.own && !r.member && !none(r.node) && (r.tag != "" || r.alias != "")) { r.needed = true; r.full = true; g.recName(r); }
+    }
+    for (_, n := range tdNames) {
+        td := g.tdefs[n];
+        if (td.recId != "") {
+            r, ok := g.recs[td.recId];
+            if (ok && g.namesRec(r) && r.alias == "") r.alias = td.name;
+            if (ok && r.tag == "") { r.needed = true; r.full = true; g.recName(r); }
+        }
+        if (td.enumId != "") { e, ok := g.enums[td.enumId]; if (ok && e.tag == "" && e.alias == "") e.alias = td.name; }
+    }
+    for (_, e := range g.sortedEnums()) { if (e.own && (e.tag != "" || e.alias != "")) { e.needed = true; g.enumName(e); } }
+
+    // typedef aliases
+    for (_, n := range tdNames) {
+        td := g.tdefs[n];
+        if (!g.aliasable(td)) continue;
+        t, why := g.typedefTarget(td, false);
+        if (why != "") { g.skip("typedef " + td.name, why); continue; }
+        if (t == "void") { g.skip("typedef " + td.name, "void"); continue; }
+        name := g.nameFor("t:" + td.name, td.name);
+        if (name == t) continue;
+        g.aliasTypes[name] = t;
+        g.emit("t:" + td.name, 1, td.order, "type " + name + " = " + t + ";");
+    }
+
+    for (_, e := range g.sortedEnums()) {
+        if (e.needed) g.aliasTypes[g.enumName(e)] = g.enumBase(e);
+    }
+
+    // constants: enum constants, then macros
+    enumVals := make(map[string]string);
+    for (_, c := range g.consts) {
+        if (!c.ok) { g.skip("enum constant " + c.name, "its value could not be evaluated"); continue; }
+        e, ok := g.enums[c.body];
+        ty := macroType(g, c.kind);   // an anonymous enum's constant: its own C type
+        if (ok && (e.tag != "" || e.alias != "")) ty = g.enumName(e);
+        enumVals[c.name] = c.value;
+        g.ctypes[c.name] = ty;
+        g.emit("c:" + c.name, 2, 0, g.nameFor("v:" + c.name, c.name) + ": const " + ty + " = " + c.value + ";");
+    }
+    accessors := make([]*Macro);
+    for (_, m := range g.macros) {
+        if (!m.ok && accessorBody(m.body) != "") { accessors.append(m); continue; }
+        if (!m.ok) {
+            // a constant whose value cgen cannot copy (other macros are not constants)
+            what := "macro " + m.name;
+            if (m.kind >= 1 && m.kind <= 11) g.skip(what, "its value could not be evaluated");
+            else if (m.kind == 12 || m.kind == 13) g.skip(what, "a float constant that is not a decimal literal in range (hex floats and expressions are not evaluated)");
+            else if (m.kind == 14) g.skip(what, "a string constant that is not a literal (concatenated macros are not evaluated)");
+            else if (m.kind == 15) g.skip(what, "a long double constant that is not a decimal literal in range");
+            else if (wideString(m.body)) g.skip(what, "a wide string constant that is not a literal, or holds a code unit its type cannot");
+            continue;
+        }
+        ev, isConst := enumVals[m.name];
+        if (isConst) {
+            // an enum constant re-#defined as itself (or to the same value) is already emitted
+            if (stripParens(m.body) != m.name && m.value != ev) g.skip("macro " + m.name, "redefines enum constant " + m.name + " with a different value");
+            continue;
+        }
+        if (m.kind >= 16 && m.kind <= 18) {
+            // a wide string: its NUL-terminated code units (copy it to pass it to C)
+            unit := m.kind == 16 ? "i32" : m.kind == 17 ? "u32" : "u16";
+            wty := "buffer<" + unit + ", " + strconv.Itoa(m.units) + ">";
+            g.ctypes[m.name] = wty;
+            g.emit("m:" + m.name, 2, 0, g.nameFor("v:" + m.name, m.name) + ": const " + wty + " = " + m.value + ";");
+            continue;
+        }
+        ty := macroType(g, m.kind);
+        if (ty == "") continue;
+        g.ctypes[m.name] = ty;
+        g.emit("m:" + m.name, 2, 0, g.nameFor("v:" + m.name, m.name) + ": const " + ty + " = " + m.value + ";");
+    }
+
+    // functions and globals: the last redeclaration has the complete type
+    // (prototype, parameter names, array size), in first-declaration order
+    for (_, f := range lastDecls(g.funcs)) g.function(f);
+    for (_, v := range lastDecls(g.vars)) g.variable(v);
+    for (_, m := range g.fmacros) g.macroAlias(m);
+    for (_, m := range accessors) g.macroAccessor(m);
+
+    // record bodies, last: generating one can require others by value
+    done := make(map[string]bool);
+    full := make(map[string]bool);
+    for (changed := true; changed;) {
+        changed = false;
+        for (_, r := range g.allRecs()) {
+            if (!r.needed) continue;
+            k := recKey(r);
+            if (isSet(done, k) && isSet(full, k) == r.full) continue;
+            done[k] = true; full[k] = r.full;
+            g.recordText(r);
+            changed = true;
+        }
+    }
+    for (_, r := range g.allRecs()) {
+        if (!r.needed || g.inlined(r)) continue;
+        key := r.tag != "" ? (r.isUnion ? "u:" : "s:") + r.tag : "r:" + (r.alias != "" ? r.alias : r.id);
+        g.emit(key, 0, r.order, g.recordText(r));
+    }
+    for (_, e := range g.sortedEnums()) {
+        if (!e.needed) continue;
+        ekey := e.alias != "" ? "ea:" + e.alias : "e:" + e.tag;
+        g.emit(ekey, 1, e.order, "type " + g.enumName(e) + " = " + g.enumBase(e) + ";");
+    }
+}
+
+func sortTdefs(g *Gen, names *[]string) {
+    // insertion sort by declaration order (stable over the name sort)
+    for (i := 1; i < len(*names); i++) {
+        for (j := i; j > 0 && g.tdefs[(*names)[j]].order < g.tdefs[(*names)[j - 1]].order; j--) {
+            t := (*names)[j]; (*names)[j] = (*names)[j - 1]; (*names)[j - 1] = t;
+        }
+    }
+}
+
+func recKey(r *Rec) string { return (r.isUnion ? "u:" : "s:") + r.tag + "#" + r.id; }
+
+func (g *Gen) allRecs() []*Rec {
+    out := make([]*Rec);
+    seen := make(map[string]bool);
+    for (_, r := range g.recs) { k := recKey(r); if (!isSet(seen, k)) { seen[k] = true; out.append(r); } }
+    for (_, r := range g.recTags) { k := recKey(r); if (!isSet(seen, k)) { seen[k] = true; out.append(r); } }
+    for (i := 1; i < len(out); i++) {
+        for (j := i; j > 0 && recLess(out[j], out[j - 1]); j--) { t := out[j]; out[j] = out[j - 1]; out[j - 1] = t; }
+    }
+    return out;
+}
+
+func recLess(a *Rec, b *Rec) bool {
+    if (a.order != b.order) return a.order < b.order;
+    return a.tag + a.id < b.tag + b.id;
+}
+
+func (g *Gen) sortedRecs() []*Rec { return g.allRecs(); }
+
+func (g *Gen) sortedEnums() []*Enm {
+    out := make([]*Enm);
+    seen := make(map[string]bool);
+    for (_, e := range g.enums) { if (!isSet(seen, e.id)) { seen[e.id] = true; out.append(e); } }
+    for (i := 1; i < len(out); i++) {
+        for (j := i; j > 0 && out[j].order < out[j - 1].order; j--) { t := out[j]; out[j] = out[j - 1]; out[j - 1] = t; }
+    }
+    return out;
+}
+
+func macroType(g *Gen, kind int) string {
+    switch (kind) {
+    case 1: return "bool";
+    case 2: return "i8";
+    case 3: return "u8";
+    case 4: return "i16";
+    case 5: return "u16";
+    case 6: return "i32";
+    case 7: return "u32";
+    case 8: return g.long32() ? "i32" : "i64";
+    case 9: return g.long32() ? "u32" : "u64";
+    case 10: return "i64";
+    case 11: return "u64";
+    case 12: return "f32";
+    case 13: return "f64";
+    case 14: return "string";
+    case 15: return g.longDouble();
+    }
+    return "";
+}
+
+// noteInline records a static or inline function defined in an own header,
+// which cgen compiles per target (inline.oc).
+func (g *Gen) noteInline(d *J) {
+    name := d.str("name");
+    for (_, f := range g.inlines) { if (f.name == name) return; }
+    f := new(Inline);
+    f.name = name; f.node = d;
+    for (_, p := range d.inner()) { if (p.str("kind") == "ParmVarDecl") f.params.append(p.qualType()); }
+    g.inlines.append(f);
+}
+
+// inlineNamed returns the recorded static or inline function name, or nil.
+func (g *Gen) inlineNamed(name string) *Inline {
+    for (_, f := range g.inlines) { if (f.name == name) return f; }
+    return zero(*Inline);
+}
+
+// noteLabel records a declaration's asm label (glibc binds scanf to
+// __isoc99_scanf, macOS fopen to _fopen$UNIX2003): Clang reports the
+// assembler symbol as the mangled name, after a \x01 byte on targets with a
+// C symbol prefix. Any redeclaration may carry the label.
+func (g *Gen) noteLabel(d *J) {
+    labeled := false;
+    for (_, a := range d.inner()) { if (a.str("kind") == "AsmLabelAttr") labeled = true; }
+    if (!labeled) return;
+    m := d.str("mangledName");
+    if (len(m) > 0 && m[0] == 1) m = m[1:];
+    if (m == "") return;
+    g.labels[d.str("name")] = m;
+}
+
+func validAsmLabel(label string) bool {
+    if (label == "") return false;
+    for (i := 0; i < len(label); i++) {
+        c := label[i];
+        ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c == '.' || c == '@';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// labelSuffix is the asm("...") suffix binding name's C symbol, or "".
+func (g *Gen) labelSuffix(name string) string {
+    l, ok := g.labels[name];
+    if (!ok) return "";
+    return " asm(\"" + l + "\")";
+}
+
+// symbolName gives the Ocean name of a C function or variable and the
+// asm("...") suffix binding its symbol. A C name that is an Ocean keyword or
+// type name (match, string) is declared under another name (match_) with a
+// label naming the C symbol, as the assembler spells it (_match on Mach-O).
+func (g *Gen) symbolName(name string) (string, string) {
+    suffix := g.labelSuffix(name);
+    if (!scanner.IsKeyword(name) && !builtinTypeName(name)) return name, suffix;
+    if (suffix == "") suffix = " asm(\"" + (g.target.system == "macos" ? "_" : "") + name + "\")";
+    key := "c:" + name;
+    n, ok := g.names[key];
+    if (ok) return n, suffix;
+    if (!noneNaming(g.shared)) {
+        s, sok := g.shared.names[key];
+        if (sok && !isSet(g.taken, s)) { g.taken[s] = true; g.names[key] = s; return s, suffix; }
+    }
+    n = name + "_";
+    for (g.nameTaken(n, key) || g.cGlobal(n)) n += "_";
+    g.taken[n] = true;
+    g.names[key] = n;
+    return n, suffix;
+}
+
+// cGlobal reports whether a collected C function or variable has a name.
+func (g *Gen) cGlobal(name string) bool {
+    for (_, f := range g.funcs) { if (f.str("name") == name) return true; }
+    for (_, v := range g.vars) { if (v.str("name") == name) return true; }
+    return false;
+}
+
+// lastDecls keeps the last declaration of each name, in first-seen order.
+func lastDecls(ds []*J) []*J {
+    at := make(map[string]int);
+    out := make([]*J);
+    for (_, d := range ds) {
+        i, ok := at[d.str("name")];
+        if (ok) { out[i] = d; continue; }
+        at[d.str("name")] = len(out);
+        out.append(d);
+    }
+    return out;
+}
+
+// externKw is how a declaration starts: exported under its C name unless raw.
+func (g *Gen) externKw() string { return g.raw ? "extern " : "export extern "; }
+
+// function emits an extern declaration, exported (as pkg.name) unless raw.
+func (g *Gen) function(f *J) {
+    name := f.str("name");
+    what := "function " + name;
+    if (hasBody(f) && (f.flag("inline") || f.str("storageClass") == "static")) {
+        inl := g.inlineNamed(name);
+        if ((inl -> int) != 0) { g.inlineFunction(inl); return; }
+    }
+    if (f.str("storageClass") == "static") { g.skip(what, "static (not linkable)"); return; }
+    if (f.flag("inline") && hasBody(f)) { g.skip(what, "inline function"); return; }
+    if (l, has := g.labels[name]; has && !validAsmLabel(l)) { g.skip(what, "asm label \"" + l + "\" contains characters Ocean asm(...) does not allow"); return; }
+    ft := parseCType(f.qualType());
+    // declared through a function typedef (fn_t f;): use the desugared type
+    if (ft.kind != 'f') ft = parseCType(f.get("type").str("desugaredQualType"));
+    if (ft.kind != 'f') { g.skip(what, "cannot parse its type " + f.qualType()); return; }
+    if (ft.noProto) { g.skip(what, "unprototyped C function"); return; }
+    if (cc := g.conventionProblem(ft.cc); cc != "") { g.skip(what, cc); return; }
+    ret, why := g.cValue(ft.elem, true);
+    if (why != "") { g.skip(what, "result: " + why); return; }
+    params := make([]*J);
+    for (_, p := range f.inner()) { if (p.str("kind") == "ParmVarDecl") params.append(p); }
+    types := make([]string);
+    names := make([]string);
+    for (i, pt := range ft.params) {
+        t, w := g.cValue(pt, false);
+        if (w != "") { g.skip(what, "parameter " + strconv.Itoa(i + 1) + ": " + w); return; }
+        types.append(t);
+    }
+    used := make(map[string]bool);
+    for (i, _ := range types) {
+        pn := i < len(params) ? params[i].str("name") : "";
+        if (!(pn == "" || scanner.IsKeyword(pn) || pn == "_" || builtinName(pn))) used[pn] = true;
+    }
+    for (i, _ := range types) {
+        pn := i < len(params) ? params[i].str("name") : "";
+        if (pn == "" || scanner.IsKeyword(pn) || pn == "_" || builtinName(pn)) {
+            pn = "a" + strconv.Itoa(i);
+            for (k := 0; isSet(used, pn); k++) pn = "a" + strconv.Itoa(i) + "_" + strconv.Itoa(k);
+            used[pn] = true;
+        }
+        names.append(pn);
+    }
+    if (ft.variadic && len(types) == 0) { g.skip(what, "variadic without a fixed parameter"); return; }
+    oname, label := g.symbolName(name);
+    b: util.Buf;
+    b.Add(g.externKw()).Add(ret).Add(" ").Add(oname).Add("(");
+    for (i, t := range types) { if (i > 0) b.Add(", "); b.Add(t).Add(" ").Add(names[i]); }
+    if (ft.variadic) b.Add(", ...");
+    b.Add(")").Add(label).Add(";");
+    g.emit("f:" + name, 3, 0, b.String());
+    sig := new(FSig);
+    sig.callee = "extern." + oname; sig.params = types; sig.ret = ret; sig.variadic = ft.variadic;
+    g.fsigs[name] = sig;
+}
+
+// builtinName reports predeclared Ocean names a parameter must not shadow.
+func builtinName(n string) bool {
+    for (_, b := range []string{"string", "bool", "int", "uint", "float", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
+        "f16", "bf16", "f32", "f64", "f80", "f128", "complex", "complex64", "complex128", "any", "varint", "varuint",
+        "void", "buffer", "array", "map", "len", "new", "make", "zero", "sizeof", "true", "false", "free", "delete", "recover",
+        "real", "imag", "panic", "print", "println", "Result", "Optional"}) {
+        if (n == b) return true;
+    }
+    return false;
+}
+
+func hasBody(f *J) bool {
+    for (_, c := range f.inner()) { if (c.str("kind") == "CompoundStmt") return true; }
+    return false;
+}
+
+// structLike reports whether a C type is a struct or union by value.
+func (g *Gen) structLike(t *CT) bool { return !noneRec(g.recordOf(t, "")); }
+
+// hasFlexArray reports whether r (or a nested value record) has a flexible array member.
+func (g *Gen) hasFlexArray(r *Rec, depth int) bool {
+    if (none(r.node) || depth > 64) return false;
+    pending := "";
+    for (_, f := range r.node.inner()) {
+        k := f.str("kind");
+        if (k == "RecordDecl" || k == "EnumDecl") { pending = f.str("id"); continue; }
+        if (k != "FieldDecl" || f.flag("isBitfield")) continue;
+        ct := parseCType(f.qualType());
+        if (ct.kind == 'a' && ct.n < 0) return true;
+        for (ct.kind == 'a') ct = ct.elem;
+        rr := g.recordOf(ct, pending);
+        if (!noneRec(rr) && g.hasFlexArray(rr, depth + 1)) return true;
+    }
+    return false;
+}
+
+// cValue maps a parameter or result type, rejecting records whose by-value
+// passing would not match C.
+func (g *Gen) cValue(t *CT, result bool) (string, string) {
+    if (t.kind == 'b' && t.name == "void") return result ? "void" : "", result ? "" : "void parameter";
+    r := g.recordOf(t, "");
+    if (!noneRec(r) && r.probed && r.size == 0) return "", "an empty struct (size 0 in C, which Ocean has no struct for) by value";
+    if (!noneRec(r) && g.hasFlexArray(r, 0)) return "", "a record with a flexible array member by value";
+    if (!noneRec(r) && (g.atomicFieldABIProblem(t, "") || !g.abiSafe(r, 0))) return "", "a record whose C layout or calling convention Ocean cannot reproduce by value";
+    if (!result && !noneRec(r) && g.alignRaisedParam(r)) return "", "on AArch64 Linux, a record of at most 16 bytes made 16-aligned by an aligned attribute, by value (Ocean's align(n) cannot say whether C put the attribute on the record or a field, which C passes differently)";
+    s, w := g.oType(t, "", true);
+    if (w != "") return "", w;
+    if (s == "void" && !result) return "", "void parameter";
+    if (result && g.atomicScalarResultProblem(t, s))
+        return "", "an _Atomic integer result whose register extension differs from Ocean on this target";
+    if (g.unsignedCharValue(t)) return "u8", "";
+    return s, "";
+}
+
+// Clang omits register extension on these atomic results. Ocean callers can
+// rely on it and read bits above the C result's width.
+func (g *Gen) atomicScalarResultProblem(t *CT, spelling string) bool {
+    riscv := g.target.arch == "riscv64";
+    if (!riscv && !(g.target.arch == "aarch64" && g.target.system == "macos")) return false;
+    s := g.underOcean(spelling);
+    if (!(s == "bool" || s == "i8" || s == "u8" || s == "i16" || s == "u16" ||
+        (riscv && (s == "i32" || s == "u32")))) return false;
+    for (depth := 0; depth < 64; depth++) {
+        if (t.atomic) return true;
+        if (t.kind != 'n') return false;
+        td, ok := g.typedefType(t.name);
+        if (!ok) return false;
+        t = parseCType(td.qual);
+    }
+    return false;
+}
+
+// plainCharUnsigned reports a target whose plain char is unsigned (Clang's
+// AArch64 and RISC-V Linux; Apple and Windows AArch64 keep it signed).
+func (g *Gen) plainCharUnsigned() bool {
+    return g.target.system == "linux" && (g.target.arch == "aarch64" || g.target.arch == "riscv64");
+}
+
+// unsignedCharValue reports a plain char (or a typedef of one) passed by
+// value on RISC-V, where char is unsigned and the convention zero-extends
+// it: Ocean's i8 would be sign-extended, so it is passed as u8 there. Other
+// uses of char keep i8 (char * is buffer<i8>).
+func (g *Gen) unsignedCharValue(t *CT) bool {
+    if (g.target.arch != "riscv64") return false;
+    for (k := 0; k < 64 && t.kind == 'n'; k++) {
+        td, ok := g.typedefType(t.name);
+        if (!ok || td.recId != "" || td.enumId != "") return false;
+        t = parseCType(td.qual);
+    }
+    return t.kind == 'b' && t.name == "char";
+}
+
+// conventionProblem explains why a function with calling-convention
+// attribute cc cannot be declared for the target, or returns "": Ocean
+// calls with the target's C convention, so a convention that changes how
+// Clang calls the function on the target is skipped, while one that is the
+// target's default or that Clang ignores there (stdcall on x86-64) is not
+// (checked against clang -emit-llvm for each target).
+func (g *Gen) conventionProblem(cc string) string {
+    tg := g.target;
+    x64 := tg.arch == "x86_64"; a64 := tg.arch == "aarch64"; win := tg.system == "windows";
+    bad := false;
+    switch (cc) {
+    case "", "stdcall", "fastcall", "cdecl", "thiscall", "pascal", "pcs", "m68k_rtd": bad = false;   // ignored on 64-bit targets
+    case "ms_abi": bad = !win;
+    case "sysv_abi": bad = x64 && win;
+    case "vectorcall", "regcall", "intel_ocl_bicc": bad = x64;
+    case "aarch64_vector_pcs", "aarch64_sve_pcs": bad = a64 && !win;
+    case "preserve_most", "preserve_all", "preserve_none": bad = x64 || a64;
+    case "swiftcall", "swiftasynccall": bad = tg.arch != "riscv64";
+    case "riscv_vector_cc": bad = tg.arch == "riscv64";
+    default: bad = true;
+    }
+    if (!bad) return "";
+    return "calling convention " + cc + " (Ocean calls C functions with the target's default convention)";
+}
+
+// alignRaisedParam reports a record the checker rejects as a by-value
+// parameter on AArch64 Linux (check.cAlignedParamProblem): at most 16 bytes,
+// 16-aligned, with no field 16-aligned by its own type, so the alignment
+// comes from an aligned attribute that Ocean spells as align(n).
+func (g *Gen) alignRaisedParam(r *Rec) bool {
+    if (g.target.arch != "aarch64" || g.target.system != "linux") return false;
+    if (!r.probed || none(r.node) || r.size > 16 || r.align != 16) return false;
+    pending := "";
+    for (_, f := range r.node.inner()) {
+        k := f.str("kind");
+        if (k == "RecordDecl" || k == "EnumDecl") { pending = f.str("id"); continue; }
+        if (k != "FieldDecl") continue;
+        if (g.oceanAlign(parseCType(f.qualType()), pending, 1) >= 16) return false;
+    }
+    return true;
+}
+
+// variable declares a C global (`export extern T name;`, or without export if
+// raw).
+func (g *Gen) variable(v *J) {
+    name := v.str("name");
+    what := "variable " + name;
+    if (v.str("storageClass") == "static") { g.skip(what, "static (not linkable)"); return; }
+    if (l, has := g.labels[name]; has && !validAsmLabel(l)) { g.skip(what, "asm label \"" + l + "\" contains characters Ocean asm(...) does not allow"); return; }
+    ct := parseCType(v.qualType());
+    // C gives no size (extern int table[];): one element, indexed past it
+    unsized := ct.kind == 'a' && ct.n < 0;
+    if (unsized) ct.n = 1;
+    // opaque record storage has the C size and alignment, so any record works
+    t, why := g.oType(ct, "", true);
+    if (why != "") { g.skip(what, why); return; }
+    if (t == "void") { g.skip(what, "void"); return; }
+    key := "x:" + name;
+    for (_, d := range g.out) { if (d.key == key) return; }
+    note := "";
+    tls := v.str("tls") != "";
+    if (tls && g.target.Wasm()) { g.skip(what, "thread-local (WebAssembly modules cannot import thread-local globals)"); return; }
+    oname, label := g.symbolName(name);
+    if (unsized) note = "// C does not give " + name + "'s size: buffer<T, 1> stands for it; index past 0, or view it as (&extern." + oname + ") -> buffer<T>\n";
+    // a const C global (const int x; const int grid[2][3];, or through a
+    // typedef of a const type) is a const extern
+    cn := g.constStorage(ct);
+    if (!tls) { g.vtypes[name] = t; g.vconst[name] = cn; }
+    g.emit(key, 3, 0, note + g.externKw() + (tls ? "thread_local " : "") + (cn ? "const " : "") + t + " " + oname + label + ";");
+}
