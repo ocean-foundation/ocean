@@ -3,19 +3,25 @@ import "github.com/ocean-foundation/ocean/compiler/ast";
 import "github.com/ocean-foundation/ocean/compiler/scanner";
 import "github.com/ocean-foundation/ocean/compiler/util";
 
-struct savedCtx { pkg *ast.Package; src *ast.Source; scope *ast.Scope; fn *FuncCtx; }
+struct savedCtx { pkg *ast.Package; src *ast.Source; scope *ast.Scope; fn *FuncCtx; declSym *ast.Symbol; inDep bool; }
 
 func enterSym(c *Checker, s *ast.Symbol) savedCtx {
     sv: savedCtx;
     sv.pkg = c.pkg; sv.src = c.src; sv.scope = c.scope; sv.fn = c.fn;
+    sv.declSym = c.curDeclSym; sv.inDep = c.inDeprecated;
     if (!nilPkg(s.pkg)) c.pkg = s.pkg;
     if (!nilSrc(s.src)) c.src = s.src;
     if (s.local && !ast.NilScope(s.scope)) c.scope = s.scope;
     else if (!nilPkg(s.pkg)) c.scope = s.pkg.scope;
     if (!s.local) c.fn = zero(*FuncCtx);
+    c.curDeclSym = s;
+    c.inDeprecated = s.deprecated;
     return sv;
 }
-func leave(c *Checker, sv savedCtx) { c.pkg = sv.pkg; c.src = sv.src; c.scope = sv.scope; c.fn = sv.fn; }
+func leave(c *Checker, sv savedCtx) {
+    c.pkg = sv.pkg; c.src = sv.src; c.scope = sv.scope; c.fn = sv.fn;
+    c.curDeclSym = sv.declSym; c.inDeprecated = sv.inDep;
+}
 
 // selfType returns the type a type symbol declares (generic: with its own parameters).
 func selfType(c *Checker, s *ast.Symbol) *ast.Type {
@@ -96,6 +102,8 @@ func resolveStruct(c *Checker, s *ast.Symbol) {
     s.ty = selfType(c, s);
     s.isUnion = n.flag;
     s.packed = n.flag2;
+    resolveRecordAlign(c, s);
+    resolveRecordABI(c, s);
     resolveConstraints(c, s.typeParams);
     hasValueParams := false;
     for (_, vp := range n.list2) {
@@ -129,11 +137,13 @@ func resolveStruct(c *Checker, s *ast.Symbol) {
             f.ty = tInvalid;
         }
         fieldPacking(c, fd, f, n.flag2);
+        applyFieldAttrs(c, f, fd);
         if (f.name == "_") checkBlankField(c, fd, f);
         s.fields.append(f);
     }
     c.lenHidden = savedHidden;
     if (s.isUnion) checkUnionFields(c, s);
+    else if (s.abi != "") checkRecordABI(c, n, s.ty);
     // Field dimensions may use value parameters: struct M(n int) { data [n]int; }
     if (hasValueParams) {
         push(c);
@@ -209,6 +219,7 @@ func resolveEnum(c *Checker, s *ast.Symbol) {
     for (i, vn := range n.list) {
         v := new(ast.VariantInfo);
         v.name = vn.name; v.vkind = vn.ival; v.index = i; v.node = vn;
+        applyVariantAttrs(c, v, vn, s.builtin);
         refVariant(c, vn.src, vn.line, vn.col, s, vn.name, s.ty, true);
         if (vn.ival == 1) {
             for (_, tn := range vn.list) {
@@ -383,6 +394,7 @@ func resolveFuncSig(c *Checker, s *ast.Symbol) {
     pushed++;
     resolveConstraints(c, s.typeParams);
     s.ty = signature(c, n.list, n.list2, n.flag);
+    if (s.cexport && !nilT(s.ty)) s.ty.callconv = normCallConv(s.callconv);
     for (i := 0; i < pushed; i++) pop(c);
     leave(c, sv);
     s.state = 2;
@@ -423,6 +435,7 @@ func resolveExtern1(c *Checker, s *ast.Symbol) {
         return;
     }
     s.ty = resolveExternSig(c, n);
+    if (!nilT(s.ty)) s.ty.callconv = normCallConv(s.callconv);
 }
 
 // resolveExternSig resolves an extern function declaration's signature.
@@ -454,13 +467,24 @@ func resolveExternSig(c *Checker, n *ast.Node) *ast.Type {
 // C level: every pointer-like type (*T, *void, an unsized buffer, a C
 // function pointer) is one C pointer; other types must be identical, or
 // mirrors (identical definitions in different packages).
+func cDataPointer(t *ast.Type) bool {
+    u := Underlying(t);
+    return (u.kind == ast.TK.Ptr && !IsCFunc(u)) || (u.kind == ast.TK.Buffer && u.len == -2);
+}
+
 func cAgree(c *Checker, a *ast.Type, b *ast.Type, depth int) bool {
     if (Identical(a, b)) return true;
     if (depth > 8) return false;
-    if (cPointer(a) && cPointer(b)) return true;
+    if (cDataPointer(a) && cDataPointer(b)) return true;
+    if (IsCFunc(a) && IsVoidPtr(Underlying(b))) return true;
+    if (IsCFunc(b) && IsVoidPtr(Underlying(a))) return true;
+    if (IsCFunc(a) && IsCFunc(b)) {
+        fa := Underlying(a).elem; fb := Underlying(b).elem;
+        return normCallConv(fa.callconv) == normCallConv(fb.callconv) && cAgree(c, fa, fb, depth + 1);
+    }
     ua := Underlying(a); ub := Underlying(b);
     if (ua.kind == ast.TK.Func && ub.kind == ast.TK.Func) {
-        if (ua.variadic != ub.variadic || len(ua.params) != len(ub.params) || len(ua.results) != len(ub.results)) return false;
+        if (ua.variadic != ub.variadic || normCallConv(ua.callconv) != normCallConv(ub.callconv) || len(ua.params) != len(ub.params) || len(ua.results) != len(ub.results)) return false;
         for (i, p := range ua.params) { if (!cAgree(c, p, ub.params[i], depth + 1)) return false; }
         for (i, r := range ua.results) { if (!cAgree(c, r, ub.results[i], depth + 1)) return false; }
         return true;
@@ -489,7 +513,7 @@ func mirrors(c *Checker, a *ast.Type, b *ast.Type, seen *map[string]bool) bool {
     case ast.TK.Struct:
         if (nilS(a.sym) || nilS(b.sym) || a.sym.anon != b.sym.anon) return false;
         sa := a.sym; sb := b.sym;
-        if ((!sa.anon && sa.name != sb.name) || sa.isUnion != sb.isUnion || sa.packed != sb.packed || !mirrorArgs(c, a, b, seen)) return false;
+        if ((!sa.anon && sa.name != sb.name) || sa.isUnion != sb.isUnion || sa.packed != sb.packed || sa.recAlign != sb.recAlign || sa.abi != sb.abi || !mirrorArgs(c, a, b, seen)) return false;
         fa := c.FieldsOf(a); fb := c.FieldsOf(b);
         if (len(fa) != len(fb)) return false;
         for (i, f := range fa) {
@@ -502,7 +526,7 @@ func mirrors(c *Checker, a *ast.Type, b *ast.Type, seen *map[string]bool) bool {
     case ast.TK.Array, ast.TK.Buffer: return a.len == b.len && mirrors(c, a.elem, b.elem, seen);
     case ast.TK.Map: return mirrors(c, a.key, b.key, seen) && mirrors(c, a.elem, b.elem, seen);
     case ast.TK.Func:
-        if (a.variadic != b.variadic || a.cconv != b.cconv || len(a.params) != len(b.params) || len(a.results) != len(b.results)) return false;
+        if (a.variadic != b.variadic || a.cconv != b.cconv || (a.cconv && normCallConv(a.callconv) != normCallConv(b.callconv)) || len(a.params) != len(b.params) || len(a.results) != len(b.results)) return false;
         for (i, p := range a.params) { if (!mirrors(c, p, b.params[i], seen)) return false; }
         for (i, r := range a.results) { if (!mirrors(c, r, b.results[i], seen)) return false; }
         return true;
@@ -537,9 +561,23 @@ func cPointer(t *ast.Type) bool {
     return u.kind == ast.TK.Ptr || (u.kind == ast.TK.Buffer && u.len == -2) || IsCFunc(t);
 }
 
+func stripMacOSPrefix(sym string) string {
+    if (util.BuildTarget().system == "macos" && len(sym) > 1 && sym[0] == '_') return sym[1:];
+    return sym;
+}
+
+func stripELFVersion(sym string) (string, bool) {
+    for (i := 0; i < len(sym); i++) {
+        if (sym[i] == '@') return sym[:i], true;
+    }
+    return sym, false;
+}
+
 func checkExternFuncs(c *Checker, all []*ast.Package) {
     defined := make(map[string]*ast.Symbol);
     runtime := cRuntimeSymbols();
+    tg := util.BuildTarget();
+    isELF := tg.system == "linux";
     // C functions the standard library declares (name -> package path)
     stdC := make(map[string]string);
     for (_, p := range all) {
@@ -553,21 +591,27 @@ func checkExternFuncs(c *Checker, all []*ast.Package) {
             c.src = s.src;
             n := s.node;
             checkExternFuncSig(c, s);
-            if (isTestFuncShape(s)) { err(c, n, "extern func " + s.name + " cannot be a test function; use func " + s.name + "(t *testing.T) for tests"); continue; }
-            why := reservedCName(s.name, runtime);
-            if (why != "") { err(c, n, "extern func name " + s.name + " " + why); continue; }
-            stdPkg, inStd := stdC[CSymbolKey(s)];
-            if (inStd && !p.std) { err(c, n, "extern func name " + s.name + " clashes with the C function " + s.name + " used by standard package " + stdPkg); continue; }
-            prev, dup := defined[CSymbolKey(s)];
-            if (dup) {
-                err(c, n, "extern func " + s.name + " is already defined at " + prev.src.path + ":" + itoa(prev.node.nameLine));
+            symKey := CSymbolKey(s);
+            effName := s.cname != "" ? s.cname : s.name;
+            if (tg.Wasm() && effName == "memory") {
+                err(c, n, "extern func cannot be named or exported as 'memory' on WebAssembly");
                 continue;
             }
-            defined[CSymbolKey(s)] = s;
+            cName := stripMacOSPrefix(symKey);
+            why := reservedCName(cName, runtime);
+            if (why != "") { err(c, n, "extern func name " + effName + " " + why); continue; }
+            stdPkg, inStd := stdC[symKey];
+            if (inStd && !p.std) { err(c, n, "extern func name " + effName + " clashes with the C function " + effName + " used by standard package " + stdPkg); continue; }
+            prev, dup := defined[symKey];
+            if (dup) {
+                err(c, n, "extern func " + effName + " is already defined at " + prev.src.path + ":" + itoa(prev.node.nameLine));
+                continue;
+            }
+            defined[symKey] = s;
         }
     }
     // one C symbol: every declaration that binds it, in any package and under
-    // any Ocean name (asm("...")), must agree (const is each package's own
+    // any Ocean name (@symbol("...")), must agree (const is each package's own
     // view, so it may differ)
     first := make(map[string]*ast.Symbol);
     for (_, p := range all) {
@@ -578,7 +622,8 @@ func checkExternFuncs(c *Checker, all []*ast.Package) {
             prev, had := first[key];
             if (!had) { first[key] = ex; continue; }
             if (nilT(prev.ty) || nilT(ex.ty) || prev.ty.kind == ast.TK.Invalid || ex.ty.kind == ast.TK.Invalid) continue;
-            if (isExternVar(prev) != isExternVar(ex) || prev.tls != ex.tls || !cAgree(c, prev.ty, ex.ty, 0)) {
+            ccMismatch := !isExternVar(prev) && !isExternVar(ex) && normCallConv(prev.callconv) != normCallConv(ex.callconv);
+            if (isExternVar(prev) != isExternVar(ex) || prev.tls != ex.tls || ccMismatch || !cAgree(c, prev.ty, ex.ty, 0)) {
                 where := prev.pkg == p ? "" : " in package " + prev.pkg.path;
                 what := ex.name;
                 if (prev.name != ex.name || ex.cname != "" || prev.cname != "") what = ex.name + " (C symbol " + CSymbolName(ex.name, ex.cname) + ")";
@@ -592,8 +637,12 @@ func checkExternFuncs(c *Checker, all []*ast.Package) {
         for (_, ex := range sortedExterns(p)) {
             c.src = ex.src;
             s, ok := defined[CSymbolKey(ex)];
+            if (!ok && isELF && ex.cname != "") {
+                baseSym, hasVer := stripELFVersion(ex.cname);
+                if (hasVer) s, ok = defined[baseSym];
+            }
             if (!ok || nilT(s.ty) || nilT(ex.ty)) continue;
-            if (ex.ty.variadic || !Identical(s.ty, ex.ty)) err(c, ex.node, "extern declaration of " + ex.name + " does not match its extern func definition");
+            if (ex.ty.variadic || normCallConv(s.callconv) != normCallConv(ex.callconv) || !Identical(s.ty, ex.ty)) err(c, ex.node, "extern declaration of " + ex.name + " does not match its extern func definition");
         }
     }
 }
@@ -653,6 +702,7 @@ func cFuncType(c *Checker, n *ast.Node, ft *ast.Type) *ast.Type {
     if (ft.kind != ast.TK.Func) return tInvalid;
     if (ft.variadic) { err(c, n, "extern func types cannot be variadic"); return tInvalid; }
     if (len(ft.results) > 1) { err(c, n, "extern func types can have at most one result"); return tInvalid; }
+    ft.callconv = extractCallConvAttr(c, n.attrs, false);
     if (c.resolvingDecls) {
         c.pendingDeclChecks.append(PendingDeclCheck{kind: 3, node: n, ty: ft});
         return CFuncOf(ft);
@@ -676,6 +726,10 @@ func CIntWidth(bits int) bool { return bits == 8 || bits == 16 || bits == 32 || 
 
 // checkExternVar checks the type of an extern variable (a C global).
 func checkExternVar(c *Checker, n *ast.Node, t *ast.Type) {
+    if (util.BuildTarget().Wasm()) {
+        err(c, n, "extern global variables are not supported on WebAssembly");
+        return;
+    }
     checkCFloat(c, n, t);
     u := Underlying(t);
     switch (u.kind) {
@@ -947,11 +1001,13 @@ func resolveTypeOrFamily(c *Checker, n *ast.Node) *ast.Type {
         if (s.kind == ast.SK.Var || s.kind == ast.SK.Func || s.kind == ast.SK.Package || s.kind == ast.SK.BuiltinFunc) {
             err(c, n, "unresolved type: " + n.name); return tInvalid;
         }
+        warnDeprecatedSym(c, n, s);
         return symToType(c, n, s);
     case ast.NK.Member:
         s := qualifiedSym(c, n);
         if (nilS(s)) return tInvalid;
         n.sym = s;
+        warnDeprecatedSym(c, n, s);
         return symToType(c, n, s);
     case ast.NK.Inst:
         if (n.a.kind == ast.NK.Ident && n.a.name == "array") {
@@ -970,6 +1026,7 @@ func resolveTypeOrFamily(c *Checker, n *ast.Node) *ast.Type {
             if (nilS(base)) return tInvalid;
         } else { err(c, n, "expected a type"); return tInvalid; }
         n.a.sym = base;
+        warnDeprecatedSym(c, n.a, base);
         args := typeArgsOf(c, n.list);
         return instantiate(c, n, base, args);
     case ast.NK.TPtr:
@@ -1137,7 +1194,7 @@ func anonStruct(c *Checker, n *ast.Node) *ast.Type {
         if (f.ty.kind == ast.TK.Invalid) return tInvalid;
         collectParams(f.ty, &params, 0);
     }
-    key := anonShapeKey(s.isUnion, s.packed, s.fields);
+    key := anonShapeKey(s.isUnion, s.packed, s.recAlign, s.abi, s.fields);
     cached, ok := c.anonTypes[key];
     if (ok) { n.sym = cached.sym; return cached; }
     s.name = anonName(s);
@@ -1157,11 +1214,13 @@ func anonStruct(c *Checker, n *ast.Node) *ast.Type {
 }
 
 // anonShapeKey is the structural identity of an anonymous struct or union.
-func anonShapeKey(isUnion bool, packed bool, fields []*ast.FieldInfo) string {
+func anonShapeKey(isUnion bool, packed bool, recAlign int, abi string, fields []*ast.FieldInfo) string {
     key := isUnion ? "u{" : "s{";
     for (_, f := range fields) key += f.name + ":" + TypeKey(f.ty) + ":" + itoa(f.bits) + ":" + (f.pack ? "p" : "") + itoa(f.align) + ";";
     key += "}";
-    if (packed) key = "pack " + key;
+    if (packed) key = "@pack " + key;
+    if (recAlign > 0) key = "@align(" + itoa(recAlign) + ") " + key;
+    if (abi != "") key = "@abi(" + abi + ") " + key;
     return key;
 }
 
@@ -1204,11 +1263,11 @@ func substAnon(c *Checker, t *ast.Type) *ast.Type {
         collectParams(nf.ty, &params, 0);
         fields.append(nf);
     }
-    key := anonShapeKey(g.isUnion, g.packed, fields);
+    key := anonShapeKey(g.isUnion, g.packed, g.recAlign, g.abi, fields);
     cached, ok := c.anonTypes[key];
     if (ok) return cached;
     s := newSym(c, ast.SK.Struct, g.isUnion ? "union" : "struct", g.node);
-    s.anon = true; s.isUnion = g.isUnion; s.packed = g.packed; s.fields = fields; s.state = 2;
+    s.anon = true; s.isUnion = g.isUnion; s.packed = g.packed; s.recAlign = g.recAlign; s.abi = g.abi; s.fields = fields; s.state = 2;
     s.name = anonName(s);
     if (len(params) > 0) {
         for (_, p := range params) { if (nilT(p.ty)) p.ty = ParamType(p); }
@@ -1221,11 +1280,15 @@ func substAnon(c *Checker, t *ast.Type) *ast.Type {
 
 // anonName spells an anonymous struct or union type: struct { x int; y int; }
 func anonName(s *ast.Symbol) string {
-    out := (s.packed ? "pack " : "") + (s.isUnion ? "union" : "struct") + " {";
+    out := "";
+    if (s.packed) out += "@pack ";
+    if (s.recAlign > 0) out += "@align(" + itoa(s.recAlign) + ") ";
+    if (s.abi != "") out += "@abi(\"" + s.abi + "\") ";
+    out += (s.isUnion ? "union" : "struct") + " {";
     for (_, f := range s.fields) {
         out += " ";
-        if (f.pack && !s.packed) out += "pack ";
-        if (f.align > 0) out += "align(" + itoa(f.align) + ") ";
+        if (f.pack && !s.packed) out += "@pack ";
+        if (f.align > 0) out += "@align(" + itoa(f.align) + ") ";
         out += f.name + " " + TypeString(f.ty);
         if (f.bits > 0) out += " : " + itoa(f.bits);
         out += ";";
@@ -1250,11 +1313,14 @@ func packageMember(c *Checker, n *ast.Node, p *ast.Package, name string) *ast.Sy
     s := p.scope.LookupLocal(name);
     if (nilS(s)) { ex, ok := p.externs[name]; if (ok && ex.exported) s = ex; }
     qual := n.a.name;
-    if (nilS(s) || !s.exported) {
+    // The synthesized test harness may invoke lowercase @test functions in the
+    // package under test regardless of capitalization (§14).
+    allowed := !nilS(s) && (s.exported || (!nilPkg(c.pkg) && c.pkg.harness && s.isTest));
+    if (!allowed) {
         _, isExtern := p.externs[name];
-        if (nilS(s) && isExtern) diagPkg(c, n, "extern " + name + " is only visible in package " + qual + "; declare it `export extern` to export it");
+        if (nilS(s) && isExtern) diagPkg(c, n, "extern " + name + " is only visible in package " + qual + "; declare it `@export extern` to export it");
         else if (nilS(s)) diagPkg(c, n, "package " + qual + " has no declaration " + name);
-        else if (s.cexport) diagPkg(c, n, "extern func " + name + " is only visible in package " + qual + "; declare it `export extern func` to export it");
+        else if (s.cexport) diagPkg(c, n, "extern func " + name + " is only visible in package " + qual + "; declare it `@export extern func` to export it");
         else diagPkg(c, n, "declaration " + name + " is not exported by package " + qual);
         return zero(*ast.Symbol);
     }

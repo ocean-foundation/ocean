@@ -1,0 +1,552 @@
+package check;
+import "github.com/ocean-foundation/ocean/compiler/ast";
+import "github.com/ocean-foundation/ocean/compiler/scanner";
+import "github.com/ocean-foundation/ocean/compiler/util";
+
+func findAttr(attrs []*ast.Node, name string) *ast.Node {
+    for (_, a := range attrs) {
+        if (!nilN(a) && a.name == name) return a;
+    }
+    return zero(*ast.Node);
+}
+
+// attrStringLit extracts the string literal value of an attribute argument.
+func attrStringLit(c *Checker, a *ast.Node) (string, bool) {
+    if (a.flag2) return a.text, true;   // synthetic legacy attribute (e.g. asm("..."))
+    if (len(a.list) != 1 || nilN(a.list[0]) || a.list[0].kind != ast.NK.StrLit) {
+        err(c, a, "attribute '@" + a.name + "' requires a string literal argument");
+        return "", false;
+    }
+    return a.list[0].text, true;
+}
+
+// applyDeclVisibility sets a symbol's exported/explicitExport/explicitPrivate
+// flags from @export / @private attributes and its default visibility.
+func applyDeclVisibility(s *ast.Symbol, attrs []*ast.Node, defaultExported bool) {
+    s.exported = defaultExported;
+    s.explicitExport = !nilN(findAttr(attrs, "export"));
+    s.explicitPrivate = !nilN(findAttr(attrs, "private"));
+    if (s.explicitExport) s.exported = true;
+    else if (s.explicitPrivate) s.exported = false;
+}
+
+// parseDeprecatedAttr extracts @deprecated / @deprecated("msg") from attrs.
+func parseDeprecatedAttr(c *Checker, attrs []*ast.Node) (bool, string) {
+    a := findAttr(attrs, "deprecated");
+    if (nilN(a)) return false, "";
+    if (len(a.list) == 0) return true, "";
+    msg, ok := attrStringLit(c, a);
+    return true, ok ? msg : "";
+}
+
+// applyCommonDeclAttrs applies visibility and @deprecated to a top-level decl.
+func applyCommonDeclAttrs(c *Checker, s *ast.Symbol, attrs []*ast.Node, defaultExported bool) {
+    applyDeclVisibility(s, attrs, defaultExported);
+    dep, msg := parseDeprecatedAttr(c, attrs);
+    s.deprecated = dep;
+    s.deprecatedMsg = msg;
+}
+
+// applyInlineAttr validates and stores @inline("always" | "never").
+func applyInlineAttr(c *Checker, s *ast.Symbol, attrs []*ast.Node) {
+    a := findAttr(attrs, "inline");
+    if (nilN(a)) return;
+    v, ok := attrStringLit(c, a);
+    if (!ok) return;
+    if (v != "always" && v != "never") {
+        err(c, a, "invalid @inline mode \"" + v + "\": expected \"always\" or \"never\"");
+        return;
+    }
+    s.inlineMode = v;
+}
+
+// NormalizeCallConv validates and normalizes a @callconv("...") name for the
+// active build target (§6.13).
+func NormalizeCallConv(name string) (string, bool) {
+    if (name == "c") return "c", true;
+    tg := util.BuildTarget();
+    if (tg.arch == "x86_64" || tg.arch == "aarch64" || tg.arch == "riscv64") {
+        if (name == "stdcall" || name == "cdecl" || name == "fastcall" || name == "thiscall") return "c", true;
+    }
+    return "", false;
+}
+
+func normCallConv(name string) string {
+    if (name == "") return "c";
+    return name;
+}
+
+// extractCallConvAttr validates @callconv("...") on an extern decl, extern func,
+// or extern func type and returns its normalized convention name ("c").
+func extractCallConvAttr(c *Checker, attrs []*ast.Node, isVariadic bool) string {
+    a := findAttr(attrs, "callconv");
+    if (nilN(a)) return "c";
+    v, ok := attrStringLit(c, a);
+    if (!ok) return "c";
+    norm, valid := NormalizeCallConv(v);
+    if (!valid) {
+        err(c, a, "unsupported calling convention \"" + v + "\" for target " + util.BuildTarget().Name());
+        return "c";
+    }
+    if (isVariadic && norm != "c") {
+        err(c, a, "variadic extern declarations must use the \"c\" calling convention");
+        return "c";
+    }
+    return norm;
+}
+
+func isValidSymbolChar(ch i8) bool {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+           (ch >= '0' && ch <= '9') || ch == '_' || ch == '$' || ch == '.' || ch == '@';
+}
+
+// validateSymbolName validates a @symbol("...") string per §11.6 and §11.9.
+func validateSymbolName(c *Checker, at *ast.Node, name string, isExternFunc bool) bool {
+    if (len(name) == 0) {
+        err(c, at, "@symbol name must not be empty");
+        return false;
+    }
+    for (i := 0; i < len(name); i++) {
+        ch := name[i];
+        if (!isValidSymbolChar(ch)) {
+            err(c, at, "@symbol name \"" + name + "\" contains invalid character; only letters, digits, '_', '$', '.', and '@' are allowed");
+            return false;
+        }
+        if (isExternFunc && ch == '@') {
+            err(c, at, "@symbol on extern func cannot contain '@'");
+            return false;
+        }
+    }
+    if (isExternFunc && name[0] == '.') {
+        err(c, at, "@symbol on extern func cannot begin with '.'");
+        return false;
+    }
+    tg := util.BuildTarget();
+    if (tg.system == "macos") {
+        if (name[0] == 'L' || name[0] == 'l') {
+            err(c, at, "@symbol name \"" + name + "\" begins with a Mach-O assembler-local prefix ('L' or 'l')");
+            return false;
+        }
+    } else {
+        if (len(name) >= 2 && name[0] == '.' && name[1] == 'L') {
+            err(c, at, "@symbol name \"" + name + "\" begins with an assembler-local prefix '.L'");
+            return false;
+        }
+    }
+    return true;
+}
+
+// extractSymbolAttr validates and returns @symbol("...") (or legacy asm("...")).
+func extractSymbolAttr(c *Checker, attrs []*ast.Node, isExternFunc bool) (string, bool) {
+    a := findAttr(attrs, "symbol");
+    if (nilN(a)) return "", false;
+    v, ok := attrStringLit(c, a);
+    if (!ok) return "", false;
+    if (!validateSymbolName(c, a, v, isExternFunc)) return "", false;
+    return v, true;
+}
+
+// applyFuncAttrs applies attributes on a top-level func, method, or extern func.
+func applyFuncAttrs(c *Checker, s *ast.Symbol, attrs []*ast.Node, defaultExported bool) {
+    applyCommonDeclAttrs(c, s, attrs, defaultExported);
+    applyInlineAttr(c, s, attrs);
+    if (s.cexport) {
+        s.callconv = extractCallConvAttr(c, attrs, false);
+        symName, hasSym := extractSymbolAttr(c, attrs, true);
+        if (hasSym) s.cname = symName;
+    }
+}
+
+// applyExternAttrs applies attributes on a package-level extern declaration.
+func applyExternAttrs(c *Checker, s *ast.Symbol, d *ast.Node) {
+    applyCommonDeclAttrs(c, s, d.attrs, false);
+    s.tls = d.flag2 || !nilN(findAttr(d.attrs, "thread_local"));
+    if (!d.flag3) s.callconv = extractCallConvAttr(c, d.attrs, d.flag);
+    symName, hasSym := extractSymbolAttr(c, d.attrs, false);
+    if (hasSym) s.cname = symName;
+    else if (d.text != "") s.cname = d.text;
+}
+
+// applyFieldAttrs applies @private and @deprecated on a named struct/union field.
+func applyFieldAttrs(c *Checker, f *ast.FieldInfo, fd *ast.Node) {
+    f.private = !nilN(findAttr(fd.attrs, "private"));
+    dep, msg := parseDeprecatedAttr(c, fd.attrs);
+    f.deprecated = dep;
+    f.deprecatedMsg = msg;
+}
+
+// applyVariantAttrs applies visibility and @deprecated on an enum variant.
+func applyVariantAttrs(c *Checker, v *ast.VariantInfo, vn *ast.Node, builtin bool) {
+    v.exported = builtin || scanner.IsExported(v.name);
+    if (!nilN(findAttr(vn.attrs, "export"))) v.exported = true;
+    else if (!nilN(findAttr(vn.attrs, "private"))) v.exported = false;
+    dep, msg := parseDeprecatedAttr(c, vn.attrs);
+    v.deprecated = dep;
+    v.deprecatedMsg = msg;
+}
+
+// ---- @deprecated warnings ----
+
+func warnDeprecated(c *Checker, at *ast.Node, isDep bool, msg string, ownerSym *ast.Symbol, kind string, name string) {
+    if (!isDep || nilN(at) || nilSrc(at.src)) return;
+    if (c.inDeprecated) return;
+    if (!nilS(ownerSym) && !nilS(c.curDeclSym) && ownerSym == c.curDeclSym) return;
+    if (!nilPkg(at.src.pkg) && (at.src.pkg == c.builtinPkg || at.src.pkg.harness)) return;
+    line := at.nameLine > 0 ? at.nameLine : at.line;
+    col := at.nameLine > 0 ? at.nameCol : at.col;
+    key := at.src.path + ":" + itoa(line) + ":" + itoa(col) + ":" + kind + ":" + name;
+    _, seen := c.depWarned[key];
+    if (seen) return;
+    c.depWarned[key] = true;
+    full := kind + " " + name + " is deprecated";
+    if (msg != "") full += ": " + msg;
+    c.diags.Warning(at.src.path, line, col, "deprecation", full);
+}
+
+func symDepKind(s *ast.Symbol) string {
+    switch (s.kind) {
+    case ast.SK.Func:
+        if (!nilS(s.owner)) return "method";
+        if (s.cexport) return "extern func";
+        return "function";
+    case ast.SK.Var: return "variable";
+    case ast.SK.Extern: return "extern";
+    case ast.SK.Struct: return s.isUnion ? "union" : "struct";
+    case ast.SK.Enum: return "enum";
+    case ast.SK.Interface: return "interface";
+    case ast.SK.TypeDef, ast.SK.Alias: return "type";
+    }
+    return "declaration";
+}
+
+func warnDeprecatedSym(c *Checker, at *ast.Node, s *ast.Symbol) {
+    if (nilS(s) || !s.deprecated) return;
+    warnDeprecated(c, at, true, s.deprecatedMsg, s, symDepKind(s), s.name);
+}
+
+func warnDeprecatedField(c *Checker, at *ast.Node, owner *ast.Symbol, f *ast.FieldInfo) {
+    if (nilFInfo(f) || !f.deprecated) return;
+    label := (!nilS(owner) && !owner.anon) ? owner.name + "." + f.name : f.name;
+    warnDeprecated(c, at, true, f.deprecatedMsg, owner, "field", label);
+}
+
+func warnDeprecatedVariant(c *Checker, at *ast.Node, owner *ast.Symbol, v *ast.VariantInfo) {
+    if (nilV(v) || !v.deprecated) return;
+    label := !nilS(owner) ? owner.name + "." + v.name : v.name;
+    warnDeprecated(c, at, true, v.deprecatedMsg, owner, "enum variant", label);
+}
+
+func nilFInfo(f *ast.FieldInfo) bool { return (f -> int) == 0; }
+
+// ---- @test validation ----
+
+func isTestingTPtr(t *ast.Type) bool {
+    if (nilT(t) || t.kind != ast.TK.Ptr || t.ro || nilT(t.elem)) return false;
+    e := t.elem;
+    if (e.kind != ast.TK.Struct || nilS(e.sym)) return false;
+    s := e.sym;
+    return s.name == "T" && !nilPkg(s.pkg) && s.pkg.std && s.pkg.path == "testing";
+}
+
+func checkTestAttr(c *Checker, s *ast.Symbol) {
+    if (nilN(s.node)) return;
+    a := findAttr(s.node.attrs, "test");
+    if (nilN(a)) return;
+    if (nilSrc(s.src) || !s.src.test) {
+        err(c, a, "@test is only allowed in _test.oc files");
+        return;
+    }
+    if (s.name == "init" || s.name == "main") {
+        err(c, a, "@test cannot be used on '" + s.name + "'");
+        return;
+    }
+    if (s.cexport) {
+        err(c, a, "@test cannot be used on extern func");
+        return;
+    }
+    if (!nilS(s.owner)) {
+        err(c, a, "@test cannot be used on a method");
+        return;
+    }
+    if (len(s.typeParams) > 0) {
+        err(c, a, "@test function cannot have type parameters");
+        return;
+    }
+    ft := s.ty;
+    if (nilT(ft) || ft.kind != ast.TK.Func) return;
+    if (ft.variadic || len(ft.results) != 0 || len(ft.params) != 1 || !isTestingTPtr(ft.params[0])) {
+        err(c, s.node, "@test function must have signature func(t *testing.T)");
+        return;
+    }
+    s.isTest = true;
+}
+
+// ---- record @align(n) and @abi("...") ----
+
+func resolveRecordAlign(c *Checker, s *ast.Symbol) {
+    if (nilN(s.node)) return;
+    a := findAttr(s.node.attrs, "align");
+    if (nilN(a) || len(a.list) != 1) return;
+    e := a.list[0];
+    errsBefore := c.errors;
+    if (isConstLenExpr(c, e, 0)) {
+        if (!checkConstLen(c, e)) return;
+    }
+    v, ok := constLength(c, e, 0);
+    if (ok && nilT(e.ty)) {
+        if (!checkConstLen(c, e)) return;
+        v, ok = constLength(c, e, 0);
+    }
+    if (!ok || v < 1 || v > 4096 || (v & (v - 1)) != 0) {
+        if (c.errors == errsBefore) err(c, e, "record alignment must be a constant power of two from 1 through 4096");
+        return;
+    }
+    s.recAlign = v;
+}
+
+func resolveRecordABI(c *Checker, s *ast.Symbol) {
+    if (nilN(s.node)) return;
+    a := findAttr(s.node.attrs, "abi");
+    if (nilN(a)) return;
+    v, ok := attrStringLit(c, a);
+    if (!ok) return;
+    if (v != "vector" && v != "transparent") {
+        err(c, a, "invalid @abi mode \"" + v + "\": expected \"vector\" or \"transparent\"");
+        return;
+    }
+    if (s.isUnion) {
+        err(c, a, "@abi is only valid on struct declarations, not union");
+        return;
+    }
+    s.abi = v;
+}
+
+// isVectorLaneType reports whether t is a valid primitive numeric scalar lane
+// type for @abi("vector"): i8..i64, u8..u64, f16, bf16, f32, f64 (not defined
+// types, varint/varuint, bool, f80, or f128).
+func isVectorLaneType(t *ast.Type) bool {
+    if (nilT(t)) return false;
+    if (t.kind == ast.TK.Int) return !t.varw && (t.bits == 8 || t.bits == 16 || t.bits == 32 || t.bits == 64);
+    if (t.kind == ast.TK.Float) return t.bits == 16 || t.bits == 32 || t.bits == 64;
+    return false;
+}
+
+// VectorDefaultAlign returns Clang's target default alignment for a vector of
+// byte size S (min(S, 16) on AArch64 and x86_64 macOS; S elsewhere).
+func VectorDefaultAlign(size int) int {
+    tg := util.BuildTarget();
+    if (tg.arch == "aarch64" || (tg.arch == "x86_64" && tg.system == "macos")) {
+        return size < 16 ? size : 16;
+    }
+    return size;
+}
+
+func IsVectorStruct(t *ast.Type) bool {
+    if (nilT(t)) return false;
+    u := Underlying(t);
+    return u.kind == ast.TK.Struct && !nilS(u.sym) && u.sym.abi == "vector";
+}
+
+func IsTransparentStruct(t *ast.Type) bool {
+    if (nilT(t)) return false;
+    u := Underlying(t);
+    return u.kind == ast.TK.Struct && !nilS(u.sym) && u.sym.abi == "transparent";
+}
+
+// UnwrapTransparent recursively unwraps @abi("transparent") structs to their
+// inner field's type.
+func UnwrapTransparent(c *Checker, t *ast.Type) *ast.Type {
+    cur := t;
+    for (depth := 0; depth < 64 && !nilT(cur); depth++) {
+        u := Underlying(cur);
+        if (u.kind != ast.TK.Struct || nilS(u.sym) || u.sym.abi != "transparent") break;
+        fs := c.FieldsOf(u);
+        if (len(fs) != 1 || nilT(fs[0].ty)) break;
+        cur = fs[0].ty;
+    }
+    return cur;
+}
+
+// VectorLaneInfo returns (laneType, laneCount, totalBytes, ok) for a valid
+// @abi("vector") struct.
+func VectorLaneInfo(c *Checker, t *ast.Type) (*ast.Type, int, int, bool) {
+    if (nilT(t)) return tInvalid, 0, 0, false;
+    u := Underlying(t);
+    if (u.kind != ast.TK.Struct || nilS(u.sym) || u.sym.abi != "vector") return tInvalid, 0, 0, false;
+    fs := c.FieldsOf(u);
+    n := len(fs);
+    if (n < 2 || (n & (n - 1)) != 0) return tInvalid, 0, 0, false;
+    lane := fs[0].ty;
+    if (!isVectorLaneType(lane)) return tInvalid, 0, 0, false;
+    for (i := 1; i < n; i++) {
+        if (!Identical(fs[i].ty, lane)) return tInvalid, 0, 0, false;
+    }
+    sz := n * c.SizeOf(lane);
+    if (sz != 8 && sz != 16 && sz != 32 && sz != 64) return tInvalid, 0, 0, false;
+    return lane, n, sz, true;
+}
+
+// checkRecordABI validates @abi("vector") and @abi("transparent") constraints
+// on a concrete (or partially generic) struct type.
+func checkRecordABI(c *Checker, at *ast.Node, t *ast.Type) {
+    if (nilT(t) || t.kind != ast.TK.Struct || nilS(t.sym) || t.sym.abi == "") return;
+    s := t.sym;
+    fs := c.FieldsOf(t);
+    if (s.abi == "vector") {
+        if (s.packed) { err(c, at, "@abi(\"vector\") cannot be combined with @pack"); return; }
+        for (_, f := range fs) {
+            if (f.valueParam) { err(c, at, "@abi(\"vector\") struct cannot have value parameters"); return; }
+            if (f.pack || f.align > 0) { err(c, at, "@abi(\"vector\") struct fields cannot have @pack or @align"); return; }
+            if (f.bits > 0) { err(c, at, "@abi(\"vector\") struct cannot have bitfields"); return; }
+            if (IsBlankField(f)) { err(c, at, "@abi(\"vector\") struct cannot have blank fields"); return; }
+        }
+        n := len(fs);
+        if (n < 2 || (n & (n - 1)) != 0) {
+            err(c, at, "@abi(\"vector\") struct must have a power-of-two lane count of at least 2");
+            return;
+        }
+        lane := zero(*ast.Type);
+        for (_, f := range fs) {
+            if (nilT(f.ty) || f.ty.kind == ast.TK.Invalid) return;
+            if (f.ty.kind == ast.TK.Param) return; // checked per concrete instantiation
+            if (!isVectorLaneType(f.ty)) {
+                err(c, at, "@abi(\"vector\") lane field " + f.name + " must be a primitive numeric scalar (i8..i64, u8..u64, f16, bf16, f32, or f64), not " + TypeString(f.ty));
+                return;
+            }
+            if (nilT(lane)) lane = f.ty;
+            else if (!Identical(f.ty, lane)) {
+                err(c, at, "@abi(\"vector\") struct fields must all have the same lane type (" + TypeString(lane) + " vs " + TypeString(f.ty) + ")");
+                return;
+            }
+        }
+        sz := n * c.SizeOf(lane);
+        if (sz != 8 && sz != 16 && sz != 32 && sz != 64) {
+            err(c, at, "@abi(\"vector\") total size must be 8, 16, 32, or 64 bytes (got " + itoa(sz) + ")");
+            return;
+        }
+        if (s.recAlign > sz) {
+            err(c, at, "@abi(\"vector\") record @align(" + itoa(s.recAlign) + ") cannot exceed total vector size (" + itoa(sz) + ")");
+            return;
+        }
+        return;
+    }
+    if (s.abi == "transparent") {
+        if (s.packed) { err(c, at, "@abi(\"transparent\") cannot be combined with @pack"); return; }
+        for (_, f := range fs) {
+            if (f.valueParam) { err(c, at, "@abi(\"transparent\") struct cannot have value parameters"); return; }
+        }
+        if (len(fs) != 1) {
+            err(c, at, "@abi(\"transparent\") struct must have exactly one field");
+            return;
+        }
+        f := fs[0];
+        if (f.pack || f.align > 0) { err(c, at, "@abi(\"transparent\") struct field cannot have @pack or @align"); return; }
+        if (f.bits > 0) { err(c, at, "@abi(\"transparent\") struct cannot have bitfields"); return; }
+        if (IsBlankField(f)) { err(c, at, "@abi(\"transparent\") struct cannot have a blank field"); return; }
+        if (nilT(f.ty) || f.ty.kind == ast.TK.Invalid || f.ty.kind == ast.TK.Param) return;
+        fu := Underlying(f.ty);
+        if (fu.kind == ast.TK.Buffer && (fu.len > 0 || fu.len == -1)) {
+            err(c, at, "@abi(\"transparent\") struct cannot wrap a sized buffer");
+            return;
+        }
+        if (s.recAlign > 0) {
+            if (c.resolvingDecls) {
+                c.pendingDeclChecks.append(PendingDeclCheck{kind: 7, sym: s, node: at, ty: t});
+            } else {
+                checkTransparentAlignNow(c, at, t);
+            }
+        }
+    }
+}
+
+func checkTransparentAlignNow(c *Checker, at *ast.Node, t *ast.Type) {
+    if (nilT(t) || t.kind != ast.TK.Struct || nilS(t.sym) || t.sym.abi != "transparent" || t.sym.recAlign <= 0) return;
+    fs := c.FieldsOf(t);
+    if (len(fs) != 1 || nilT(fs[0].ty) || fs[0].ty.kind == ast.TK.Invalid || HasParams(fs[0].ty)) return;
+    innerAlign := c.AlignOf(fs[0].ty);
+    if (t.sym.recAlign != innerAlign) {
+        err(c, at, "@abi(\"transparent\") record @align(" + itoa(t.sym.recAlign) + ") must match its inner field's alignment (" + itoa(innerAlign) + ")");
+    }
+}
+
+// ---- @private field and variant visibility helpers ----
+
+func isFieldPrivateTo(owner *ast.Symbol, f *ast.FieldInfo, viewerPkg *ast.Package) bool {
+    if (nilS(owner) || owner.anon || owner.builtin || nilFInfo(f)) return false;
+    return f.private && owner.pkg != viewerPkg;
+}
+
+func checkFieldAccess(c *Checker, at *ast.Node, owner *ast.Symbol, f *ast.FieldInfo) bool {
+    if (isFieldPrivateTo(owner, f, c.pkg)) {
+        err(c, at, "field " + f.name + " of struct " + owner.name + " is @private to package " + owner.pkg.name);
+        return false;
+    }
+    return true;
+}
+
+// containsInaccessiblePrivate reports whether type t (at any nesting depth
+// through value records, fixed arrays, or sized buffers) contains a @private
+// field inaccessible to viewerPkg. Returns "Struct.field" or "".
+func containsInaccessiblePrivate(c *Checker, t *ast.Type, viewerPkg *ast.Package) string {
+    seen: map[string]bool;
+    return containsInaccessiblePrivateWalk(c, t, viewerPkg, 0, &seen);
+}
+
+func containsInaccessiblePrivateWalk(c *Checker, t *ast.Type, viewerPkg *ast.Package, depth int, seen *map[string]bool) string {
+    if (nilT(t) || depth > 64) return "";
+    u := Underlying(t);
+    switch (u.kind) {
+    case ast.TK.Array:
+        if (u.len >= 0 && !nilT(u.elem)) return containsInaccessiblePrivateWalk(c, u.elem, viewerPkg, depth + 1, seen);
+    case ast.TK.Buffer:
+        if (u.len > 0 && !nilT(u.elem)) return containsInaccessiblePrivateWalk(c, u.elem, viewerPkg, depth + 1, seen);
+    case ast.TK.Struct:
+        if (!nilS(u.sym)) {
+            key := TypeKey(u);
+            _, busy := (*seen)[key];
+            if (busy) return "";
+            (*seen)[key] = true;
+        }
+        for (_, f := range c.FieldsOf(u)) {
+            if (isFieldPrivateTo(u.sym, f, viewerPkg)) return u.sym.name + "." + f.name;
+            hit := containsInaccessiblePrivateWalk(c, f.ty, viewerPkg, depth + 1, seen);
+            if (hit != "") return hit;
+        }
+    }
+    return "";
+}
+
+// structHasInaccessiblePrivate checks immediate fields of struct t for @private
+// fields inaccessible to viewerPkg (used for positional struct literals).
+func structHasInaccessiblePrivate(c *Checker, t *ast.Type, viewerPkg *ast.Package) string {
+    u := Underlying(t);
+    if (u.kind != ast.TK.Struct || nilS(u.sym) || u.sym.anon) return "";
+    for (_, f := range c.FieldsOf(u)) {
+        if (isFieldPrivateTo(u.sym, f, viewerPkg)) return f.name;
+    }
+    return "";
+}
+
+// hasInaccessiblePrivateVariant reports whether enum t has any variant
+// inaccessible to c.pkg.
+func hasInaccessiblePrivateVariant(c *Checker, t *ast.Type) bool {
+    if (nilT(t) || t.kind != ast.TK.Enum || nilS(t.sym) || t.sym.builtin || t.sym.pkg == c.pkg) return false;
+    for (_, v := range c.VariantsOf(t)) {
+        if (!v.exported) return true;
+    }
+    return false;
+}
+
+// isABIForbiddenInLibffi reports whether t (at any depth) is or contains a
+// union or a struct with @abi(...) (rejected in libffi runtime-expanded calls).
+func hasStructABI(c *Checker, t *ast.Type, depth int) bool {
+    if (nilT(t) || depth > 32) return false;
+    u := Underlying(t);
+    if (u.kind == ast.TK.Buffer && u.len > 0 && !nilT(u.elem)) return hasStructABI(c, u.elem, depth + 1);
+    if (u.kind != ast.TK.Struct || nilS(u.sym)) return false;
+    if (u.sym.abi != "") return true;
+    for (_, f := range c.FieldsOf(u)) {
+        if (hasStructABI(c, f.ty, depth + 1)) return true;
+    }
+    return false;
+}
