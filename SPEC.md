@@ -85,6 +85,9 @@ type      union     varint    varuint
 in certain positions): `true`, `false`, `sizeof`, `zero`, `make`, `new`, `len`,
 `free`, `delete`, `recover`, `forward`, `map`, `buffer`, `array`,
 `void`, and all built-in type names (`int`, `string`, …). See §5.1 and §9.10.
+During the v0.6.0 deprecation window, `export`, `pack`, `align`, `target`, and
+`thread_local` also retain their legacy contextual meanings with compile-time
+deprecation warnings until removed in v0.6.1 (§3.6).
 
 Reserved spellings with restrictions:
 
@@ -428,7 +431,8 @@ fields, enum variants, grouping blocks, and specific type forms.
 - **Names and validation.** Attribute names are case-sensitive and live in a
   separate namespace from ordinary identifiers (`pack`, `align`, `export`,
   `target`, `thread_local`, etc. are ordinary identifiers everywhere outside
-  `@...`). Unknown attributes, attributes on unsupported subjects, wrong
+  `@...`, except in their deprecated legacy contextual positions during v0.6.0
+  below). Unknown attributes, attributes on unsupported subjects, wrong
   argument counts or types, duplicate attributes (even with identical
   arguments, including stacking two `@target(...)` attributes on one subject),
   and conflicting attributes (such as `@export` with `@private`) are compile
@@ -503,6 +507,32 @@ fields, enum variants, grouping blocks, and specific type forms.
   declaration, or in a method's own receiver type for a deprecated receiver
   type do not emit a warning. `@deprecated` does not affect type identity or
   compilation success.
+- **Two-step legacy syntax deprecation (v0.6.0 → v0.6.1).** To support
+  bootstrapping `v0.5.0 → v0.6.0 → v0.6.1` without a flag-day break across the
+  compiler and standard library, all legacy pre-attribute forms continue to be
+  accepted in **v0.6.0** with a compile-time deprecation warning (and are
+  rewritten in place by `ocean migrate v0.6.0`, §15), and are **removed in v0.6.1**:
+
+  | Legacy syntax (deprecated in v0.6.0, removed in v0.6.1) | Replacement | Section |
+  |---|---|---|
+  | `pack struct` / `pack union` (named or anonymous), `pack field T;` | `@pack` | §6.7.4 |
+  | `align(N) field T;` | `@align(N)` | §6.7.4 |
+  | `export extern ...` / `export extern func ...` | `@export extern ...` / `@export extern func ...` | §4.5, §11.6, §11.9 |
+  | `extern thread_local T name;` | `@thread_local extern T name;` | §11.6 |
+  | `extern ... asm("name");` | `@symbol("name") extern ...;` | §11.6 |
+  | `target selectors { ... }` | `@target(selectors) { ... }` | §4.8 |
+  | `*_native.oc` / `*_wasm.oc` (and `*_native_test.oc` / `*_wasm_test.oc`) without `@target(...) package` | `@target(native)` / `@target(wasm)` on `package` | §4.1 |
+  | `func TestXxx(t *testing.T)` in `_test.oc` without `@test` | `@test func ...` | §14 |
+
+  Each legacy modifier has the same semantics as its `@...` replacement and
+  participates in the same duplicate/conflict validation: combining a legacy
+  form with its equivalent `@...` attribute (such as `@pack` with `pack`,
+  `@align(...)` with `align(...)`, `@export` with `export extern`,
+  `@thread_local` with `extern thread_local`, or `@symbol(...)` with
+  `asm("...")`) or a conflicting attribute (such as `@private` with
+  `export extern`) on the same subject is a compile error. Non-conflicting
+  `@...` attributes may prefix a declaration using a legacy modifier during
+  migration (for example `@target(linux) export extern ...`).
 
 ---
 
@@ -528,8 +558,8 @@ fields, enum variants, grouping blocks, and specific type forms.
   - **Migration note:** legacy files whose base name (before `.oc` or
     `_test.oc`) ends in `_native` or `_wasm` without `@target(...)` on
     `package` continue to be filtered as `@target(native)` / `@target(wasm)`
-    with a compile-time deprecation warning until removed in a future release
-    (`ocean fix` migrates them to `@target(...) package`).
+    with a compile-time deprecation warning in v0.6.0 until removed in v0.6.1
+    (`ocean migrate v0.6.0` migrates them to `@target(...) package`).
   - If a package has at least one non-test file and all of them are excluded on
     the current build target, building or importing that package on that target
     is a compile error (test-only directories with no non-test files remain
@@ -696,6 +726,11 @@ back to the default capitalization (or `extern`) rule:
   `pkg.name` (not through a dot import, §4.4), whatever its capitalization.
   Otherwise it is called/accessed only as `extern.name` within its own package
   (and through its C symbol from C or other `extern` declarations).
+  **Migration note:** legacy `export extern` and `export extern func` continue
+  to be accepted as `@export` with a compile-time deprecation warning in v0.6.0
+  until removed in v0.6.1 (`ocean migrate v0.6.0` migrates them to `@export`); combining
+  legacy `export` with `@export` or `@private` on the same declaration is a
+  compile error.
 - **Private struct fields.** A field marked `@private` on a named struct is
   accessible only within the package that defines the struct:
   - External packages cannot read, write, or take the address of a `@private`
@@ -810,6 +845,12 @@ Unknown selectors are errors.
   (§15), skipping targets where all files of the package are excluded (note that
   contradictory selectors such as `@target(linux, !linux)` are never active on
   any target).
+- **Migration note:** legacy `target TargetSelectors { ... }` blocks (at file
+  scope and inside function bodies, where `target` is contextual and begins a
+  target block only when followed by an identifier or `!`) continue to be
+  accepted as `@target(TargetSelectors) { ... }` with a compile-time
+  deprecation warning in v0.6.0 until removed in v0.6.1 (`ocean migrate v0.6.0` migrates
+  them to `@target(...) { ... }`).
 
 ---
 
@@ -1388,6 +1429,14 @@ struct Header {
   with Ocean's `free`, or `_aligned_free` on Windows).
 - Field attributes apply to every name in a grouped declaration
   (`@pack a, b u16;`). Value parameters cannot be packed or aligned.
+- **Migration note:** legacy contextual `pack` (before `struct`, `union`,
+  anonymous `struct`/`union`, or a record field) and `align(n)` (before a
+  record field; `pack` and `align` remain contextual so fields may still be
+  named `pack` or `align`) continue to be accepted as `@pack` and `@align(n)`
+  with a compile-time deprecation warning in v0.6.0 until removed in v0.6.1
+  (`ocean migrate v0.6.0` migrates them to `@pack` / `@align(n)`). Combining legacy `pack`
+  with `@pack` or legacy `align(n)` with `@align(n)` on the same record or
+  field is a duplicate-attribute error.
 - **Bitfields.** `@pack` and `@align(n)` on a bitfield apply to its storage
   unit (§6.7.1), which takes the modifiers of all its bitfields (when multiple
   bitfields in one unit specify `@align(n)`, the unit uses the maximum `n`): a
@@ -2694,6 +2743,14 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   it does not shadow anything, so `@export extern void free(*void p);` leaves
   the builtin `free` usable there. Without `@export`, externs are never visible
   to other packages.
+- **Migration note:** legacy `export extern ...`, contextual
+  `extern thread_local T name;` (when followed by a type and name), and
+  trailing `asm("...")` labels after an `extern` declaration continue to be
+  accepted as `@export`, `@thread_local`, and `@symbol("...")` with a
+  compile-time deprecation warning in v0.6.0 until removed in v0.6.1
+  (`ocean migrate v0.6.0` migrates them to `@...`). Combining any legacy modifier with its
+  equivalent or conflicting `@...` attribute on the same declaration is a
+  compile error.
 - They must be called as `extern.name(args)`; a bare `name(...)` is an error.
   The same applies to `extern func` definitions (§11.9).
 - Types must match the C ABI by hand (C `int` is `i32`; Ocean `int` is 64-bit).
@@ -2973,7 +3030,9 @@ through a foreign ABI.
 - It is a package-level declaration (§4.1) and shares the package namespace.
   It is **not exported to other packages** (§4.5), even when capitalized,
   unless declared `@export extern func`; other packages then call it (and take
-  its function pointer) as `pkg.name`, with its calling convention.
+  its function pointer) as `pkg.name`, with its calling convention. (Legacy
+  `export extern func` continues to be accepted with a compile-time deprecation
+  warning in v0.6.0 until removed in v0.6.1; §4.5.)
 - At most one result. Each parameter and the result must be a C ABI scalar:
   `bool`, a float, an integer of 8, 16, 32, 64, or 128 bits (including `varint(n)`
   and `varuint(n)` of those widths), a pointer (including `*void`), or an
@@ -3374,8 +3433,8 @@ executable. File paths are relative to the compiler's working directory.
 - **Migration note:** legacy top-level non-`extern`, non-`@private` functions in
   `_test.oc` files whose name starts with `Test` and whose signature is
   `func Name(t *testing.T)` (with no `@test`) continue to be discovered and run
-  with a compile-time deprecation warning until removed in a future release
-  (`ocean fix` adds `@test` to them).
+  with a compile-time deprecation warning in v0.6.0 until removed in v0.6.1
+  (`ocean migrate v0.6.0` adds `@test` to them).
 
 ---
 
@@ -3387,7 +3446,7 @@ executable. File paths are relative to the compiler's working directory.
   `ocean test [locations…] [--json] [--outfile|-o path] [--jsonfile path] [--include-passed|-v] [--timeout dur] [-t n] [--single-threaded] [--notty]`,
   `ocean cgen [options] header...` (§11.10),
   `ocean mod init [name]`, `ocean fetch [<url>[@version]]`,
-  `ocean clean --cache`, `ocean fix [locations…]`, `ocean -v|--version`,
+  `ocean clean --cache`, `ocean fix [locations…]`, `ocean migrate <version> [locations…]`, `ocean -v|--version`,
   `ocean target --list`, `ocean target --sets`,
   `ocean target [--force | --remove] [--<set>...] [<target>...]`.
   `-ldflags "-X importpath.name=value"` replaces a package-level initializer.
@@ -3477,10 +3536,14 @@ executable. File paths are relative to the compiler's working directory.
   per target.
 - `ocean fetch` downloads declared external dependencies into the module cache
   and updates `ocean.mod` and `ocean.sum` (§4.3).
-- `ocean fix` rewrites removed postfix type syntax to prefix syntax (§3.3) and
+- `ocean fix` rewrites removed postfix type syntax to prefix syntax in place
+  (§3.3).
+- `ocean migrate <version> [locations…]` migrates source files in place for
+  breaking language changes introduced in `<version>`. `ocean migrate v0.6.0`
   migrates legacy modifier/target/test syntax (`pack`, `align(n)`, `export
   extern`, `thread_local`, `asm("...")` labels, `target` blocks, `_native`/`_wasm`
-  file suffixes, and `TestXxx` functions) to `@...` attributes in place
+  file suffixes, and `TestXxx` functions — all accepted with deprecation
+  warnings in v0.6.0 and removed in v0.6.1, §3.6) to `@...` attributes in place
   (previously `ocean cgen`-generated files with first-field `align(n)` should
   be regenerated with `ocean cgen` so record-level `@align(n)` is preserved on
   AArch64 Linux).
