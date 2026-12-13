@@ -63,7 +63,7 @@ clean:
 	rm -rf build
 
 release:
-	$(MAKE) all OCOS= OCARCH= OCEAN_CLANG= OCEAN_SYSROOT=
+	$(MAKE) all OCOS= OCARCH= OCEAN_CLANG= OCEAN_SYSROOT= $(if $(BOOTSTRAP_OCEAN_SRC),OCEAN_SRC=$(BOOTSTRAP_OCEAN_SRC),)
 	mkdir -p build/release
 	@set -e; for t in $(CROSS_TARGETS); do \
 		arch=$${t%-*}; \
