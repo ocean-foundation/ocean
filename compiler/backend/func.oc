@@ -9,23 +9,41 @@ import "github.com/ocean-foundation/ocean/compiler/util";
 // Aggregates are passed by pointer to a callee-owned copy; one aggregate result
 // or several results use an sret pointer (a tuple block for several).
 
+// oceanPassLL returns the direct SSA LLVM IR type used to pass/return an
+// @abi("vector") or @abi("transparent") struct across Ocean-to-Ocean calls,
+// or "" if the type uses ordinary pointer/sret aggregate passing.
+func oceanPassLL(g *Gen, t *ast.Type) string {
+    if (nilT(t) || !isAgg(t)) return "";
+    u := under(t);
+    if (u.kind != ast.TK.Struct || nilS(u.sym) || u.sym.abi == "") return "";
+    eff := check.UnwrapTransparent(g.c, t);
+    if (vty, _, vok := vecLL(g, eff); vok) return vty;
+    if (!isAgg(eff)) return ll(eff);
+    return "";
+}
+
 func resultAgg(g *Gen, results []*ast.Type) bool {
     if (len(results) == 0) return false;
     if (len(results) > 1) return true;
-    return isAgg(results[0]);
+    return isAgg(results[0]) && oceanPassLL(g, results[0]) == "";
 }
 func retLL(g *Gen, results []*ast.Type) string {
     if (len(results) == 0 || resultAgg(g, results)) return "void";
+    if (pl := oceanPassLL(g, results[0]); pl != "") return pl;
     return ll(results[0]);
 }
-func paramLL(t *ast.Type) string { if (isAgg(t)) return "ptr"; return ll(t); }
+func paramLL(g *Gen, t *ast.Type) string {
+    if (pl := oceanPassLL(g, t); pl != "") return pl;
+    if (isAgg(t)) return "ptr";
+    return ll(t);
+}
 
 // fnTypeLL is the LLVM function type used at call sites.
 func fnTypeLL(g *Gen, ft *ast.Type, recv *ast.Type) string {
     s := retLL(g, ft.results) + " (ptr";
     if (resultAgg(g, ft.results)) s += ", ptr";
-    if (!nilT(recv)) s += ", " + paramLL(recv);
-    for (_, p := range ft.params) s += ", " + paramLL(sub(g, p));
+    if (!nilT(recv)) s += ", " + paramLL(g, recv);
+    for (_, p := range ft.params) s += ", " + paramLL(g, sub(g, p));
     return s + ")";
 }
 
@@ -74,8 +92,8 @@ func funcRef(g *Gen, s *ast.Symbol, targs []*ast.Type) string {
     // ocean-c's naming: ocean.__pkg<N>_<name>
     unique := s.name == "init" || s.name == "_" ? "." + itoa(s.id) : "";
     inst.name = "@\"" + mangle("ocean." + pkgPrefix(s.pkg) + s.name + unique + argsKey(args)) + "\"";
-    // an extern func is defined under its exact name with the C convention
-    if (s.cexport) { inst.name = "@\"" + s.name + "\""; inst.cabi = true; }
+    // an extern func is defined under its exact C / @symbol name with the C convention
+    if (s.cexport) { inst.name = cSymRef(g, s); inst.cabi = true; }
     g.funcs[key] = inst;
     enqueue(g, inst);
     return inst.name;
@@ -499,19 +517,24 @@ func emitInst(g *Gen, inst *Inst) {
     if (f.hasDefer) collectDeferRoots(f, body);
     hdr: util.Buf;
     if (inst.cabi) {
-        // extern func: C ABI scalars only (checked), no environment
+        // extern func: C ABI scalars/structs (checked), no environment
         f.csig = cSigOf(g, ft);
         if (f.csig.sret) f.sret = "%sret";
         hdr.Add("define ").Add(cRetText(f.csig)).Add(" ").Add(inst.name).Add("(").Add(cDefineParams(f.csig)).Add(")");
-        if (g.wasm) hdr.Add(" \"wasm-export-name\"=\"").Add(inst.sym.name).Add("\"");
+        if (g.wasm) {
+            expName := inst.sym.cname != "" ? inst.sym.cname : inst.sym.name;
+            hdr.Add(" \"wasm-export-name\"=\"").Add(expName).Add("\"");
+        }
     } else {
         hdr.Add("define ").Add(inst.sym_linkage(g)).Add(retLL(g, resultTypes)).Add(" ").Add(inst.name).Add("(ptr %env");
         if (resultAgg(g, resultTypes)) { hdr.Add(", ptr %sret"); f.sret = "%sret"; }
-        if (!nilT(recvT)) hdr.Add(", ").Add(paramLL(recvT)).Add(" %recv");
-        for (i, p := range ft.params) hdr.Add(", ").Add(paramLL(sub(g, p))).Add(" %p").AddInt(i);
+        if (!nilT(recvT)) hdr.Add(", ").Add(paramLL(g, recvT)).Add(" %recv");
+        for (i, p := range ft.params) hdr.Add(", ").Add(paramLL(g, sub(g, p))).Add(" %p").AddInt(i);
         hdr.Add(")");
     }
-    if (f.hasDefer || hasAsm(body)) hdr.Add(" noinline");
+    inMode := !nilS(inst.sym) ? inst.sym.inlineMode : "";
+    if (f.hasDefer || hasAsm(body) || inMode == "never") hdr.Add(" noinline");
+    else if (inMode == "always") hdr.Add(" alwaysinline");
     if (hasAsm(body)) hdr.Add(" noredzone");
     hdr.Add(" {\n");
     f.envParam = inst.cabi ? "null" : "%env";
@@ -530,11 +553,11 @@ func emitInst(g *Gen, inst *Inst) {
     // receiver and parameters
     if (!nilT(recvT)) {
         rs := n.a.sym;
-        bindParam(g, rs, recvT, "%recv", false);
+        bindParam(g, rs, recvT, "%recv", false, !inst.cabi && oceanPassLL(g, recvT) != "");
     }
     for (i, p := range params) {
         pt := sub(g, ft.params[i]);
-        bindParam(g, p.sym, pt, inst.cabi ? cParamArg(g, f.csig, i) : "%p" + itoa(i), true);
+        bindParam(g, p.sym, pt, inst.cabi ? cParamArg(g, f.csig, i) : "%p" + itoa(i), true, !inst.cabi && oceanPassLL(g, pt) != "");
     }
     // results
     for (i, r := range results) {
@@ -621,9 +644,21 @@ func (inst *Inst) sym_linkage(g *Gen) string {
 // bindParam gives a parameter its storage. Parameters live for the whole call,
 // so captured ones stay in the frame too. Sized buffer parameters borrow from
 // the caller without copying or dropping.
-func bindParam(g *Gen, s *ast.Symbol, t *ast.Type, arg string, isParam bool) {
+func bindParam(g *Gen, s *ast.Symbol, t *ast.Type, arg string, isParam bool, fromSSA bool) {
     if (isParam && isSizedBuffer(t)) {
         if (!nilS(s)) g.fn.locals[s.id] = arg;
+        return;
+    }
+    if (fromSSA) {
+        pl := oceanPassLL(g, t);
+        cell := alloca(g, t);
+        emit(g, "store " + pl + " " + arg + ", ptr " + cell + ", align " + itoa(alignOf(g, t)));
+        if (nilS(s)) {
+            if (g.trackTemps && owned(g, t)) ownLocal(g, cell, t);
+            return;
+        }
+        g.fn.locals[s.id] = cell;
+        ownLocal(g, cell, t);
         return;
     }
     if (nilS(s)) {
@@ -667,27 +702,47 @@ func emitReturn(g *Gen) {
     f := g.fn;
     rts := f.resultTypes;
     if (len(rts) == 0) { term(g, "ret void"); return; }
-    if (!nilCS(f.csig) && f.csig.sret && !isCStruct(rts[0])) {
-        // a Win64 wide float result goes through sret
-        store(g, rts[0], f.sret, loadResult(g, 0));
-        term(g, "ret void");
+    if (!nilCS(f.csig)) {
+        if (f.csig.sret) {
+            if (!isCStruct(rts[0])) store(g, rts[0], f.sret, loadResult(g, 0));
+            else memcpy(g, f.sret, f.resultSlots[0], sizeOf(g, rts[0]));
+            term(g, "ret void");
+            return;
+        }
+        if (f.csig.ret.kind == 0) {
+            if (isCStruct(rts[0])) {
+                // @abi("transparent") struct over a C scalar
+                lv := load(g, f.csig.ret.t, f.resultSlots[0]);
+                term(g, "ret " + ll(under(f.csig.ret.t)) + " " + lv.r);
+                return;
+            }
+            v := loadResult(g, 0);
+            term(g, "ret " + ll(rts[0]) + " " + v.r);
+            return;
+        }
+        // direct C aggregate or Win64 __int128 (<2 x i64>)
+        if (!isAgg(rts[0])) {
+            tmpSlot := alloca(g, rts[0]);
+            store(g, rts[0], tmpSlot, loadResult(g, 0));
+            cReturn(g, f.csig.ret, tmpSlot);
+            return;
+        }
+        cReturn(g, f.csig.ret, f.resultSlots[0]);
         return;
     }
-    // a Win64 128-bit integer result is <2 x i64> in XMM0, not the i128 itself
-    if (!resultAgg(g, rts) && !nilCS(f.csig) && f.csig.ret.kind == 1) {
-        // read the result as every scalar result is (volatile after a defer
-        // may have recovered and set it), then coerce the copy
-        tmpSlot := alloca(g, rts[0]);
-        store(g, rts[0], tmpSlot, loadResult(g, 0));
-        cReturn(g, f.csig.ret, tmpSlot);
-        return;
+    if (len(rts) == 1) {
+        if (pl := oceanPassLL(g, rts[0]); pl != "") {
+            r := tmp(g);
+            emit(g, r + " = load " + (f.hasDefer ? "volatile " : "") + pl + ", ptr " + f.resultSlots[0] + ", align " + itoa(alignOf(g, rts[0])));
+            term(g, "ret " + pl + " " + r);
+            return;
+        }
     }
     if (!resultAgg(g, rts)) {
         v := loadResult(g, 0);
         term(g, "ret " + ll(rts[0]) + " " + v.r);
         return;
     }
-    if (!nilCS(f.csig) && f.csig.ret.kind == 1) { cReturn(g, f.csig.ret, f.resultSlots[0]); return; }
     if (len(rts) == 1) {
         memcpy(g, f.sret, f.resultSlots[0], sizeOf(g, rts[0]));
         term(g, "ret void");
@@ -718,7 +773,7 @@ func emitThunk(g *Gen, inst *Inst) {
     args := "ptr null";
     if (sret) args += ", ptr %sret";
     for (i, p := range ft.params) {
-        pl := paramLL(sub(g, p));
+        pl := paramLL(g, sub(g, p));
         hdr.Add(", ").Add(pl).Add(" %p").AddInt(i);
     }
     hdr.Add(") {\n");
@@ -730,17 +785,25 @@ func emitThunk(g *Gen, inst *Inst) {
         if (m.recvPtr) recv = "ptr " + p;
         else {
             v := copyV(g, load(g, base, p));
-            if (isAgg(base)) recv = "ptr " + spill(g, v); else recv = ll(base) + " " + v.r;
+            if (pl := oceanPassLL(g, base); pl != "") {
+                rv := tmp(g); emit(g, rv + " = load " + pl + ", ptr " + spill(g, v) + ", align " + itoa(alignOf(g, base)));
+                recv = pl + " " + rv;
+            } else if (isAgg(base)) recv = "ptr " + spill(g, v);
+            else recv = ll(base) + " " + v.r;
         }
     } else {
         ub := under(base);
         v: V;
         if ((ub.kind == ast.TK.Buffer && ub.len <= 0) || (ub.kind == ast.TK.Array && ub.len < 0)) v = copyV(g, mkV("%data", base));
         else v = copyV(g, load(g, base, "%data"));
-        if (isAgg(base)) recv = "ptr " + spill(g, v); else recv = ll(base) + " " + v.r;
+        if (pl := oceanPassLL(g, base); pl != "") {
+            rv := tmp(g); emit(g, rv + " = load " + pl + ", ptr " + spill(g, v) + ", align " + itoa(alignOf(g, base)));
+            recv = pl + " " + rv;
+        } else if (isAgg(base)) recv = "ptr " + spill(g, v);
+        else recv = ll(base) + " " + v.r;
     }
     args += ", " + recv;
-    for (i, p := range ft.params) args += ", " + paramLL(sub(g, p)) + " %p" + itoa(i);
+    for (i, p := range ft.params) args += ", " + paramLL(g, sub(g, p)) + " %p" + itoa(i);
     callee := methodRef(g, m, base, inst.targs);
     rl := retLL(g, resultTypes);
     if (rl == "void") { emit(g, "call void " + callee + "(" + args + ")"); term(g, "ret void"); }

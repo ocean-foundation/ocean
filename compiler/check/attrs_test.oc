@@ -1,0 +1,247 @@
+package check;
+import "strings";
+import "testing";
+import "github.com/ocean-foundation/ocean/compiler/diag";
+import "github.com/ocean-foundation/ocean/compiler/util";
+
+func treeHasWarning(d *diag.List, want string) bool {
+    for (_, x := range d.items) { if (x.severity == "warning" && strings.Contains(x.message, want)) return true; }
+    return false;
+}
+
+func treeWarnCount(d *diag.List, want string) int {
+    n := 0;
+    for (_, x := range d.items) { if (x.severity == "warning" && strings.Contains(x.message, want)) n++; }
+    return n;
+}
+
+@test func testExportPrivateDeclsFieldsAndVariants(t *testing.T) {
+    lib :=
+        "package lib;\n" +
+        "@export func helper(x i32) i32 { return x + 1; }\n" +
+        "@private func Secret() i32 { return 7; }\n" +
+        "struct Box { pub i32; @private hid i32; }\n" +
+        "@export func (b Box) get() i32 { return b.pub + b.hid; }\n" +
+        "@private func (b Box) Hidden() i32 { return b.hid; }\n" +
+        "func MakeBox(a i32, b i32) Box { return Box{pub: a, hid: b}; }\n" +
+        "enum Color { @export red, @private SecretColor, Blue }\n" +
+        "func GetColor() Color { return Color.SecretColor; }\n";
+
+    // Allowed cross-package uses: @export lowercase func, @export lowercase method, @export lowercase variant, public field
+    d := checkTree(t, []string{
+        "lib/lib.oc", lib,
+        "main.oc", "package main; import \"example.com/m/lib\";\n" +
+            "func main() {\n" +
+            "    b := lib.MakeBox(1, 2);\n" +
+            "    _ = lib.helper(b.pub + b.get());\n" +
+            "    c := lib.Color.red;\n" +
+            "    match (c) {\n" +
+            "    lib.Color.red => _ = 1;\n" +
+            "    lib.Color.Blue => _ = 2;\n" +
+            "    lib.Color => _ = 0;\n" +
+            "    }\n" +
+            "}\n"});
+    if (d.errors != 0) t.Error("valid @export uses rejected: ", d.items[0].message);
+
+    // Rejected: @private uppercase func
+    d = checkTree(t, []string{"lib/lib.oc", lib, "main.oc", "package main; import \"example.com/m/lib\"; func main() { _ = lib.Secret(); }"});
+    if (d.errors == 0) t.Error("@private uppercase func was accessible from another package");
+
+    // Rejected: @private uppercase method
+    d = checkTree(t, []string{"lib/lib.oc", lib, "main.oc", "package main; import \"example.com/m/lib\"; func main() { b := lib.MakeBox(1, 2); _ = b.Hidden(); }"});
+    if (d.errors == 0) t.Error("@private uppercase method was accessible from another package");
+
+    // Rejected: @private field member access
+    d = checkTree(t, []string{"lib/lib.oc", lib, "main.oc", "package main; import \"example.com/m/lib\"; func main() { b := lib.MakeBox(1, 2); _ = b.hid; }"});
+    if (d.errors == 0) t.Error("@private struct field was accessible by member access");
+
+    // Rejected: @private field in keyed literal
+    d = checkTree(t, []string{"lib/lib.oc", lib, "main.oc", "package main; import \"example.com/m/lib\"; func main() { _ = lib.Box{pub: 1, hid: 2}; }"});
+    if (d.errors == 0) t.Error("@private struct field was writable in keyed literal");
+
+    // Rejected: @private field in positional literal
+    d = checkTree(t, []string{"lib/lib.oc", lib, "main.oc", "package main; import \"example.com/m/lib\"; func main() { _ = lib.Box{1, 2}; }"});
+    if (d.errors == 0) t.Error("positional literal allowed on struct with @private field");
+
+    // Allowed: omitted @private field in keyed literal (zero-initialized)
+    d = checkTree(t, []string{"lib/lib.oc", lib, "main.oc", "package main; import \"example.com/m/lib\"; func main() { _ = lib.Box{pub: 1}; }"});
+    if (d.errors != 0) t.Error("keyed literal omitting @private field rejected: ", d.items[0].message);
+
+    // Rejected: -> struct conversion when target/source has @private field from another package
+    d = checkTree(t, []string{"lib/lib.oc", lib,
+        "main.oc", "package main; import \"example.com/m/lib\"; struct Local { pub i32; hid i32; } func main() { l := Local{1, 2}; _ = l -> lib.Box; }"});
+    if (d.errors == 0) t.Error("-> struct conversion bypassed @private field");
+
+    // Rejected: @private enum variant access
+    d = checkTree(t, []string{"lib/lib.oc", lib, "main.oc", "package main; import \"example.com/m/lib\"; func main() { _ = lib.Color.SecretColor; }"});
+    if (d.errors == 0) t.Error("@private enum variant was accessible");
+
+    // External match without default on enum containing @private variant emits non-exhaustive warning
+    d = checkTree(t, []string{"lib/lib.oc", lib,
+        "main.oc", "package main; import \"example.com/m/lib\"; func main() { c := lib.GetColor(); match (c) { lib.Color.red => _ = 1; lib.Color.Blue => _ = 2; } }"});
+    if (!treeHasWarning(d, "not handled") && !treeHasWarning(d, "exhaust") && !treeHasWarning(d, "match")) {
+        t.Error("external match without default did not warn on enum with @private variant");
+    }
+}
+
+@test func testDeprecatedDeduplicationAndExemptions(t *testing.T) {
+    src :=
+        "package main;\n" +
+        "@deprecated(\"use NewFn\") func OldFn(x i32) i32 {\n" +
+        "    if (x > 0) return OldFn(x - 1);\n" +  // self-recursion: no warning
+        "    return 0;\n" +
+        "}\n" +
+        "@deprecated func DeprecatedCaller() i32 {\n" +
+        "    return OldFn(1);\n" +                   // inside @deprecated decl: no warning
+        "}\n" +
+        "@deprecated struct OldRec { x i32; }\n" +
+        "func (r OldRec) Method() i32 { return r.x; }\n" + // receiver of deprecated type: no warning
+        "func genCall<T>(x T) i32 { _ = x; return OldFn(1); }\n" + // single warning across multiple instantiations
+        "func main() {\n" +
+        "    _ = genCall<i32>(1);\n" +
+        "    _ = genCall<string>(\"a\");\n" +
+        "    _ = DeprecatedCaller();\n" +            // warns once for DeprecatedCaller
+        "}\n";
+    d := checkTree(t, []string{"main.oc", src});
+    if (d.errors != 0) t.Fatal("unexpected errors: ", d.items[0].message);
+    if (treeWarnCount(d, "OldFn") != 1) t.Error("expected exactly 1 deduplicated warning for OldFn across generic instantiations, got ", treeWarnCount(d, "OldFn"));
+    if (!treeHasWarning(d, "use NewFn")) t.Error("expected deprecation message 'use NewFn'");
+    if (treeWarnCount(d, "DeprecatedCaller") != 1) t.Error("expected 1 warning for DeprecatedCaller");
+    if (treeWarnCount(d, "OldRec") != 0) t.Error("expected 0 warnings for OldRec in its own method receiver, got ", treeWarnCount(d, "OldRec"));
+}
+
+@test func testInlineCallConvSymbolAndWasmGlobals(t *testing.T) {
+    // @inline validation
+    d := checkTree(t, []string{"main.oc", "package main; @inline(\"always\") func a() {} @inline(\"never\") func b() {} func main() { a(); b(); }"});
+    if (d.errors != 0) t.Error("valid @inline rejected: ", d.items[0].message);
+    d = checkTree(t, []string{"main.oc", "package main; @inline(\"sometimes\") func a() {} func main() { a(); }"});
+    if (d.errors == 0) t.Error("invalid @inline argument accepted");
+
+    // @callconv normalization and agreement
+    d = checkTree(t, []string{"main.oc", "package main;\n@callconv(\"c\") extern i32 cfn(i32 x);\nextern i32 cfn(i32 x);\nfunc main() { _ = extern.cfn(1); }"});
+    if (d.errors != 0) t.Error("@callconv(\"c\") should agree with default extern: ", d.items[0].message);
+    d = checkTree(t, []string{"main.oc", "package main;\n@callconv(\"bogus\") extern i32 cfn(i32 x);\nfunc main() {}"});
+    if (d.errors == 0) t.Error("unknown @callconv accepted");
+
+    // @symbol validation
+    d = checkTree(t, []string{"main.oc", "package main;\n@symbol(\"\") extern i32 f();\nfunc main() {}"});
+    if (d.errors == 0) t.Error("empty @symbol accepted");
+    d = checkTree(t, []string{"main.oc", "package main;\n@symbol(\"ocean.bad\") extern i32 f();\nfunc main() {}"});
+    if (d.errors == 0) t.Error("@symbol with ocean. prefix accepted");
+    d = checkTree(t, []string{"main.oc", "package main;\n@symbol(\"bad@ver\") extern func f() {}\nfunc main() {}"});
+    if (d.errors == 0) t.Error("@symbol with '@' on extern func accepted");
+    d = checkTree(t, []string{"main.oc", "package main;\n@symbol(\".hidden\") extern func f() {}\nfunc main() {}"});
+    if (d.errors == 0) t.Error("@symbol with leading '.' on extern func accepted");
+
+    // Target-specific: Wasm rejects extern globals and @symbol("memory")
+    oldOS, _ := util.Getenv("OCOS");
+    oldArch, _ := util.Getenv("OCARCH");
+    util.Setenv("OCOS", "js");
+    util.Setenv("OCARCH", "wasm");
+    defer util.Setenv("OCOS", oldOS);
+    defer util.Setenv("OCARCH", oldArch);
+    d = checkTree(t, []string{"main.oc", "package main;\nextern i32 gvar;\nfunc main() {}"});
+    if (d.errors == 0) t.Error("Wasm accepted active extern global variable");
+    d = checkTree(t, []string{"main.oc", "package main;\n@symbol(\"memory\") extern func m() {}\nfunc main() {}"});
+    if (d.errors == 0) t.Error("Wasm accepted @symbol(\"memory\") on extern func");
+}
+
+@test func testAbiVectorTransparentAndRecordAlign(t *testing.T) {
+    // Valid @abi("vector"), @abi("transparent"), and record-level @align(n)
+    d := checkTree(t, []string{"main.oc",
+        "package main;\n" +
+        "@abi(\"vector\") struct F32x4 { x, y, z, w f32; }\n" +
+        "@abi(\"vector\") @align(16) struct AlignedVec { a, b, c, d i32; }\n" +
+        "@abi(\"vector\") struct Vec4<T> { x, y, z, w T; }\n" +
+        "@abi(\"transparent\") struct Handle { p *void; }\n" +
+        "@abi(\"transparent\") struct Box<T> { v T; }\n" +
+        "@align(16) struct AlignedRec { x i64; }\n" +
+        "@align(16) struct PackedField { @pack a i32; @pack b i32; }\n" +
+        "extern F32x4 vec_add(F32x4 a, F32x4 b);\n" +
+        "extern Handle id_handle(Handle h);\n" +
+        "func main() {\n" +
+        "    v: Vec4<f32>; _ = v;\n" +
+        "    b: Box<F32x4>; _ = b;\n" +
+        "    p: PackedField;\n" +
+        "    pa := &p.a;\n" +  // gcd(16, 0) = 16 >= 4: addressable!
+        "    pb := &p.b;\n" +  // gcd(16, 4) = 4 >= 4: addressable!
+        "    _ = pa; _ = pb;\n" +
+        "}\n"});
+    if (d.errors != 0) t.Error("valid @abi / @align rejected: ", d.items[0].message);
+
+    // Invalid @abi("vector"): bad lane count (3 not power of 2)
+    d = checkTree(t, []string{"main.oc", "package main; @abi(\"vector\") struct Bad { x, y, z f32; } func main() {}"});
+    if (d.errors == 0) t.Error("non-power-of-2 vector lane count accepted");
+
+    // Invalid @abi("vector"): 1 lane (min is 2)
+    d = checkTree(t, []string{"main.oc", "package main; @abi(\"vector\") struct Bad { x u8; } func main() {}"});
+    if (d.errors == 0) t.Error("1-lane vector accepted");
+
+    // Invalid @abi("vector"): > 64 bytes (16 * 8 = 128)
+    d = checkTree(t, []string{"main.oc", "package main; @abi(\"vector\") struct Bad { a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15 f64; } func main() {}"});
+    if (d.errors == 0) t.Error("128-byte vector accepted");
+
+    // Invalid @abi("vector"): non-lane type (string) via generic instantiation
+    d = checkTree(t, []string{"main.oc", "package main; @abi(\"vector\") struct Vec4<T> { x, y, z, w T; } func main() { v: Vec4<string>; _ = v; }"});
+    if (d.errors == 0) t.Error("generic @abi(\"vector\") with string lane accepted");
+
+    // Invalid @abi("vector"): mixed lane types
+    d = checkTree(t, []string{"main.oc", "package main; @abi(\"vector\") struct Bad { a f32; b i32; } func main() {}"});
+    if (d.errors == 0) t.Error("mixed-lane @abi(\"vector\") accepted");
+
+    // Invalid @abi("vector"): combined with @pack
+    d = checkTree(t, []string{"main.oc", "package main; @abi(\"vector\") @pack struct Bad { x, y, z, w f32; } func main() {}"});
+    if (d.errors == 0) t.Error("@abi(\"vector\") with @pack accepted");
+
+    // Invalid @abi("transparent"): multiple fields
+    d = checkTree(t, []string{"main.oc", "package main; @abi(\"transparent\") struct Bad { a i32; b i32; } func main() {}"});
+    if (d.errors == 0) t.Error("multi-field @abi(\"transparent\") accepted");
+
+    // Invalid @abi("transparent"): mismatched @align
+    d = checkTree(t, []string{"main.oc", "package main; @abi(\"transparent\") @align(16) struct Bad { a i32; } func main() {}"});
+    if (d.errors == 0) t.Error("@abi(\"transparent\") with mismatched @align accepted");
+
+    // Invalid @abi("transparent"): bitfield
+    d = checkTree(t, []string{"main.oc", "package main; @abi(\"transparent\") struct Bad { a u32 : 4; } func main() {}"});
+    if (d.errors == 0) t.Error("@abi(\"transparent\") with bitfield accepted");
+
+    // Invalid @abi("transparent"): @pack on field
+    d = checkTree(t, []string{"main.oc", "package main; @abi(\"transparent\") struct Bad { @pack a i32; } func main() {}"});
+    if (d.errors == 0) t.Error("@abi(\"transparent\") with @pack field accepted");
+
+    // Addressability: @pack field at offset 1 still unaddressable even with @align(16) record (gcd(16, 1) = 1 < 4)
+    d = checkTree(t, []string{"main.oc", "package main; @align(16) struct P { tag u8; @pack x i32; } func main() { p: P; _ = &p.x; }"});
+    if (d.errors == 0) t.Error("taking address of misaligned @pack field at offset 1 accepted");
+}
+
+@test func testNestedNamedExternCallbacksAgree(t *testing.T) {
+    cbDecls :=
+        "type C0 extern func(i32);\n" +
+        "type C1 extern func(C0);\n" +
+        "type C2 extern func(C1);\n" +
+        "type C3 extern func(C2);\n" +
+        "type C4 extern func(C3);\n" +
+        "extern void register_cb(C4 cb);\n";
+    d := checkTree(t, []string{
+        "ocean.mod", "module example.com/cb\n",
+        "a/a.oc", "package a;\n" + cbDecls + "func UseA() { _ = &extern.register_cb; }\n",
+        "b/b.oc", "package b;\n" + cbDecls + "func UseB() { _ = &extern.register_cb; }\n",
+        "main.oc", "package main;\nimport \"example.com/cb/a\";\nimport \"example.com/cb/b\";\nfunc main() { a.UseA(); b.UseB(); }\n",
+    });
+    if (d.errors != 0) t.Error("matching nested named callbacks across packages rejected: ", d.items[0].message);
+
+    cbBad :=
+        "type C0 extern func(i64);\n" +
+        "type C1 extern func(C0);\n" +
+        "type C2 extern func(C1);\n" +
+        "type C3 extern func(C2);\n" +
+        "type C4 extern func(C3);\n" +
+        "extern void register_cb(C4 cb);\n";
+    d2 := checkTree(t, []string{
+        "ocean.mod", "module example.com/cb\n",
+        "a/a.oc", "package a;\n" + cbDecls + "func UseA() { _ = &extern.register_cb; }\n",
+        "b/b.oc", "package b;\n" + cbBad + "func UseB() { _ = &extern.register_cb; }\n",
+        "main.oc", "package main;\nimport \"example.com/cb/a\";\nimport \"example.com/cb/b\";\nfunc main() { a.UseA(); b.UseB(); }\n",
+    });
+    if (d2.errors == 0) t.Error("incompatible nested named callbacks across packages accepted");
+}

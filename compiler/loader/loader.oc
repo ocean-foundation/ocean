@@ -39,6 +39,7 @@ struct Build {
     isLibrary bool;
     packageName string;
     fatal bool;
+    allExcluded bool;
 }
 
 // Linker-flag string injections: -ldflags "-X importpath.name=value".
@@ -614,14 +615,20 @@ func verifyBuildModule(b *Build, modPath string, version string, cacheDir string
 
 func IsTestFile(name string) bool { return strings.HasSuffix(name, "_test.oc"); }
 
-func TargetSource(name string) bool {
+func fileLegacySuffix(name string) string {
     n := len(name);
-    if (n < 3) return true;
+    if (n < 3) return "";
     n -= IsTestFile(name) ? 8 : 3;
+    if (n >= 7 && name[n - 7:n] == "_native") return "native";
+    if (n >= 5 && name[n - 5:n] == "_wasm") return "wasm";
+    return "";
+}
+
+func TargetSource(name string) bool {
+    suf := fileLegacySuffix(name);
+    if (suf == "") return true;
     wasm := util.BuildTarget().Wasm();
-    if (n >= 7 && name[n - 7:n] == "_native") return !wasm;
-    if (n >= 5 && name[n - 5:n] == "_wasm") return wasm;
-    return true;
+    return suf == "native" ? !wasm : wasm;
 }
 
 func validPackageName(s string) bool {
@@ -653,8 +660,43 @@ func skipSpaceAndComments(text string, i int) int {
     return i;
 }
 
+func skipLeadingAttrs(text string, i int) int {
+    for (;;) {
+        i = skipSpaceAndComments(text, i);
+        if (i >= len(text) || text[i] != '@') break;
+        i++;
+        for (i < len(text)) {
+            v, n := scanner.DecodeUTF8(text, i);
+            if (n == 0 || !scanner.IsIdentContinue(v)) break;
+            i += n;
+        }
+        j := skipSpaceAndComments(text, i);
+        if (j < len(text) && text[j] == '(') {
+            depth := 1;
+            j++;
+            inStr: i8 = 0;
+            for (j < len(text) && depth > 0) {
+                c := text[j];
+                if (inStr != 0) {
+                    if (c == '\\' && inStr == '"' && j + 1 < len(text)) { j += 2; continue; }
+                    if (c == inStr) inStr = 0;
+                    j++; continue;
+                }
+                nj := skipSpaceAndComments(text, j);
+                if (nj > j) { j = nj; continue; }
+                if (c == '"' || c == '`') { inStr = c; j++; continue; }
+                if (c == '(') depth++;
+                else if (c == ')') depth--;
+                j++;
+            }
+            i = j;
+        }
+    }
+    return skipSpaceAndComments(text, i);
+}
+
 func peekPackageName(text string) string {
-    i := skipSpaceAndComments(text, 0);
+    i := skipLeadingAttrs(text, 0);
     if (i + 7 > len(text) || text[i:i + 7] != "package") return "";
     if (i + 7 < len(text)) {
         v, n := scanner.DecodeUTF8(text, i + 7);
@@ -670,6 +712,26 @@ func peekPackageName(text string) string {
         end += n;
     }
     return text[i:end];
+}
+
+// fileActiveForTarget reports whether a file (given its path and contents) is
+// included on the current build target according to `@target(...) package` or
+// its legacy `_native`/`_wasm` filename suffix.
+func fileActiveForTarget(path string, text string) bool {
+    i := skipSpaceAndComments(text, 0);
+    if (i < len(text) && text[i] == '@') {
+        q := diag.NewList(); q.live = false;
+        toks, sok := scanner.Scan(path, text, q, true);
+        if (!sok) return true;
+        src := new(ast.Source);
+        src.path = path; src.text = text; src.tokens = toks;
+        f, pok := parser.ParseFile(src, q, true);
+        if (!pok) return true;
+        if (!ast.Nil(f) && !ast.Nil(ast.FindAttr(f, "target"))) {
+            return !f.flag;
+        }
+    }
+    return TargetSource(filepath.Base(path));
 }
 
 func loadDirectory(b *Build, location string) *ast.Package {
@@ -709,7 +771,6 @@ func loadDirectory(b *Build, location string) *ast.Package {
         if (!ok) { error(b, location, "cannot read package directory"); p.loading = false; b.order.append(p); return p; }
         for (_, e := range entries) {
             if (len(e) < 4 || !strings.HasSuffix(e, ".oc")) continue;
-            if (!TargetSource(e)) continue;
             if (IsTestFile(e) ? !target : external) continue;
             path := util.JoinPath(location, e);
             if (!util.IsRegular(path)) continue;
@@ -718,7 +779,6 @@ func loadDirectory(b *Build, location string) *ast.Package {
     }
     for (_, o := range b.overlays) {
         if (filepath.Dir(o.path) != location || !strings.HasSuffix(o.path, ".oc")) continue;
-        if (!TargetSource(filepath.Base(o.path))) continue;
         if (IsTestFile(o.path) ? !target : external) continue;
         dup := false;
         for (_, n := range names) { if (n == o.path) dup = true; }
@@ -732,6 +792,8 @@ func loadDirectory(b *Build, location string) *ast.Package {
         names = ordinary + tests;
     } else sort.Strings(&names);
     if (len(names) == 0 && !external) error(b, location, "directory contains no Ocean source files");
+    hadNonTest := false;
+    activeNonTest := 0;
     for (_, path := range names) {
         text, ok := readFile(b, path);
         if (!ok) continue;
@@ -751,6 +813,7 @@ func loadDirectory(b *Build, location string) *ast.Package {
         src.text = text;
         src.pkg = p;
         src.test = IsTestFile(path);
+        src.suppressLegacyWarnings = p.std && p.id != 0 && !target;
         src.index = b.nfiles;
         b.nfiles++;
         b.diags.AddSource(src.path, text);
@@ -773,13 +836,37 @@ func loadDirectory(b *Build, location string) *ast.Package {
             isExternal := len(file.name) > 5 && strings.HasSuffix(file.name, "_test") && (baseName == "" || file.name != baseName);
             if (isExternal != external) continue;
         }
+        if (!pok) { b.errors++; if (!b.recover) { p.files.append(src); continue; } }
+        if (file.name != "") {
+            if (!validPackageName(file.name)) error(b, path, "package name must be an identifier");
+            if (p.name == "") p.name = file.name;
+            else if (p.name != file.name) error(b, path, "package " + file.name + " conflicts with package " + p.name);
+        }
+        if (!src.test) hadNonTest = true;
+        excluded := false;
+        tgtAttr := ast.FindAttr(file, "target");
+        if (!ast.Nil(tgtAttr)) {
+            excluded = file.flag;
+        } else {
+            suf := fileLegacySuffix(filepath.Base(path));
+            if (suf != "") {
+                if (!src.suppressLegacyWarnings) {
+                    b.diags.Warning(src.path, file.line, file.col, "deprecation",
+                        "legacy '_" + suf + "' filename suffix without '@target(" + suf + ") package' is deprecated; add '@target(" + suf + ")' before 'package' (run 'ocean migrate v0.6.0')");
+                }
+                wasm := util.BuildTarget().Wasm();
+                excluded = (suf == "native" && wasm) || (suf == "wasm" && !wasm);
+            }
+        }
+        if (excluded) continue;
+        if (!src.test) activeNonTest++;
         p.files.append(src);
-        if (!pok) { b.errors++; if (!b.recover) continue; }
         if (file.name == "") continue;
         if (len(injections) > 0) { for (_, d := range file.list) { if (d.kind == ast.NK.VarDecl) injectStrings(b, p, src, d); } }
-        if (!validPackageName(file.name)) error(b, path, "package name must be an identifier");
-        if (p.name == "") p.name = file.name;
-        else if (p.name != file.name) error(b, path, "package " + file.name + " conflicts with package " + p.name);
+    }
+    if (!external && hadNonTest && activeNonTest == 0 && b.errors == 0) {
+        b.allExcluded = true;
+        error(b, location, "all source files in package are excluded on target " + util.BuildTarget().Name());
     }
     if (target && !external) {
         // Restore filename order for initialization and test discovery.
@@ -862,15 +949,112 @@ func finish(b *Build) {
     b.isLibrary = b.root.name != "main";
 }
 
-// HasTestSources reports whether a location contains *_test.oc sources.
+// inspectPackageFile parses a single source file to verify its package clause
+// and syntax and determine whether it is active on the current build target.
+func inspectPackageFile(path string, text string) (string, bool, bool) {
+    q := diag.NewList(); q.live = false;
+    toks, sok := scanner.Scan(path, text, q, true);
+    if (!sok) return "", true, false;
+    src := new(ast.Source);
+    src.path = path; src.text = text; src.tokens = toks;
+    f, pok := parser.ParseFile(src, q, true);
+    if (!pok || ast.Nil(f) || f.name == "" || !validPackageName(f.name)) return "", true, false;
+    if (!ast.Nil(ast.FindAttr(f, "target"))) return f.name, !f.flag, true;
+    return f.name, TargetSource(filepath.Base(path)), true;
+}
+
+// HasTestSources reports whether a location contains active *_test.oc sources on the current target.
 func (b *Build) HasTestSources(location string) bool {
     path, ok := util.Realpath(location);
     if (!ok) return false;
-    if (!util.IsDir(path)) path = filepath.Dir(path);
+    if (!util.IsDir(path)) {
+        if (!strings.HasSuffix(path, ".oc")) return false;
+        path = filepath.Dir(path);
+    }
     entries, _ := util.ListDir(path);
-    for (_, e := range entries) { if (IsTestFile(e) && TargetSource(e)) return true; }
-    for (_, o := range b.overlays) { if (filepath.Dir(o.path) == path && IsTestFile(filepath.Base(o.path)) && TargetSource(filepath.Base(o.path))) return true; }
+    for (_, e := range entries) {
+        if (!IsTestFile(e)) continue;
+        full := util.JoinPath(path, e);
+        if (!util.IsRegular(full)) continue;
+        text, rok := util.ReadFile(full);
+        if (!rok || fileActiveForTarget(full, text)) return true;
+    }
+    for (_, o := range b.overlays) {
+        if (filepath.Dir(o.path) == path && IsTestFile(filepath.Base(o.path)) && fileActiveForTarget(o.path, o.text)) return true;
+    }
     return false;
+}
+
+// scanPackageDir inspects a package directory's .oc files to determine:
+// - hasFiles: whether the location is a valid path containing at least one .oc file
+// - valid: whether every .oc file is readable, syntactically valid, and has consistent package names
+// - anyActive: whether at least one non-test or test file is active on the current target
+func scanPackageDir(location string) (bool, bool, bool) {
+    path, ok := util.Realpath(location);
+    if (!ok) return false, false, false;
+    if (!util.IsDir(path)) {
+        if (!strings.HasSuffix(path, ".oc")) return false, false, false;
+        path = filepath.Dir(path);
+    }
+    entries, lok := util.ListDir(path);
+    if (!lok) return false, false, false;
+    hadNonTest := false; hadTest := false;
+    activeNonTest := false; activeTest := false;
+    pkgName := "";
+    extName := "";
+    testEntries := make([]string);
+    for (_, e := range entries) {
+        if (len(e) < 4 || !strings.HasSuffix(e, ".oc")) continue;
+        full := util.JoinPath(path, e);
+        if (!util.IsRegular(full)) continue;
+        if (IsTestFile(e)) { testEntries.append(full); continue; }
+        hadNonTest = true;
+        text, rok := util.ReadFile(full);
+        if (!rok) return true, false, true;
+        pn, act, pok := inspectPackageFile(full, text);
+        if (!pok) return true, false, true;
+        if (pkgName == "") pkgName = pn;
+        else if (pkgName != pn) return true, false, true;
+        if (act) activeNonTest = true;
+    }
+    for (_, full := range testEntries) {
+        hadTest = true;
+        text, rok := util.ReadFile(full);
+        if (!rok) return true, false, true;
+        pn, act, pok := inspectPackageFile(full, text);
+        if (!pok) return true, false, true;
+        isExternal := len(pn) > 5 && strings.HasSuffix(pn, "_test") && (pkgName == "" || pn != pkgName);
+        if (isExternal) {
+            if (extName == "") extName = pn;
+            else if (extName != pn) return true, false, true;
+        } else {
+            if (pkgName == "") pkgName = pn;
+            else if (pkgName != pn) return true, false, true;
+        }
+        if (act) activeTest = true;
+    }
+    if (!hadNonTest && !hadTest) return false, true, false;
+    if (extName != "" && (pkgName == "" || extName != pkgName + "_test")) return true, false, true;
+    return true, true, activeNonTest || activeTest;
+}
+
+// HasActivePackageFiles reports whether a directory has any active Ocean files
+// on the current target, or has invalid/conflicting files that still require
+// frontend validation.
+func (b *Build) HasActivePackageFiles(location string) bool {
+    hasFiles, valid, anyActive := scanPackageDir(location);
+    if (!hasFiles) return false;
+    return !valid || anyActive;
+}
+
+// AllPackageFilesExcluded reports whether location is a readable, syntactically
+// valid package with consistent package names containing at least one Ocean
+// source file where every file is excluded on the current build target.
+// Missing, non-.oc, unreadable, invalid, conflicting, or empty locations return
+// false so callers still report the normal error.
+func (b *Build) AllPackageFilesExcluded(location string) bool {
+    hasFiles, valid, anyActive := scanPackageDir(location);
+    return hasFiles && valid && !anyActive;
 }
 
 struct TestFunc { name string; external bool; }
@@ -908,12 +1092,30 @@ func (b *Build) LoadTestPackageFrom(location string, harnessDirectory string, pr
         for (_, src := range targets[k].files) {
             if (!src.test || ast.Nil(src.file)) continue;
             for (_, d := range src.file.list) {
-                // extern funcs are never tests (the checker rejects test-shaped ones)
-                if (d.kind != ast.NK.Func || d.flag2 || !ast.Nil(d.a) || !strings.HasPrefix(d.name, "Test")) continue;
+                if (d.kind != ast.NK.Func || d.flag2 || !ast.Nil(d.a)) continue;
+                testAttr := ast.FindAttr(d, "test");
+                if (!ast.Nil(testAttr)) {
+                    if (d.name == "init" || d.name == "main") {
+                        b.diags.Error(src.path, d.nameLine, d.nameCol, "semantic", "@test cannot be used on function " + d.name);
+                        b.errors++;
+                        continue;
+                    }
+                    if (d.flag || len(d.list3) > 0 || len(d.list) != 1 || len(d.list2) > 0) {
+                        b.diags.Error(src.path, d.nameLine, d.nameCol, "semantic", "@test function " + d.name + " must have signature func " + d.name + "(t *testing.T)");
+                        b.errors++;
+                        continue;
+                    }
+                    h.Add("testing.RunTest(\"").Add(d.name).Add("\", ").Add(k == 1 ? "external" : "tested").Add(".").Add(d.name).Add("); ");
+                    continue;
+                }
+                // Legacy Test* discovery (deprecated in v0.6.0, removed in v0.6.1).
+                if (!strings.HasPrefix(d.name, "Test") || !ast.Nil(ast.FindAttr(d, "private"))) continue;
                 if (d.flag || len(d.list3) > 0 || len(d.list) != 1 || len(d.list2) > 0) {
                     error(b, src.abs, d.name + " must have signature func " + d.name + "(t *testing.T)");
                     continue;
                 }
+                b.diags.Warning(src.path, d.nameLine, d.nameCol, "deprecation",
+                    "test function '" + d.name + "' without '@test' is deprecated; add '@test' (run 'ocean migrate v0.6.0')");
                 h.Add("testing.RunTest(\"").Add(d.name).Add("\", ").Add(k == 1 ? "external" : "tested").Add(".").Add(d.name).Add("); ");
             }
         }
@@ -1025,3 +1227,4 @@ func (b *Build) IsLibrary() bool { return b.isLibrary; }
 func (b *Build) PackageName() string { return b.packageName; }
 func (b *Build) Diags() *diag.List { return b.diags; }
 func (b *Build) IsFatal() bool { return b.fatal; }
+func (b *Build) AllExcluded() bool { return b.allExcluded; }

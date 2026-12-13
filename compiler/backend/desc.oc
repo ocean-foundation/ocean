@@ -51,8 +51,8 @@ func typeDisplay(t *ast.Type) string {
     return check.TypeString(t);
 }
 
-func fieldEntry(g *Gen, name string, t *ast.Type, off int, bitOff int, bits int, vp bool, unitSize int) string {
-    return "{ptr, ptr, i64, i64, i64, i64, i64} {ptr " + cstr(g, name) + ", ptr " + desc(g, t) + ", i64 " + itoa(off) + ", i64 " + itoa(bitOff) + ", i64 " + itoa(bits) + ", i64 " + (vp ? "1" : "0") + ", i64 " + itoa(unitSize) + "}";
+func fieldEntry(g *Gen, name string, t *ast.Type, off int, bitOff int, bits int, vp bool, unitSize int, exported bool) string {
+    return "{ptr, ptr, i64, i64, i64, i64, i64, i64} {ptr " + cstr(g, name) + ", ptr " + desc(g, t) + ", i64 " + itoa(off) + ", i64 " + itoa(bitOff) + ", i64 " + itoa(bits) + ", i64 " + (vp ? "1" : "0") + ", i64 " + itoa(unitSize) + ", i64 " + (exported ? "1" : "0") + "}";
 }
 
 func fieldsArray(g *Gen, name string, fields []*ast.FieldInfo) string {
@@ -72,15 +72,16 @@ func fieldsArrayAt(g *Gen, name string, fields []*ast.FieldInfo, l *check.Struct
     n := namedFieldCount(fields);
     if (n == 0) return "null";
     b: util.Buf;
-    b.Add(name).Add(" = private constant [").AddInt(n).Add(" x {ptr, ptr, i64, i64, i64, i64, i64}] [");
+    b.Add(name).Add(" = private constant [").AddInt(n).Add(" x {ptr, ptr, i64, i64, i64, i64, i64, i64}] [");
     first := true;
     for (i, f := range fields) {
         if (check.IsBlankField(f)) continue;
         if (!first) b.Add(", ");
         first = false;
         p := l.places[i];
-        if (f.bits > 0) b.Add(fieldEntry(g, f.name, f.ty, p.offset, p.bitOffset, p.bits, f.valueParam, p.unitSize));
-        else b.Add(fieldEntry(g, f.name, f.ty, p.offset, 0, 0, f.valueParam, 0));
+        exp := !f.private;
+        if (f.bits > 0) b.Add(fieldEntry(g, f.name, f.ty, p.offset, p.bitOffset, p.bits, f.valueParam, p.unitSize, exp));
+        else b.Add(fieldEntry(g, f.name, f.ty, p.offset, 0, 0, f.valueParam, 0, exp));
     }
     b.Add("]\n");
     g.globals.AddBuf(&b);
@@ -134,6 +135,7 @@ func emitDesc(g *Gen, t *ast.Type) {
         // every union field is at offset 0; the runtime compares and hashes a union's bytes
         fields = fieldsArrayAt(g, name + ".fields", fs, g.c.StructLayoutOf(u));
         if (check.IsUnion(u)) flags = flags | 32;
+        if (!nilS(u.sym) && u.sym.abi != "") flags = flags | 256;
     case ast.TK.Tuple:
         fs := tupleFields(u.results);
         nfields = len(fs);
@@ -182,12 +184,14 @@ func methodTable(g *Gen, t *ast.Type, name string) string {
         if (m.recvPtr && !ptr) continue;
         if (!m.exported && !m.builtin && false) continue;
         thunk := thunkFor(g, m, base, ptr);
-        entries.append("{ptr, ptr} {ptr " + methodName(g, m.name) + ", ptr " + thunk + "}");
+        expFlag := (m.exported || m.builtin) ? "1" : "0";
+        pkgId := !nilPkgB(m.pkg) ? m.pkg.id : -1;
+        entries.append("{ptr, ptr, i64, i64} {ptr " + methodName(g, m.name) + ", ptr " + thunk + ", i64 " + expFlag + ", i64 " + itoa(pkgId) + "}");
     }
     if (len(entries) == 0) return "null";
     g.lastMethodCount = len(entries);
     tn := name + ".methods";
-    g.globals.Add(tn).Add(" = private constant [").AddInt(len(entries)).Add(" x {ptr, ptr}] [").Add(strings.Join(entries, ", ")).Add("]\n");
+    g.globals.Add(tn).Add(" = private constant [").AddInt(len(entries)).Add(" x {ptr, ptr, i64, i64}] [").Add(strings.Join(entries, ", ")).Add("]\n");
     return tn;
 }
 
@@ -201,15 +205,26 @@ func emitPendingDescs(g *Gen) {
 
 // ---- runtime type predicates ----
 
-// matcherFor returns a function testing whether a descriptor satisfies a type term.
+func curPkg(g *Gen) *ast.Package {
+    if ((g.fn -> int) != 0 && (g.fn.inst -> int) != 0) {
+        if (!nilS(g.fn.inst.sym) && !nilPkgB(g.fn.inst.sym.pkg)) return g.fn.inst.sym.pkg;
+        if (!nilN(g.fn.inst.node) && (g.fn.inst.node.src -> int) != 0 && !nilPkgB(g.fn.inst.node.src.pkg)) return g.fn.inst.node.src.pkg;
+    }
+    return g.curPkg;
+}
+
+// matcherFor returns a function testing whether a descriptor satisfies a type term
+// from the perspective of the current package (respecting method visibility §6.11).
 func matcherFor(g *Gen, term *ast.Type) string {
-    key := check.TypeKey(term);
+    pkg := curPkg(g);
+    pid := !nilPkgB(pkg) ? pkg.id : -999;
+    key := check.TypeKey(term) + "@" + itoa(pid);
     name, ok := g.matcherKeys[key];
     if (ok) return name;
     name = "@oc.match." + itoa(len(g.matchers) + 1);
     g.matcherKeys[key] = name;
     m := new(Matcher);
-    m.name = name; m.term = term;
+    m.name = name; m.term = term; m.pkg = pkg;
     g.matchers.append(m);
     return name;
 }
@@ -222,7 +237,7 @@ func emitMatchers(g *Gen) {
         acc := "false";
         for (_, t := range g.descTypes) {
             if (!concreteBoxable(t)) continue;
-            if (!g.c.Satisfies(t, m.term)) continue;
+            if (!g.c.SatisfiesIn(t, m.term, m.pkg)) continue;
             n++;
             b.Add("  %c").AddInt(n).Add(" = icmp eq ptr %t, ").Add(g.descs[check.TypeKey(t)]).Add("\n");
             b.Add("  %a").AddInt(n).Add(" = or i1 ").Add(acc).Add(", %c").AddInt(n).Add("\n");
@@ -246,13 +261,15 @@ func concreteBoxable(t *ast.Type) bool {
 }
 
 func blockUnboxerFor(g *Gen, target *ast.Type) string {
-    key := check.TypeKey(target);
+    pkg := curPkg(g);
+    pid := !nilPkgB(pkg) ? pkg.id : -999;
+    key := check.TypeKey(target) + "@" + itoa(pid);
     name, ok := g.blockUnboxerKeys[key];
     if (ok) return name;
     name = "@oc.unboxarr." + itoa(len(g.blockUnboxers) + 1);
     g.blockUnboxerKeys[key] = name;
     u := new(BlockUnboxer);
-    u.name = name; u.target = target;
+    u.name = name; u.target = target; u.pkg = pkg;
     g.blockUnboxers.append(u);
     return name;
 }
@@ -265,7 +282,7 @@ func emitBlockUnboxers(g *Gen) {
         g.fn = f;
         for (_, t := range g.descTypes) {
             if (!concreteBoxable(t)) continue;
-            if (!g.c.Satisfies(t, u.target)) continue;
+            if (!g.c.SatisfiesIn(t, u.target, u.pkg)) continue;
             yes := newLabel(g, "uyes"); no := newLabel(g, "uno");
             c := tmp(g);
             emit(g, c + " = icmp eq ptr %t, " + g.descs[check.TypeKey(t)]);

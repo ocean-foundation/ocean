@@ -1,0 +1,212 @@
+package migrate;
+import "github.com/ocean-foundation/ocean/compiler/util";
+import "strconv";
+import "strings";
+import "testing";
+
+@test func testMigrateV060AllForms(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-migrate-all-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+
+    src :=
+        "// Leading comment\n" +
+        "package demo;\n\n" +
+        "pack struct Wire {\n" +
+        "    tag u8;\n" +
+        "    align(4) id u32;\n" +
+        "    pack align(2) w u16;\n" +
+        "    inner pack struct { a u8; b u64; };\n" +
+        "}\n\n" +
+        "export extern i32 c_add(i32 a, i32 b) asm(\"real_add\");\n" +
+        "export extern thread_local i32 c_tls asm(\"real_tls\");\n" +
+        "extern thread_local i32 priv_tls;\n" +
+        "export extern func MyCb(x i32) i32 { return x; }\n\n" +
+        "target linux, macos {\n" +
+        "    export extern i32 posix_only();\n" +
+        "}\n\n" +
+        "target windows {\n" +
+        "    export extern i32 win_only() asm(\"WinOnly\");\n" +
+        "}\n\n" +
+        "func run() i32 {\n" +
+        "    target wasm {\n" +
+        "        return 1;\n" +
+        "    }\n" +
+        "    return 0;\n" +
+        "}\n";
+    p := dir + "/demo_native.oc";
+    if (!util.WriteFile(p, src)) t.Fatal("write");
+
+    if (Main([]string{"v0.6.0", p}) != 0) t.Fatal("migrate failed");
+    got, ok2 := util.ReadFile(p);
+    if (!ok2) t.Fatal("read");
+
+    for (_, want := range []string{
+        "// Leading comment\n@target(native)\npackage demo;",
+        "@pack struct Wire {",
+        "@align(4) id u32;",
+        "@pack @align(2) w u16;",
+        "inner @pack struct { a u8; b u64; };",
+        "@export @symbol(\"real_add\") extern i32 c_add(i32 a, i32 b);",
+        "@export @thread_local @symbol(\"real_tls\") extern i32 c_tls;",
+        "@thread_local extern i32 priv_tls;",
+        "@export extern func MyCb(x i32) i32 { return x; }",
+        "@target(linux, macos) {\n    @export extern i32 posix_only();",
+        "@target(windows) {\n    @export @symbol(\"WinOnly\") extern i32 win_only();",
+        "@target(wasm) {\n        return 1;"}) {
+        if (!strings.Contains(got, want)) t.Error("missing:\n", want, "\n--- got:\n", got);
+    }
+
+    // Running migrate a second time must be a no-op (idempotent).
+    if (Main([]string{"v0.6.0", p}) != 0) t.Fatal("second migrate failed");
+    got2, _ := util.ReadFile(p);
+    if (got2 != got) t.Error("migrate is not idempotent:\n", got2);
+}
+
+@test func testMigrateV060TestsAndWasmSuffix(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-migrate-test-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+
+    src :=
+        "package demo;\n" +
+        "import \"testing\";\n\n" +
+        "func helper(t *testing.T) {}\n" +
+        "func TestOne(t *testing.T) {}\n" +
+        "@test func TestAlready(t *testing.T) {}\n" +
+        "@private func TestPriv(t *testing.T) {}\n";
+    p := dir + "/thing_wasm_test.oc";
+    if (!util.WriteFile(p, src)) t.Fatal("write");
+
+    if (Main([]string{"v0.6.0", dir}) != 0) t.Fatal("migrate dir failed");
+    got, _ := util.ReadFile(p);
+    for (_, want := range []string{
+        "@target(wasm)\npackage demo;",
+        "\nfunc helper(t *testing.T) {}\n",
+        "\n@test\nfunc TestOne(t *testing.T) {}\n",
+        "\n@test func TestAlready(t *testing.T) {}\n",
+        "\n@private func TestPriv(t *testing.T) {}\n"}) {
+        if (!strings.Contains(got, want)) t.Error("missing:\n", want, "\n--- got:\n", got);
+    }
+    if (strings.Contains(got, "@test\nfunc helper")) t.Error("added @test to helper:\n", got);
+    if (strings.Contains(got, "@test\n@test")) t.Error("duplicated @test:\n", got);
+    if (strings.Contains(got, "@test\n@private")) t.Error("added @test to @private:\n", got);
+
+    // Target-gated inactive testing import must still guide @test migration on native targets.
+    p2 := dir + "/target_imp_test.oc";
+    src2 := "package demo;\n@target(wasm) import \"testing\";\n@target(wasm) func TestWasm(t *testing.T) {}\n";
+    if (!util.WriteFile(p2, src2)) t.Fatal("write p2");
+    if (Main([]string{"v0.6.0", p2}) != 0) t.Fatal("migrate target-gated test failed");
+    got2, _ := util.ReadFile(p2);
+    if (!strings.Contains(got2, "@test\n@target(wasm) func TestWasm(t *testing.T) {}")) {
+        t.Error("did not add @test to target-gated test with inactive import:\n", got2);
+    }
+
+    // Target-exclusive duplicate type aliases must resolve in each candidate's target context.
+    p3 := dir + "/target_alias_test.oc";
+    src3 :=
+        "package demo;\n" +
+        "@target(native) import \"testing\";\n" +
+        "@target(native) type TestPtr = *testing.T;\n" +
+        "@target(wasm) type TestPtr = *i32;\n" +
+        "@target(native) func TestNative(t TestPtr) {}\n" +
+        "@target(wasm) func TestNotTesting(t TestPtr) {}\n";
+    if (!util.WriteFile(p3, src3)) t.Fatal("write p3");
+    if (Main([]string{"v0.6.0", p3}) != 0) t.Fatal("migrate target-exclusive aliases failed");
+    got3, _ := util.ReadFile(p3);
+    if (!strings.Contains(got3, "@test\n@target(native) func TestNative(t TestPtr) {}")) {
+        t.Error("did not add @test to native test using target-exclusive alias:\n", got3);
+    }
+    if (strings.Contains(got3, "@test\n@target(wasm) func TestNotTesting")) {
+        t.Error("falsely added @test to wasm function whose TestPtr is *i32:\n", got3);
+    }
+
+    // Cross-file package alias resolution + comment preservation inside asm(...) and before target selector
+    sub := dir + "/pkg";
+    util.MkdirAll(sub);
+    util.WriteFile(sub + "/types.oc", "package pkg;\nimport t \"testing\";\ntype PkgTestPtr = *t.T;\n");
+    p4 := sub + "/pkg_test.oc";
+    src4 :=
+        "package pkg;\n" +
+        "extern i32 f() asm(/* ABI explanation */ \"real_f\");\n" +
+        "extern i32 g asm(/* global note */ \"real_g\");\n" +
+        "target /* Linux implementation */ linux { func helper() {} }\n" +
+        "func TestCrossFileAlias(x PkgTestPtr) {}\n";
+    if (!util.WriteFile(p4, src4)) t.Fatal("write p4");
+    if (Main([]string{"v0.6.0", p4}) != 0) t.Fatal("migrate cross-file/comments failed");
+    got4, _ := util.ReadFile(p4);
+    for (_, want := range []string{
+        "@symbol(\"real_f\") extern i32 f() /* ABI explanation */;",
+        "@symbol(\"real_g\") extern i32 g /* global note */;",
+        "/* Linux implementation */ @target(linux) { func helper() {} }",
+        "@test\nfunc TestCrossFileAlias(x PkgTestPtr) {}"}) {
+        if (!strings.Contains(got4, want)) t.Error("missing in cross-file/comments migration:\n", want, "\n--- got:\n", got4);
+    }
+
+    // Long (>32 hop) acyclic alias chain must resolve to *testing.T
+    chain: util.Buf;
+    chain.Add("package chain;\nimport \"testing\";\n");
+    for (ci := 0; ci < 35; ci++) {
+        chain.Add("type A").Add(strconv.Itoa(ci)).Add(" = A").Add(strconv.Itoa(ci + 1)).Add(";\n");
+    }
+    chain.Add("type A35 = *testing.T;\nfunc TestDeepChain(t A0) {}\n");
+    p5 := dir + "/chain_test.oc";
+    util.WriteFile(p5, chain.String());
+    if (Main([]string{"v0.6.0", p5}) != 0) t.Fatal("migrate deep alias chain failed");
+    got5, _ := util.ReadFile(p5);
+    if (!strings.Contains(got5, "@test\nfunc TestDeepChain(t A0) {}")) {
+        t.Error("deep alias chain (>32 hops) did not get @test:\n", got5);
+    }
+
+    // Symlinked sibling source must supply read-only alias context; unreadable sibling must fail
+    if (!util.Windows()) {
+        symDir := dir + "/sympkg";
+        util.MkdirAll(symDir);
+        util.WriteFile(dir + "/ext_types.oc", "package sympkg;\nimport \"testing\";\ntype SymPtr = *testing.T;\n");
+        util.Run([]string{"ln", "-s", dir + "/ext_types.oc", symDir + "/types.oc"}.array());
+        p6 := symDir + "/sym_test.oc";
+        util.WriteFile(p6, "package sympkg;\nfunc TestSymAlias(t SymPtr) {}\n");
+        if (Main([]string{"v0.6.0", p6}) != 0) t.Fatal("migrate with symlinked sibling failed");
+        got6, _ := util.ReadFile(p6);
+        if (!strings.Contains(got6, "@test\nfunc TestSymAlias(t SymPtr) {}")) {
+            t.Error("symlinked sibling alias did not migrate test:\n", got6);
+        }
+        util.Run([]string{"chmod", "000", dir + "/ext_types.oc"}.array());
+        defer util.Run([]string{"chmod", "644", dir + "/ext_types.oc"}.array());
+        if (_, canRead := util.ReadFile(dir + "/ext_types.oc"); !canRead) {
+            p7 := symDir + "/sym2_test.oc";
+            util.WriteFile(p7, "package sympkg;\nfunc TestUnreadable(t SymPtr) {}\n");
+            if (Main([]string{"v0.6.0", p7}) == 0) t.Error("expected error when sibling source is unreadable");
+        }
+    }
+
+    // Sibling scan error must also fail migration on every platform (including root containers and Windows)
+    badDir := dir + "/badpkg";
+    util.MkdirAll(badDir);
+    util.WriteFile(badDir + "/bad.oc", "package badpkg;\nconst s = \"unterminated\n");
+    p8 := badDir + "/bad_test.oc";
+    util.WriteFile(p8, "package badpkg;\nimport \"testing\";\nfunc TestBadSib(t *testing.T) {}\n");
+    if (Main([]string{"v0.6.0", p8}) == 0) t.Error("expected error when sibling source fails to scan");
+}
+
+@test func testMigrateV060RecursiveAndErrors(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-migrate-tree-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    util.MkdirAll(dir + "/sub");
+    a := dir + "/a.oc";
+    b := dir + "/sub/b.oc";
+    util.WriteFile(a, "package a;\npack struct S { x i32; }\n");
+    util.WriteFile(b, "package b;\nexport extern i32 f();\n");
+
+    if (Main([]string{"v0.6.0", dir + "/..."}) != 0) t.Fatal("recursive migrate failed");
+    ga, _ := util.ReadFile(a);
+    gb, _ := util.ReadFile(b);
+    if (!strings.Contains(ga, "@pack struct S")) t.Error("a.oc not migrated:\n", ga);
+    if (!strings.Contains(gb, "@export extern i32 f();")) t.Error("b.oc not migrated:\n", gb);
+
+    if (Main([]string{}) == 0) t.Error("expected error on missing version");
+    if (Main([]string{"v9.9.9", dir}) == 0) t.Error("expected error on unknown version");
+    if (Main([]string{"v0.6.0", dir + "/nope.oc"}) == 0) t.Error("expected error on missing path");
+    if (Main([]string{"--help"}) != 0) t.Error("expected 0 on --help");
+}

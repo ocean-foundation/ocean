@@ -1,0 +1,125 @@
+package parser;
+import "strings";
+import "testing";
+import "github.com/ocean-foundation/ocean/compiler/diag";
+
+func hasWarning(d *diag.List, sub string) bool {
+    for (_, it := range d.items) {
+        if (it.severity == "warning" && strings.Contains(it.message, sub)) return true;
+    }
+    return false;
+}
+
+func hasError(d *diag.List, sub string) bool {
+    for (_, it := range d.items) {
+        if (it.severity != "warning" && strings.Contains(it.message, sub)) return true;
+    }
+    return false;
+}
+
+@test func testAttributeSyntaxAndErrors(t *testing.T) {
+    // Valid attribute forms across declarations, fields, variants, types, blocks, statements
+    valid :=
+        "@target(native)\n" +
+        "package p;\n" +
+        "@target(linux, macos, windows) import \"strings\";\n" +
+        "@export @inline(\"always\") func add(a i32, b i32) i32 { return a + b; }\n" +
+        "@private @deprecated(\"use newFn\") func OldFn() {}\n" +
+        "@export @symbol(\"custom_cb\") @callconv(\"c\") extern func cb(x i32) i32 { return x; }\n" +
+        "@export @thread_local @symbol(\"c_tls\") extern i32 tls_var;\n" +
+        "@pack @align(16) struct S { @private x i32; @deprecated y i32; @pack @align(2) z u16; }\n" +
+        "@abi(\"vector\") @align(16) struct F32x4 { x, y, z, w f32; }\n" +
+        "@abi(\"transparent\") struct Wrap { v i64; }\n" +
+        "enum E { @export low, @private High, @deprecated(\"old\") Mid }\n" +
+        "@target(linux) { func linuxOnly() {} }\n" +
+        "func control(c bool) {\n" +
+        "    @target(native) { _ = c; }\n" +
+        "    _ = zero(@pack struct { a u8; b u32; });\n" +
+        "    _ = zero(@align(16) struct { a u64; });\n" +
+        "}\n";
+    _, d, ok := parse(valid);
+    if (!ok) {
+        msg := len(d.items) > 0 ? d.items[0].message : "unknown";
+        t.Fatal("valid attribute syntax rejected: ", msg);
+    }
+    if (hasWarning(d, "deprecated")) t.Error("unexpected deprecation warning on new attribute syntax");
+
+    // Lexical rule: no whitespace between @ and name
+    _, d, ok = parse("package p; @ export func f() {}");
+    if (ok) t.Error("accepted whitespace after @");
+
+    // Lexical rule: empty parentheses and reserved keywords after '@' are syntax errors
+    _, d, ok = parse("package p; @export() func f() {}");
+    if (ok) t.Error("accepted empty parentheses on @export()");
+
+    _, d, ok = parse("package p; @for func f() {}");
+    if (ok) t.Error("accepted reserved keyword after @");
+
+    // Unknown attribute
+    _, d, ok = parse("package p; @bogus func f() {}");
+    if (ok || !hasError(d, "Unknown attribute '@bogus'")) t.Error("expected unknown attribute error");
+
+    // Duplicate attributes (including stacked @target)
+    _, d, ok = parse("package p; @export @export func f() {}");
+    if (ok || !hasError(d, "Duplicate attribute '@export'")) t.Error("expected duplicate @export error");
+
+    _, d, ok = parse("package p; @target(linux) @target(linux) func f() {}");
+    if (ok || !hasError(d, "Duplicate attribute '@target'")) t.Error("expected duplicate @target error");
+
+    // Conflicting @export and @private
+    _, d, ok = parse("package p; @export @private func f() {}");
+    if (ok || !hasError(d, "Conflicting attributes")) t.Error("expected conflict error for @export @private");
+
+    // Unsupported subject
+    _, d, ok = parse("package p; @pack func f() {}");
+    if (ok || !hasError(d, "not allowed")) t.Error("expected subject error for @pack on func");
+
+    _, d, ok = parse("package p; @test struct S { x i32; }");
+    if (ok || !hasError(d, "not allowed")) t.Error("expected subject error for @test on struct");
+
+    _, d, ok = parse("package p; union U { @export x i32; }");
+    if (ok || !hasError(d, "not allowed")) t.Error("expected subject error for @export on union field");
+
+    _, d, ok = parse("package p; struct S { @private _ u32; }");
+    if (ok || !hasError(d, "blank")) t.Error("expected error for @private on blank field");
+}
+
+@test func testLegacyDeprecationWarningsAndConflicts(t *testing.T) {
+    legacy :=
+        "package p;\n" +
+        "pack struct W { a u8; align(4) b u32; pack c u16; }\n" +
+        "export extern i32 c_fn(i32 x) asm(\"real_fn\");\n" +
+        "export extern thread_local i32 c_tls;\n" +
+        "target native {\n" +
+        "    func ok() {}\n" +
+        "}\n";
+    _, d, ok := parse(legacy);
+    if (!ok) t.Fatal("legacy syntax must still parse in v0.6.0");
+    for (_, want := range []string{
+        "'pack struct' is deprecated",
+        "'align(...)' field modifier is deprecated",
+        "'pack' field modifier is deprecated",
+        "'export extern' is deprecated",
+        "trailing 'asm(\"...\")' on extern is deprecated",
+        "'extern thread_local' is deprecated",
+        "'target ... { ... }' is deprecated"}) {
+        if (!hasWarning(d, want)) t.Error("missing deprecation warning: ", want);
+    }
+
+    // Combining legacy modifier with equivalent or conflicting @... attribute is a compile error.
+    for (_, bad := range []string{
+        "package p; @pack pack struct S { x i32; }",
+        "package p; struct S { @pack pack x i32; }",
+        "package p; struct S { @align(4) align(4) x i32; }",
+        "package p; @export export extern i32 f();",
+        "package p; @private export extern i32 f();",
+        "package p; @thread_local extern thread_local i32 g;",
+        "package p; @symbol(\"a\") extern i32 f() asm(\"b\");"}) {
+        _, bd, bok := parse(bad);
+        if (bok || bd.errors == 0) t.Error("expected compile error for duplicate/conflicting legacy+attr: ", bad);
+    }
+
+    // Non-conflicting @... attributes may prefix a legacy modifier during migration.
+    _, gd, gok := parse("package p; @target(native) export extern i32 f();");
+    if (!gok || gd.errors != 0) t.Error("non-conflicting @target + legacy export extern should be accepted");
+}
