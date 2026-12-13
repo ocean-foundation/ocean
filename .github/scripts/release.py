@@ -159,7 +159,7 @@ def package(args):
                 f"OCEAN={native_path(bootstrap_binary.resolve())}",
                 "RELEASE_FLAGS=--static" if system == "windows" else "RELEASE_FLAGS="]
     if bootstrap_stdlib.is_dir():
-        make_cmd.append(f"BOOTSTRAP_OCEAN_SRC={native_path(bootstrap_stdlib.resolve())}")
+        env["BOOTSTRAP_OCEAN_SRC"] = native_path(bootstrap_stdlib.resolve())
     subprocess.run([str(bootstrap_binary.resolve()), "--version"], check=True)
     subprocess.run(make_cmd, env=env, check=True)
     binary = Path("build/release") / f"ocean-{args.tag}-{system}-{arch}{suffix}"
