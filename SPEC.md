@@ -59,8 +59,12 @@ identifier = id_start { id_continue } .
 - The single character `_` is not an identifier; it is the **blank** token
   (used for discards and unnamed parameters). Identifiers may otherwise begin
   with `_` (e.g. `_tmp`).
-- An identifier is **exported** if its first code point is a Unicode uppercase
-  letter (§4.5).
+- An identifier is **exported** by default if its first code point is a Unicode
+  uppercase letter, except `extern` and `extern func` declarations (which are
+  package-private by default), struct/union fields (which are exported by
+  default), and enum record payload fields (which are not access-controlled and
+  are accessible wherever their variant is); `@export` and `@private` override
+  the defaults for declarations and named struct fields (§4.5).
 
 ### 2.3 Keywords
 
@@ -78,9 +82,12 @@ type      union     varint    varuint
 `varuint(n)` (§6.2.1) and must always be followed by `(width)`.
 
 **Not keywords** (they are ordinary identifiers that have special meaning only
-in certain positions): `export` (before `extern`, §11.6), `true`, `false`, `sizeof`, `zero`, `make`, `new`, `len`,
+in certain positions): `true`, `false`, `sizeof`, `zero`, `make`, `new`, `len`,
 `free`, `delete`, `recover`, `forward`, `map`, `buffer`, `array`,
 `void`, and all built-in type names (`int`, `string`, …). See §5.1 and §9.10.
+During the v0.6.0 deprecation window, `export`, `pack`, `align`, `target`, and
+`thread_local` also retain their legacy contextual meanings with compile-time
+deprecation warnings until removed in v0.6.1 (§3.6).
 
 Reserved spellings with restrictions:
 
@@ -90,11 +97,14 @@ Reserved spellings with restrictions:
 ### 2.4 Operators and punctuation
 
 ```
-{  }  (  )  [  ]  ;  ,  .  :  ?  ->  =>
+{  }  (  )  [  ]  ;  ,  .  :  ?  @  ->  =>
 +  -  *  /  %  ^  &  |  ~  !  <  >  <<  >>  &&  ||  ==  !=  <=  >=
 =  +=  -=  *=  /=  %=  ^=  &=  |=  <<=  >>=  ++  --
 ```
 
+- `@` introduces an attribute (`@name`, §3.6). No whitespace or comments may
+  appear between `@` and the attribute name, and reserved keywords may not
+  follow `@`.
 - The scanner is greedy (maximal munch). `...` is three `.` tokens; the parser
   recognizes three consecutive dots as an ellipsis.
 - In type-argument lists, `>>`, `>=`, and `>>=` split so their leading `>`
@@ -198,8 +208,8 @@ See §10.13.
 
 ```
 SourceFile   = PackageClause { ImportDecl | TopLevelDecl } .
-PackageClause = 'package' identifier ';' .
-ImportDecl   = 'import' ( ImportSpec ';'
+PackageClause = [ Attributes ] 'package' identifier ';' .
+ImportDecl   = [ Attributes ] 'import' ( ImportSpec ';'
                         | '(' { ImportSpec [ ',' | ';' ] } ')' [ ';' ] ) .
 ImportSpec   = [ identifier | '_' | '.' ] string_lit [ 'as' ( identifier | '_' | '.' ) ] .
 ```
@@ -213,12 +223,13 @@ ImportSpec   = [ identifier | '_' | '.' ] string_lit [ 'as' ( identifier | '_' |
 ### 3.2 Top-level declarations
 
 ```
-TopLevelDecl = FuncDecl | MethodDecl | ExternDecl | VarDecl ';'
-             | TypeDecl | StructDecl | UnionDecl | EnumDecl | InterfaceDecl
-             | 'target' TargetSelectors '{' { TopLevelDecl | ImportDecl } '}' .
+TopLevelDecl = [ Attributes ] ( FuncDecl | MethodDecl | ExternDecl | ExternFuncDecl
+                              | VarDecl ';' | TypeDecl | StructDecl | UnionDecl
+                              | EnumDecl | InterfaceDecl )
+             | '@' 'target' '(' TargetSelectors ')' '{' { TopLevelDecl | ImportDecl } '}' .
 ```
 
-Target blocks (§4.8) select declarations and imports for the build target.
+Target blocks and `@target` declarations (§4.8) select declarations and imports for the build target.
 
 Any other statement at file scope is a syntax error.
 
@@ -240,9 +251,9 @@ Type        = '*' Type                          (* pointer *)
             | 'buffer' [ '<' Type [ ',' BufferSize ] '>' ]
             | 'map' '[' Type ']' Type
             | 'func' Params [ Results | Type ]
-            | 'extern' 'func' Params [ Type | 'void' ]   (* C function pointer, §6.13 *)
+            | [ Attributes ] 'extern' 'func' Params [ Type | 'void' ]   (* C function pointer, §6.13 *)
             | 'interface' '{' InterfaceBody '}'
-            | [ 'pack' ] ( 'struct' | 'union' ) '{' { FieldDecl } '}' .   (* anonymous struct/union, §6.7.3 *)
+            | [ Attributes ] ( 'struct' | 'union' ) '{' { FieldDecl } '}' .   (* anonymous struct/union, §6.7.3 *)
 NamedType   = ( identifier | 'any' ) { '.' identifier } [ TypeArgs ] { '.' identifier } .
 TypeArgs    = '<' Type { ',' Type } [ ',' ] '>' .
 Dimension   = TernaryExpr .                     (* any expression except assignment/comma *)
@@ -317,6 +328,7 @@ Operand     = literal | identifier | '_' | 'any' | 'null'
             | 'map' '[' Type ']' Type CompositeBody
             | ArrayType [ CompositeBody ]        (* []int{...}, [n]T allocation, [...]T{...} *)
             | 'buffer' '<' Type [ ',' BufferSize ] '>' [ CompositeBody ]
+            | [ Attributes ] ( 'struct' | 'union' ) '{' { FieldDecl } '}' CompositeBody
             | 'sizeof' '(' ( Type | Expr ) ')'
             | ('zero' | 'new' | 'make') '(' Type ')' .
 ArrayType   = '[' [ Dimension | '...' ] ']' Type .
@@ -372,8 +384,8 @@ Statement  = Block | VarDecl ';' | SimpleStmt ';' | IfStmt | ForStmt | SwitchStm
            | 'forward' 'panic' Statement | DeferStmt | LabeledStmt
            | 'break' [ identifier ] ';' | 'continue' [ identifier ] ';'
            | 'goto' identifier ';' | 'fallthrough' ';' | AsmStmt
-           | 'target' TargetSelectors '{' { Statement } '}'
-           | TypeDecl | StructDecl | EnumDecl | InterfaceDecl | ';' .
+           | '@' 'target' '(' TargetSelectors ')' '{' { Statement } '}'
+           | [ Attributes ] ( TypeDecl | StructDecl | UnionDecl | EnumDecl | InterfaceDecl ) | ';' .
 Block      = '{' { Statement } '}' .
 SimpleStmt = Expr .
 VarDecl    = Names ':' [ Type ] [ '=' AssignExpr { ',' AssignExpr } ]
@@ -399,6 +411,129 @@ LabeledStmt = identifier ':' Statement .
 
 Remaining statement grammars are given in §10.
 
+### 3.6 Attributes
+
+```
+Attributes    = Attribute { Attribute } .
+Attribute     = TargetAttr
+              | '@' identifier [ '(' AttributeArgs ')' ] .
+TargetAttr    = '@' 'target' '(' TargetSelectors ')' .
+AttributeArgs = TernaryExpr { ',' TernaryExpr } [ ',' ] .
+```
+
+Attributes attach compiler-checked metadata and modifiers to declarations,
+fields, enum variants, grouping blocks, and specific type forms.
+
+- **Lexical form.** No whitespace or comments may appear between `@` and the
+  attribute name, and reserved keywords may not follow `@`. Empty parentheses
+  (`@export()`) are syntax errors: omit `(...)` when an attribute takes no
+  arguments.
+- **Names and validation.** Attribute names are case-sensitive and live in a
+  separate namespace from ordinary identifiers (`pack`, `align`, `export`,
+  `target`, `thread_local`, etc. are ordinary identifiers everywhere outside
+  `@...`, except in their deprecated legacy contextual positions during v0.6.0
+  below). Unknown attributes, attributes on unsupported subjects, wrong
+  argument counts or types, duplicate attributes (even with identical
+  arguments, including stacking two `@target(...)` attributes on one subject),
+  and conflicting attributes (such as `@export` with `@private`) are compile
+  errors.
+- **Order and arguments.** Attribute order has no semantic effect. Non-target
+  arguments use `TernaryExpr` (so top-level commas separate arguments rather
+  than forming a comma expression) and must evaluate at compile time:
+  - String arguments (`@abi`, `@callconv`, `@symbol`, `@inline`, `@deprecated`)
+    must be string literals.
+  - Integer arguments (`@align(n)`) must be constant length expressions (§8)
+    evaluating to a power of two from 1 through 4096, with no dependence on
+    unresolved generic parameters and no layout cycle (such as
+    `@align(sizeof(S))` on `S`).
+  - `@target(...)` uses the dedicated `TargetSelectors` grammar (§4.8).
+  Attribute syntax does not invoke functions or macros.
+- **Attachment by position.** Attributes prefix the construct they modify.
+  Newlines may separate attributes from their subject; a `;`, `}`, `)`, or EOF
+  with no following subject is a syntax error.
+  - On a struct/union field, attributes before the field name modify the
+    **field** (`@align(16) first struct { x i32; };`), whereas attributes
+    before the field's type modify the **type** (`second @align(16) struct { x i32; };`).
+  - On a parameter, attributes before an anonymous record or `extern func` type
+    modify that **type** (`func f(data @align(16) struct { x i32; })`).
+  - Attributes on `type N T;` or `type Alias = T;` do not silently pass through
+    to `T`: layout and ABI attributes (`@pack`, `@align`, `@abi`) are rejected
+    on `type` definitions and aliases and must be written on the anonymous
+    record type itself (`type V = @align(16) struct { x i32; };`).
+  - Layout and ABI attributes are only valid on `struct`/`union` definitions
+    (and `@pack`/`@align` on record fields); they are rejected on arbitrary
+    types such as `@align(16) i32`, `@align(16) *T`, or `@align(16) ExistingType`.
+  - Struct value parameters, enum record payload fields, interface
+    `MethodSpec`s, and function literals (`FuncLit`) cannot themselves carry
+    attributes (the *type* of a value parameter or payload field may still be
+    an attributed anonymous record or `extern func` type, such as
+    `struct S(c @pack struct { a u8; b u32; })`).
+    Visibility (`@export`/`@private`) and `@deprecated` attributes are rejected
+    on blank `_` fields and variables (individually or in a grouped declaration).
+  - No attribute grouping blocks exist other than `@target(...) { ... }` (§4.8),
+    which applies only when `{` directly follows a lone `@target(...)`.
+- **Validation on excluded `@target` code.** Attribute syntax, attribute names,
+  argument counts, duplicate attributes, and target selector validity are
+  checked at parse time on all code regardless of build target. Semantic
+  validation of other attributes on an excluded declaration (such as whether a
+  `@callconv` is supported on the current target) runs only when the
+  declaration is active.
+- **Built-in attributes:**
+
+  | Attribute | Valid subjects | Section |
+  |---|---|---|
+  | `@pack` | `struct`, `union`, record fields | §6.7.4 |
+  | `@align(N)` | `struct`, `union`, record fields | §6.7.4 |
+  | `@abi("vector" \| "transparent")` | `struct` (named or anonymous) | §6.7.4 |
+  | `@export`, `@private` | Top-level decls, methods, `extern`, `extern func`, named struct fields (both rejected on union/anonymous fields), enum variants | §4.5 |
+  | `@target(selectors)` | `package`, top-level decls, imports, `{ ... }` blocks | §4.1, §4.8 |
+  | `@callconv("...")` | `extern`, `extern func` decls and types | §6.13, §11.6, §11.9 |
+  | `@symbol("...")` | `extern`, `extern func` | §11.6, §11.9 |
+  | `@thread_local` | `extern` global variables | §11.6 |
+  | `@inline("always" \| "never")` | Functions, methods, `extern func` | §11.1 |
+  | `@deprecated`, `@deprecated("msg")` | Top-level decls, methods, `extern`, `extern func`, named record fields, enum variants | §3.6 |
+  | `@test` | Top-level functions in `_test.oc` files | §14 |
+
+- **`@deprecated` / `@deprecated("msg")`.** Marks a declaration, method, named
+  record field, or enum variant as deprecated (rejected on anonymous-record
+  fields, whose types are structurally interned). The optional argument must be
+  a string literal. Every resolved source reference or callsite to a deprecated
+  symbol—calls, type references, variable/constant reads or writes, address-of,
+  aliases, type assertions, field accesses, keyed or positional composite
+  literals, method calls, and `match`/extraction patterns—emits one standard
+  compile-time warning pointing at the source use site (generic instantiations
+  do not multiply warnings), including `"msg"` when provided. References inside
+  the deprecated declaration's own body, inside another `@deprecated`
+  declaration, or in a method's own receiver type for a deprecated receiver
+  type do not emit a warning. `@deprecated` does not affect type identity or
+  compilation success.
+- **Two-step legacy syntax deprecation (v0.6.0 → v0.6.1).** To support
+  bootstrapping `v0.5.0 → v0.6.0 → v0.6.1` without a flag-day break across the
+  compiler and standard library, all legacy pre-attribute forms continue to be
+  accepted in **v0.6.0** with a compile-time deprecation warning (and are
+  rewritten in place by `ocean migrate v0.6.0`, §15), and are **removed in v0.6.1**:
+
+  | Legacy syntax (deprecated in v0.6.0, removed in v0.6.1) | Replacement | Section |
+  |---|---|---|
+  | `pack struct` / `pack union` (named or anonymous), `pack field T;` | `@pack` | §6.7.4 |
+  | `align(N) field T;` | `@align(N)` | §6.7.4 |
+  | `export extern ...` / `export extern func ...` | `@export extern ...` / `@export extern func ...` | §4.5, §11.6, §11.9 |
+  | `extern thread_local T name;` | `@thread_local extern T name;` | §11.6 |
+  | `extern ... asm("name");` | `@symbol("name") extern ...;` | §11.6 |
+  | `target selectors { ... }` | `@target(selectors) { ... }` | §4.8 |
+  | `*_native.oc` / `*_wasm.oc` (and `*_native_test.oc` / `*_wasm_test.oc`) without `@target(...) package` | `@target(native)` / `@target(wasm)` on `package` | §4.1 |
+  | `func TestXxx(t *testing.T)` in `_test.oc` without `@test` | `@test func ...` | §14 |
+
+  Each legacy modifier has the same semantics as its `@...` replacement and
+  participates in the same duplicate/conflict validation: combining a legacy
+  form with its equivalent `@...` attribute (such as `@pack` with `pack`,
+  `@align(...)` with `align(...)`, `@export` with `export extern`,
+  `@thread_local` with `extern thread_local`, or `@symbol(...)` with
+  `asm("...")`) or a conflicting attribute (such as `@private` with
+  `export extern`) on the same subject is a compile error. Non-conflicting
+  `@...` attributes may prefix a declaration using a legacy modifier during
+  migration (for example `@target(linux) export extern ...`).
+
 ---
 
 ## 4. Packages, modules, and program structure
@@ -410,12 +545,28 @@ Remaining statement grammars are given in §10.
   containing directory.
 - Every file in the directory must have the same package name. The package name
   must be an ASCII identifier (`[A-Za-z_][A-Za-z0-9_]*`).
-- **File selection** (before parsing):
+- **File selection:**
   - Files ending `_test.oc` are excluded from ordinary builds (§14).
-  - Files whose base name (before `.oc` or `_test.oc`) ends in `_native` are
-    compiled only for native targets, while `_wasm` files are compiled only
-    when targeting `OCOS=js OCARCH=wasm`. All other files are included on every
-    target. Within a file, target blocks (§4.8) select code per target.
+  - A file whose `package` declaration carries `@target(...)` (§4.8) is included
+    only when its target selectors match the build target (for example,
+    `@target(native) package foo;` or `@target(wasm) package foo;`). Only
+    `@target(...)` is valid on `package` (any other attribute on `package` is a
+    compile error on every target). Non-matching files are parsed for syntax,
+    checked for matching package name and valid attribute/selector syntax, and
+    excluded **before import loading** and name resolution. Files without
+    `@target` on `package` are included on every target.
+  - **Migration note:** legacy files whose base name (before `.oc` or
+    `_test.oc`) ends in `_native` or `_wasm` without `@target(...)` on
+    `package` continue to be filtered as `@target(native)` / `@target(wasm)`
+    with a compile-time deprecation warning in v0.6.0 until removed in v0.6.1
+    (`ocean migrate v0.6.0` migrates them to `@target(...) package`).
+  - If a package has at least one non-test file and all of them are excluded on
+    the current build target, building or importing that package on that target
+    is a compile error (test-only directories with no non-test files remain
+    valid for `ocean test` and `ocean check`); `ocean check --all-targets` and
+    `./...` test discovery skip targets where a package has no active files.
+  - Within a file, `@target` declarations, imports, and blocks (§4.8) select
+    code per target.
   - Only regular files are read.
 - Files are processed in byte-wise lexicographic order of path.
 - Package-level declarations (functions, types, structs, enums, interfaces,
@@ -532,19 +683,86 @@ Otherwise resolution fails. **Import cycles are errors.**
 
 ### 4.5 Exports and visibility
 
-- A top-level function, global variable, type, struct, enum, or interface
-  declared in package `p` is accessible from another package only if its name is
-  exported (§2.2). Referencing an unexported or nonexistent member is an error.
-- **Methods** follow the same rule: an unexported method cannot be called from
-  another package. **Enum variants** likewise: an unexported variant name cannot
-  be used from another package.
-- An **`extern func`** (§11.9) or `extern` declaration (§11.6) is accessible
-  from another package only when declared with `export` (`export extern ...`),
-  whatever its capitalization, and then as `pkg.name` (not through a dot
-  import). Otherwise it is called as `extern.name(...)` within its own package
-  and, through its C symbol, from C or from `extern` declarations.
-- **Struct fields are not access-controlled**: any field of an accessible struct
-  value may be read and written from any package.
+Visibility is determined by explicit `@export` / `@private` attributes, falling
+back to the default capitalization (or `extern`) rule:
+
+1. `@export` explicitly makes the declaration accessible from other packages.
+2. `@private` explicitly makes the declaration package-private (accessible only
+   within its declaring package).
+3. With neither attribute, the default applies:
+   - Top-level functions, global variables, types, structs, unions, enums,
+     interfaces, methods, and enum variants are exported iff their first code
+     point is a Unicode uppercase letter (§2.2).
+   - `extern` declarations (§11.6) and `extern func` definitions (§11.9) are
+     package-private by default regardless of capitalization.
+   - Struct and union fields are exported by default (accessible from any
+     package) unless marked `@private`. Enum record payload fields are not
+     access-controlled and are accessible wherever their variant is.
+4. Combining `@export` and `@private` on the same declaration is a compile error.
+
+- **Valid subjects.** `@export` and `@private` may be attached to package-level
+  functions, types, structs, unions, enums, interfaces, variables, constants,
+  methods, `extern` declarations, `extern func` definitions, enum variants, and
+  named struct fields. Both `@export` and `@private` are rejected on **union
+  fields** (whose overlapping members share storage) and on **anonymous-record
+  fields** (keeping anonymous structural identity and C mirror matching
+  package-independent).
+  Both are rejected on local variables, local type declarations, parameters,
+  results, and blank `_` declarations. On grouped declarations
+  (`@private a, b: int;` for variables or `@private a, b int;` for fields), the
+  attribute applies to every declared name.
+- **No propagation.** Exporting a container (such as `@export struct conn { ... }`)
+  does not automatically export its lowercase methods or `@private` fields;
+  making a container `@private` does not change its fields' own visibility rules
+  (though external packages cannot name the private type directly). A defined
+  type `type N pkg.T;` does not transfer ownership of `pkg.T`'s `@private`
+  fields to the defining package of `N`.
+- **Linker visibility is separate.** `@export` and `@private` control Ocean
+  package visibility only; they never change C/object-file symbol linkage (a
+  `@private extern func` still defines its global C symbol and library entry
+  point, §11.9).
+- **Exported `extern` / `extern func`.** An `@export extern` declaration or
+  `@export extern func` definition is accessible from other packages as
+  `pkg.name` (not through a dot import, §4.4), whatever its capitalization.
+  Otherwise it is called/accessed only as `extern.name` within its own package
+  (and through its C symbol from C or other `extern` declarations).
+  **Migration note:** legacy `export extern` and `export extern func` continue
+  to be accepted as `@export` with a compile-time deprecation warning in v0.6.0
+  until removed in v0.6.1 (`ocean migrate v0.6.0` migrates them to `@export`); combining
+  legacy `export` with `@export` or `@private` on the same declaration is a
+  compile error.
+- **Private struct fields.** A field marked `@private` on a named struct is
+  accessible only within the package that defines the struct:
+  - External packages cannot read, write, or take the address of a `@private`
+    field.
+  - External packages cannot name a `@private` field in a keyed composite
+    literal, nor construct a struct containing any `@private` field using a
+    positional composite literal (whether typed or untyped `{...}`, including
+    inside `case`, `==`, map keys, or nested literals). Empty literals `S{}`
+    (subject to value-parameter rules, §6.7) and keyed literals that omit
+    private fields are permitted; omitted private fields are zero-initialized
+    (note that `t == S{Public: 1}` compares `t`'s private fields against zero).
+  - Value conversions `x -> T` cannot bypass `@private` (§7.5), and a `union`
+    cannot declare a field whose type (at any nesting depth) contains a
+    `@private` field inaccessible to the union's declaring package (§6.7.2);
+    raw pointer casts (`*T -> *U`) remain unchecked unsafe memory casts.
+  - Private fields still participate in memory layout, size, alignment, copying,
+    ownership, equality, and hashing.
+  - **Reflection and JSON.** Reflection is an explicit inspection exception to
+    `@private`: `reflect.Field` carries an `Exported bool` flag and
+    `reflect.Fields` continues to report all fields and their values (including
+    `@private` fields, with `Exported: false`). `encoding/json` serializes a
+    field iff `field.Exported` is true and the field name begins with an
+    uppercase letter (`@private` excludes an uppercase field from JSON, while
+    `@export` on a lowercase struct field does not override `encoding/json`'s
+    uppercase convention).
+- **Private enum variants.** External packages cannot construct (`E.V`),
+  compare (`e == E.V`), extract (`e.(E.V)`), or match (`E.V =>`) a `@private`
+  variant. An external `match` (§10.9) on an enum with any `@private` variant
+  is non-exhaustive without a default arm (`E =>`) and emits the standard
+  non-exhaustive `match` warning. `zero(E)` still yields variant 0 even if
+  variant 0 is `@private`.
+- Referencing an unexported or nonexistent member is a compile error.
 - The built-in `Result` and `Optional` types and all their variants and methods
   are accessible everywhere regardless of capitalization.
 
@@ -562,42 +780,77 @@ The universe scope contains `Result` and `Optional` (§6.12). A package that
 declares its own top-level `Result` or `Optional` (type, struct, enum,
 interface, or function) shadows the built-in for that package only.
 
-### 4.8 Target blocks
+### 4.8 Conditional compilation (`@target`)
 
 ```
-TargetSelectors = TargetSelector { ',' TargetSelector } .
+TargetSelectors = TargetSelector { ',' TargetSelector } [ ',' ] .
 TargetSelector  = [ '!' ] ( Arch [ '/' Platform ] | Platform | 'native' ) .
 Arch            = 'x86_64' | 'aarch64' | 'riscv64' | 'wasm' .
 Platform        = 'linux' | 'macos' | 'windows' | 'js' .
 ```
 
 ```ocean
-target linux { extern *i32 __errno_location(); }
-target macos { extern *i32 __error(); }
-target aarch64/linux, riscv64 { pageSize := 65536; }
-target !windows { sep := '/'; }
+@target(native)
+package os;
+
+@target(linux)
+extern *i32 __errno_location();
+
+@target(macos)
+extern *i32 __error();
+
+@target(aarch64/linux, riscv64) {
+    pageSize := 65536;
+}
+
+@target(!windows) {
+    sep := '/';
+}
 ```
 
-A target block holds code for some build targets only. At file scope it holds
-declarations and imports; in a function body, statements. It applies when some
-positive selector matches the build target (or it has none) and no negated
-selector does: `target linux, macos, !aarch64` is (Linux or macOS) and not
-AArch64. `Arch/Platform` matches that exact target (as in `asm`, §10.13) and
-must be a supported one; `native` matches every non-Wasm target. Unknown
-selectors are errors.
+`@target(selectors)` selects code for some build targets only. It may be
+attached to:
+- the `package` declaration (selecting the entire file, §4.1),
+- any top-level declaration or `import` declaration, or
+- a grouping block `@target(selectors) { ... }` (at file scope holding
+  declarations and imports, or inside a function body holding statements).
 
-- A block that does not apply is parsed (it must be syntactically valid) and
-  then dropped before name resolution, so it may use names that exist only on
-  its targets.
-- Target blocks open **no scope**: the contents of an applying block belong to
-  the enclosing file or statement list, as if written there. Two blocks that
-  never both apply may declare the same name. A target block used as the
-  single body of `if`, `for`, and similar statements is an ordinary block.
-- Blocks nest. `target` is contextual: it begins a target block only when
-  followed by a selector (an identifier or `!`), and is otherwise an ordinary
-  identifier.
+`@target` is not valid on individual struct/union fields, enum variants, or
+function parameters.
+
+It applies when some positive selector matches the build target (or it has none)
+and no negated selector does: `@target(linux, macos, !aarch64)` is (Linux or
+macOS) and not AArch64. `Arch/Platform` matches that exact target (as in `asm`,
+§10.13) and must be a supported one; `native` matches every non-Wasm target.
+Unknown selectors are errors.
+
+- Code that does not apply is parsed (it must be syntactically valid, and its
+  attribute syntax, attribute names, argument counts, duplicates, and target
+  selectors are validated at parse time) and then dropped **before import
+  loading**, name resolution, and target-dependent semantic validation (so an
+  excluded `import` or `_` import is not loaded or initialized, and a
+  target-specific `@callconv` on an excluded declaration is not rejected on
+  other targets).
+- Grouping blocks open **no scope**: the contents of an applying block belong to
+  the enclosing file or statement list, as if written there. Two blocks or
+  declarations that never both apply may declare the same name. When a
+  `@target(...) { ... }` block is used as the single body of `if`, `for`, and
+  similar statements, its condition still applies: if it matches, its statements
+  form the body block; if it does not match, it behaves as an empty block `{}`.
+- `@target` blocks and declarations nest: an inner construct applies only when
+  both outer and inner `@target` conditions match. Stacking two `@target(...)`
+  attributes on the same declaration is a duplicate-attribute error (use a
+  combined selector such as `x86_64/linux` or nested `@target` blocks instead).
 - `ocean check --all-targets` checks the package once per supported target
-  (§15), so code in every block is checked on some target.
+  (§15), skipping targets where all files of the package are excluded (note that
+  contradictory selectors such as `@target(linux, !linux)` are never active on
+  any target).
+- **Migration note:** legacy `target TargetSelectors { ... }` blocks (at file
+  scope and inside function bodies, where `target` is contextual and begins a
+  target block only when followed by an identifier or `!`) continue to be
+  accepted as `@target(TargetSelectors) { ... }` with a compile-time
+  deprecation warning in v0.6.0 until removed in v0.6.1 (`ocean migrate v0.6.0` migrates
+  them to `@target(...) { ... }`).
 
 ---
 
@@ -895,7 +1148,9 @@ an immutable `int` header holding the **payload size in bytes**.
   Static type layout sizes must not overflow signed pointer width (`isize::MAX`:
   `INT64_MAX` / `2^63 - 1` on 64-bit targets, `INT32_MAX` / `2^31 - 1` (2 GiB)
   on 32-bit/`wasm32`); larger static types are compile errors.
-- Empty structs occupy one byte so array lengths remain recoverable.
+- Empty structs occupy one byte (or their explicit record `@align(n)` when
+  over-aligned, §6.7.4) so array lengths remain recoverable and elements remain
+  aligned.
 - Array values have **value semantics**: assignment, argument passing, and
   returns copy all elements deeply (§12).
 - `a.data = …` copies into the existing payload (§10.3); compound assignment to
@@ -942,10 +1197,10 @@ elements. It can grow.
 ### 6.7 Structs
 
 ```
-StructDecl  = [ 'pack' ] 'struct' identifier [ TypeParams ] [ ValueParams ] '{' { FieldDecl } '}' .
+StructDecl  = 'struct' identifier [ TypeParams ] [ ValueParams ] '{' { FieldDecl } '}' .
 ValueParams = '(' [ ValueGroup { ',' ValueGroup } [ ',' ] ] ')' .
 ValueGroup  = identifier { ',' identifier } Constraint .
-FieldDecl   = { 'pack' | 'align' '(' Expression ')' } FieldName { ',' FieldName } Type [ ':' int_lit ] ';' .
+FieldDecl   = [ Attributes ] FieldName { ',' FieldName } Type [ ':' int_lit ] ';' .
 FieldName   = identifier | '_' .
 ```
 
@@ -980,7 +1235,8 @@ FieldName   = identifier | '_' .
   functions (§11.6, §11.9). Enums cannot.
 - Fields are laid out in order, each at the next offset that is a multiple of
   its alignment, and the size is rounded up to the struct's alignment (the
-  largest field alignment), as in C. `pack` and `align(n)` change this
+  largest field alignment, or the record's explicit `@align(n)` if larger), as
+  in C. `@pack`, `@align(n)`, and `@abi(...)` change layout and passing
   (§6.7.4).
 
 #### 6.7.1 Bitfields
@@ -1025,7 +1281,7 @@ struct Flags { low uint : 4; high uint : 4; ready bool : 1; }
 #### 6.7.2 Unions
 
 ```
-UnionDecl = [ 'pack' ] 'union' identifier '{' { FieldDecl } '}' .
+UnionDecl = 'union' identifier '{' { FieldDecl } '}' .
 ```
 
 A **union** is a C-style untagged union: a struct type whose fields all share
@@ -1041,8 +1297,12 @@ x := intOrFloat{floating: 1.0};
 bits := x.integer;  // 4607182418800017408: the same 8 bytes read as an int
 ```
 
-- **Layout.** The size is that of the largest field, rounded up to the
-  strictest field alignment, which is also the union's alignment, as in C.
+- **Layout.** The union's alignment is the maximum of its field alignments and
+  any record-level `@align(n)` (§6.7.4), and its size is that of the largest
+  field rounded up to the union's alignment, as in C. On a `@pack union` (with
+  no stricter `@align(n)`), alignment is 1, size is the largest field size with
+  no tail padding, and fields whose natural alignment exceeds the union's
+  alignment are not addressable (§6.7.4).
   Writing a field changes the bytes every other field reads; reading a field
   reinterprets whatever bytes are there. Ocean does not record which field was
   last written. To know which field is meaningful, keep a separate tag, or use
@@ -1055,7 +1315,9 @@ bits := x.integer;  // 4607182418800017408: the same 8 bytes read as an int
   track data that a union could not copy or release correctly, so they are
   rejected (`union field s has type string, which owns or tracks data; …`).
   Fixed arrays `[N]T` carry a length header, so they are rejected too; use
-  `buffer<T, N>`. A union owns nothing and is copied bytewise.
+  `buffer<T, N>`. A union field's type (at any nesting depth) also must not
+  contain a `@private` field inaccessible to the union's declaring package
+  (§4.5). A union owns nothing and is copied bytewise.
 - Unions cannot have type parameters, value parameters, or bitfields (syntax
   errors), and need at least one field (`union U has no fields`).
 - **Literals** initialize at most one field: `intOrFloat{floating: 1.0}`, or
@@ -1088,9 +1350,14 @@ struct Outer { tag int; val union { i i32; f f32; }; }
 ```
 
 - Identity is structural: two anonymous types are identical when both are
-  structs or both unions with the same field names, identical field types,
-  bitfield widths, and `pack`/`align(n)` modifiers in the same order, wherever they are written (in any
-  package). They are never identical to a named struct.
+  structs or both unions with the same normalized record layout/ABI attributes
+  (`@pack`, explicit `@align(n)` by presence and evaluated value even when
+  `n <= natural_align`, `@abi(...)`), the same field names, identical field
+  types, bitfield widths, and normalized field `@pack`/`@align(n)` attributes
+  in the same order, wherever they are written (in any package). Normalized
+  means attribute order does not matter and constant arguments are compared by
+  evaluated value (`@align(8 + 8)` ≡ `@align(16)`). They are never identical to
+  a named struct.
 - Fields follow the rules of named structs and unions (§6.7, §6.7.2), except
   that anonymous types have no type or value parameters of their own, and
   array lengths in their fields must be constant lengths (§8): `[1 + 1]int`
@@ -1103,43 +1370,83 @@ struct Outer { tag int; val union { i i32; f f32; }; }
 - They have no methods; they are C-compatible (§11.6) under the same rules as
   named structs.
 
-#### 6.7.4 Packed and aligned fields
+#### 6.7.4 Layout and ABI attributes (`@pack`, `@align`, `@abi`)
 
+```ocean
+struct Header {
+    tag u8;
+    @pack length u32;
+    @align(16) data buffer<u8, 16>;
+    @pack @align(2) flags u32;
+}
+
+@pack struct Wire { kind u8; id u64; }                 // size 9, alignment 1
+@pack @align(16) struct Packet { tag u8; value u32; }  // size 16, alignment 16; value at offset 1
+@abi("vector") struct Vec4 { x, y, z, w f32; }         // size 16, alignment 16; passed as <4 x f32>
 ```
-struct Header { tag u8; pack length u32; align(16) data buffer<u8, 16>; }
-pack struct Wire { kind u8; id u64; }    // size 9, alignment 1
-```
 
-`pack` and `align` are contextual words, so fields can still be named `pack`
-or `align`.
-
-- **`pack name T;`** gives the field alignment 1: it starts right after the
-  previous field, with no padding. In `Header`, `length` is at offset 1.
-- **`align(n) name T;`** raises the field's alignment to at least `n`. `n` is
-  a constant integer expression, a power of two from 1 through 4096.
-  `pack align(n)` sets it to exactly `n`.
-- **`pack struct` / `pack union`**, and `pack struct { ... }` or
-  `pack union { ... }` for an anonymous type, pack every field. A packed
-  struct with no `align(n)` field has alignment 1 and no padding at all.
-- A struct's alignment is its largest field alignment, and its size is
-  rounded up to it, so `align(n)` also aligns every variable, element, and
+- **`@pack` on a field** (`@pack name T;`) gives the field placement alignment
+  1: it starts right after the previous field, with no padding. In `Header`,
+  `length` is at offset 1.
+- **`@align(n)` on a field** (`@align(n) name T;`) raises the field's placement
+  alignment to at least `n`. `n` is a constant integer expression, a power of
+  two from 1 through 4096 (arguments depending on unresolved generic type or
+  value parameters are rejected). `@pack @align(n)` sets the field's placement
+  alignment to exactly `n`.
+- **`@pack` on a `struct` or `union`** (named or anonymous) applies packing to
+  its immediate body fields (value parameters cannot be packed or aligned).
+  Packing is equivalent to writing `@pack` on each immediate field—so inside
+  `@pack struct S { @align(8) x f128; }`, `x` gets placement alignment **exactly
+  8** (below `f128`'s natural 16). Packing is not recursive: a nested record
+  keeps its own internal layout. A packed struct with no `@align(n)` field, no
+  record `@align(n)`, and no value parameters has alignment 1 and no padding
+  at all.
+- **`@align(n)` on a `struct` or `union`** (named or anonymous) raises the
+  record's overall alignment to at least `n` without moving its internal field
+  offsets, and rounds the record's size up to that resulting alignment. This is
+  distinct from aligning the first field (which also affects C ABI
+  classification on targets such as AArch64). An `@align(n)` smaller than the
+  record's natural alignment is valid and does not lower it. For example, in
+  `@pack @align(16) struct Packet { tag u8; value u32; }`, `Packet` has
+  alignment 16 and size 16, while `value` remains unaligned at offset 1 (so
+  `&packet.value` is still a compile error).
+- **Field vs. type attachment.** On a field with an anonymous record type,
+  `@align(16) first struct { x i32; };` aligns the *field* inside the enclosing
+  struct, whereas `second @align(16) struct { x i32; };` aligns the *anonymous
+  struct type* itself (following the type into arrays, allocations, parameters,
+  and other records).
+- A struct's alignment is the maximum of its field alignments and its own
+  record `@align(n)` (and vector alignment for `@abi("vector")`), and its size
+  is rounded up to it, so `@align(n)` aligns every variable, element, and
   allocation of the struct. These match GCC and Clang's `packed` and
   `aligned(n)` attributes on members and structs.
 - Heap allocations (`new`, dynamic arrays, maps, boxed values, closure
   environments) are aligned to 16, or to the allocated type's alignment when
   that is larger. Only allocations that actually hold over-aligned types pay
   for the larger alignment; ordinary strings and structs remain 16-byte
-  aligned, and Ocean's `free` is compatible with C's `free`.
-- The modifiers apply to every name in a grouped declaration
-  (`pack a, b u16;`). Value parameters cannot be packed or aligned.
-- **Bitfields.** `pack` and `align(n)` on a bitfield apply to its storage
-  unit (§6.7.1), which takes the modifiers of all its bitfields: a packed
-  unit occupies exactly its bits rounded up to whole bytes and has
-  alignment 1 (exactly `n` with `align(n)`), so it starts right after the
-  previous field; `align(n)` alone raises the unit's alignment to at least
-  `n`. In `struct { c u8; pack a i32 : 20; }`, `a`'s unit is the 3 bytes at
+  aligned, and Ocean's `free` is compatible with C's `free` for allocations
+  aligned up to 16 bytes (over-aligned allocations above 16 bytes must be freed
+  with Ocean's `free`, or `_aligned_free` on Windows).
+- Field attributes apply to every name in a grouped declaration
+  (`@pack a, b u16;`). Value parameters cannot be packed or aligned.
+- **Migration note:** legacy contextual `pack` (before `struct`, `union`,
+  anonymous `struct`/`union`, or a record field) and `align(n)` (before a
+  record field; `pack` and `align` remain contextual so fields may still be
+  named `pack` or `align`) continue to be accepted as `@pack` and `@align(n)`
+  with a compile-time deprecation warning in v0.6.0 until removed in v0.6.1
+  (`ocean migrate v0.6.0` migrates them to `@pack` / `@align(n)`). Combining legacy `pack`
+  with `@pack` or legacy `align(n)` with `@align(n)` on the same record or
+  field is a duplicate-attribute error.
+- **Bitfields.** `@pack` and `@align(n)` on a bitfield apply to its storage
+  unit (§6.7.1), which takes the modifiers of all its bitfields (when multiple
+  bitfields in one unit specify `@align(n)`, the unit uses the maximum `n`): a
+  packed unit occupies exactly its bits rounded up to whole bytes and has
+  alignment 1 (starting right after the previous field), or exact alignment `n`
+  when `@align(n)` is also given (starting at the next multiple of `n`);
+  `@align(n)` alone raises the unit's alignment to at least `n`. In
+  `struct { c u8; @pack a i32 : 20; }`, `a`'s unit is the 3 bytes at
   offset 1. A blank bitfield `_ T : n` is `n` padding bits in the unit:
-  `struct { pack align(4) a i32 : 30; pack _ u8 : 2; pack b i32 : 4; }`
+  `struct { @pack @align(4) a i32 : 30; @pack _ u8 : 2; @pack b i32 : 4; }`
   puts `b` at bit 32, as C does when a bitfield would straddle its type.
 - **A packed field may have any type**, owned ones (strings, arrays, dynamic
   arrays, maps, interfaces, function values, enums) and type parameters
@@ -1149,9 +1456,18 @@ or `align`.
   `free` on it, so the runtime never touches a misaligned owned value. A
   deferred `delete`, `free`, or dynamic-array method on it is an error (the
   deferred call would keep its misaligned address); copy the value to a
-  local first.
-- A field placed below its type's natural alignment, and everything stored in
-  it, is **not addressable**. These are compile errors:
+  local first. A deferred value-receiver method call `defer s.packedField.m()`
+  is permitted and copies the field through an aligned temporary.
+- A field whose guaranteed alignment `gcd(record_align, field_offset)` (where
+  `gcd(a, 0) = a`) is strictly less than its type's alignment (including any
+  record-level `@align(n)` or `@abi("vector")` alignment), and everything
+  stored in it, is **not addressable**. (For example, in
+  `@pack struct S { a u64; }` or `@pack union U { a u64; }`, `a` is at offset 0
+  but `record_align == 1 < 8`, so `&s.a` is a compile error; in
+  `@pack @align(16) struct P { a u64; b u32; }`, `gcd(16, 0) = 16 >= 8` so `a`
+  is addressable while `b` at offset 8 has `gcd(16, 8) = 8 >= 4` and is also
+  addressable, whereas a `u32` at offset 1 has `gcd(16, 1) = 1 < 4` and is not.)
+  These are compile errors:
   - `&s.field`, or `&` of anything stored in such a field;
   - calling a pointer-receiver method on such a field;
   - passing a sized buffer stored in it to a sized buffer parameter (which
@@ -1161,11 +1477,49 @@ or `align`.
 
   Reading, writing, compound assignment, and `++`/`--` work directly. A
   pointer to the whole struct is fine.
-- Structs with packed or aligned fields can be passed and returned by value
-  through `extern` functions like C structs with the same `packed` and
-  `aligned` attributes (§11.6).
-- Packed and aligned anonymous types differ from unmodified ones:
-  `pack struct { a u8; b i32; }` is not `struct { a u8; b i32; }`.
+- **`@abi("...")` on a `struct`** (named or anonymous, including generic
+  structs validated per instantiation as with bitfields in §6.7.1) overrides
+  how values of the struct are passed and returned across **both Ocean-to-Ocean
+  calls and foreign/C (`extern` / `@callconv`) calls**. Explicit record ABI
+  information is preserved even when layout is unchanged and participates in
+  anonymous-record identity and C mirror matching (§11.6). Supported modes:
+  - **`@abi("vector")`**: valid on `struct` only (rejected on `union`,
+    incompatible with `@pack`, field `@align(n)`, bitfields, blank fields,
+    value parameters, and any internal padding). Every field must have the same
+    primitive numeric scalar type (`i8`/`u8` through `i64`/`u64`, `f16`,
+    `bf16`, `f32`, or `f64`), with a power-of-two lane count `N >= 2`, total
+    byte size `S = N * sizeof(lane)` equal to 8, 16, 32, or 64 bytes, and no
+    record `@align(n)` that inflates `sizeof(struct)` beyond `S`. The struct
+    keeps ordinary named fields (`v.x`, `v.y`, …) and has Clang's target
+    alignment for `T __attribute__((vector_size(S)))` (`min(S, 16)` on AArch64
+    and `x86_64` macOS; `S` on `x86_64` Linux/Windows, `riscv64`, and
+    `wasm32`), unless a larger explicit record `@align(n)` up to `S` is given.
+    Across foreign/C boundaries (§11.6), it is passed and returned identically
+    to Clang's `T __attribute__((vector_size(S)))` on the target (under the
+    target's baseline CPU features; target-forbidden lane types such as
+    `f16`/`bf16` on Wasm are rejected in C FFI). Nested
+    `@abi("vector")` fields preserve vector classification at any depth inside
+    outer structs, unions, and `buffer<V, N>` (for example, forming HVAs on
+    AArch64 and single-XMM eightbytes on x86-64). Ocean-to-Ocean calls use the
+    same vector passing classification (internal IR lowering is an
+    implementation detail).
+  - **`@abi("transparent")`**: valid on `struct` only (rejected on `union`,
+    incompatible with `@pack`, bitfields, blank fields, value parameters, field
+    `@align(n)`, sized `buffer<T, N>` fields—which borrow by address rather
+    than passing by value, §6.8—and any record `@align(n)` that differs from
+    the inner field's alignment). The struct must have **exactly one field**.
+    It has the same size and alignment as that field and is passed and returned
+    identically to that field's type across both Ocean-to-Ocean and foreign/C
+    calls (applying recursively if that field is itself `@abi("transparent")`
+    or `@abi("vector")`). In foreign/C signatures (§11.6, §11.9), the single
+    inner field must itself be a C-passable by-value type.
+- Structs with `@pack`, `@align(n)`, or `@abi(...)` can be passed and returned
+  by value through `extern` functions (§11.6) according to their layout and ABI
+  classification.
+- Packed, explicitly aligned, and `@abi`-qualified anonymous types differ from
+  unmodified ones: `@pack struct { a u8; b i32; }` is not
+  `struct { a u8; b i32; }`, and `@abi("vector") struct { x, y, z, w f32; }` is
+  not `struct { x, y, z, w f32; }`.
 
 ### 6.8 Raw buffers
 
@@ -1238,12 +1592,12 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
 
 ```
 EnumDecl   = 'enum' identifier [ '<' TypeParamList '>' ] '{' [ Variant { ',' Variant } [ ',' ] ] '}' .
-Variant    = identifier                                    (* unit *)
-           | identifier '(' Type { ',' Type } ')'          (* tuple *)
-           | identifier '{' Field { (',' | ';') Field } [ ',' | ';' ] '}'   (* record *)
-           | identifier ':' '=' Expr                       (* fixed value, inferred type *)
-           | identifier ':' Type '=' Expr                  (* fixed value, explicit type *)
-           | identifier '=' Expr .                         (* fixed value *)
+Variant    = [ Attributes ] ( identifier                                    (* unit *)
+                            | identifier '(' Type { ',' Type } ')'          (* tuple *)
+                            | identifier '{' Field { (',' | ';') Field } [ ',' | ';' ] '}'   (* record *)
+                            | identifier ':' '=' AssignExpr                   (* fixed value, inferred type *)
+                            | identifier ':' Type '=' AssignExpr            (* fixed value, explicit type *)
+                            | identifier '=' AssignExpr ) .                 (* fixed value *)
 Field      = identifier { ',' identifier } Type .
 ```
 
@@ -1303,7 +1657,15 @@ type list; mixing them is an error.
   constraints, the same number of parameters and results, the same variadic
   flag, and identical parameter/result types (names ignored). A method with a
   **pointer receiver** is satisfied only by a `*S` value; value-receiver methods
-  are satisfied by both `S` and `*S`.
+  are satisfied by both `S` and `*S`. A package-private method (by
+  capitalization or `@private`, §4.5) satisfies an interface method only when
+  the satisfaction check (implicit conversion, `->` cast, generic constraint
+  satisfaction checked against the instantiating package §7.3, runtime `x.(I)`
+  assertion, or type switch) occurs inside the method's declaring package;
+  runtime method tables carry method visibility so cross-package checks cannot
+  invoke private methods (if an implicit interface-to-interface assignment such
+  as `i: p.I = anyVal` or a narrowing `->` cast fails this visibility check at
+  runtime on a non-null value, it traps, §7.5).
 - A type-list interface is satisfied by any type in its list (§7.3). A
   single-term type list naming another interface embeds it (methods are
   inherited); union terms contribute no methods.
@@ -1351,26 +1713,44 @@ and ignored for identity. A final `...T` marks a variadic parameter.
 - Function values are closures (§11.8) and owned values (§12). An
   uninitialized function variable panics if called. Function values cannot be
   passed to C as function pointers; extern func types are.
-- **`extern func(P) R`** is a C function pointer: a plain code address (pointer
-  sized, no environment, not owned) called with the C calling convention. Its
-  parameters and result follow the `extern func` rules (§11.9): C ABI scalars,
-  pointers, unsized buffers, extern func types, or C-compatible structs; at most
-  one result, written `void` or omitted for none (`extern func(*void) void`,
-  which keeps a following C-style parameter name unambiguous); not variadic.
+- **`[@callconv("...")] extern func(P) R`** is a foreign function pointer: a
+  plain code address (pointer sized, no environment, not owned) called with the
+  specified calling convention (defaulting to `"c"`, the target platform's C
+  ABI). Its parameters and result follow the `extern func` rules (§11.9): C ABI
+  scalars, pointers, unsized buffers, extern func types, or C-compatible
+  structs; at most one result, written `void` or omitted for none
+  (`extern func(*void) void`, which keeps a following C-style parameter name
+  unambiguous—in an `ExternParam`, a type token after `extern func(...)` is
+  parsed greedily as its result type unless `void` is written); not variadic.
+  - `@callconv("...")` takes a string literal naming the calling convention:
+    - `"c"` is the target platform's C ABI and is supported on every target.
+    - On 64-bit targets (`x86_64`, `aarch64`, `riscv64`), the legacy 32-bit x86
+      conventions ignored by Clang (`"stdcall"`, `"cdecl"`, `"fastcall"`,
+      `"thiscall"`) are accepted as aliases of `"c"` and normalize to `"c"` for
+      type identity and call lowering.
+    - Any other convention name is rejected as a compile error unless
+      explicitly implemented for the target (unsupported conventions never
+      silently fall back to `"c"`).
+    - `@callconv` is valid only on `extern` declarations, `extern func`
+      definitions, and `extern func` types (not ordinary Ocean `func` types or
+      definitions). Variadic `extern` declarations must use `"c"`.
   - Values come from `&extern.name` (§11.9), from C (results, struct fields,
     globals), and from `->` conversion of a raw pointer, buffer, or integer.
   - For `->` it is a raw pointer (§7.5): it converts to and from any pointer
     type, unsized buffer, or integer, reinterpreting the code address as a C
     cast does (`f -> (*u8)` to read code bytes, `p -> (extern func(i32) i32)`;
-    a multi-token cast type is parenthesized). Using the result as a pointer
-    of another type is unchecked: `f -> (*[]int)`
+    a multi-token cast type is parenthesized). Neither assignment nor `->`
+    generates an ABI adapter between incompatible calling conventions. Using
+    the result as a pointer of another type is unchecked: `f -> (*[]int)`
     compiles, and using it reads code as an array.
-  - Calling one, `f(args)`, passes the arguments exactly as for an extern call
+  - Calling one, `f(args)`, passes the arguments under its calling convention
     (§11.6). Calling a null value panics like an uninitialized function value.
     It cannot be dereferenced, and cannot be called directly in `defer`.
-  - Identity: the same parameter and result types (and both extern). It is
-    assignable to `*void`, compares with `==` and `!=`, and its zero value is
-    null. It is distinct from the closure type `func(P) R`.
+  - Identity: the same parameter and result types, both extern, and the same
+    normalized calling convention (`extern func(i32) i32` ≡
+    `@callconv("c") extern func(i32) i32`). It is assignable to `*void`,
+    compares with `==` and `!=`, and its zero value is null. It is distinct
+    from the closure type `func(P) R`.
 - A pointer to a function type, such as `new(func(int) string)`, is callable
   without an explicit dereference (§9.7, §11.8).
 - Generic functions must be specialized (`f<int>`) before use as values.
@@ -1382,13 +1762,21 @@ and ignored for identity. A final `...T` marks a variadic parameter.
 
 ```
 TypeDecl = 'type' identifier [ '=' ] Type ';'
-         | 'type' identifier [ 'pack' ] ( 'struct' | 'union' ) '{' { FieldDecl } '}' [ ';' ] .
+         | 'type' identifier [ Attributes ] ( 'struct' | 'union' ) '{' { FieldDecl } '}' [ ';' ] .
 ```
 
-- `type Name struct { ... }` (and `type Name union { ... }`) declares exactly
-  what `struct Name { ... }` (`union Name { ... }`) does (§6.7); it cannot
-  take type or value parameters. `type Name = struct { ... };` is an alias of
-  an anonymous struct type (§6.7.3).
+- `type Name struct { ... }` (and `type Name union { ... }`) takes precedence
+  over `type Name Type;` (so `type Name @pack struct { ... };` always declares
+  the named record, never a defined type wrapping an anonymous record) and
+  declares exactly what `struct Name { ... }` (`union Name { ... }`) does
+  (§6.7); it cannot take type or value parameters. Declaration attributes
+  (`@export`, `@private`, `@target`, `@deprecated`) go before `type`;
+  layout/ABI attributes (`@pack`, `@align`, `@abi`) go before `struct` or
+  `union` and are rejected before `type` on all `TypeDecl` forms.
+  `type Name = struct { ... };` is an alias of an anonymous struct type
+  (§6.7.3). Layout/ABI attributes on `type Name T;` or `type Name = T;` are
+  rejected on the `type` declaration itself and must be attached to an
+  anonymous record type on the right-hand side (`type Name = @align(16) struct { ... };`, §3.6).
 
 - `type N T` (**definition**) creates a new type with `T`'s representation and
   operations but a distinct identity. It is not assignable to/from `T` or other
@@ -1471,9 +1859,12 @@ mutable `int`, since assignment copies (§12).
 
 Types are identical if they are the same named declaration with identical type
 arguments; or structurally equal composite types (same kind, identical
-elements, same lengths/sizes, same `mixed` flag); or the same built-in type
-(treating `i64`≡`int`, `u64`≡`uint`, `f64`≡`float`). Defined types are identical
-only to themselves. An empty `interface{}` is identical to `any`.
+elements, same lengths/sizes, same `mixed` flag, same normalized calling
+convention for `extern func` types, and for anonymous records the same
+normalized `@pack`, explicit record `@align(n)`, `@abi(...)`, and field
+`@pack`/`@align(n)`); or the same built-in type (treating `i64`≡`int`,
+`u64`≡`uint`, `f64`≡`float`). Defined types are identical only to themselves.
+An empty `interface{}` is identical to `any`.
 
 ### 7.2 Assignability (implicit conversion)
 
@@ -1586,7 +1977,12 @@ are `string`.
 
 - `x` is assignable to `T`, or their underlying representations are compatible
   (this covers conversion between a defined type and its underlying type, and
-  between layout-equivalent definitions);
+  between layout-equivalent definitions), **except** that layout-equivalent
+  struct/union conversions between distinct types are rejected whenever either
+  source or destination (at any nesting depth through value records, fixed
+  arrays, or sized buffers) contains a `@private` field inaccessible to the
+  converting package (converting directly between a defined type `type D S;`
+  and its identical underlying type `S` remains allowed);
 - both are numeric or `bool`:
   - int → int: truncate or sign/zero-extend according to the **source** signedness;
   - float → int: truncate toward zero, **saturating** on `NaN` (yields `0`),
@@ -1601,10 +1997,11 @@ are `string`.
   (§6.13) count as raw pointers, so `f -> (*T)` and `p -> (extern func(P) R)`
   convert directly, without going through `*void`;
 - both are fixed arrays (`[M]T → [N]U`, e.g. `[8]i32 → [4]i64`): permitted only
-  when both element types are **unowned** and total payload byte sizes are equal
-  (`M * sizeof(T) == N * sizeof(U)`); mismatched payload byte sizes and
-  cross-element `array<T> → array<U>` casts involving owned element types are
-  compile errors;
+  when both element types are **unowned**, neither element type (at any nesting
+  depth) contains a `@private` field inaccessible to the converting package, and
+  total payload byte sizes are equal (`M * sizeof(T) == N * sizeof(U)`);
+  mismatched payload byte sizes and cross-element `array<T> → array<U>` casts
+  involving owned element types are compile errors;
 - pointer/buffer/extern func ↔ integer (address conversion);
 - `p->buffer<T, n>` restores a length on a buffer view; `p->[n]T` views a buffer as
   an array of length `n`.
@@ -2069,9 +2466,9 @@ switch ( [ Init ';' ] [ identifier ':' '=' ] Expr '.' '(' 'type' ')' ) {
 
 ```
 MatchStmt = 'match' '(' Expr ')' '{' { Pattern '=>' Statement [ ';' ] } '}' .
-Pattern   = EnumRef '.' Variant
-          | EnumRef '.' Variant '(' Binding { ',' Binding } ')'
-          | EnumRef '.' Variant '{' RecBinding { ',' RecBinding } '}'
+Pattern   = EnumRef '.' identifier
+          | EnumRef '.' identifier '(' Binding { ',' Binding } ')'
+          | EnumRef '.' identifier '{' RecBinding { ',' RecBinding } '}'
           | EnumRef .                                      (* default arm *)
 EnumRef   = identifier [ TypeArgs ] | qualified name .
 Binding   = identifier | '_' .
@@ -2172,8 +2569,22 @@ ResultGroup = identifier { ',' identifier } Constraint             (* named *)
   Results cannot be variadic.
 - Parameter, result, and receiver names must be distinct.
 - Functions with results must return on every path (else warning + zero values).
-- `extern func` declares a function exported under its exact name for C
-  callers (§11.9); it cannot have type parameters.
+- `extern func` declares a function exported under its exact name (or `@symbol`
+  name) for C callers (§11.9); it cannot have type parameters.
+- **`@inline("always" | "never")`** on a function, method, or `extern func`
+  definition overrides the optimizer's inlining heuristic (bare `@inline` with
+  no argument is a compile error):
+  - `@inline("always")` directs the compiler to inline calls whenever
+    technically possible (bypassing profitability heuristics), though recursive
+    calls, functions containing `defer` or `asm` blocks, unresolved indirect
+    calls, and taking the function's address may prevent inlining or require an
+    out-of-line body. On an `extern func`, `@inline("always")` still emits the
+    exported C symbol and preserves library initialization checks (§11.9).
+  - `@inline("never")` prevents the inliner from copying the body into callers
+    (other optimizations such as dead-call elimination may still apply).
+  - `@inline` applies to definitions (not function types, function literals, or
+    bodyless `extern` declarations), is inherited by generic specializations,
+    and does not affect type identity or calling conventions.
 
 ### 11.2 Methods
 
@@ -2242,27 +2653,37 @@ copied at registration.
 ### 11.6 `extern` functions
 
 ```
-ExternDecl = [ 'export' ] 'extern' ( Type | 'void' ) identifier
-             '(' [ 'void' | ExternParam { ',' ExternParam } [ ',' '...' ] ] ')' [ AsmLabel ] ';'
-           | [ 'export' ] 'extern' [ 'thread_local' ] Type identifier [ AsmLabel ] ';' .   (* a C global variable *)
+ExternDecl = 'extern' ( Type | 'void' ) identifier
+             '(' [ 'void' | ExternParam { ',' ExternParam } [ ',' '...' ] ] ')' ';'
+           | 'extern' Type identifier ';' .   (* a C global variable *)
 ExternParam = Type [ identifier | '_' ] .
-AsmLabel    = 'asm' '(' string ')' .
 ```
 
-- **C symbol names.** A declaration binds the C symbol of its name unless an
-  `asm("symbol")` label names the symbol, as C's asm labels do:
-  `extern i32 scanf(buffer<i8> fmt, ...) asm("__isoc99_scanf");` is called
+Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
+`@target(...)`, `@deprecated[(msg)]`, `@symbol("...")`, `@callconv("...")`
+(functions only), and `@thread_local` (variables only).
+
+- **C symbol names (`@symbol`).** A declaration binds the C symbol of its name
+  unless a `@symbol("name")` attribute names the symbol, as C's asm labels do:
+  `@symbol("__isoc99_scanf") extern i32 scanf(buffer<i8> fmt, ...);` is called
   as `extern.scanf` but links to `__isoc99_scanf`. The label is the
   assembler-level name, used exactly: the target's C symbol prefix is not
-  added, so on macOS `asm("_fopen$UNIX2003")` names the symbol that C's
-  `fopen` there binds. It is a non-empty string of letters, digits, `_`,
-  `$`, `.` and `@`. Every redeclaration of the name in its package must bind
-  the same C symbol: an omitted label and a label naming the symbol the
+  added, so on macOS x86-64 `@symbol("_stat$INODE64")` names the symbol that
+  C's `stat` there binds. It is a non-empty string of letters, digits, `_`,
+  `$`, `.` and `@`, and must not begin with a target assembler-local prefix
+  (`.L` on ELF/COFF/WebAssembly; `L` or `l` on macOS/Mach-O). Every
+  redeclaration of the name in its package must bind
+  the same C symbol: an omitted `@symbol` and a `@symbol` naming the symbol the
   bare name binds on the target (`extern i32 abs(i32);` and
-  `extern i32 abs(i32) asm("abs");` on Linux) are the same declaration.
-  Agreement between declarations (below) is by C symbol: two declarations of different names that bind one symbol must
-  agree, and `extern T f();` and `extern T g() asm("f");` (`asm("_f")` on
-  macOS) are declarations of one symbol.
+  `@symbol("abs") extern i32 abs(i32);` on Linux) are the same declaration.
+  Agreement between declarations (below) is by C symbol: two declarations of
+  different names that bind one symbol must agree, and `extern T f();` and
+  `@symbol("f") extern T g();` (`@symbol("_f")` on macOS) are declarations of
+  one symbol.
+
+- **Calling conventions (`@callconv`).** An `extern` function defaults to
+  `@callconv("c")`. All declarations of the same C symbol must agree on their
+  calling convention. `@callconv` is rejected on `extern` variables.
 
 - **Extern variables.** `extern T name;` declares a C global variable, used
   as `extern.name`: read, assigned, and addressed (`&extern.name` is `*T`)
@@ -2275,41 +2696,61 @@ AsmLabel    = 'asm' '(' string ')' .
   (or array element) may also have bitfields. They keep Ocean's layout
   (§6.7.1), which sizes a storage unit by its bits rather than by the
   declared type, so it matches C's only where each bitfield is placed as C
-  places it on the target; `ocean cgen` does so with `pack`, `align(n)` and
+  places it on the target; `ocean cgen` does so with `@pack`, `@align(n)` and
   blank fields, but a hand-written struct is not checked against C
   (`flags u32 : 3` is one byte where C's `unsigned flags : 3` is four).
   `extern.name(args)` calls through a variable of extern func type.
-  `extern thread_local T name;` declares a C thread-local variable
+  `@thread_local extern T name;` declares a C thread-local variable
   (`_Thread_local`): each thread reads, writes and addresses its own
-  instance. `thread_local` is contextual: it is the modifier only when a type
-  and a name follow it, and every declaration of the variable must agree on
-  it. Variables that C defines as macros (`errno`, and `stdin` on macOS) are
-  not reachable this way (`ocean cgen` translates them as accessor
-  functions); Wasm modules cannot import C globals at all.
+  instance (`&extern.name` captures the evaluating thread's instance address,
+  which is valid only while that thread is alive), and every declaration of
+  the same C symbol (including across `@symbol` aliases) must agree on
+  `@thread_local`. `@thread_local` is rejected on `extern` functions. Variables
+  that C defines as macros (`errno`, and `stdin` on macOS) are not reachable
+  this way (`ocean cgen` translates them as accessor functions); active `extern`
+  global variables (with or without `@thread_local`) are compile errors when
+  targeting WebAssembly.
 
 - C-style order: result type, name, then `type [name]` parameters.
   `()` and `(void)` mean no parameters. Only at file scope.
 - Externs are **package-wide**: a declaration in any file of the package is
   visible as `extern.name` in all of its files. The same name may be declared
-  again (in the same or another file) only with the same types; conflicting
-  redeclarations are errors. Declarations of one C name in different
-  packages must agree at the C level: pointer-like types (`*T`, `*void`,
-  unsized buffers, extern func types) are all one C pointer, and other types
-  must be identical or **mirrors**, identical definitions in each package
+  again (in the same or another file) only with the same types and compatible
+  attributes (`@callconv`, `@thread_local`, `@symbol`, and effective
+  `@export`/`@private` visibility); conflicting redeclarations are errors. If
+  any active `extern` redeclaration of a name carries `@deprecated`, uses of
+  `extern.name` emit one deprecation warning (using the message of the first
+  active deprecated declaration in lexicographic file and source order).
+  Declarations binding one C symbol under different Ocean names (whether in the
+  same package or across packages) or in different packages must agree at the C
+  level: raw data pointer-like types (`*T`, `*void`, unsized buffers) are
+  compatible with each other; an `extern func` type is compatible with `*void`,
+  and any pair of `extern func` types must agree on normalized calling
+  convention and C-level compatibility of their parameter and result types;
+  `@thread_local` must agree on variables; and other types must be identical or
+  **mirrors**, identical definitions in each package
   (`struct Tm { a i32; b i64; }` declared in both): the same name and kind
-  (struct or union, packed or not), and fields with the same names, bitfield
-  widths, `pack`/`align(n)`, and identical or mirrored types.
-- **`export extern`.** `export` before `extern` makes the declaration a member
-  of the package under its C name, whatever its case: other packages call,
+  (struct or union, `@pack`, record `@align(n)`, `@abi(...)`), and fields with
+  the same names, bitfield widths, `@pack`/`@align(n)`, and identical or
+  mirrored types (field `@private`/`@export` visibility does not affect C
+  mirror matching).
+- **`@export extern`.** `@export` before `extern` makes the declaration a member
+  of the package under its declared name, whatever its case: other packages call,
   read, assign and address it as `pkg.name` exactly as the declaring package
   uses `extern.name` (`clib.abs(-1)`, `clib.opterr = 0`, `&clib.qsort`).
   An exported extern's name must not collide with another package-level
   declaration (§4.1). Inside its own package it is still only `extern.name`:
-  it does not shadow anything, so `export extern void free(*void p);` leaves
-  the builtin `free` usable there. Without
-  `export`, externs are never visible to other packages. `export` is a keyword
-  only directly before `extern` at file scope; elsewhere it is an ordinary
-  identifier.
+  it does not shadow anything, so `@export extern void free(*void p);` leaves
+  the builtin `free` usable there. Without `@export`, externs are never visible
+  to other packages.
+- **Migration note:** legacy `export extern ...`, contextual
+  `extern thread_local T name;` (when followed by a type and name), and
+  trailing `asm("...")` labels after an `extern` declaration continue to be
+  accepted as `@export`, `@thread_local`, and `@symbol("...")` with a
+  compile-time deprecation warning in v0.6.0 until removed in v0.6.1
+  (`ocean migrate v0.6.0` migrates them to `@...`). Combining any legacy modifier with its
+  equivalent or conflicting `@...` attribute on the same declaration is a
+  compile error.
 - They must be called as `extern.name(args)`; a bare `name(...)` is an error.
   The same applies to `extern func` definitions (§11.9).
 - Types must match the C ABI by hand (C `int` is `i32`; Ocean `int` is 64-bit).
@@ -2353,9 +2794,9 @@ AsmLabel    = 'asm' '(' string ')' .
   and Windows on ARM64, where C has no binary128 type.
 - libffi lays a struct out naturally from its members, so in a call whose
   arguments are expanded at run time a fixed parameter or result that is a
-  union, or a struct holding one or laid out otherwise (`pack`, `align(n)`, or
-  blank fields off the natural offsets), at any depth, is a compile error; an
-  expanded element of such a type panics.
+  union, or a struct holding one or laid out otherwise (`@pack`, `@align(n)`,
+  `@abi(...)`, or blank fields off the natural offsets), at any depth, is a
+  compile error; an expanded element of such a type panics.
 - Passing an integer wider than 64 bits to an extern, other than to a 128-bit
   parameter, including as a variadic argument, is an error ("integers wider
   than 64 bits require an explicit narrowing cast for C interoperability"),
@@ -2368,17 +2809,23 @@ AsmLabel    = 'asm' '(' string ')' .
   at least one field and every field is
   - `bool`, a float, an 8, 16, 32, 64 or 128-bit integer (including `varint(n)` and
     `varuint(n)` of those widths), a pointer, or an unsized `buffer<T>`;
-  - a sized buffer `buffer<T, N>` of such elements (a C array `T[N]`); or
+  - a sized buffer `buffer<T, N>` of any C-compatible field type (a C array
+    `T[N]`, including C-compatible structs, unions, and `@abi("vector")`
+    structs); or
   - a C-compatible struct or union (§6.7.2).
 
   Its Ocean layout is then exactly C's layout of the same fields: natural, or
-  with `pack` and `align(n)` (§6.7.4) where C has `packed` and `aligned`
+  with `@pack` and `@align(n)` (§6.7.4) where C has `packed` and `aligned`
   attributes. Blank fields (§6.7) are padding, as unnamed bytes are in C, so
   `struct { a u8; _ buffer<u8, 3>; b i32; }` passes as C's
   `struct { char a; int b; }` does; where a target's convention depends on
-  alignment, Ocean follows Clang (on x86-64 a field below its natural
-  alignment passes the struct in memory; on AArch64 and RISC-V a 16-aligned
-  struct of at most 16 bytes uses an aligned register pair). Bitfields, fixed arrays
+  alignment, Ocean classifies aggregates as Clang does for the target (for
+  example: on x86-64 SysV a field whose offset is not a multiple of its type's
+  natural alignment passes the struct in memory; on AArch64 Linux a 16-aligned
+  integer-classified struct of at most 16 bytes uses an aligned register pair
+  when field alignment raises it, and the next two registers when only record
+  `@align(n)` raises it; on Apple ARM64 neither uses an aligned pair; on
+  Windows ARM64 and RISC-V variadics both do). Bitfields, fixed arrays
   `[N]T` (which are not laid out like C arrays; use `buffer<T, N>`), strings,
   dynamic arrays, maps, interfaces, function values, enums, and empty structs
   are rejected, naming the offending field. Structs with value parameters
@@ -2386,20 +2833,14 @@ AsmLabel    = 'asm' '(' string ')' .
   a C function could change them. A struct owns nothing, so it is
   copied bytewise into and out of the call. Generic struct instances qualify
   when their fields do.
-- On AArch64 Linux, a struct of at most 16 bytes that `align(n)` on its own
-  fields makes 16-aligned (no field's type is 16-aligned) cannot be a
-  parameter or variadic argument by value, of an `extern` declaration, an
-  `extern func`, or an `extern func` type. C passes such a struct in an
-  aligned register pair when the alignment comes from an `aligned` attribute
-  on a field, but in the next two registers when it comes from one on the
-  struct, and `align(n)` cannot say which (`ocean cgen` writes a struct's
-  attribute on its first field). It may still be a result, which both come
-  back in. Pass a pointer instead.
 - Enums cannot be passed or returned by value; pass a pointer.
 - A variadic extern (`, ...`) may have struct parameters and a struct result,
   and a C-compatible struct may be a C variadic argument, passed as C passes
-  one there (on RISC-V variadic structs use integer registers, and on Windows
-  on ARM64 every struct of a variadic function does).
+  one there (on RISC-V variadic structs use integer registers; on Windows on
+  ARM64 plain structs of a variadic function use integer registers, and
+  `@abi("vector")` structs are rejected as C variadic arguments on Windows on
+  ARM64; `@abi("transparent")` structs unwrap to their inner field's type
+  before C default argument promotions).
 - `string.data` / `array.data` may be passed as a buffer argument. For strings,
   the callee receives an isolated temporary copy, valid only during the call
   (a deferred call copies the string when the `defer` runs), so a const
@@ -2414,8 +2855,8 @@ AsmLabel    = 'asm' '(' string ')' .
   (including `...any` packs) passes its elements. A struct among elements
   expanded at run time passes as C passes a struct of the same members laid
   out naturally; one with bitfields, value parameters, fields with no C
-  equivalent, union members, or fields off their natural offsets (`pack`,
-  `align(n)`, blank padding elsewhere) panics at the call.
+  equivalent, union members, or fields off their natural offsets (`@pack`,
+  `@align(n)`, `@abi(...)`, blank padding elsewhere) panics at the call.
 
 ### 11.7 Entry point
 
@@ -2540,8 +2981,12 @@ library (`os`).
 ### 11.9 `extern func` definitions
 
 ```
-ExternFuncDecl = [ 'export' ] 'extern' 'func' identifier Params [ Results | Type ] Block .
+ExternFuncDecl = 'extern' 'func' identifier Params [ Results | Type ] Block .
 ```
+
+Attributes may prefix `ExternFuncDecl` (§3.2, §3.6): `@export`, `@private`,
+`@target(...)`, `@callconv("...")`, `@symbol("...")`, `@inline(...)`, and
+`@deprecated[(msg)]`.
 
 ```ocean
 extern func exported(arg i32) float {
@@ -2549,36 +2994,45 @@ extern func exported(arg i32) float {
 }
 ```
 
-An `extern func` is an ordinary Ocean function body whose symbol in the
-generated LLVM module and object file is exactly its name (`exported` above),
-with the C calling convention, instead of Ocean's mangled
-`ocean.__pkg<N>_<name>` form: the function itself is compiled under that name,
-with no separate wrapper and no hidden environment parameter. It is how a
-library (§4.6) or executable provides functions to C and other languages
-through the C ABI.
+An `extern func` is an ordinary Ocean function body whose assembler-level
+symbol in the generated object file is its declared name (with the target's C
+symbol prefix, such as leading `_` on macOS) or its verbatim `@symbol("...")`
+name (following the same assembler-level semantics, character-set rules, and
+target assembler-local prefix bans as §11.6, and additionally rejecting a
+leading `.`—which collides with assembler section/directive names such as
+`.text`—and `@`, which invokes ELF symbol-versioning syntax on defined
+symbols), with the C calling convention (or its `@callconv` convention),
+instead of Ocean's mangled
+`ocean.__pkg<N>_<name>` form: the function itself is compiled under that
+symbol, with no separate wrapper and no hidden environment parameter. It is how
+a library (§4.6) or executable provides functions to C and other languages
+through a foreign ABI.
 
-- Only at file scope. It cannot be a method, generic, or variadic. Test files
-  (§14) may define extern funcs, but not one shaped like a test
-  (`Test*(t *testing.T)`): extern funcs are never run as tests.
-- Because it uses the C calling convention, it is **called only as
+- Only at file scope. It cannot be a method, generic, variadic, or marked
+  `@test` (§14).
+- Because it uses a foreign calling convention, it is **called only as
   `extern.name(args)`** (including in `defer`), like a declared extern
-  (§11.6), so every C-convention call is explicit. In its own package
+  (§11.6), so every foreign-convention call is explicit. In its own package
   `extern.name` resolves to it without an `extern` declaration. A bare
   `name(...)` call or using `name` as a function value is an error; wrap it
   in a function literal if an Ocean function value is needed.
 - **C function pointers.** `&extern.name` is the address of the C symbol, of
-  the extern func type with its signature (§6.13), for passing to C as a
-  callback (for example a `qsort` comparator or a `pthread_create` start
-  routine); it converts implicitly to `*void`. For a C variadic extern it has
-  type `*void`. It names the same symbol `extern.name(...)` calls: an extern
-  func of this package, or the package's `extern` declaration (§11.6), so it also
-  gives the address of a C function. C may call it from any thread, including threads C created: such a call runs ordinary Ocean code
-  (allocation, `defer`, `recover`), but that thread is not an Ocean thread, so
-  the `threads` APIs that need the calling thread's ID panic there.
+  the extern func type with its signature and calling convention (§6.13), for
+  passing to C as a callback (for example a `qsort` comparator or a
+  `pthread_create` start routine); it converts implicitly to `*void`. For a C
+  variadic extern it has type `*void`. It names the same symbol
+  `extern.name(...)` calls: an extern func of this package, or the package's
+  `extern` declaration (§11.6), so it also gives the address of a C function. C
+  may call it from any thread, including threads C created: such a call runs
+  ordinary Ocean code (allocation, `defer`, `recover`), but that thread is not
+  an Ocean thread, so the `threads` APIs that need the calling thread's ID
+  panic there.
 - It is a package-level declaration (§4.1) and shares the package namespace.
   It is **not exported to other packages** (§4.5), even when capitalized,
-  unless declared `export extern func`; other packages then call it (and take
-  its C function pointer) as `pkg.name`, with the C calling convention.
+  unless declared `@export extern func`; other packages then call it (and take
+  its function pointer) as `pkg.name`, with its calling convention. (Legacy
+  `export extern func` continues to be accepted with a compile-time deprecation
+  warning in v0.6.0 until removed in v0.6.1; §4.5.)
 - At most one result. Each parameter and the result must be a C ABI scalar:
   `bool`, a float, an integer of 8, 16, 32, 64, or 128 bits (including `varint(n)`
   and `varuint(n)` of those widths), a pointer (including `*void`), or an
@@ -2587,10 +3041,16 @@ through the C ABI.
   maps, other structs, enums, interfaces, and function values are rejected; pass
   `.data` buffers or pointers instead. `bool` and integers narrower than 32 bits
   are extended as C requires.
-- The name is a global C symbol, so the checker rejects names that clash:
-  - another `extern func` of the program;
-  - `main` and `init`, and names beginning with `oc_` or `ocean_` (the Ocean
-    runtime's namespace);
+- Each `extern func` defines a global assembler-level symbol (the declared name
+  with the target's C prefix, or `@symbol("...")` verbatim). Duplicate
+  `extern func` definitions and `extern`↔`extern func` signature agreement
+  compare by exact **assembler-level symbol** (so on macOS `extern func foo()`
+  binds `_foo`, matching `extern ... foo();` and `@symbol("_foo") extern ...`,
+  while `@symbol("foo") extern func bar()` binds the distinct symbol `foo`).
+  The checker also rejects symbols whose C-level name (stripping a single
+  leading `_` on macOS from the assembler-level symbol) clashes with:
+  - `main` and `init`, and names beginning with `oc_`, `ocean_`, or `ocean.`
+    (the Ocean runtime and mangling namespace);
   - names C reserves: those beginning with `__`, or with `_` and an uppercase
     letter;
   - C functions the compiler, LLVM, or the Ocean runtime use on any target
@@ -2603,9 +3063,13 @@ through the C ABI.
   the compiler. Defining a symbol that another object file also defines fails
   at link time, but a function of the same name in a shared library (such as
   the C library) is silently replaced for the whole program.
-- An `extern` declaration (§11.6) of the same name in a user package refers to
-  the definition and must have an identical, non-variadic signature; this is
-  how another package can call it through the C symbol.
+- An `extern` declaration (§11.6) binding the exact same assembler-level symbol
+  in a user package refers to the definition and must have an identical,
+  non-variadic signature and matching normalized `@callconv`; this is how
+  another package can call it through the C symbol. On ELF, an `extern`
+  declaration whose `@symbol` carries an `@...` version suffix matching an
+  `extern func`'s base symbol must also agree in signature and `@callconv`
+  (while keeping its verbatim versioned reference at link time).
 - A library that defines any `extern func` runs package initialization
   (§13.1 steps 1–3) exactly once: from a load-time constructor (default
   priority), so it has completed before the host program's `main` starts or
@@ -2620,6 +3084,8 @@ through the C ABI.
   that reaches the outermost Ocean frame of a C call terminates the process
   as in `main`.
 - On WebAssembly each `extern func` is also exported from the module under its
+  effective symbol name (its declared name, or its `@symbol("...")` name);
+  `"memory"` is reserved on WebAssembly and rejected as an `extern func` export
   name.
 
 **Libraries called from C.** When C calls into an Ocean library, there is no
@@ -2685,39 +3151,50 @@ refuses to write `-o` over a named header (as a path or found in an `-I` or
   `const T *`, or through a typedef of a const type) the read-only
   `buffer<const i8>`, `*const void`, or `*const T` (§6.4), while a const
   pointer (`char *const`) does not make its pointee const; a const global
-  (`extern const int x;`) becomes `export extern const`; function pointers
+  (`extern const int x;`) becomes `@export extern const`; function pointers
   become extern func types; arrays `buffer<T, N>`; typedefs become aliases
-  (`type T = U;`). Structs and unions with natural layout get their fields: a C
+  (`type T = U;`; any typedef with an explicit C `aligned` attribute that
+  changes alignment from its target type—stricter or looser—carries a comment
+  noting its C alignment, since Ocean `@align` applies only to records and
+  fields and rounds record size up to alignment; a pointer to a type whose C
+  alignment differs from its Ocean target type—stricter or looser, such as an
+  over-aligned or under-aligned typedef or an array whose element type has
+  altered alignment—is translated as `*void` / `*const void`, and a C global
+  variable whose type or array element type is under-aligned is listed in the
+  trailing comment instead, so Ocean never assumes stronger alignment than C
+  guarantees on under-aligned storage; for over-aligned typedef pointers
+  translated as `*void` / `*const void`, callers remain responsible for passing
+  storage meeting the documented C alignment). Structs and unions with natural layout get their fields: a C
   union becomes an Ocean union (§6.7.2), and an unnamed union or struct
   declared in a field becomes an anonymous `union { ... }` or `struct { ... }`
   type (§6.7.3) in place (a C11 anonymous member is named `anon1`, `anon2`,
   ...); one that must be opaque gets a named type `Outer_member` instead. Fields are placed at the
   offsets Clang gives them: where `packed` and `aligned` attributes (or
-  `#pragma pack`) move a field, it gets `pack` or `align(n)` (§6.7.4); a
-  record C aligns more strictly than its fields gets `align(n)` on its first
-  field; and blank `_ buffer<u8, N>` fields (§6.7) fill any other gap and
-  reach the C size. A
+  `#pragma pack`, `_Alignas`, or an aligned typedef) move a field or give a
+  field a different alignment from its Ocean type (stricter, as required by
+  AArch64 Linux §11.6, or looser, as with `#pragma pack(2)` at offset 0), that
+  field gets `@pack` and/or `@align(n)` (§6.7.4); a record C aligns more
+  strictly than its members gets record-level `@align(n)`; and blank
+  `_ buffer<u8, N>` fields (§6.7) fill any other gap and reach the C size. A
   record C aligns to more than 4096 bytes carries a comment saying so (an Ocean
   variable of it may be less aligned than C expects). C11 anonymous members
   are laid out the same way from Clang's layout of the member itself.
   Records with bitfields get their fields too: each bitfield becomes a packed
   bitfield, the bits C skips (to keep a bitfield within its type, or after
   `: 0`) become blank padding bitfields, and the record's alignment goes on
-  its first field (`pack align(4) a u32 : 3;`). cgen checks every bitfield's
+  the record (`@align(4)`) or its first field (`@pack @align(4) a u32 : 3;`). cgen checks every bitfield's
   offset against Clang's layout of the record; a record Ocean cannot lay out
   the same way, a union with bitfields, or a member record with bitfields
   becomes a struct with the C size and an `_opaque` storage field (aligned
-  with `align(n)` up to 4096), and an anonymous member with bitfields gets a
+  with `@align(n)` up to 4096), and an anonymous member with bitfields gets a
   named opaque type (`Outer_anon1`). Records with bitfields are not passed by
-  value. Records with `pack`,
-  `align(n)` and blank fields pass by value as C passes them, so functions
+  value. Records with `@pack`,
+  `@align(n)` and blank fields pass by value as C passes them, so functions
   taking or returning them are translated; functions passing records with
-  bitfields, opaque storage, or a C alignment above 4096 by value are not,
-  nor ones passing a GNU empty struct (`struct E {}`, size 0 in C, which
-  Ocean has no struct for: a record holding one is opaque storage),
-  nor, on AArch64 Linux, functions taking by value a record of at most 16
-  bytes that an `aligned` attribute makes 16-aligned (§11.6; a function
-  pointer taking one becomes `*void`).
+  bitfields, opaque storage, a `long double` wider than `double`, or a C
+  alignment above 4096 by value are not, nor ones passing a GNU empty struct
+  (`struct E {}`, size 0 in C, which Ocean has no struct for: a record holding
+  one is opaque storage).
 - **Constants.** Enum constants and object-like macros whose value is an
   integer, float, or string constant become immutable package variables of
   the C type (`Z_OK: const i32 = 0;`, §6.16). An enum type becomes an alias
@@ -2748,9 +3225,11 @@ refuses to write `-o` over a named header (as a path or found in an `-I` or
 - **Function pointers and globals.** A function pointer becomes an extern func
   type (§6.13), or `*void` when variadic, not expressible, or of a calling
   convention cgen skips (below). A global variable
-  becomes an `export extern` variable (§11.6), used from other packages under
-  its C name (`cstdio.stdout`), and a thread-local one an `export extern
-  thread_local` variable. A macro that stands for a variable, either
+  becomes an `@export extern` variable (§11.6), used from other packages under
+  its C name (`cstdio.stdout`), and a thread-local one an `@export
+  @thread_local extern` variable (on WebAssembly, where C globals cannot be
+  imported §11.6, global variables are listed in the trailing comment instead).
+  A macro that stands for a variable, either
   dereferencing a call of a translated pointer-returning function without
   arguments (glibc's `#define errno (*__errno_location ())`) or naming a
   translated variable (macOS's `#define stdin __stdinp`), becomes an accessor
@@ -2759,20 +3238,22 @@ refuses to write `-o` over a named header (as a path or found in an `-I` or
   An array C gives no size (`extern int table[];`) becomes `buffer<T, 1>`,
   with a comment: index it past 0 (raw buffers are not bounds-checked),
   or view it as `(&extern.table) -> buffer<T>`.
-- **Functions.** Each linkable function becomes an `export extern`
+- **Functions.** Each linkable function becomes an `@export extern`
   declaration (§11.6), called from other packages under its C name
   (`zlib.deflate(...)`); no wrappers are generated. Ocean calls C functions
   with the target's default convention, so a function whose calling-convention
   attribute changes how C calls it on the target (`ms_abi` off Windows,
   `sysv_abi` on Windows x86-64, `vectorcall`, `preserve_most`, ...) is not
-  translated; one that is the target's default or that Clang ignores there
-  (`stdcall` on x86-64) is. A function or global
+  translated unless supported via `@callconv`; one that is the target's default
+  or that Clang ignores there (`stdcall` on x86-64) is. A function or global
   that C binds to another symbol with an asm label (glibc's `scanf` is
-  `__isoc99_scanf`) keeps it as `asm("...")`. One whose C name is an Ocean
+  `__isoc99_scanf`) keeps it as `@symbol("...")` (if the C assembler label is
+  rejected by `@symbol`, such as a target assembler-local prefix §11.6, the
+  declaration is listed in the trailing comment instead). One whose C name is an Ocean
   keyword or type name (`match`, `string`, `u64`) is declared under that name
   with `_` appended (more until it is free: `match__` when C also has
-  `match_`), with an `asm("...")` label naming its C symbol (`asm("_match")`
-  on macOS). A `va_list` becomes the type
+  `match_`), with a `@symbol("...")` attribute naming its C symbol
+  (`@symbol("_match")` on macOS). A `va_list` becomes the type
   Clang gives it on the target, which Ocean code receives from C and passes
   on (to `vsnprintf`, say) but cannot create: `buffer<u64, 3>` on x86-64
   (except Windows), where a `va_list` parameter is a `*void`; a 32-byte
@@ -2788,7 +3269,7 @@ refuses to write `-o` over a named header (as a path or found in an `-I` or
   `--raw` keeps C names for types and constants and declares functions and
   globals with plain `extern` (not exported). Functions and globals named by
   an Ocean keyword or a predeclared type name (`u64`, `string`, ...) are
-  declared under another name with an asm label (see Functions); a record
+  declared under another name with `@symbol("...")` (see Functions); a record
   field named so (or `_`) gets `_` appended, more while another field of the
   record has that name (`match` beside `match_` becomes `match__`); and
   declarations using vector types are listed in a trailing comment instead.
@@ -2800,7 +3281,7 @@ refuses to write `-o` over a named header (as a path or found in an `-I` or
   renamed for the function), become an `asm` block (§10.13) inside an
   exported Ocean function of the C function's name that calls them as a
   local subroutine: `static inline double scale(double x)` becomes
-  `func Scale(x f64) f64` in `target x86_64/linux { ... }` and the like. The
+  `func Scale(x f64) f64` in `@target(x86_64/linux) { ... }` and the like. The
   block passes only the argument array, saves the registers Ocean's `asm`
   blocks keep (AArch64 `x9`–`x15`, RISC-V `t3`–`t6`), and aligns the stack
   (with Win64's shadow space). Variadic ones, and all of them on
@@ -2940,9 +3421,20 @@ executable. File paths are relative to the compiler's working directory.
 - A test file with the same package name joins the package (sees private
   declarations). A test file with package `<name>_test` forms an external test
   package that must import the package under test and sees only exports.
-- Test functions: top-level `func TestXxx(t *testing.T)` — name starting `Test`,
-  exactly one `*testing.T` parameter, no results, type parameters, or variadics.
-  `testing` is a standard-library package.
+- Test functions: top-level functions in `_test.oc` files marked with `@test`
+  (any valid function name except `init` and `main`), taking exactly one
+  `*testing.T` parameter (the canonical standard-library `testing.T` type,
+  aliases permitted), with no results, type parameters, receiver, or variadics.
+  The test runner invokes `@test` functions regardless of capitalization
+  (lowercase `@test` functions are supported; `@private` on `@test` is a
+  compile error). Using `@test` outside a `_test.oc` file, on an `extern func`,
+  or on a function with any other signature is a compile error. `testing` is a
+  standard-library package.
+- **Migration note:** legacy top-level non-`extern`, non-`@private` functions in
+  `_test.oc` files whose name starts with `Test` and whose signature is
+  `func Name(t *testing.T)` (with no `@test`) continue to be discovered and run
+  with a compile-time deprecation warning in v0.6.0 until removed in v0.6.1
+  (`ocean migrate v0.6.0` adds `@test` to them).
 
 ---
 
@@ -2954,7 +3446,7 @@ executable. File paths are relative to the compiler's working directory.
   `ocean test [locations…] [--json] [--outfile|-o path] [--jsonfile path] [--include-passed|-v] [--timeout dur] [-t n] [--single-threaded] [--notty]`,
   `ocean cgen [options] header...` (§11.10),
   `ocean mod init [name]`, `ocean fetch [<url>[@version]]`,
-  `ocean clean --cache`, `ocean fix [locations…]`, `ocean -v|--version`,
+  `ocean clean --cache`, `ocean fix [locations…]`, `ocean migrate <version> [locations…]`, `ocean -v|--version`,
   `ocean target --list`, `ocean target --sets`,
   `ocean target [--force | --remove] [--<set>...] [<target>...]`.
   `-ldflags "-X importpath.name=value"` replaces a package-level initializer.
@@ -2969,44 +3461,92 @@ executable. File paths are relative to the compiler's working directory.
   `__int128` and `unsigned __int128` for 128-bit integers), `extern "C"`
   for C++, and a definition of each C-compatible struct or union they pass by
   value or through a pointer. Pointers to types C cannot spell are `void *`.
-  A struct keeps its Ocean layout (§6.7.4): `pack` and `align(n)` become
-  GCC/Clang member attributes (`__attribute__((packed))`,
-  `__attribute__((aligned(n)))`, both for `pack align(n)`). Blank fields are
+  A struct keeps its Ocean layout (§6.7.4): `@pack` and `@align(n)` become
+  GCC/Clang record or member attributes (`__attribute__((packed))`,
+  `__attribute__((aligned(n)))`, both for `@pack @align(n)`). An
+  `@abi("vector")` struct is emitted as a
+  `typedef T Name __attribute__((vector_size(S)));` (adding `, aligned(n)` when
+  explicit record `@align(n)` exceeds Clang's default vector alignment on the
+  target; because C/C++ typedefs share the ordinary identifier namespace with
+  functions, `<stdint.h>`/`<stdbool.h>` macros and typedefs, predefined
+  compiler macros (such as `linux` or `unix`), and C++ record tags, a vector
+  typedef name that collides with any of those—including a C/C++ keyword, an
+  emitted `extern func`, another typedef, a struct/union tag such as
+  `ocean_anon*`, or a standard-header or predefined compiler macro/typedef—is
+  disambiguated with its package prefix `pkg_Name` or a `_type` suffix,
+  appending `_2`, `_3`, ... until unique), and an `@abi("transparent")` struct
+  is emitted as its single inner field's C type (if unwrapping reaches the same
+  `@abi("transparent")` struct recursively through a pointer, unsized buffer,
+  or `extern func` parameter/result **without an intervening tagged record**—so
+  the cycle is purely pointer-sized—the recursive occurrence is emitted as
+  `const void *` for `*const` / `buffer<const ...>` or `void *` otherwise; if
+  an intervening tagged record is present, emitting its tagged C record type
+  already breaks the cycle with its exact by-value C ABI, except that a pointer
+  to a sized `buffer<E, N>` whose element type `E` is still incomplete inside
+  that record definition falls back to `const void *` / `void *` because C
+  forbids pointers to arrays of incomplete element types). Blank fields are
   padding to the calling convention (§11.6), but C has no unnamed members, so
   the header writes none for bytes C pads by itself (the next field's
   alignment, or tail padding to the struct's), and otherwise padding members
   named `_ocean_padN` of a type the target passes as padding: bytes, or on
-  x86-64 float types inside an eightbyte of floats (raising the first
-  member's alignment when a blank field set the struct's). When no such
+  x86-64 float types inside an eightbyte of floats (raising the first member's
+  alignment when a blank field set the struct's, and emitting record-level
+  `__attribute__((aligned(n)))` for record-level `@align(n)`). When no such
   member is passed as Ocean passes the struct (on RISC-V a padding member is
   a field of its own; on x86-64 an eightbyte of padding alone takes no
   register), the struct keeps byte padding for use through pointers, and an
   `extern func` taking or returning it by value is left out with a comment
-  saying why. Names become C
+  saying why (likewise, any `extern func` or `extern func` pointer type using
+  a non-`"c"` `@callconv` emits the matching Clang calling-convention attribute
+  or is left out with a comment). Names become C
   identifiers: a non-ASCII byte becomes `_`, a field named with a C or C++
   keyword (including C23's and C++'s alternative operator names such as
-  `and` and `not`) gets `_` appended, and a parameter named with one is left
-  unnamed. A field or parameter whose C name repeats an earlier one in the
-  same struct or parameter list gets `_2`, `_3`, ... appended (`class` and
-  `class_` become `class_` and `class__2`). The keywords include C's
+  `and` and `not`), an emitted typedef, or a `<stdint.h>`/`<stdbool.h>` or
+  predefined compiler macro/typedef gets `_` appended (repeating `_` until it
+  no longer collides with any keyword, macro, or emitted typedef), and a
+  parameter named with any of those is left unnamed. A field or parameter whose C name repeats an earlier
+  one in the same struct or parameter list gets `_2`, `_3`, ... appended
+  (rechecking against emitted typedefs and macros; `class` and `class_` become
+  `class_` and `class__2`). The keywords include C's
   reserved spellings (`_Bool`, `_Atomic`, ...) and GNU's (`__int128`, ...).
-  A function whose name C cannot spell (`double`, or one with non-ASCII
-  letters) is declared under the C identifier (`double_`) with an assembler
-  label naming its symbol (`__asm__("double")`, `"_double"` on macOS). A
-  struct is tagged with its Ocean name (with `_` appended to a keyword),
-  prefixed with its package name (`pkg_Name`) when another package's struct
-  already took it; the built package names its structs first. An anonymous
-  struct is defined in place as a field's type, and tagged `ocean_anon`
-  (`ocean_anon_2`, ...) elsewhere, such as in a parameter, where C++ allows no
-  definition and two C spellings of it would be different types.
+  A function whose name C cannot spell (`double`, a `<stdint.h>`/`<stdbool.h>`
+  or predefined compiler macro/typedef, or one with non-ASCII letters), that
+  uses `@symbol("...")`, or whose C identifier collides with another emitted
+  `extern func` (such as two packages defining the same Ocean name with
+  distinct `@symbol`s) is declared under a unique valid C identifier (prefixed
+  with its package name `pkg_name` or suffixed `_`, `_2`, `_3`, ... when
+  disambiguating) with an assembler label naming its exact symbol
+  (`__asm__("double")`, `"_double"` on macOS). A struct or union is tagged with
+  its Ocean name, prefixed with its package name (`pkg_Name`) when another
+  package's record already took it; if the resulting tag collides with a
+  keyword, a `<stdint.h>`/`<stdbool.h>` or predefined compiler macro/typedef,
+  or another emitted tag, `_` (or `_2`, `_3`, ...) is appended until it is
+  unique and non-colliding; the built package names its structs first. An
+  anonymous struct is defined in place as a field's type (unless referenced
+  recursively, e.g. through an `@abi("transparent")` wrapper, in which case it
+  uses its `ocean_anon*` tag everywhere including in field position), and
+  tagged `ocean_anon` (`ocean_anon_2`, ...) elsewhere, such as in a parameter,
+  where C++ allows no definition and two C spellings of it would be different
+  types.
 - `ocean check --all-targets` runs the checker and IR generation (but not
   Clang, so no target toolchains are needed) for the package and its tests once
-  per supported target, selecting each target's target blocks (§4.8), and
-  prints `ok` or `FAIL` with diagnostics per target.
+  per supported target (skipping targets where all files of the package are
+  excluded by `@target`), selecting each target's `@target` files,
+  declarations, and blocks (§4.8), and prints `ok` or `FAIL` with diagnostics
+  per target.
 - `ocean fetch` downloads declared external dependencies into the module cache
   and updates `ocean.mod` and `ocean.sum` (§4.3).
 - `ocean fix` rewrites removed postfix type syntax to prefix syntax in place
   (§3.3).
+- `ocean migrate <version> [locations…]` migrates source files in place for
+  breaking language changes introduced in `<version>`. `ocean migrate v0.6.0`
+  migrates legacy modifier/target/test syntax (`pack`, `align(n)`, `export
+  extern`, `thread_local`, `asm("...")` labels, `target` blocks, `_native`/`_wasm`
+  file suffixes, and `TestXxx` functions — all accepted with deprecation
+  warnings in v0.6.0 and removed in v0.6.1, §3.6) to `@...` attributes in place
+  (previously `ocean cgen`-generated files with first-field `align(n)` should
+  be regenerated with `ocean cgen` so record-level `@align(n)` is preserved on
+  AArch64 Linux).
 - By default, compilation targets the host platform. Setting both `OCOS` and
   `OCARCH` selects an explicit target for `build` and `check`: Linux supports
   `x86_64`, `aarch64`, and `riscv64`; macOS and Windows support `x86_64` and

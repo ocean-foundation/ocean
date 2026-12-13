@@ -34,8 +34,10 @@ import "github.com/ocean-foundation/ocean/compiler/util";
 // CArg describes how one C parameter or result is passed.
 struct CArg {
     t *ast.Type;
+    orig *ast.Type;  // original Ocean type (differs from t for @abi("transparent"))
     kind int;        // 0 scalar, 1 direct struct, 2 indirect struct
     ty string;       // kinds 0 and 1: the IR type of the value
+    memTy string;    // kind 2 byval/sret: explicit IR type when not [N x i8] (e.g. <8 x float>)
     flat bool;       // kind 1 parameter: each piece is its own IR argument
     pieces []string; // kind 1: IR types of the pieces of ty
     offs []int;      // kind 1: byte offsets of the pieces in the struct
@@ -50,8 +52,8 @@ struct CArg {
 // argument registers the fixed parameters leave for variadic arguments.
 struct CSig { params []*CArg; ret *CArg; sret bool; variadic bool; gpr int; fpr int; }
 
-// CLeaf is a scalar inside a struct, flattened through nested structs and buffers.
-struct CLeaf { off int; size int; float bool; boolean bool; ty string; }
+// CLeaf is a scalar or short-vector leaf inside a struct, flattened through nested structs and buffers.
+struct CLeaf { off int; size int; float bool; boolean bool; vec bool; ty string; }
 
 func cABI() string {
     tg := util.BuildTarget();
@@ -74,13 +76,31 @@ func cNarrowExt() string {
     return "all";
 }
 
-func isCStruct(t *ast.Type) bool { return under(t).kind == ast.TK.Struct; }
+func isCStruct(t *ast.Type) bool { return !nilT(t) && under(t).kind == ast.TK.Struct; }
 
-// cLeaves appends the scalars of t at byte offset base.
+// vecLL returns the LLVM vector IR type and byte size of an @abi("vector") struct.
+func vecLL(g *Gen, t *ast.Type) (string, int, bool) {
+    lane, n, sz, ok := check.VectorLaneInfo(g.c, t);
+    if (!ok) return "", 0, false;
+    elem := lane.kind == ast.TK.Float ? ll(lane) : "i" + itoa(lane.bits);
+    return "<" + itoa(n) + " x " + elem + ">", sz, true;
+}
+
+// cLeaves appends the scalars (and atomic @abi("vector") leaves) of t at byte offset base.
 func cLeaves(g *Gen, t *ast.Type, base int, out *[]CLeaf) {
     u := under(t);
     switch (u.kind) {
     case ast.TK.Struct:
+        if (check.IsTransparentStruct(u)) {
+            cLeaves(g, check.UnwrapTransparent(g.c, u), base, out);
+            return;
+        }
+        if (vty, vsz, vok := vecLL(g, u); vok) {
+            l: CLeaf;
+            l.off = base; l.size = vsz; l.vec = true; l.ty = vty;
+            out.append(l);
+            return;
+        }
         fields := g.c.FieldsOf(u);
         if (check.IsUnion(u)) {
             // members overlap at base: merge their scalars, ordered by offset and then
@@ -120,6 +140,8 @@ func cLeafCount(g *Gen, t *ast.Type, limit int) int {
     u := under(t);
     switch (u.kind) {
     case ast.TK.Struct:
+        if (check.IsTransparentStruct(u)) return cLeafCount(g, check.UnwrapTransparent(g.c, u), limit);
+        if (check.IsVectorStruct(u)) return 1;
         n := 0;
         for (_, f := range g.c.FieldsOf(u)) {
             if (check.IsBlankField(f)) continue;
@@ -155,6 +177,8 @@ func cIRAlign(g *Gen, t *ast.Type, depth int) int {
     u := under(t);
     switch (u.kind) {
     case ast.TK.Struct:
+        if (check.IsTransparentStruct(u)) return cIRAlign(g, check.UnwrapTransparent(g.c, u), depth + 1);
+        if (check.IsVectorStruct(u)) return check.VectorDefaultAlign(sizeOf(g, u));
         fields := g.c.FieldsOf(u);
         if (check.IsUnion(u)) {
             st := cUnionStorage(g, fields, depth);
@@ -199,6 +223,8 @@ func cIRLeaves(g *Gen, t *ast.Type, base int, out *[]CLeaf) {
     u := under(t);
     switch (u.kind) {
     case ast.TK.Struct:
+        if (check.IsTransparentStruct(u)) { cIRLeaves(g, check.UnwrapTransparent(g.c, u), base, out); return; }
+        if (check.IsVectorStruct(u)) { cLeaves(g, u, base, out); return; }
         fields := g.c.FieldsOf(u);
         if (check.IsUnion(u)) {
             st := cUnionStorage(g, fields, 0);
@@ -223,7 +249,7 @@ func cIRLeaves(g *Gen, t *ast.Type, base int, out *[]CLeaf) {
 func cMergeLeaf(out *[]CLeaf, l CLeaf) {
     at := len(*out);
     for (i, x := range *out) {
-        if (x.off == l.off && x.size == l.size && x.ty == l.ty && x.float == l.float && x.boolean == l.boolean) return;
+        if (x.off == l.off && x.size == l.size && x.ty == l.ty && x.float == l.float && x.boolean == l.boolean && x.vec == l.vec) return;
         if (at == len(*out) && (x.off > l.off || (x.off == l.off && x.size < l.size))) at = i;
     }
     out.add(at, l);
@@ -243,7 +269,7 @@ func cUnionIn(g *Gen, t *ast.Type, multi bool) bool {
 
 func newCStruct(g *Gen, t *ast.Type) *CArg {
     a := new(CArg);
-    a.t = t; a.kind = 2;
+    a.t = t; a.orig = t; a.kind = 2;
     a.size = sizeOf(g, t); a.align = alignOf(g, t);
     return a;
 }
@@ -256,10 +282,34 @@ func cJoin(a *CArg) {
     for (i, p := range a.pieces) { if (i > 0) s += ", "; s += p; }
     a.ty = s + " }";
 }
-// cPairTy is the type of a 9 to 16 byte struct passed in two integer
-// registers: i128 when it is 16-aligned (an even-numbered register pair on
-// AArch64 and RISC-V), as Clang lowers it, else [2 x i64].
-func cPairTy(a *CArg) string { return a.align >= 16 ? "i128" : "[2 x i64]"; }
+
+// cFieldMaxAlign returns the maximum placement alignment of t's immediate
+// members, ignoring t's own record-level @align(n) (AAPCS64 Linux distinguishes
+// record-level aligned(16) -> [2 x i64] from member alignment >= 16 -> i128).
+func cFieldMaxAlign(g *Gen, t *ast.Type) int {
+    u := under(t);
+    if (u.kind != ast.TK.Struct) return alignOf(g, u);
+    if (check.IsTransparentStruct(u)) return cFieldMaxAlign(g, check.UnwrapTransparent(g.c, u));
+    if (check.IsVectorStruct(u)) return alignOf(g, u);
+    best := 1;
+    for (_, f := range g.c.FieldsOf(u)) {
+        fa := f.pack ? 1 : alignOf(g, f.ty);
+        if (f.align > 0 && (f.pack || f.align > fa)) fa = f.align;
+        if (fa > best) best = fa;
+    }
+    return best;
+}
+
+// cPairTyFor is the type of a 9 to 16 byte struct passed in two integer
+// registers: i128 when it needs an even-numbered register pair (field-aligned
+// >= 16 on AArch64 Linux, or >= 16 on Windows ARM64 and RISC-V), else [2 x i64].
+func cPairTyFor(g *Gen, t *ast.Type, a *CArg) string {
+    if (a.align < 16) return "[2 x i64]";
+    tg := util.BuildTarget();
+    if (tg.arch == "aarch64" && tg.system == "macos") return "[2 x i64]";
+    if (tg.arch == "aarch64" && tg.system == "linux") return cFieldMaxAlign(g, t) >= 16 ? "i128" : "[2 x i64]";
+    return "i128";
+}
 
 func cWhole(a *CArg, ty string) { a.kind = 1; a.ty = ty; a.pieces = make([]string); a.offs = make([]int); cPiece(a, ty, 0); }
 
@@ -272,20 +322,30 @@ func cSigOf(g *Gen, ft *ast.Type) *CSig {
     if (abi == "riscv") gpr = 8;
     if (len(ft.results) > 0) {
         rt := sub(g, ft.results[0]);
-        if (isCStruct(rt)) {
-            r := cStructResult(g, abi, rt);
+        eff := check.UnwrapTransparent(g.c, rt);
+        r := zero(*CArg);
+        if (isCStruct(eff)) {
+            r = cStructResult(g, abi, eff);
             if (r.kind == 2) { sig.sret = true; gpr--; }
-            sig.ret = r;
-        } else if (cWin128(rt)) sig.ret = cWin128Result(rt);
-        else if (cWinWide(rt)) { sig.ret = cWin128Param(rt); sig.sret = true; gpr--; }
-        else sig.ret = cScalar(rt);
+        } else if (cWin128(eff)) r = cWin128Result(eff);
+        else if (cWinWide(eff)) { r = cWin128Param(eff); sig.sret = true; gpr--; }
+        else r = cScalar(eff);
+        r.orig = rt;
+        sig.ret = r;
     }
     for (_, p0 := range ft.params) {
         p := sub(g, p0);
-        if (cWin128(p) || cWinWide(p)) { sig.params.append(cWin128Param(p)); continue; }
-        if (!isCStruct(p)) {
-            a := cScalar(p);
-            u := under(p);
+        eff := check.UnwrapTransparent(g.c, p);
+        if (cWin128(eff) || cWinWide(eff)) {
+            a := cWin128Param(eff);
+            a.orig = p;
+            sig.params.append(a);
+            continue;
+        }
+        if (!isCStruct(eff)) {
+            a := cScalar(eff);
+            a.orig = p;
+            u := under(eff);
             if (abi == "sysv" || abi == "riscv") {
                 // a float without an FPR goes on the stack on x86-64, but in a GPR on RISC-V;
                 // an x87 f80 always goes on the stack, and RISC-V passes f128 in two GPRs;
@@ -300,9 +360,12 @@ func cSigOf(g *Gen, ft *ast.Type) *CSig {
             sig.params.append(a);
             continue;
         }
-        // Windows on ARM64 passes every struct of a variadic function as integers
-        if (ft.variadic && cWinArm64()) sig.params.append(cIntStruct(g, abi, p));
-        else sig.params.append(cStructParam(g, abi, p, &gpr, &fpr));
+        a := zero(*CArg);
+        // Windows on ARM64 passes every plain struct of a variadic function as integers
+        if (ft.variadic && cWinArm64() && !check.IsVectorStruct(eff)) a = cIntStruct(g, abi, eff);
+        else a = cStructParam(g, abi, eff, &gpr, &fpr);
+        a.orig = p;
+        sig.params.append(a);
     }
     sig.gpr = gpr; sig.fpr = fpr;
     return sig;
@@ -317,7 +380,7 @@ func cWinArm64() bool { return cABI() == "aapcs" && util.BuildTarget().system ==
 func cIntStruct(g *Gen, abi string, t *ast.Type) *CArg {
     a := newCStruct(g, t);
     if (a.size <= 8) cWhole(a, abi == "riscv" ? "i" + itoa(a.size * 8) : "i64");
-    else if (a.size <= 16) cWhole(a, cPairTy(a));
+    else if (a.size <= 16) cWhole(a, cPairTyFor(g, t, a));
     return a;
 }
 
@@ -333,6 +396,11 @@ func cVarStruct(g *Gen, t *ast.Type, gpr *int, fpr *int) *CArg {
 // passes it there, any other value promoted. gpr and fpr track the argument
 // registers left.
 func cExtraArg(g *Gen, v V, gpr *int, fpr *int) string {
+    if (check.IsTransparentStruct(v.t)) {
+        eff := check.UnwrapTransparent(g.c, v.t);
+        if (!isCStruct(eff)) v = load(g, eff, v.r);
+        else v = mkV(v.r, eff);
+    }
     if (isCStruct(v.t)) return cArgText(g, cVarStruct(g, v.t, gpr, fpr), v);
     if (cWinWide(v.t) || cWin128(v.t)) return cArgText(g, cWin128Param(v.t), v);
     v = promoteVariadic(g, v);
@@ -347,7 +415,7 @@ func cExtraArg(g *Gen, v V, gpr *int, fpr *int) string {
 
 func cScalar(t *ast.Type) *CArg {
     a := new(CArg);
-    a.t = t; a.kind = 0; a.ty = ll(under(t));
+    a.t = t; a.orig = t; a.kind = 0; a.ty = ll(under(t));
     return a;
 }
 
@@ -362,19 +430,43 @@ func cWinWide(t *ast.Type) bool { return cABI() == "win64" && check.IsWideFloat(
 
 func cWin128Param(t *ast.Type) *CArg {
     a := new(CArg);
-    a.t = t; a.kind = 2; a.size = 16; a.align = 16;
+    a.t = t; a.orig = t; a.kind = 2; a.size = 16; a.align = 16;
     return a;
 }
 
 func cWin128Result(t *ast.Type) *CArg {
     a := new(CArg);
-    a.t = t; a.size = 16; a.align = 16;
+    a.t = t; a.orig = t; a.size = 16; a.align = 16;
     cWhole(a, "<2 x i64>");
     return a;
 }
 
 func cStructParam(g *Gen, abi string, t *ast.Type, gpr *int, fpr *int) *CArg {
     a := newCStruct(g, t);
+    // Standalone @abi("vector") structs follow Clang's __attribute__((vector_size(S))) ABI
+    if (vty, vsz, vok := vecLL(g, t); vok) {
+        switch (abi) {
+        case "sysv":
+            if (vsz == 8) {
+                if (*fpr >= 1) { *fpr -= 1; cWhole(a, "double"); }
+                else { a.byval = true; a.memTy = vty; }
+            } else if (vsz == 16) {
+                if (*fpr >= 1) *fpr -= 1;
+                cWhole(a, vty);
+            } else {
+                a.byval = true; a.memTy = vty;
+            }
+        case "win64", "wasm":
+            cWhole(a, vty);
+        case "aapcs":
+            if (vsz <= 16) cWhole(a, vty);
+        case "riscv":
+            if (vsz == 8) { cWhole(a, "i64"); if (*gpr > 0) *gpr -= 1; }
+            else if (vsz == 16) { cWhole(a, "i128"); *gpr = *gpr >= 2 ? *gpr - 2 : 0; }
+            else if (*gpr > 0) *gpr -= 1;
+        }
+        return a;
+    }
     leaves := cStructLeaves(g, t, a.size, abi);
     switch (abi) {
     case "sysv":
@@ -392,9 +484,9 @@ func cStructParam(g *Gen, abi string, t *ast.Type, gpr *int, fpr *int) *CArg {
         if (a.size == 1 || a.size == 2 || a.size == 4 || a.size == 8) cWhole(a, "i" + itoa(a.size * 8));
     case "aapcs":
         if (aapcsHFA(g, t, a, leaves)) {
-            // AAPCS64 aligns a spilled HFA to clamp(alignof(T), 8, 16); Darwin and Windows pack it
+            // AAPCS64 aligns a spilled HFA/HVA to clamp(alignof(T), 8, 16); Darwin and Windows pack it
             if (util.BuildTarget().system == "linux") a.attr = a.align >= 16 ? " alignstack(16)" : " alignstack(8)";
-        } else if (a.size <= 16) cWhole(a, a.size <= 8 ? "i64" : cPairTy(a));
+        } else if (a.size <= 16) cWhole(a, a.size <= 8 ? "i64" : cPairTyFor(g, t, a));
     case "riscv":
         if (!cUnionIn(g, t, false) && riscvFP(a, leaves)) {
             nf := 0; ni := 0;
@@ -403,7 +495,7 @@ func cStructParam(g *Gen, abi string, t *ast.Type, gpr *int, fpr *int) *CArg {
             a.pieces = make([]string); a.offs = make([]int);
         }
         if (a.size <= 16) {
-            cWhole(a, a.size <= 8 ? "i" + itoa(a.size * 8) : cPairTy(a));
+            cWhole(a, a.size <= 8 ? "i" + itoa(a.size * 8) : cPairTyFor(g, t, a));
             n := a.size <= 8 ? 1 : 2;
             *gpr = *gpr >= n ? *gpr - n : 0;
         } else if (*gpr > 0) *gpr = *gpr - 1;
@@ -416,6 +508,20 @@ func cStructParam(g *Gen, abi string, t *ast.Type, gpr *int, fpr *int) *CArg {
 
 func cStructResult(g *Gen, abi string, t *ast.Type) *CArg {
     a := newCStruct(g, t);
+    if (vty, vsz, vok := vecLL(g, t); vok) {
+        switch (abi) {
+        case "sysv":
+            cWhole(a, vsz == 8 ? "double" : vty);
+        case "win64", "wasm":
+            cWhole(a, vty);
+        case "aapcs":
+            if (vsz <= 16) cWhole(a, vty);
+        case "riscv":
+            if (vsz == 8) cWhole(a, "i64");
+            else if (vsz == 16) cWhole(a, "i128");
+        }
+        return a;
+    }
     if (abi == "sysv" && check.IsComplex(t) && under(check.ComplexElem(t)).bits == 80) { cWhole(a, "{ x86_fp80, x86_fp80 }"); return a; }
     leaves := cStructLeaves(g, t, a.size, abi);
     switch (abi) {
@@ -424,10 +530,10 @@ func cStructResult(g *Gen, abi string, t *ast.Type) *CArg {
     case "win64":
         if (a.size == 1 || a.size == 2 || a.size == 4 || a.size == 8) cWhole(a, "i" + itoa(a.size * 8));
     case "aapcs":
-        if (!aapcsHFA(g, t, a, leaves) && a.size <= 16) cWhole(a, a.size <= 8 ? "i" + itoa(a.size * 8) : cPairTy(a));
+        if (!aapcsHFA(g, t, a, leaves) && a.size <= 16) cWhole(a, a.size <= 8 ? "i" + itoa(a.size * 8) : cPairTyFor(g, t, a));
     case "riscv":
         if (!cUnionIn(g, t, false) && riscvFP(a, leaves)) { a.kind = 1; cJoin(a); }
-        else if (a.size <= 16) cWhole(a, a.size <= 8 ? "i" + itoa(a.size * 8) : cPairTy(a));
+        else if (a.size <= 16) cWhole(a, a.size <= 8 ? "i" + itoa(a.size * 8) : cPairTyFor(g, t, a));
     case "wasm":
         if (len(leaves) == 1 && leaves[0].size == a.size && !cUnionIn(g, t, true)) cWhole(a, cLeafTy(leaves[0]));
     }
@@ -454,6 +560,12 @@ func sysvClasses(g *Gen, t *ast.Type, off int) (int, int) {
     lo := 0;
     hi := 0;
     if (u.kind == ast.TK.Struct) {
+        if (check.IsTransparentStruct(u)) return sysvClasses(g, check.UnwrapTransparent(g.c, u), off);
+        if (_, vsz, vok := vecLL(g, u); vok) {
+            if (vsz == 8) return off < 8 ? 2 : 0, off < 8 ? 0 : 2;
+            if (vsz == 16) return 2, 3;
+            return 6, 6;
+        }
         places := g.c.StructLayoutOf(u).places;
         for (i, f := range g.c.FieldsOf(u)) {
             if (check.IsBlankField(f)) continue;
@@ -516,7 +628,9 @@ func sysvPieces(g *Gen, t *ast.Type, a *CArg, leaves []CLeaf, result bool) bool 
     }
     if (n == 2 && cls[1] == 3) {
         a.pieces = make([]string); a.offs = make([]int);
-        cPiece(a, "fp128", 0);
+        vty := "fp128";
+        if (len(ir) == 1 && ir[0].vec && ir[0].size == 16) vty = ir[0].ty;
+        cPiece(a, vty, 0);
         return true;
     }
     if (n == 2 && cls[0] == 1 && cls[1] == 1 && hasI128 && a.size == 16) {
@@ -545,7 +659,7 @@ func sysvPieces(g *Gen, t *ast.Type, a *CArg, leaves []CLeaf, result bool) bool 
         else if (first >= 0) {
             l := ir[first];
             alone := !cUserData(leaves, o + l.size, o + 8);
-            if (!l.float) {
+            if (!l.float && !l.vec) {
                 if (l.ty == "ptr" || l.ty == "i64") ty = l.ty;
                 else if (alone) ty = l.ty;
             }
@@ -614,9 +728,12 @@ func sseTypeAt(leaves []CLeaf, o int, size int) string {
     return "double";
 }
 
-// leafAt is the IR type of the float scalar at offset o, or "".
+// leafAt is the IR type of the float (or 8-byte vector) scalar at offset o, or "".
 func leafAt(leaves []CLeaf, o int) string {
-    for (_, l := range leaves) { if (l.off == o && l.float) return l.ty; }
+    for (_, l := range leaves) {
+        if (l.off == o && l.vec && l.size == 8) return "double";
+        if (l.off == o && l.float) return l.ty;
+    }
     return "";
 }
 
@@ -636,11 +753,20 @@ func cTySize(ty string) int {
     case "double", "ptr", "<2 x float>", "<4 x half>", "<4 x bfloat>": return 8;
     case "fp128", "x86_fp80": return 16;
     }
+    if (len(ty) > 4 && ty[0] == '<') {
+        n := 0; i := 1;
+        for (i < len(ty) && ty[i] >= '0' && ty[i] <= '9') { n = n * 10 + (ty[i] - '0') -> int; i++; }
+        for (i < len(ty) && (ty[i] == ' ' || ty[i] == 'x')) i++;
+        end := len(ty);
+        if (end > 0 && ty[end - 1] == '>') end--;
+        return n * cTySize(ty[i:end]);
+    }
     if (ty[0] == 'i') { b := 0; for (k := 1; k < len(ty); k++) b = b * 10 + (ty[k] - '0') -> int; return (b + 7) / 8; }
     return 8;
 }
 func cTyAlign(ty string) int {
     sz := cTySize(ty);
+    if (len(ty) > 4 && ty[0] == '<') return check.VectorDefaultAlign(sz);
     if (sz > 4) return 8;
     if (sz > 2) return 4;
     return sz;
@@ -648,17 +774,52 @@ func cTyAlign(ty string) int {
 func alignUp(n int, a int) int { return (n + a - 1) / a * a; }
 func cIsFP(ty string) bool { return cFPTy(ty) || ty == "fp128" || ty[0] == '<'; }
 
-// aapcsHFA makes a homogeneous floating-point aggregate direct as [N x float].
+// aapcsHFA makes a homogeneous floating-point aggregate (HFA) or homogeneous
+// short-vector aggregate (HVA) direct as [N x elem].
 // As in Clang, every struct and union inside it must be one too, with no
-// padding: a union member's padding is not filled by another member's floats.
+// padding: a union member's padding is not filled by another member's elements.
 func aapcsHFA(g *Gen, t *ast.Type, a *CArg, leaves []CLeaf) bool {
     if (len(leaves) == 0) return false;
+    if (leaves[0].vec) {
+        bs := leaves[0].size;
+        if (bs != 8 && bs != 16) return false;
+        cnt := cHVACount(g, t, bs, 0);
+        if (cnt <= 0 || cnt > 4) return false;
+        for (_, l := range leaves) { if (!l.vec || l.size != bs) return false; }
+        if (cnt * bs != a.size) return false;
+        cWhole(a, "[" + itoa(cnt) + " x " + leaves[0].ty + "]");
+        return true;
+    }
     cnt := cHFACount(g, t, leaves[0].size, 0);
     if (cnt <= 0 || cnt > 4) return false;
-    for (_, l := range leaves) { if (!l.float || l.size != leaves[0].size) return false; }
+    for (_, l := range leaves) { if (!l.float || l.vec || l.size != leaves[0].size) return false; }
     if (cnt * leaves[0].size != a.size) return false;
     cWhole(a, "[" + itoa(cnt) + " x " + leaves[0].ty + "]");
     return true;
+}
+
+// cHVACount counts short vectors of byte size bs (8 or 16) as Clang's HVA check does.
+func cHVACount(g *Gen, t *ast.Type, bs int, depth int) int {
+    u := under(t);
+    if (depth > 64) return -1;
+    switch (u.kind) {
+    case ast.TK.Buffer:
+        if (u.len > 0) { c := cHVACount(g, u.elem, bs, depth + 1); return c < 0 ? -1 : c * u.len; }
+    case ast.TK.Struct:
+        if (check.IsTransparentStruct(u)) return cHVACount(g, check.UnwrapTransparent(g.c, u), bs, depth + 1);
+        if (_, vsz, vok := vecLL(g, u); vok) return vsz == bs ? 1 : -1;
+        isUnion := check.IsUnion(u);
+        total := 0;
+        for (_, f := range g.c.FieldsOf(u)) {
+            if (check.IsBlankField(f)) return -1;
+            c := cHVACount(g, f.ty, bs, depth + 1);
+            if (c < 0) return -1;
+            if (!isUnion) total += c; else if (c > total) total = c;
+        }
+        if (total * bs != sizeOf(g, u)) return -1;
+        return total;
+    }
+    return -1;
 }
 
 // cHFACount counts t's floats as Clang's isHomogeneousAggregate does (a
@@ -672,6 +833,8 @@ func cHFACount(g *Gen, t *ast.Type, bs int, depth int) int {
     case ast.TK.Buffer:
         if (u.len > 0) { c := cHFACount(g, u.elem, bs, depth + 1); return c < 0 ? -1 : c * u.len; }
     case ast.TK.Struct:
+        if (check.IsTransparentStruct(u)) return cHFACount(g, check.UnwrapTransparent(g.c, u), bs, depth + 1);
+        if (check.IsVectorStruct(u)) return -1;
         isUnion := check.IsUnion(u);
         total := 0;
         for (_, f := range g.c.FieldsOf(u)) {
@@ -688,13 +851,13 @@ func cHFACount(g *Gen, t *ast.Type, bs int, depth int) int {
 
 // riscvFP applies the hardware floating-point convention: one float, or two
 // scalars of which at least one is a float and the other a float or an
-// integer (a pointer makes the struct ineligible, as in Clang).
+// integer (a pointer or vector makes the struct ineligible, as in Clang).
 func riscvFP(a *CArg, leaves []CLeaf) bool {
     // any size: two scalars may be far apart (align(n)), as in Clang
     if (len(leaves) == 0 || len(leaves) > 2) return false;
     if (len(leaves) == 1 && !leaves[0].float) return false;
     if (len(leaves) == 2 && !leaves[0].float && !leaves[1].float) return false;
-    for (_, l := range leaves) { if (l.ty == "ptr" || l.size > 8) return false; }   // FPRs hold at most a double
+    for (_, l := range leaves) { if (l.vec || l.ty == "ptr" || l.size > 8) return false; }   // FPRs hold at most a double
     a.pieces = make([]string); a.offs = make([]int);
     for (_, l := range leaves) cPiece(a, cLeafTy(l), l.off);
     return true;
@@ -735,7 +898,7 @@ func cPieceAlign(ty string, off int) string {
 
 // ---- IR text ----
 
-func cMemTy(a *CArg) string { return "[" + itoa(a.size) + " x i8]"; }
+func cMemTy(a *CArg) string { return a.memTy != "" ? a.memTy : "[" + itoa(a.size) + " x i8]"; }
 
 // cParamTypes lists the IR parameter types of a, with attributes when decl.
 func cParamTypes(a *CArg, decl bool) []string {
@@ -793,11 +956,18 @@ func cBuf(g *Gen, a *CArg) string {
 
 // cArgText passes value v (a struct's address for structs) as parameter a.
 func cArgText(g *Gen, a *CArg, v V) string {
-    if (a.kind == 0) return cParam(a.t) + " " + v.r;
+    if (a.kind == 0) {
+        if (isCStruct(a.orig)) {
+            lv := load(g, a.t, v.r);
+            return cParam(a.t) + " " + lv.r;
+        }
+        return cParam(a.t) + " " + v.r;
+    }
     if (a.kind == 2 && !isCStruct(a.t)) {
         // a Win64 __int128, long double or __float128: a pointer to a copy of the value
         cp := allocaBytes(g, 16, 16);
-        emit(g, "store " + ll(under(a.t)) + " " + v.r + ", ptr " + cp);
+        if (isCStruct(a.orig)) memcpy(g, cp, v.r, 16);
+        else emit(g, "store " + ll(under(a.t)) + " " + v.r + ", ptr " + cp);
         return "ptr align 16 " + cp;
     }
     if (a.kind == 2) {
@@ -880,16 +1050,27 @@ func cEmitCallTo(g *Gen, fn string, sig *CSig, args string, t *ast.Type) V {
     callee := (sig.variadic ? ext + cFnType(sig) : cRetText(sig)) + " " + fn;
     if (nilCA(sig.ret) || sig.sret) {
         emit(g, "call " + callee + "(" + args + ")");
-        if (sig.sret && !isCStruct(sig.ret.t)) { res.r = load(g, sig.ret.t, slot).r; res.t = sig.ret.t; return res; }   // a Win64 wide float
-        if (sig.sret) return freshV(g, slot, sig.ret.t);
+        if (sig.sret) {
+            orig := !nilT(sig.ret.orig) ? sig.ret.orig : sig.ret.t;
+            if (!isCStruct(orig)) { res.r = load(g, sig.ret.t, slot).r; res.t = orig; return res; }
+            return freshV(g, slot, orig);
+        }
         return res;
     }
     r := tmp(g); emit(g, r + " = call " + callee + "(" + args + ")");
-    if (sig.ret.kind == 0) { res.r = r; res.t = sig.ret.t; return res; }
+    orig := !nilT(sig.ret.orig) ? sig.ret.orig : sig.ret.t;
+    if (sig.ret.kind == 0) {
+        if (isCStruct(orig)) {
+            buf := alloca(g, orig);
+            store(g, sig.ret.t, buf, mkV(r, sig.ret.t));
+            return freshV(g, buf, orig);
+        }
+        res.r = r; res.t = orig; return res;
+    }
     buf := cBuf(g, sig.ret);
     cStoreValue(g, sig.ret, r, buf);
-    if (!isCStruct(sig.ret.t)) { res.r = load(g, sig.ret.t, buf).r; res.t = sig.ret.t; return res; }   // a Win64 __int128
-    return freshV(g, buf, sig.ret.t);
+    if (!isCStruct(orig)) { res.r = load(g, sig.ret.t, buf).r; res.t = orig; return res; }   // a Win64 __int128
+    return freshV(g, buf, orig);
 }
 
 // ---- extern func definitions ----
@@ -915,7 +1096,16 @@ func cDefineParams(sig *CSig) string {
 func cParamArg(g *Gen, sig *CSig, i int) string {
     a := sig.params[i];
     name := "%p" + itoa(i);
-    if (a.kind == 2 && !isCStruct(a.t)) return load(g, a.t, name).r;   // a Win64 __int128
+    orig := !nilT(a.orig) ? a.orig : a.t;
+    if (a.kind == 0 && isCStruct(orig)) {
+        buf := alloca(g, orig);
+        store(g, a.t, buf, mkV(name, a.t));
+        return buf;
+    }
+    if (a.kind == 2 && !isCStruct(a.t)) {
+        if (isCStruct(orig)) return name;
+        return load(g, a.t, name).r;   // a Win64 __int128
+    }
     if (a.kind != 1) return name;
     buf := cBuf(g, a);
     if (!a.flat) cStorePiece(g, a.ty, name, buf, a.offs[0]);
@@ -963,9 +1153,13 @@ func CFootprint(c *check.Checker, t *ast.Type, result bool) string {
     g := new(Gen);
     g.c = c;
     abi := cABI();
+    eff := check.UnwrapTransparent(c, t);
+    if (!isCStruct(eff)) {
+        return "0:" + itoa(sizeOf(g, eff)) + ":" + itoa(alignOf(g, eff)) + ";0=" + cRegister(ll(under(eff)));
+    }
     gpr := abi == "riscv" ? 8 : 6;
     fpr := 8;
-    a := result ? cStructResult(g, abi, t) : cStructParam(g, abi, t, &gpr, &fpr);
+    a := result ? cStructResult(g, abi, eff) : cStructParam(g, abi, eff, &gpr, &fpr);
     s := itoa(a.kind) + ":" + itoa(a.size) + ":" + itoa(a.align) + (a.byval ? ":byval" : "") + a.attr;
     if (a.kind == 1) {
         for (i, p := range a.pieces) s += ";" + itoa(a.offs[i]) + "=" + cRegister(p);

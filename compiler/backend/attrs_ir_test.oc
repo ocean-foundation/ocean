@@ -1,0 +1,100 @@
+package backend;
+import "strings";
+import "testing";
+
+@test func testAArch64LinuxRecordVsFieldAlign16IR(t *testing.T) {
+    src :=
+        "package lib;\n" +
+        "@align(16) struct RecA { x i64; }\n" +
+        "struct FieldA { @align(16) x i64; }\n" +
+        "struct WrapRec { r RecA; }\n" +
+        "extern func takeRec(a i32, r RecA) i64 { return r.x; }\n" +
+        "extern func takeField(a i32, f FieldA) i64 { return f.x; }\n" +
+        "extern func takeWrap(a i32, w WrapRec) i64 { return w.r.x; }\n";
+    ir := targetIR(t, "linux", "aarch64", src);
+    // Record-level @align(16) passes as [2 x i64] (not aligned register pair)
+    if (!strings.Contains(ir, "define i64 @\"takeRec\"(i32 %p0, [2 x i64] %p1)")) {
+        t.Error("aarch64-linux record-level @align(16) did not lower as [2 x i64]:\n", ir);
+    }
+    // Field-level @align(16) passes as i128 (aligned register pair)
+    if (!strings.Contains(ir, "define i64 @\"takeField\"(i32 %p0, i128 %p1)")) {
+        t.Error("aarch64-linux field-level @align(16) did not lower as i128:\n", ir);
+    }
+    // Struct holding a 16-aligned field type passes as i128 (member type has alignment 16)
+    if (!strings.Contains(ir, "define i64 @\"takeWrap\"(i32 %p0, i128 %p1)")) {
+        t.Error("aarch64-linux WrapRec did not lower as i128:\n", ir);
+    }
+}
+
+@test func testInlineAndSymbolIR(t *testing.T) {
+    src :=
+        "package lib;\n" +
+        "@inline(\"always\") func fastAdd(a i32, b i32) i32 { return a + b; }\n" +
+        "@inline(\"never\") func slowAdd(a i32, b i32) i32 { return a + b; }\n" +
+        "@symbol(\"custom_c_entry\") extern func entry(x i32) i32 { return fastAdd(x, slowAdd(x, 1)); }\n";
+    ir := targetIR(t, "linux", "x86_64", src);
+    if (!strings.Contains(ir, "alwaysinline")) t.Error("missing alwaysinline in IR:\n", ir);
+    if (!strings.Contains(ir, "noinline")) t.Error("missing noinline in IR:\n", ir);
+    if (!strings.Contains(ir, "define i32 @\"\\01custom_c_entry\"(i32 %p0)")) t.Error("missing @custom_c_entry in IR:\n", ir);
+
+    wir := targetIR(t, "js", "wasm", src);
+    if (!strings.Contains(wir, "\"wasm-export-name\"=\"custom_c_entry\"")) {
+        t.Error("missing wasm-export-name for @symbol on extern func:\n", wir);
+    }
+}
+
+@test func testAbiVectorAndTransparentIR(t *testing.T) {
+    src :=
+        "package lib;\n" +
+        "@abi(\"vector\") struct F32x2 { x, y f32; }\n" +
+        "@abi(\"vector\") struct F32x4 { x, y, z, w f32; }\n" +
+        "@abi(\"vector\") struct F32x8 { a, b, c, d, e, f, g, h f32; }\n" +
+        "@abi(\"transparent\") struct WrapF4 { inner F32x4; }\n" +
+        "@abi(\"transparent\") struct WrapI64 { inner i64; }\n" +
+        "struct PairF4 { a F32x4; b F32x4; }\n" +
+        "extern func v2(a F32x2) F32x2 { return a; }\n" +
+        "extern func v4(a F32x4) F32x4 { return a; }\n" +
+        "extern func v8(a F32x8) F32x8 { return a; }\n" +
+        "extern func wf4(a WrapF4) WrapF4 { return a; }\n" +
+        "extern func wi(a WrapI64) WrapI64 { return a; }\n" +
+        "extern func pf4(p PairF4) PairF4 { return p; }\n";
+
+    // x86_64-linux (SysV): 8B vec -> double, 16B vec -> <4 x float>, 32B vec param -> byval(<8 x float>), ret -> <8 x float>
+    x64 := targetIR(t, "linux", "x86_64", src);
+    for (_, want := range []string{
+        "define double @\"v2\"(double %p0)",
+        "define <4 x float> @\"v4\"(<4 x float> %p0)",
+        "define <8 x float> @\"v8\"(ptr byval(<8 x float>) align 32 %p0)",
+        "define <4 x float> @\"wf4\"(<4 x float> %p0)",
+        "define i64 @\"wi\"(i64 %p0)"}) {
+        if (!strings.Contains(x64, want)) t.Error("x86_64-linux missing: ", want, "\n", x64);
+    }
+
+    // aarch64-linux (AAPCS64): <2 x float>, <4 x float>, PairF4 is HVA [2 x <4 x float>]
+    a64 := targetIR(t, "linux", "aarch64", src);
+    for (_, want := range []string{
+        "define <2 x float> @\"v2\"(<2 x float> %p0)",
+        "define <4 x float> @\"v4\"(<4 x float> %p0)",
+        "define <4 x float> @\"wf4\"(<4 x float> %p0)",
+        "define [2 x <4 x float>] @\"pf4\"([2 x <4 x float>] alignstack(16) %p0)"}) {
+        if (!strings.Contains(a64, want)) t.Error("aarch64-linux missing: ", want, "\n", a64);
+    }
+
+    // riscv64-linux: 8B -> i64, 16B -> i128
+    rv := targetIR(t, "linux", "riscv64", src);
+    for (_, want := range []string{
+        "define i64 @\"v2\"(i64 %p0)",
+        "define i128 @\"v4\"(i128 %p0)",
+        "define i128 @\"wf4\"(i128 %p0)"}) {
+        if (!strings.Contains(rv, want)) t.Error("riscv64-linux missing: ", want, "\n", rv);
+    }
+
+    // wasm-js: 16B -> <4 x float>
+    wm := targetIR(t, "js", "wasm", src);
+    for (_, want := range []string{
+        "define <4 x float> @\"v4\"(<4 x float> %p0)",
+        "define <4 x float> @\"wf4\"(<4 x float> %p0)",
+        "define i64 @\"wi\"(i64 %p0)"}) {
+        if (!strings.Contains(wm, want)) t.Error("wasm-js missing: ", want, "\n", wm);
+    }
+}

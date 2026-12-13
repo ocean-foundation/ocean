@@ -62,8 +62,20 @@ crosscheck: all
 clean:
 	rm -rf build
 
+ifeq ($(origin BOOTSTRAP_OCEAN_SRC),environment)
+_BOOTSTRAP_OCEAN_SRC := $(value BOOTSTRAP_OCEAN_SRC)
+else ifeq ($(origin BOOTSTRAP_OCEAN_SRC),environment override)
+_BOOTSTRAP_OCEAN_SRC := $(value BOOTSTRAP_OCEAN_SRC)
+else
+_BOOTSTRAP_OCEAN_SRC := $(BOOTSTRAP_OCEAN_SRC)
+endif
+export _BOOTSTRAP_OCEAN_SRC
 release:
-	$(MAKE) all OCOS= OCARCH= OCEAN_CLANG= OCEAN_SYSROOT=
+	if [ -n "$$_BOOTSTRAP_OCEAN_SRC" ]; then \
+		_OCEAN_BOOTSTRAP_SRC="$$_BOOTSTRAP_OCEAN_SRC" $(MAKE) all OCOS= OCARCH= OCEAN_CLANG= OCEAN_SYSROOT= 'OCEAN_SRC=$$(value _OCEAN_BOOTSTRAP_SRC)'; \
+	else \
+		$(MAKE) all OCOS= OCARCH= OCEAN_CLANG= OCEAN_SYSROOT=; \
+	fi
 	mkdir -p build/release
 	@set -e; for t in $(CROSS_TARGETS); do \
 		arch=$${t%-*}; \

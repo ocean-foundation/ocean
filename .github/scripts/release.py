@@ -154,11 +154,14 @@ def package(args):
     arch, system, suffix = runner_target(args.target)
     bootstrap_binary = Path("build/bootstrap") / ("ocean" + suffix)
     env = build_env(system, "build/.nightly-stdlib")
+    bootstrap_stdlib = Path("build/.bootstrap-stdlib")
+    make_cmd = ["make", "release", f"VERSION={args.tag}", f"CROSS_TARGETS={args.target}",
+                f"OCEAN={native_path(bootstrap_binary.resolve())}",
+                "RELEASE_FLAGS=--static" if system == "windows" else "RELEASE_FLAGS="]
+    if bootstrap_stdlib.is_dir():
+        env["BOOTSTRAP_OCEAN_SRC"] = native_path(bootstrap_stdlib.resolve())
     subprocess.run([str(bootstrap_binary.resolve()), "--version"], check=True)
-    subprocess.run(["make", "release", f"VERSION={args.tag}", f"CROSS_TARGETS={args.target}",
-                    f"OCEAN={native_path(bootstrap_binary.resolve())}",
-                    "RELEASE_FLAGS=--static" if system == "windows" else "RELEASE_FLAGS="],
-                   env=env, check=True)
+    subprocess.run(make_cmd, env=env, check=True)
     binary = Path("build/release") / f"ocean-{args.tag}-{system}-{arch}{suffix}"
     version = subprocess.check_output([str(binary.resolve()), "--version"], env=env, text=True)
     if f"Ocean compiler (ocean) {args.tag}\n" not in version:

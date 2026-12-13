@@ -25,12 +25,12 @@ struct Options {
 func usage() string {
     return "Usage: ocean cgen [-o file.oc] [-p package] [--raw] [--targets list] [-I dir] [-D name[=value]] [-U name] header...\n" +
         "Translates C headers into Ocean: structs, typedefs, enums, constant macros,\n" +
-        "and extern declarations. Functions and globals are `export extern` under their\n" +
+        "and extern declarations. Functions and globals are `@export extern` under their\n" +
         "C names; types and constants are capitalized to export them. --raw keeps every\n" +
         "C name and exports nothing (plain extern declarations).\n" +
         "A header is a file path or a system header name such as zlib.h.\n" +
         "--targets x86_64-linux,aarch64-macos (or all, native, installed) generates for\n" +
-        "each target and puts declarations that differ in target blocks. installed is\n" +
+        "each target and puts declarations that differ in @target blocks. installed is\n" +
         "every target whose C headers are available. The default is the build target.\n";
 }
 
@@ -285,8 +285,59 @@ func collectTarget(o *Options, t util.Target, clang []string, dir string) (*Gen,
     docs, jok := parseJSONSeq(readText(dir + "/ast.json"));
     if (!jok || len(docs) != 1) return g, "cannot read Clang's AST dump";
     g.collect(docs[0]);
+    if (why := probeMaxFieldAlign(g, dir, main, docs[0]); why != "") return g, why;
     if (why := probeAtomicTags(g, o, dir); why != "") return g, why;
     return g, "";
+}
+
+// probeMaxFieldAlign extracts #pragma pack field-alignment caps (in bytes) for
+// records carrying Clang's MaxFieldAlignmentAttr, which Clang omits from
+// -ast-dump=json but prints in bits in -ast-dump.
+func probeMaxFieldAlign(g *Gen, dir string, main string, root *J) string {
+    recIds := make([]string);
+    collectMaxFieldAlignRecs(root, "", &recIds);
+    if (len(recIds) == 0) return "";
+    dump := make([]string);
+    dump.append(g.base...);
+    dump.append("-w", "-fsyntax-only", "-Xclang", "-ast-dump", main);
+    if (!runTo(dump, dir + "/ast.txt", dir + "/ast_txt.err")) {
+        return "cannot read Clang's pragma pack AST dump:\n" + readText(dir + "/ast_txt.err");
+    }
+    vals := parseMaxFieldAligns(readText(dir + "/ast.txt"));
+    if (len(vals) != len(recIds)) return "cannot match Clang's pragma pack alignments";
+    for (i, id := range recIds) {
+        if (id == "") continue;
+        r, ok := g.recs[id];
+        if (!ok) continue;
+        if (vals[i] <= 0) return "cannot read pragma pack alignment for " + g.recName(r);
+        r.maxFieldAlign = vals[i];
+    }
+    return "";
+}
+
+func collectMaxFieldAlignRecs(n *J, parentRec string, out *[]string) {
+    if (none(n)) return;
+    k := n.str("kind");
+    curRec := k == "RecordDecl" ? n.str("id") : parentRec;
+    if (k == "MaxFieldAlignmentAttr") (*out).append(parentRec);
+    for (_, ch := range n.inner()) collectMaxFieldAlignRecs(ch, curRec, out);
+}
+
+func parseMaxFieldAligns(text string) []int {
+    out := make([]int);
+    for (_, line := range strings.Split(text, "\n")) {
+        i := 0;
+        for (i < len(line) && (line[i] == ' ' || line[i] == '|' || line[i] == '-' || line[i] == '`')) i++;
+        if (i >= len(line) || !strings.HasPrefix(line[i:], "MaxFieldAlignmentAttr ")) continue;
+        trimmed := strings.TrimSpace(line[i:]);
+        sp := strings.LastIndexByte(trimmed, ' ');
+        if (sp < 0) { out.append(0); continue; }
+        r := strconv.Atoi(trimmed[sp + 1:]);
+        if (r.hasError()) { out.append(0); continue; }
+        bits := r.unwrap();
+        out.append((bits > 0 && bits % 8 == 0) ? bits / 8 : 0);
+    }
+    return out;
 }
 
 // generateTarget discovers the records in use, evaluates constants and
@@ -319,6 +370,10 @@ func scanPreprocessed(g *Gen, o *Options, main string, text string) {
     for (_, h := range o.headers) { if (util.IsRegular(h)) localDirs.append(normPath(filepath.Dir(absPath(h)))); }
     for (_, line := range strings.Split(text, "\n")) {
         line = trimCR(line);
+        if (strings.HasPrefix(line, "#define __BIGGEST_ALIGNMENT__ ")) {
+            r := strconv.Atoi(strings.TrimSpace(line[len("#define __BIGGEST_ALIGNMENT__ "):]));
+            if (!r.hasError() && r.unwrap() > 0) g.biggestAlign = r.unwrap();
+        }
         if (strings.HasPrefix(line, "# ") && len(line) > 2 && line[2] >= '0' && line[2] <= '9') {
             q := strings.IndexByte(line, '"');
             e := strings.LastIndexByte(line, '"');
@@ -637,6 +692,18 @@ func probe(g *Gen, o *Options, dir string, base []string) string {
             vals.append(q);
         }
     }
+    tdefs := make([]*Tdef);
+    for (_, td := range g.tdefs) {
+        if (!td.aligned) continue;
+        q := parseCType(td.qual);
+        if (q.kind == 'f' || (q.kind == 'b' && q.name == "void")) continue;
+        idx := len(tdefs);
+        tdefs.append(td);
+        p := new(Probe);
+        p.owner = idx; p.kind = 't';
+        p.line = "enum { __oct_" + strconv.Itoa(idx) + " = _Alignof(" + td.name + ") };";
+        vals.append(p);
+    }
     vv, vwhy := runProbes(o, dir, base, vals);
     if (vwhy != "") return vwhy;
     if (len(shadowedVals) > 0) {
@@ -672,6 +739,12 @@ func probe(g *Gen, o *Options, dir string, base []string) string {
             or := strconv.Atoi(o);
             if (!or.hasError()) r.offs[f] = or.unwrap();
         }
+    }
+    for (i, td := range tdefs) {
+        a, aok := vv["__oct_" + strconv.Itoa(i)];
+        if (!aok) continue;
+        ar := strconv.Atoi(a);
+        if (!ar.hasError() && ar.unwrap() > 0) td.cAlign = ar.unwrap();
     }
     probeAnonymous(g, o, dir, base, recs);
     probeBitfields(g, o, dir, base, recs);
@@ -1310,7 +1383,7 @@ func render(o *Options, gens []*Gen, args []string) string {
         }
     }
     for (_, sig := range groups) {
-        b.Add("\ntarget ").Add(selectors(targets, sets[sig])).Add(" {\n").Add(blocks[sig]).Add("}\n");
+        b.Add("\n@target(").Add(selectors(targets, sets[sig])).Add(") {\n").Add(blocks[sig]).Add("}\n");
     }
     // each entry once, labeled with its targets unless it applies to all
     skipped := make([]string);
