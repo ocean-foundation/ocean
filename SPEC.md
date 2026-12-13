@@ -2579,11 +2579,16 @@ through the C ABI.
   gives the address of a C function. On hosted targets, C may call it from any
   thread, including threads C created: such a call runs ordinary Ocean code
   (allocation, `defer`, `recover`), but that thread is not an Ocean thread, so
-  the `threads` APIs that need the calling thread's ID panic there. Bare-metal
-  targets (`none`, `vexv5`), like WebAssembly, use single-threaded runtime state
-  (no thread-local storage), so `extern func`s must not be entered concurrently
-  from multiple RTOS tasks or interrupt handlers without external
-  synchronization.
+  the `threads` APIs that need the calling thread's ID panic there. On
+  `armv7a-none` and WebAssembly, the runtime uses single-threaded state (no
+  thread-local storage), so `extern func`s must not be entered concurrently from
+  multiple tasks or interrupt handlers without external synchronization. On
+  `armv7a-vexv5`, the runtime obtains per-task state through a weak C hook
+  `void *oc_thread_state(void)` (defaulting to a single static buffer of
+  `size_t oc_thread_state_size(void)` bytes); an RTOS host such as PROS/FreeRTOS
+  may define a strong `oc_thread_state(void)` returning a zero-initialized,
+  8-byte-aligned buffer of at least `oc_thread_state_size()` bytes per task to
+  allow concurrent `extern func` calls across tasks.
 - It is a package-level declaration (§4.1) and shares the package namespace.
   It is **not exported to other packages** (§4.5), even when capitalized,
   unless declared `export extern func`; other packages then call it (and take
