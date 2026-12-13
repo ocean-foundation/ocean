@@ -17,9 +17,9 @@ static int integral(double f) {
     return (double)(int64_t)f == f;
 }
 typedef struct OcType OcType;
-typedef struct { const char *name; const OcType *type; int64_t offset, bitOffset, bits, valueParam, unitSize; } OcField;
+typedef struct { const char *name; const OcType *type; int64_t offset, bitOffset, bits, valueParam, unitSize, exported; } OcField;
 typedef struct { const char *name; int64_t nfields; const OcField *fields; } OcVariant;
-typedef struct { const char *name; void *fn; } OcMethod;
+typedef struct { const char *name; void *fn; int64_t exported, pkgId; } OcMethod;
 struct OcType {
     int64_t kind, size, align, bits, flags;
     const OcType *elem, *key;
@@ -31,7 +31,7 @@ struct OcType {
     const OcType *under;
 };
 enum { K_INT = 1, K_FLOAT, K_BOOL, K_STRING, K_PTR, K_DYN, K_ARRAY, K_BUFFER, K_MAP, K_STRUCT, K_ENUM, K_IFACE, K_FUNC, K_BUFLIST, K_CELLLIST, K_ENVPIN, K_RESULTESC };
-enum { F_SIGNED = 1, F_OWNED = 2, F_VARW = 4, F_MIXED = 8, F_NAMED = 16, F_UNION = 32 };
+enum { F_SIGNED = 1, F_OWNED = 2, F_VARW = 4, F_MIXED = 8, F_NAMED = 16, F_UNION = 32, F_CFUNC = 64, F_BFLOAT = 128, F_ABI = 256 };
 
 typedef struct OcArr { int64_t len, cap; char *data; int64_t align; } OcArr;
 typedef struct { const OcType *t; void *data; } OcAny;
@@ -1828,59 +1828,67 @@ OcArr *oc_map_keys(OcMap *m, const OcType *kt) { return map_side(m, kt, 1); }
 OcArr *oc_map_values(OcMap *m, const OcType *vt) { return map_side(m, vt, 0); }
 
 /* ---------------- reflection ---------------- */
-typedef struct { OcArr *name; OcAny value; } OcReflectField;
-static void *field_block(int64_t n) {
+typedef struct { OcArr *name; OcAny value; } OcReflectFieldV1;
+typedef struct { OcArr *name; OcAny value; uint8_t exported; } OcReflectFieldV2;
+static void *field_block(int64_t n, size_t elem_size) {
     if (n < 0) __builtin_trap();
-    int64_t payload = checked_i64_mul(n, (int64_t)sizeof(OcReflectField));
+    int64_t payload = checked_i64_mul(n, (int64_t)elem_size);
     char *r = oc_alloc(checked_i64_add(8, payload));
     *(int64_t *)r = payload;
     return r;
 }
-void *oc_reflect_fields(const OcType *t, const void *data) {
-    if (!t) return field_block(0);
+void *oc_reflect_fields(const OcType *t, const void *data, int64_t with_exported) {
+    size_t elem_size = with_exported ? sizeof(OcReflectFieldV2) : sizeof(OcReflectFieldV1);
+    if (!t) return field_block(0, elem_size);
     if (t->kind == K_STRUCT) {
-        OcReflectField *out = (OcReflectField *)((char *)field_block(t->nfields) + 8);
+        char *blk = field_block(t->nfields, elem_size);
+        char *base = blk + 8;
         for (int64_t i = 0; i < t->nfields; i++) {
             const OcField *f = &t->fields[i];
-            out[i].name = oc_str_c(f->name);
-            out[i].value.t = f->type;
+            OcReflectFieldV1 *slot = (OcReflectFieldV1 *)(base + (size_t)i * elem_size);
+            slot->name = oc_str_c(f->name);
+            slot->value.t = f->type;
             if (f->bits) {
                 _Alignas(16) char stack_tmp[16] = {0};
                 char *tmp = f->type->size > 16 ? oc_alloc(f->type->size) : stack_tmp;
                 read_bits(data, f, tmp, f->type);
-                out[i].value.data = oc_box(f->type, tmp);
+                slot->value.data = oc_box(f->type, tmp);
                 if (tmp != stack_tmp) oc_free(tmp);
             }
             else if (f->type->kind == K_IFACE) {
                 OcAligned al; void *q = aligned_in(&al, (const char *)data + f->offset, f->type);
-                oc_copy(&out[i].value, q, f->type);
+                oc_copy(&slot->value, q, f->type);
                 aligned_out(&al, NULL, f->type, 0);
             }
             else {
                 OcAligned al; void *q = aligned_in(&al, (const char *)data + f->offset, f->type);
-                out[i].value.data = oc_box(f->type, q);
+                slot->value.data = oc_box(f->type, q);
                 aligned_out(&al, NULL, f->type, 0);
             }
+            if (with_exported) ((OcReflectFieldV2 *)slot)->exported = f->exported ? 1 : 0;
         }
-        return (char *)out - 8;
+        return blk;
     }
     if (t->kind == K_ENUM) {
         int64_t tag = *(const int64_t *)data;
-        if (tag < 0 || tag >= t->nvariants) return field_block(0);
+        if (tag < 0 || tag >= t->nvariants) return field_block(0, elem_size);
         const OcVariant *v = &t->variants[tag];
-        OcReflectField *out = (OcReflectField *)((char *)field_block(v->nfields) + 8);
+        char *blk = field_block(v->nfields, elem_size);
+        char *base = blk + 8;
         for (int64_t i = 0; i < v->nfields; i++) {
             const OcField *f = &v->fields[i];
-            out[i].name = f->name && f->name[0] && !(f->name[0] >= '0' && f->name[0] <= '9') ? oc_str_c(f->name) : NULL;
+            OcReflectFieldV1 *slot = (OcReflectFieldV1 *)(base + (size_t)i * elem_size);
+            slot->name = f->name && f->name[0] && !(f->name[0] >= '0' && f->name[0] <= '9') ? oc_str_c(f->name) : NULL;
             const char *p = (const char *)data + t->payloadOffset + f->offset;
             OcAligned al; void *q = aligned_in(&al, p, f->type);
-            if (f->type->kind == K_IFACE) oc_copy(&out[i].value, q, f->type);
-            else { out[i].value.t = f->type; out[i].value.data = oc_box(f->type, q); }
+            if (f->type->kind == K_IFACE) oc_copy(&slot->value, q, f->type);
+            else { slot->value.t = f->type; slot->value.data = oc_box(f->type, q); }
             aligned_out(&al, NULL, f->type, 0);
+            if (with_exported) ((OcReflectFieldV2 *)slot)->exported = 1;
         }
-        return (char *)out - 8;
+        return blk;
     }
-    return field_block(0);
+    return field_block(0, elem_size);
 }
 int64_t oc_reflect_is_struct(const OcType *t) { return t && t->kind == K_STRUCT; }
 int64_t oc_reflect_is_enum(const OcType *t) { return t && t->kind == K_ENUM; }

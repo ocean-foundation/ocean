@@ -6,7 +6,7 @@
 #include <ffi.h>
 
 typedef struct OcType OcType;
-typedef struct { const char *name; const OcType *type; int64_t offset, bitOffset, bits, valueParam, unitSize; } OcField;
+typedef struct { const char *name; const OcType *type; int64_t offset, bitOffset, bits, valueParam, unitSize, exported; } OcField;
 struct OcType {
     int64_t kind, size, align, bits, flags;
     const OcType *elem, *key;
@@ -16,7 +16,7 @@ struct OcType {
 typedef struct { const OcType *t; void *data; } OcAny;
 typedef struct OcArr { int64_t len, cap; char *data; } OcArr;
 enum { K_INT = 1, K_FLOAT, K_BOOL, K_STRING, K_PTR, K_DYN, K_ARRAY, K_BUFFER, K_MAP, K_STRUCT, K_ENUM, K_IFACE, K_FUNC, K_BUFLIST };
-enum { F_SIGNED = 1, F_UNION = 32, F_CFUNC = 64 };
+enum { F_SIGNED = 1, F_UNION = 32, F_CFUNC = 64, F_BFLOAT = 128, F_ABI = 256 };
 /* slot kinds: 1 i32, 2 i64, 3 double, 4 float, 5 pointer, 6 i8, 7 i16, 8 u8, 9 u16, 10 u32, 11 struct (by address), 0 void */
 static ffi_type *slot_type(int64_t k) {
     switch (k) {
@@ -94,6 +94,7 @@ static void add_member(const OcType *t, int64_t offset, ffi_type ***elems, size_
 static ffi_type *struct_type(const OcType *t, Pool *pool, int depth) {
     if (depth > 64) bad_struct(pool, "a struct nests too deeply to be passed through a run-time variadic expansion");
     if (t->flags & F_UNION) bad_struct(pool, "a union cannot be passed through a run-time variadic expansion; pass a pointer");
+    if (t->flags & F_ABI) bad_struct(pool, "a struct with @abi cannot be passed through a run-time variadic expansion; pass a pointer");
     if (t->nfields == 0) bad_struct(pool, "an empty struct cannot be passed through a run-time variadic expansion");
     size_t cap = 8, n = 0;
     ffi_type **elems = pool_alloc(pool, cap, sizeof(ffi_type *));
