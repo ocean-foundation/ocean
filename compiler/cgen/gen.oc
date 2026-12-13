@@ -34,7 +34,7 @@ struct Rec {
 // where aligned/packed attributes move fields), or why it must be opaque.
 // mods and nats parallel lines: a field's modifiers and natural alignment
 // (0 for padding and comment lines).
-struct Plan { lines []string; mods []string; nats []int; why string; align int; recAlign int; padded bool; modified bool; names map[string]bool; }
+struct Plan { lines []string; mods []string; nats []int; why string; align int; recAlign int; padded bool; modified bool; unresolvedFieldAlign bool; names map[string]bool; }
 
 // fieldMods spells the modifiers that give a field of natural alignment a
 // the alignment e: @pack, @align(n), or both.
@@ -63,22 +63,35 @@ func hasAttrKind(node *J, kind string) bool {
     return false;
 }
 
-// alignedAttrValue returns (hasAlignedAttr, explicitValueOrZero) for a Clang AST node.
-func alignedAttrValue(node *J) (bool, int) {
-    if (none(node)) return false, 0;
+// alignedAttrValue returns (hasAlignedAttr, effectiveValueOrZero, hasUnresolvedTypeOperand)
+// for a Clang AST node. Argument-less __attribute__((aligned)) resolves to biggestAlign.
+func alignedAttrValue(node *J, biggestAlign int) (bool, int, bool) {
+    if (none(node)) return false, 0, false;
     has := false;
     best := 0;
+    unresolved := false;
     for (_, c := range node.inner()) {
         if (c.str("kind") != "AlignedAttr") continue;
         has = true;
-        for (_, ch := range c.inner()) {
+        in := c.inner();
+        if (len(in) == 1 && in[0].str("kind") == "") {
+            // Argument-less __attribute__((aligned)) uses __BIGGEST_ALIGNMENT__.
+            if (biggestAlign > best) best = biggestAlign;
+            continue;
+        }
+        foundExpr := false;
+        for (_, ch := range in) {
             if (ch.str("kind") == "ConstantExpr") {
                 r := strconv.Atoi(ch.str("value"));
-                if (!r.hasError() && r.unwrap() > best) best = r.unwrap();
+                if (!r.hasError() && r.unwrap() > 0) {
+                    foundExpr = true;
+                    if (r.unwrap() > best) best = r.unwrap();
+                }
             }
         }
+        if (!foundExpr) unresolved = true;
     }
-    return has, best;
+    return has, best, unresolved;
 }
 
 struct Enm { id string; tag string; node *J; own bool; order int; alias string; needed bool; kind int; }   // kind: probed C integer type (macroType codes), 0 = unknown (int)
@@ -95,6 +108,7 @@ struct Gen {
     raw bool;
     pkg string;
     ptrSize int;
+    biggestAlign int;
     recs map[string]*Rec;       // by id
     recTags map[string]*Rec;    // "s:tag" / "u:tag" -> the defining record (or first declaration)
     enums map[string]*Enm;
@@ -167,6 +181,7 @@ func newGen(target util.Target, raw bool) *Gen {
     g.target = target;
     g.raw = raw;
     g.ptrSize = target.Wasm() ? 4 : 8;
+    g.biggestAlign = 16;
     g.labels = make(map[string]string);
     g.fsigs = make(map[string]*FSig);
     g.ctypes = make(map[string]string);
@@ -234,7 +249,7 @@ func (g *Gen) collectDecl(d *J, own bool) {
     if (kind == "TypedefDecl") {
         t := new(Tdef);
         t.name = d.str("name"); t.qual = d.qualType(); t.node = d; t.own = own; t.order = g.order;
-        hasAl, alVal := alignedAttrValue(d);
+        hasAl, alVal, _ := alignedAttrValue(d, g.biggestAlign);
         t.aligned = hasAl; t.cAlign = alVal;
         decl := findDecl(d);
         // only a typedef of the tag itself names it (not of a pointer to it)
@@ -871,7 +886,7 @@ func (g *Gen) abiSafe(r *Rec, depth int) bool {
     if (busy) return false;
     if (r.probed) {
         p := g.plan(r, depth);
-        if (p.why != "" || p.align != r.align) return false;
+        if (p.why != "" || p.align != r.align || (p.unresolvedFieldAlign && p.recAlign > 0)) return false;
     }
     pending := "";
     for (_, f := range r.node.inner()) {
@@ -909,7 +924,14 @@ func (g *Gen) recordOf(t *CT, hint string) *Rec {
 func (g *Gen) oceanAlign(t *CT, hint string, depth int) int {
     for (t.kind == 'a') t = t.elem;
     r := g.recordOf(t, hint);
-    if (!noneRec(r) && depth < 64) return g.plan(r, depth + 1).align;
+    if (!noneRec(r) && depth < 64) {
+        if (busy, _ := g.planning[r.id]; busy) {
+            if (r.probed) return opaqueAlign(r.size, r.align);
+            s, a, ok := g.recSizeAlign(r, depth + 1);
+            return ok ? opaqueAlign(s, a) : 1;
+        }
+        return g.plan(r, depth + 1).align;
+    }
     _, a, ok := g.sizeAlign(t, hint, depth + 1);
     if (!ok || a < 1) return 1;
     // varint(128), f80 and f128 (and complex<T> of the floats) are 16-aligned,
@@ -1002,7 +1024,8 @@ func (g *Gen) plan(r *Rec, depth int) *Plan {
         a := g.oceanAlign(vt, hint, depth);
         e := a;
         fPacked := recPacked || hasAttrKind(f, "PackedAttr");
-        fHasAl, fAlVal := alignedAttrValue(f);
+        fHasAl, fAlVal, fUnresAl := alignedAttrValue(f, g.biggestAlign);
+        if (fUnresAl && (fAlVal == 0 || (r.probed && fAlVal < r.align))) p.unresolvedFieldAlign = true;
         tCa, _, tAlt := g.typeAlteredAlign(vt, depth + 1);
         fc := 0;
         if (fPacked) {
