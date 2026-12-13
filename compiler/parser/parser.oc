@@ -22,9 +22,15 @@ struct Parser {
     fix bool;
     migrate bool;
     inactiveTarget int;
+    targetMask int;
     rewrites []*FixRewrite;
+    migrateImports []*ast.Node;
+    migrateImportMasks []int;
+    migrateAliases []*ast.Node;
+    migrateAliasMasks []int;
     migrateTests []*ast.Node;
     migrateTestOffs []int;
+    migrateTestMasks []int;
     known map[string]bool;
     typeParamNames []string;
     shadows []map[string]bool;
@@ -129,6 +135,7 @@ func ParseForFix(src *ast.Source, diags *diag.List, known map[string]bool) []*Fi
 func ParseForMigrate(src *ast.Source, diags *diag.List) []*FixRewrite {
     p := new(Parser);
     p.src = src; p.toks = src.tokens; p.diags = diags; p.recover = true; p.migrate = true;
+    p.targetMask = allTargetsMask();
     pkgStart := tok(p).off;
     pkgAttrs := parseAttributes(p);
     if (p.failed) { p.failed = false; return p.rewrites; }
@@ -138,7 +145,15 @@ func ParseForMigrate(src *ast.Source, diags *diag.List) []*FixRewrite {
         suffix := legacyFileTarget(src.path);
         if (suffix != "") {
             recordSpan(p, pkgStart, pkgStart, "@target(" + suffix + ")\n");
+            knowns := util.KnownTargets();
+            m := 0;
+            for (ti := 0; ti < len(knowns); ti++) {
+                if (matchTargetTerm(knowns[ti], suffix, "")) m |= (1 << ti);
+            }
+            p.targetMask = m;
         }
+    } else {
+        p.targetMask = targetAttrsMask(pkgAttrs);
     }
     next(p);
     if (tk(p) == scanner.Kind.Ident) next(p);
@@ -153,20 +168,30 @@ func ParseForMigrate(src *ast.Source, diags *diag.List) []*FixRewrite {
     }
     popShadow(p);
     if (src.test && len(p.migrateTests) > 0) {
-        testingNames: map[string]bool;
-        dotTesting := false;
-        for (_, imp := range f.list2) {
-            if (imp.kind != ast.NK.Import || imp.text != "testing") continue;
-            if (imp.name == ".") dotTesting = true;
-            else if (imp.name == "") testingNames["testing"] = true;
-            else if (imp.name != "_") testingNames[imp.name] = true;
-        }
-        aliases: map[string]*ast.Node;
-        for (_, d := range f.list) {
-            if (d.kind == ast.NK.TypeDecl && d.flag && !ast.Nil(d.a)) aliases[d.name] = d.a;
-        }
+        ntargets := len(util.KnownTargets());
         for (i, d := range p.migrateTests) {
-            if (isLegacyTestingParam(d.list[0].a, aliases, testingNames, dotTesting)) {
+            cmask := p.migrateTestMasks[i];
+            matched := false;
+            for (ti := 0; ti < ntargets && !matched; ti++) {
+                bit := 1 << ti;
+                if ((cmask & bit) == 0) continue;
+                testingNames: map[string]bool;
+                dotTesting := false;
+                for (j, imp := range p.migrateImports) {
+                    if ((p.migrateImportMasks[j] & bit) == 0) continue;
+                    if (imp.kind != ast.NK.Import || imp.text != "testing") continue;
+                    if (imp.name == ".") dotTesting = true;
+                    else if (imp.name == "") testingNames["testing"] = true;
+                    else if (imp.name != "_") testingNames[imp.name] = true;
+                }
+                aliases: map[string]*ast.Node;
+                for (j, ad := range p.migrateAliases) {
+                    if ((p.migrateAliasMasks[j] & bit) == 0) continue;
+                    aliases[ad.name] = ad.a;
+                }
+                if (isLegacyTestingParam(d.list[0].a, aliases, testingNames, dotTesting)) matched = true;
+            }
+            if (matched) {
                 off := p.migrateTestOffs[i];
                 indent := lineIndentAt(p.src.text, off);
                 recordSpan(p, off, off, "@test\n" + indent);
@@ -402,25 +427,43 @@ func recoverInBlock(p *Parser, start int) {
     }
 }
 
-func parseTopLevelTargetBody(p *Parser, f *ast.Node, active bool) {
+func parseTopLevelTargetBody(p *Parser, f *ast.Node, active bool, blockMask int) {
     p.depth++;
     if (p.depth > 400) { err(p, "Parser nesting limit exceeded"); p.depth--; return; }
-    dest := (active || p.migrate) ? f : node(p, ast.NK.File);
+    dest := active ? f : node(p, ast.NK.File);
+    prevMask := p.targetMask;
+    p.targetMask = prevMask & blockMask;
     if (!active) p.inactiveTarget++;
     for (!is(p, scanner.Kind.RBrace) && !is(p, scanner.Kind.EOF)) {
         start := p.pos;
         topLevel(p, dest);
         if (p.failed) {
-            if (!p.recover) { if (!active) p.inactiveTarget--; p.depth--; return; }
+            if (!p.recover) { if (!active) p.inactiveTarget--; p.targetMask = prevMask; p.depth--; return; }
             p.anyError = true;
             p.failed = false;
             recoverInBlock(p, start);
         }
     }
     if (!active) p.inactiveTarget--;
+    p.targetMask = prevMask;
     p.depth--;
     if (!accept(p, scanner.Kind.RBrace)) { err(p, "Expected '}' to close target block"); return; }
     accept(p, scanner.Kind.Semi);
+}
+
+func recordMigrateImports(p *Parser, dest *ast.Node, before int, mask int) {
+    if (!p.migrate) return;
+    for (i := before; i < len(dest.list2); i++) {
+        p.migrateImports.append(dest.list2[i]);
+        p.migrateImportMasks.append(mask);
+    }
+}
+
+func recordMigrateDecl(p *Parser, d *ast.Node, mask int) {
+    if (p.migrate && !ast.Nil(d) && d.kind == ast.NK.TypeDecl && d.flag && !ast.Nil(d.a)) {
+        p.migrateAliases.append(d);
+        p.migrateAliasMasks.append(mask);
+    }
 }
 
 func topLevel(p *Parser, f *ast.Node) {
@@ -436,7 +479,7 @@ func topLevel(p *Parser, f *ast.Node) {
         if (k == scanner.Kind.LBrace) {
             if (len(attrs) == 1 && attrs[0].name == "target") {
                 next(p);
-                parseTopLevelTargetBody(p, f, attrs[0].flag);
+                parseTopLevelTargetBody(p, f, attrs[0].flag, attrs[0].ival);
                 return;
             }
             err(p, "Only a lone '@target(...)' attribute may prefix a '{ ... }' block");
@@ -445,22 +488,38 @@ func topLevel(p *Parser, f *ast.Node) {
         if (k == scanner.Kind.KwImport) {
             if (!validateAttrs(p, attrs, "import")) return;
             active := targetAttrsMatch(attrs);
-            dest := (active || p.migrate) ? f : node(p, ast.NK.File);
+            effMask := p.targetMask & targetAttrsMask(attrs);
+            dest := active ? f : node(p, ast.NK.File);
+            before := len(dest.list2);
             importDecl(p, dest, attrs);
+            recordMigrateImports(p, dest, before, effMask);
             return;
         }
         if (k == scanner.Kind.KwPackage) { err(p, "Duplicate package declaration"); return; }
         active := targetAttrsMatch(attrs);
+        effMask := p.targetMask & targetAttrsMask(attrs);
+        savedMask := p.targetMask;
+        p.targetMask = effMask;
         if (!active) p.inactiveTarget++;
         d := declarationWithAttrs(p, true, attrs, attrsStart);
         if (!active) p.inactiveTarget--;
-        if (!ast.Nil(d)) { if (active || p.migrate) f.list.append(d); return; }
+        p.targetMask = savedMask;
+        if (!ast.Nil(d)) {
+            recordMigrateDecl(p, d, effMask);
+            if (active) f.list.append(d);
+            return;
+        }
         if (p.failed) return;
         err(p, "Attributes are not allowed on this construct");
         return;
     }
     k := tk(p);
-    if (k == scanner.Kind.KwImport) { importDecl(p, f, make([]*ast.Node)); return; }
+    if (k == scanner.Kind.KwImport) {
+        before := len(f.list2);
+        importDecl(p, f, make([]*ast.Node));
+        recordMigrateImports(p, f, before, p.targetMask);
+        return;
+    }
     if (k == scanner.Kind.KwPackage) { err(p, "Duplicate package declaration"); return; }
     if (k == scanner.Kind.Semi) { next(p); return; }
     if (k == scanner.Kind.KwReturn) { err(p, "Return is only allowed inside a function"); return; }
@@ -472,14 +531,14 @@ func topLevel(p *Parser, f *ast.Node) {
     if (k == scanner.Kind.KwAsm) { err(p, "asm blocks are only allowed inside functions"); return; }
     if (k == scanner.Kind.KwConst) { err(p, "const qualifies a type: declare an immutable global as name: const T = value;"); return; }
     if (isTargetBlock(p)) {
-        active := targetHeader(p);
+        active, blockMask := targetHeaderMask(p);
         if (p.failed) return;
-        parseTopLevelTargetBody(p, f, active);
+        parseTopLevelTargetBody(p, f, active, blockMask);
         return;
     }
     if (isIdent(p, "forward") && peek(p, 1) == scanner.Kind.KwPanic) { err(p, "Forward panic is only allowed inside a function"); return; }
     d := declarationWithAttrs(p, true, make([]*ast.Node), tok(p).off);
-    if (!ast.Nil(d)) { f.list.append(d); return; }
+    if (!ast.Nil(d)) { recordMigrateDecl(p, d, p.targetMask); f.list.append(d); return; }
     if (p.failed) return;
     // Any other statement at file scope.
     s := statement(p);
@@ -534,6 +593,7 @@ func declarationWithAttrs(p *Parser, top bool, attrs []*ast.Node, attrsStart int
             ast.Nil(findAttrIn(attrs, "test")) && ast.Nil(findAttrIn(attrs, "private"))) {
             p.migrateTests.append(d);
             p.migrateTestOffs.append(attrsStart);
+            p.migrateTestMasks.append(p.targetMask);
         }
         return d;
     }
@@ -1577,16 +1637,21 @@ func targetPlatform(s string) bool { return s == "linux" || s == "macos" || s ==
 // targetHeader consumes legacy `target selectors {` (deprecated in v0.6.0,
 // removed in v0.6.1) and reports whether the block applies to the build target.
 func targetHeader(p *Parser) bool {
+    matched, _ := targetHeaderMask(p);
+    return matched;
+}
+
+func targetHeaderMask(p *Parser) (bool, int) {
     tgtTok := tok(p);
     next(p);
     selStart := tok(p).off;
-    matched := parseTargetSelectors(p, false);
-    if (p.failed) return false;
+    matched, mask := parseTargetSelectorsMask(p, false);
+    if (p.failed) return false, 0;
     selEnd := p.pos > 0 ? p.toks[p.pos - 1].end : selStart;
-    if (!accept(p, scanner.Kind.LBrace)) { err(p, "Expected '{' after target selectors"); return false; }
+    if (!accept(p, scanner.Kind.LBrace)) { err(p, "Expected '{' after target selectors"); return false, 0; }
     warnLegacy(p, tgtTok, "'target ... { ... }' is deprecated; use '@target(...) { ... }' (run 'ocean migrate v0.6.0')");
     if (p.migrate && selEnd > selStart) {
         recordSpan(p, tgtTok.off, selEnd, "@target(" + p.src.text[selStart:selEnd] + ")");
     }
-    return matched;
+    return matched, mask;
 }
