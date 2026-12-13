@@ -33,14 +33,14 @@ struct Rec {
 // where aligned/packed attributes move fields), or why it must be opaque.
 // mods and nats parallel lines: a field's modifiers and natural alignment
 // (0 for padding and comment lines).
-struct Plan { lines []string; mods []string; nats []int; why string; align int; padded bool; modified bool; names map[string]bool; }
+struct Plan { lines []string; mods []string; nats []int; why string; align int; recAlign int; padded bool; modified bool; names map[string]bool; }
 
 // fieldMods spells the modifiers that give a field of natural alignment a
-// the alignment e: pack, align(n), or both.
+// the alignment e: @pack, @align(n), or both.
 func fieldMods(e int, a int) string {
     if (e == a) return "";
-    if (e > a) return "align(" + strconv.Itoa(e) + ") ";
-    return e == 1 ? "pack " : "pack align(" + strconv.Itoa(e) + ") ";
+    if (e > a) return "@align(" + strconv.Itoa(e) + ") ";
+    return e == 1 ? "@pack " : "@pack @align(" + strconv.Itoa(e) + ") ";
 }
 
 // placeAlign is the alignment that puts a field of natural alignment a
@@ -48,12 +48,31 @@ func fieldMods(e int, a int) string {
 // it does, else the smallest that does (0 if none up to 4096 does).
 func placeAlign(cur int, o int, a int, ra int) int {
     if (roundUp(cur, a) == o && a <= ra) return a;
+    if (cur == 0 && o == 0 && a > ra && ra >= 1 && ra <= 4096) return ra;
     for (e := 1; e <= 4096 && e <= ra; e *= 2) { if (roundUp(cur, e) == o) return e; }
     return 0;
 }
 
+// alignedAttrValue returns (hasAlignedAttr, explicitValueOrZero) for a Clang AST node.
+func alignedAttrValue(node *J) (bool, int) {
+    if (none(node)) return false, 0;
+    has := false;
+    best := 0;
+    for (_, c := range node.inner()) {
+        if (c.str("kind") != "AlignedAttr") continue;
+        has = true;
+        for (_, ch := range c.inner()) {
+            if (ch.str("kind") == "ConstantExpr") {
+                r := strconv.Atoi(ch.str("value"));
+                if (!r.hasError() && r.unwrap() > best) best = r.unwrap();
+            }
+        }
+    }
+    return has, best;
+}
+
 struct Enm { id string; tag string; node *J; own bool; order int; alias string; needed bool; kind int; }   // kind: probed C integer type (macroType codes), 0 = unknown (int)
-struct Tdef { name string; qual string; node *J; own bool; order int; recId string; enumId string; }
+struct Tdef { name string; qual string; node *J; own bool; order int; recId string; enumId string; aligned bool; cAlign int; }
 
 // A Macro is an object-like #define from an own header.
 struct Macro { name string; body string; kind int; value string; ok bool; units int; }   // units: a wide string's length
@@ -205,6 +224,8 @@ func (g *Gen) collectDecl(d *J, own bool) {
     if (kind == "TypedefDecl") {
         t := new(Tdef);
         t.name = d.str("name"); t.qual = d.qualType(); t.node = d; t.own = own; t.order = g.order;
+        hasAl, alVal := alignedAttrValue(d);
+        t.aligned = hasAl; t.cAlign = alVal;
         decl := findDecl(d);
         // only a typedef of the tag itself names it (not of a pointer to it)
         // (an _Atomic one keeps its qualifier: Clang may widen it)
@@ -484,6 +505,11 @@ func (g *Gen) oType(t *CT, hint string, byValue bool) (string, string) {
         // a const pointee (const T *, const T (*)[N], or through typedefs)
         // is read-only: *const T, buffer<const i8>, *const void
         ro := g.constStorage(e);
+        c := ro ? "const " : "";
+        // a pointer to a type whose C alignment differs from its Ocean target
+        // type (over-aligned or under-aligned typedef, or array thereof) is
+        // translated as *void / *const void (SPEC §11.10).
+        if (_, _, alt := g.typeAlteredAlign(e, 0); alt) return "*" + c + "void", "";
         for (e.kind == 'n') {
             td, ok := g.typedefType(e.name);
             if (!ok) break;
@@ -492,7 +518,6 @@ func (g *Gen) oType(t *CT, hint string, byValue bool) (string, string) {
             if (td.own && g.aliasable(td) && q.kind != 'f') break;
             e = q;
         }
-        c := ro ? "const " : "";
         if (e.kind == 'b' && (e.name == "char" || e.name == "schar")) return "buffer<" + c + "i8>", "";
         if (e.kind == 'b' && e.name == "uchar") return "buffer<" + c + "u8>", "";
         if (e.kind == 'b' && e.name == "void") return "*" + c + "void", "";
@@ -553,9 +578,11 @@ func (g *Gen) inlined(r *Rec) bool {
 }
 
 func (g *Gen) inlineText(r *Rec) string {
+    p := g.plan(r, 0);
     b: util.Buf;
+    if (p.recAlign > 0) b.Add("@align(").AddInt(p.recAlign).Add(") ");
     b.Add(r.isUnion ? "union {\n" : "struct {\n");
-    for (_, f := range g.plan(r, 0).lines) b.Add("    ").Add(strings.ReplaceAll(f, "\n", "\n    ")).Add("\n");
+    for (_, f := range p.lines) b.Add("    ").Add(strings.ReplaceAll(f, "\n", "\n    ")).Add("\n");
     b.Add("}");
     return b.String();
 }
@@ -731,8 +758,24 @@ func storage(size int, align int) string {
     if (size <= 0) return "_opaque u8;";
     a := storageAlign(size, align);
     elem := a == 8 ? "u64" : a == 4 ? "u32" : a == 2 ? "u16" : "u8";
-    mods := opaqueAlign(size, align) > a ? "align(" + strconv.Itoa(opaqueAlign(size, align)) + ") " : "";
+    mods := opaqueAlign(size, align) > a ? "@align(" + strconv.Itoa(opaqueAlign(size, align)) + ") " : "";
     return mods + "_opaque buffer<" + elem + ", " + strconv.Itoa(size / a) + ">;";
+}
+
+// typeAlteredAlign reports whether t (or an array element type through typedefs)
+// carries an explicit C aligned attribute changing alignment from its Ocean type.
+func (g *Gen) typeAlteredAlign(t *CT, depth int) (int, int, bool) {
+    if (depth > 64) return 0, 0, false;
+    if (t.kind == 'a') return g.typeAlteredAlign(t.elem, depth + 1);
+    if (t.kind != 'n') return 0, 0, false;
+    td, ok := g.typedefType(t.name);
+    if (!ok) return 0, 0, false;
+    if (td.aligned && td.cAlign > 0) {
+        oa := g.oceanAlign(parseCType(td.qual), "", depth + 1);
+        if (td.cAlign != oa) return td.cAlign, oa, true;
+    }
+    if (td.recId != "" || td.enumId != "") return 0, 0, false;
+    return g.typeAlteredAlign(parseCType(td.qual), depth + 1);
 }
 
 // opaqueAlign is the alignment of opaque storage: its element's, raised by
@@ -944,10 +987,15 @@ func (g *Gen) plan(r *Rec, depth int) *Plan {
         if (w != "") { p.why = "field " + fname + ": " + w; break; }
         a := g.oceanAlign(vt, hint, depth);
         e := a;
+        fHasAl, fAlVal := alignedAttrValue(f);
+        tCa, _, tAlt := g.typeAlteredAlign(vt, depth + 1);
+        fc := tAlt ? tCa : 0;
+        if (fHasAl && fAlVal > fc) fc = fAlVal;
         if (r.probed) {
             if (r.isUnion) {
                 if (s > cur) cur = s;
-                if (a > r.align) e = r.align;   // a packed union
+                if (fc > 0 && fc <= r.align && fc <= 4096) e = fc;
+                else if (a > r.align) e = r.align;   // a packed union
             } else {
                 o := roundUp(cur, a);
                 nested, isRec := g.recs[hint];
@@ -969,13 +1017,22 @@ func (g *Gen) plan(r *Rec, depth int) *Plan {
                     if (cname != "" && has) o = fo;
                 }
                 if (o < cur) { p.why = "field " + fname + " overlaps the previous field"; break; }
-                e = placeAlign(cur, o, a, r.align);
-                if (e == 0) {
-                    // no alignment up to 4096 lands the field there: pad up to it
-                    p.lines.append("_ buffer<u8, " + strconv.Itoa(o - cur) + ">;");
-                    p.mods.append(""); p.nats.append(0);
-                    p.padded = true;
-                    e = o % a == 0 && a <= r.align ? a : 1;
+                if (fc > 0 && fc != a && fc <= r.align && fc <= 4096 && o % fc == 0) {
+                    if (roundUp(cur, fc) != o) {
+                        p.lines.append("_ buffer<u8, " + strconv.Itoa(o - cur) + ">;");
+                        p.mods.append(""); p.nats.append(0);
+                        p.padded = true;
+                    }
+                    e = fc;
+                } else {
+                    e = placeAlign(cur, o, a, r.align);
+                    if (e == 0) {
+                        // no alignment up to 4096 lands the field there: pad up to it
+                        p.lines.append("_ buffer<u8, " + strconv.Itoa(o - cur) + ">;");
+                        p.mods.append(""); p.nats.append(0);
+                        p.padded = true;
+                        e = o % a == 0 && a <= r.align ? a : 1;
+                    }
                 }
                 cur = o + s;
             }
@@ -986,16 +1043,13 @@ func (g *Gen) plan(r *Rec, depth int) *Plan {
         p.mods.append(fieldMods(e, a)); p.nats.append(a);
     }
     if (bs.active) { cur = bs.end(); bs.active = false; }
-    // a stricter C alignment (an aligned attribute on the record, or a
-    // bitfield's declared type) goes on the first non-comment line, at offset 0,
-    // where raising it moves nothing: a later field would move to the alignment
+    // A stricter C alignment on the record itself (an aligned attribute on the
+    // record, or a bitfield's declared type) becomes record-level @align(n) so
+    // AArch64 Linux distinguishes record-level vs field-level alignment (§11.6).
     first := -1;
     for (i, na := range p.nats) { if (na != -2) { first = i; break; } }
-    if (p.why == "" && r.probed && p.align < r.align && r.align <= 4096 && first >= 0) {
-        fa := p.nats[first];
-        al := strconv.Itoa(r.align);
-        // a packed bitfield unit takes exactly that alignment, and so does padding
-        p.mods[first] = fa < 0 ? "pack align(" + al + ") " : fa == 0 ? "align(" + al + ") " : fieldMods(r.align, fa);
+    if (p.why == "" && r.probed && p.align < r.align && r.align <= 4096) {
+        p.recAlign = r.align;
         p.align = r.align;
         p.modified = true;
     }
@@ -1005,16 +1059,8 @@ func (g *Gen) plan(r *Rec, depth int) *Plan {
             // trailing padding from aligned or packed attributes on the record
             n := r.isUnion ? r.size : r.size - cur;
             p.lines.append("_ buffer<u8, " + strconv.Itoa(n) + ">;");
-            padMod := "";
-            if (first < 0) {
-                first = len(p.mods);
-                if (p.align < r.align && r.align <= 4096 && r.size % r.align == 0) {
-                    padMod = "align(" + strconv.Itoa(r.align) + ") ";
-                    p.align = r.align;
-                    p.modified = true;
-                }
-            }
-            p.mods.append(padMod); p.nats.append(0);
+            if (first < 0) first = len(p.mods);
+            p.mods.append(""); p.nats.append(0);
             p.padded = true;
         }
     }
@@ -1084,11 +1130,11 @@ func (g *Gen) planBitfield(p *Plan, f *J, hint string, at int, bs *BitState, cur
         chunk := gap < room ? gap : room;
         if (chunk <= 0) chunk = gap < 64 ? gap : 64;
         bs.place(chunk);
-        p.lines.append("_ " + padBitsType(chunk) + " : " + strconv.Itoa(chunk) + ";"); p.mods.append("pack "); p.nats.append(-1);
+        p.lines.append("_ " + padBitsType(chunk) + " : " + strconv.Itoa(chunk) + ";"); p.mods.append("@pack "); p.nats.append(-1);
         gap -= chunk;
     }
     if (bs.place(width) != at) return "bitfield " + name + " cannot be placed at its C bit offset";
-    p.lines.append(g.fieldIdent(p, name) + " " + t + " : " + strconv.Itoa(width) + ";"); p.mods.append("pack "); p.nats.append(-1);
+    p.lines.append(g.fieldIdent(p, name) + " " + t + " : " + strconv.Itoa(width) + ";"); p.mods.append("@pack "); p.nats.append(-1);
     p.modified = true;
     return "";
 }
@@ -1179,6 +1225,7 @@ func (g *Gen) recordText(r *Rec) string {
     if (r.probed && r.align > p.align) {
         b.Add("// C aligns ").Add(what).Add(" to ").Add(strconv.Itoa(r.align)).Add(" bytes; this Ocean type is aligned to ").Add(strconv.Itoa(p.align)).Add("\n");
     }
+    if (p.recAlign > 0) b.Add("@align(").AddInt(p.recAlign).Add(") ");
     b.Add(r.isUnion ? "union " : "struct ").Add(name).Add(" {\n");
     for (_, f := range p.lines) b.Add("    ").Add(strings.ReplaceAll(f, "\n", "\n    ")).Add("\n");
     b.Add("}");
@@ -1285,7 +1332,14 @@ func (g *Gen) generate() {
         name := g.nameFor("t:" + td.name, td.name);
         if (name == t) continue;
         g.aliasTypes[name] = t;
-        g.emit("t:" + td.name, 1, td.order, "type " + name + " = " + t + ";");
+        note := "";
+        if (td.aligned && td.cAlign > 0) {
+            oa := g.oceanAlign(parseCType(td.qual), "", 0);
+            if (td.cAlign != oa) {
+                note = "// C aligns " + td.name + " to " + strconv.Itoa(td.cAlign) + " bytes (Ocean " + t + " is aligned to " + strconv.Itoa(oa) + ")\n";
+            }
+        }
+        g.emit("t:" + td.name, 1, td.order, note + "type " + name + " = " + t + ";");
     }
 
     for (_, e := range g.sortedEnums()) {
@@ -1460,8 +1514,15 @@ func (g *Gen) noteLabel(d *J) {
     g.labels[d.str("name")] = m;
 }
 
-func validAsmLabel(label string) bool {
+func validAsmLabel(target util.Target, label string) bool {
     if (label == "") return false;
+    if (strings.HasPrefix(label, "ocean.")) return false;
+    if (target.Wasm() && label == "memory") return false;
+    if (target.system == "macos") {
+        if (label[0] == 'L' || label[0] == 'l') return false;
+    } else if (len(label) >= 2 && label[0] == '.' && label[1] == 'L') {
+        return false;
+    }
     for (i := 0; i < len(label); i++) {
         c := label[i];
         ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c == '.' || c == '@';
@@ -1470,33 +1531,33 @@ func validAsmLabel(label string) bool {
     return true;
 }
 
-// labelSuffix is the asm("...") suffix binding name's C symbol, or "".
-func (g *Gen) labelSuffix(name string) string {
+// labelPrefix is the @symbol("...") attribute binding name's C symbol, or "".
+func (g *Gen) labelPrefix(name string) string {
     l, ok := g.labels[name];
     if (!ok) return "";
-    return " asm(\"" + l + "\")";
+    return "@symbol(\"" + l + "\") ";
 }
 
 // symbolName gives the Ocean name of a C function or variable and the
-// asm("...") suffix binding its symbol. A C name that is an Ocean keyword or
+// @symbol("...") prefix binding its symbol. A C name that is an Ocean keyword or
 // type name (match, string) is declared under another name (match_) with a
-// label naming the C symbol, as the assembler spells it (_match on Mach-O).
+// @symbol naming the C symbol, as the assembler spells it (_match on Mach-O).
 func (g *Gen) symbolName(name string) (string, string) {
-    suffix := g.labelSuffix(name);
-    if (!scanner.IsKeyword(name) && !builtinTypeName(name)) return name, suffix;
-    if (suffix == "") suffix = " asm(\"" + (g.target.system == "macos" ? "_" : "") + name + "\")";
+    prefix := g.labelPrefix(name);
+    if (!scanner.IsKeyword(name) && !builtinTypeName(name)) return name, prefix;
+    if (prefix == "") prefix = "@symbol(\"" + (g.target.system == "macos" ? "_" : "") + name + "\") ";
     key := "c:" + name;
     n, ok := g.names[key];
-    if (ok) return n, suffix;
+    if (ok) return n, prefix;
     if (!noneNaming(g.shared)) {
         s, sok := g.shared.names[key];
-        if (sok && !isSet(g.taken, s)) { g.taken[s] = true; g.names[key] = s; return s, suffix; }
+        if (sok && !isSet(g.taken, s)) { g.taken[s] = true; g.names[key] = s; return s, prefix; }
     }
     n = name + "_";
     for (g.nameTaken(n, key) || g.cGlobal(n)) n += "_";
     g.taken[n] = true;
     g.names[key] = n;
-    return n, suffix;
+    return n, prefix;
 }
 
 // cGlobal reports whether a collected C function or variable has a name.
@@ -1519,8 +1580,11 @@ func lastDecls(ds []*J) []*J {
     return out;
 }
 
-// externKw is how a declaration starts: exported under its C name unless raw.
-func (g *Gen) externKw() string { return g.raw ? "extern " : "export extern "; }
+// externPrefix is how an extern declaration starts: @export (unless raw),
+// optional @thread_local, optional @symbol("..."), and extern.
+func (g *Gen) externPrefix(tls bool, symAttr string) string {
+    return (g.raw ? "" : "@export ") + (tls ? "@thread_local " : "") + symAttr + "extern ";
+}
 
 // function emits an extern declaration, exported (as pkg.name) unless raw.
 func (g *Gen) function(f *J) {
@@ -1532,7 +1596,7 @@ func (g *Gen) function(f *J) {
     }
     if (f.str("storageClass") == "static") { g.skip(what, "static (not linkable)"); return; }
     if (f.flag("inline") && hasBody(f)) { g.skip(what, "inline function"); return; }
-    if (l, has := g.labels[name]; has && !validAsmLabel(l)) { g.skip(what, "asm label \"" + l + "\" contains characters Ocean asm(...) does not allow"); return; }
+    if (l, has := g.labels[name]; has && !validAsmLabel(g.target, l)) { g.skip(what, "asm label \"" + l + "\" is not allowed by Ocean @symbol(...)"); return; }
     ft := parseCType(f.qualType());
     // declared through a function typedef (fn_t f;): use the desugared type
     if (ft.kind != 'f') ft = parseCType(f.get("type").str("desugaredQualType"));
@@ -1567,10 +1631,10 @@ func (g *Gen) function(f *J) {
     if (ft.variadic && len(types) == 0) { g.skip(what, "variadic without a fixed parameter"); return; }
     oname, label := g.symbolName(name);
     b: util.Buf;
-    b.Add(g.externKw()).Add(ret).Add(" ").Add(oname).Add("(");
+    b.Add(g.externPrefix(false, label)).Add(ret).Add(" ").Add(oname).Add("(");
     for (i, t := range types) { if (i > 0) b.Add(", "); b.Add(t).Add(" ").Add(names[i]); }
     if (ft.variadic) b.Add(", ...");
-    b.Add(")").Add(label).Add(";");
+    b.Add(");");
     g.emit("f:" + name, 3, 0, b.String());
     sig := new(FSig);
     sig.callee = "extern." + oname; sig.params = types; sig.ret = ret; sig.variadic = ft.variadic;
@@ -1621,7 +1685,6 @@ func (g *Gen) cValue(t *CT, result bool) (string, string) {
     if (!noneRec(r) && r.probed && r.size == 0) return "", "an empty struct (size 0 in C, which Ocean has no struct for) by value";
     if (!noneRec(r) && g.hasFlexArray(r, 0)) return "", "a record with a flexible array member by value";
     if (!noneRec(r) && (g.atomicFieldABIProblem(t, "") || !g.abiSafe(r, 0))) return "", "a record whose C layout or calling convention Ocean cannot reproduce by value";
-    if (!result && !noneRec(r) && g.alignRaisedParam(r)) return "", "on AArch64 Linux, a record of at most 16 bytes made 16-aligned by an aligned attribute, by value (Ocean's align(n) cannot say whether C put the attribute on the record or a field, which C passes differently)";
     s, w := g.oType(t, "", true);
     if (w != "") return "", w;
     if (s == "void" && !result) return "", "void parameter";
@@ -1694,31 +1757,19 @@ func (g *Gen) conventionProblem(cc string) string {
     return "calling convention " + cc + " (Ocean calls C functions with the target's default convention)";
 }
 
-// alignRaisedParam reports a record the checker rejects as a by-value
-// parameter on AArch64 Linux (check.cAlignedParamProblem): at most 16 bytes,
-// 16-aligned, with no field 16-aligned by its own type, so the alignment
-// comes from an aligned attribute that Ocean spells as align(n).
-func (g *Gen) alignRaisedParam(r *Rec) bool {
-    if (g.target.arch != "aarch64" || g.target.system != "linux") return false;
-    if (!r.probed || none(r.node) || r.size > 16 || r.align != 16) return false;
-    pending := "";
-    for (_, f := range r.node.inner()) {
-        k := f.str("kind");
-        if (k == "RecordDecl" || k == "EnumDecl") { pending = f.str("id"); continue; }
-        if (k != "FieldDecl") continue;
-        if (g.oceanAlign(parseCType(f.qualType()), pending, 1) >= 16) return false;
-    }
-    return true;
-}
-
-// variable declares a C global (`export extern T name;`, or without export if
+// variable declares a C global (`@export extern T name;`, or without @export if
 // raw).
 func (g *Gen) variable(v *J) {
     name := v.str("name");
     what := "variable " + name;
     if (v.str("storageClass") == "static") { g.skip(what, "static (not linkable)"); return; }
-    if (l, has := g.labels[name]; has && !validAsmLabel(l)) { g.skip(what, "asm label \"" + l + "\" contains characters Ocean asm(...) does not allow"); return; }
+    if (g.target.Wasm()) { g.skip(what, "global variable (WebAssembly modules cannot import C globals)"); return; }
+    if (l, has := g.labels[name]; has && !validAsmLabel(g.target, l)) { g.skip(what, "asm label \"" + l + "\" is not allowed by Ocean @symbol(...)"); return; }
     ct := parseCType(v.qualType());
+    if (ca, oa, alt := g.typeAlteredAlign(ct, 0); alt && ca < oa) {
+        g.skip(what, "under-aligned C global (aligned to " + strconv.Itoa(ca) + " bytes in C, " + strconv.Itoa(oa) + " in Ocean)");
+        return;
+    }
     // C gives no size (extern int table[];): one element, indexed past it
     unsized := ct.kind == 'a' && ct.n < 0;
     if (unsized) ct.n = 1;
@@ -1730,12 +1781,11 @@ func (g *Gen) variable(v *J) {
     for (_, d := range g.out) { if (d.key == key) return; }
     note := "";
     tls := v.str("tls") != "";
-    if (tls && g.target.Wasm()) { g.skip(what, "thread-local (WebAssembly modules cannot import thread-local globals)"); return; }
     oname, label := g.symbolName(name);
     if (unsized) note = "// C does not give " + name + "'s size: buffer<T, 1> stands for it; index past 0, or view it as (&extern." + oname + ") -> buffer<T>\n";
     // a const C global (const int x; const int grid[2][3];, or through a
     // typedef of a const type) is a const extern
     cn := g.constStorage(ct);
     if (!tls) { g.vtypes[name] = t; g.vconst[name] = cn; }
-    g.emit(key, 3, 0, note + g.externKw() + (tls ? "thread_local " : "") + (cn ? "const " : "") + t + " " + oname + label + ";");
+    g.emit(key, 3, 0, note + g.externPrefix(tls, label) + (cn ? "const " : "") + t + " " + oname + ";");
 }
