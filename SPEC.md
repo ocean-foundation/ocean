@@ -2576,9 +2576,14 @@ through the C ABI.
   routine); it converts implicitly to `*void`. For a C variadic extern it has
   type `*void`. It names the same symbol `extern.name(...)` calls: an extern
   func of this package, or the package's `extern` declaration (§11.6), so it also
-  gives the address of a C function. C may call it from any thread, including threads C created: such a call runs ordinary Ocean code
+  gives the address of a C function. On hosted targets, C may call it from any
+  thread, including threads C created: such a call runs ordinary Ocean code
   (allocation, `defer`, `recover`), but that thread is not an Ocean thread, so
-  the `threads` APIs that need the calling thread's ID panic there.
+  the `threads` APIs that need the calling thread's ID panic there. Bare-metal
+  targets (`none`, `vexv5`), like WebAssembly, use single-threaded runtime state
+  (no thread-local storage), so `extern func`s must not be entered concurrently
+  from multiple RTOS tasks or interrupt handlers without external
+  synchronization.
 - It is a package-level declaration (§4.1) and shares the package namespace.
   It is **not exported to other packages** (§4.5), even when capitalized,
   unless declared `export extern func`; other packages then call it (and take
