@@ -62,10 +62,17 @@ crosscheck: all
 clean:
 	rm -rf build
 
-export BOOTSTRAP_OCEAN_SRC
+ifeq ($(origin BOOTSTRAP_OCEAN_SRC),environment)
+_BOOTSTRAP_OCEAN_SRC := $(value BOOTSTRAP_OCEAN_SRC)
+else ifeq ($(origin BOOTSTRAP_OCEAN_SRC),environment override)
+_BOOTSTRAP_OCEAN_SRC := $(value BOOTSTRAP_OCEAN_SRC)
+else
+_BOOTSTRAP_OCEAN_SRC := $(BOOTSTRAP_OCEAN_SRC)
+endif
+export _BOOTSTRAP_OCEAN_SRC
 release:
-	if [ -n "$$BOOTSTRAP_OCEAN_SRC" ]; then \
-		$(MAKE) all OCOS= OCARCH= OCEAN_CLANG= OCEAN_SYSROOT= 'OCEAN_SRC=$$(value BOOTSTRAP_OCEAN_SRC)'; \
+	if [ -n "$$_BOOTSTRAP_OCEAN_SRC" ]; then \
+		$(MAKE) all OCOS= OCARCH= OCEAN_CLANG= OCEAN_SYSROOT= 'OCEAN_SRC=$$(value _BOOTSTRAP_OCEAN_SRC)'; \
 	else \
 		$(MAKE) all OCOS= OCARCH= OCEAN_CLANG= OCEAN_SYSROOT=; \
 	fi
