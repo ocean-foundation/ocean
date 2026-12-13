@@ -94,7 +94,7 @@ typedef struct OcThreadState {
 } OcThreadState;
 _Static_assert(offsetof(OcThreadState, top) == 0, "OcThreadState.top offset");
 _Static_assert(offsetof(OcThreadState, in_defer) == 8, "OcThreadState.in_defer offset");
-size_t oc_thread_state_size(void) { return sizeof(OcThreadState); }
+__attribute__((weak)) size_t oc_thread_state_size(void) { return sizeof(OcThreadState); }
 __attribute__((weak)) void *oc_thread_state(void) {
     static OcThreadState single;
     return &single;
