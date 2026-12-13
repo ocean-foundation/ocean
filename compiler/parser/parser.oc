@@ -23,6 +23,8 @@ struct Parser {
     migrate bool;
     inactiveTarget int;
     rewrites []*FixRewrite;
+    migrateTests []*ast.Node;
+    migrateTestOffs []int;
     known map[string]bool;
     typeParamNames []string;
     shadows []map[string]bool;
@@ -150,7 +152,52 @@ func ParseForMigrate(src *ast.Source, diags *diag.List) []*FixRewrite {
         if (p.failed) { p.failed = false; recoverTop(p, start); }
     }
     popShadow(p);
+    if (src.test && len(p.migrateTests) > 0) {
+        testingNames: map[string]bool;
+        dotTesting := false;
+        for (_, imp := range f.list2) {
+            if (imp.kind != ast.NK.Import || imp.text != "testing") continue;
+            if (imp.name == ".") dotTesting = true;
+            else if (imp.name == "") testingNames["testing"] = true;
+            else if (imp.name != "_") testingNames[imp.name] = true;
+        }
+        aliases: map[string]*ast.Node;
+        for (_, d := range f.list) {
+            if (d.kind == ast.NK.TypeDecl && d.flag && !ast.Nil(d.a)) aliases[d.name] = d.a;
+        }
+        for (i, d := range p.migrateTests) {
+            if (isLegacyTestingParam(d.list[0].a, aliases, testingNames, dotTesting)) {
+                off := p.migrateTestOffs[i];
+                indent := lineIndentAt(p.src.text, off);
+                recordSpan(p, off, off, "@test\n" + indent);
+            }
+        }
+    }
     return p.rewrites;
+}
+
+func resolveMigrateAlias(n *ast.Node, aliases map[string]*ast.Node) *ast.Node {
+    cur := n;
+    for (depth := 0; depth < 32 && !ast.Nil(cur); depth++) {
+        if (cur.kind != ast.NK.Ident) break;
+        nextN, ok := aliases[cur.name];
+        if (!ok) break;
+        cur = nextN;
+    }
+    return cur;
+}
+
+func isLegacyTestingParam(pt *ast.Node, aliases map[string]*ast.Node, testingNames map[string]bool, dotTesting bool) bool {
+    t := resolveMigrateAlias(pt, aliases);
+    if (ast.Nil(t) || t.kind != ast.NK.TPtr || ast.Nil(t.a)) return false;
+    inner := resolveMigrateAlias(t.a, aliases);
+    if (ast.Nil(inner) || inner.kind == ast.NK.TConst) return false;
+    if (inner.kind == ast.NK.Member && inner.name == "T" && !ast.Nil(inner.a) && inner.a.kind == ast.NK.Ident) {
+        _, ok := testingNames[inner.a.name];
+        return ok;
+    }
+    if (dotTesting && inner.kind == ast.NK.Ident && inner.name == "T") return true;
+    return false;
 }
 
 func legacyFileTarget(path string) string {
@@ -452,14 +499,23 @@ func lineIndentAt(src string, off int) string {
     return src[i:j];
 }
 
-func looksLikeLegacyTest(d *ast.Node) bool {
+func trimPrecedingSpace(text string, off int) int {
+    i := off;
+    for (i > 0 && (text[i - 1] == ' ' || text[i - 1] == '\t')) i--;
+    return i;
+}
+
+func trimFollowingSpace(text string, off int) int {
+    i := off;
+    for (i < len(text) && (text[i] == ' ' || text[i] == '\t')) i++;
+    return i;
+}
+
+func looksLikeLegacyTestCandidate(d *ast.Node) bool {
     if (d.kind != ast.NK.Func || d.flag2 || !ast.Nil(d.a)) return false;
     if (len(d.name) < 4 || d.name[:4] != "Test") return false;
     if (d.flag || len(d.list3) > 0 || len(d.list) != 1 || len(d.list2) > 0) return false;
-    // Must take *T or *testing.T (any pointer to T)
-    pt := d.list[0].a;
-    if (ast.Nil(pt) || pt.kind != ast.NK.TPtr || ast.Nil(pt.a)) return false;
-    return true;
+    return !ast.Nil(d.list[0].a);
 }
 
 func declarationWithAttrs(p *Parser, top bool, attrs []*ast.Node, attrsStart int) *ast.Node {
@@ -474,10 +530,10 @@ func declarationWithAttrs(p *Parser, top bool, attrs []*ast.Node, attrsStart int
         subj := !top ? "local_func" : (!ast.Nil(d.a) ? "method" : "func");
         if (!validateAttrs(p, attrs, subj)) return d;
         d.attrs = attrs;
-        if (p.migrate && top && p.src.test && looksLikeLegacyTest(d) &&
+        if (p.migrate && top && p.src.test && looksLikeLegacyTestCandidate(d) &&
             ast.Nil(findAttrIn(attrs, "test")) && ast.Nil(findAttrIn(attrs, "private"))) {
-            indent := lineIndentAt(p.src.text, attrsStart);
-            recordSpan(p, attrsStart, attrsStart, "@test\n" + indent);
+            p.migrateTests.append(d);
+            p.migrateTestOffs.append(attrsStart);
         }
         return d;
     }
@@ -906,8 +962,8 @@ func externDeclWithAttrs(p *Parser, attrs []*ast.Node) *ast.Node {
         if (p.failed) return n;
         legacyTls = true;
         tlsStart = tlsTok.off;
+        tlsEnd = trimFollowingSpace(p.src.text, tlsTok.end);
         next(p);
-        tlsEnd = tok(p).off;
     }
     if (isIdent(p, "void") && peek(p, 1) == scanner.Kind.Ident) next(p);
     else n.a = typeChecked(p);
@@ -921,8 +977,8 @@ func externDeclWithAttrs(p *Parser, attrs []*ast.Node) *ast.Node {
         asmTok := zero(*scanner.Token);
         if (is(p, scanner.Kind.KwAsm)) {
             hasAsm = true;
-            asmStart = p.pos > 0 ? p.toks[p.pos - 1].end : tok(p).off;
             asmTok = tok(p);
+            asmStart = trimPrecedingSpace(p.src.text, asmTok.off);
             if (!asmLabel(p, n, &asmRaw)) return n;
             asmEnd = p.pos > 0 ? p.toks[p.pos - 1].end : tok(p).off;
             la := makeLegacyAttr(p, asmTok, "symbol");
@@ -977,8 +1033,8 @@ func externDeclWithAttrs(p *Parser, attrs []*ast.Node) *ast.Node {
     asmTok := zero(*scanner.Token);
     if (is(p, scanner.Kind.KwAsm)) {
         hasAsm = true;
-        asmStart = p.pos > 0 ? p.toks[p.pos - 1].end : tok(p).off;
         asmTok = tok(p);
+        asmStart = trimPrecedingSpace(p.src.text, asmTok.off);
         if (!asmLabel(p, n, &asmRaw)) return n;
         asmEnd = p.pos > 0 ? p.toks[p.pos - 1].end : tok(p).off;
         la := makeLegacyAttr(p, asmTok, "symbol");
@@ -1058,8 +1114,8 @@ func fieldModifier(p *Parser) bool {
     }
     // `pack a, b u16;` groups names: a field named pack has a type, not a comma, after its name
     return k == scanner.Kind.Comma || k == scanner.Kind.Ident || k == scanner.Kind.KwAny || k == scanner.Kind.Star ||
-        k == scanner.Kind.KwFunc || k == scanner.Kind.KwMixed || k == scanner.Kind.KwVarint || k == scanner.Kind.KwVaruint ||
-        k == scanner.Kind.KwInterface || k == scanner.Kind.KwStruct || k == scanner.Kind.KwUnion ||
+        k == scanner.Kind.At || k == scanner.Kind.KwFunc || k == scanner.Kind.KwMixed || k == scanner.Kind.KwVarint ||
+        k == scanner.Kind.KwVaruint || k == scanner.Kind.KwInterface || k == scanner.Kind.KwStruct || k == scanner.Kind.KwUnion ||
         (k == scanner.Kind.KwExtern && peek(p, 3) == scanner.Kind.KwFunc);
 }
 
