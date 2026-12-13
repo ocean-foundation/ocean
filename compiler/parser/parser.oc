@@ -133,13 +133,17 @@ func ParseForFix(src *ast.Source, diags *diag.List, known map[string]bool) []*Fi
 
 // ParseForMigrate collects v0.6.0 attribute migration rewrites in a file.
 func ParseForMigrate(src *ast.Source, diags *diag.List) []*FixRewrite {
+    return ParseForMigrateWithContext(src, make([]*ast.Source), diags);
+}
+
+func runMigrateParse(src *ast.Source, diags *diag.List) *Parser {
     p := new(Parser);
     p.src = src; p.toks = src.tokens; p.diags = diags; p.recover = true; p.migrate = true;
     p.targetMask = allTargetsMask();
     pkgStart := tok(p).off;
     pkgAttrs := parseAttributes(p);
-    if (p.failed) { p.failed = false; return p.rewrites; }
-    if (!is(p, scanner.Kind.KwPackage)) return p.rewrites;
+    if (p.failed) { p.failed = false; return p; }
+    if (!is(p, scanner.Kind.KwPackage)) return p;
     // Migrate legacy _native / _wasm file suffix when no @target is on package.
     if (ast.Nil(findAttrIn(pkgAttrs, "target"))) {
         suffix := legacyFileTarget(src.path);
@@ -156,7 +160,7 @@ func ParseForMigrate(src *ast.Source, diags *diag.List) []*FixRewrite {
         p.targetMask = targetAttrsMask(pkgAttrs);
     }
     next(p);
-    if (tk(p) == scanner.Kind.Ident) next(p);
+    if (tk(p) == scanner.Kind.Ident) { p.packageName = tok(p).text; next(p); }
     accept(p, scanner.Kind.Semi);
     pushShadow(p);
     seedFileShadows(p);
@@ -167,7 +171,23 @@ func ParseForMigrate(src *ast.Source, diags *diag.List) []*FixRewrite {
         if (p.failed) { p.failed = false; recoverTop(p, start); }
     }
     popShadow(p);
+    return p;
+}
+
+struct migrateAliasEntry { rhs *ast.Node; fileIdx int; }
+
+// ParseForMigrateWithContext collects v0.6.0 attribute migration rewrites in src,
+// using same-package sibling sources to resolve cross-file type aliases on legacy tests.
+func ParseForMigrateWithContext(src *ast.Source, siblings []*ast.Source, diags *diag.List) []*FixRewrite {
+    p := runMigrateParse(src, diags);
     if (src.test && len(p.migrateTests) > 0) {
+        files := make([]*Parser);
+        files.append(p);
+        for (_, sib := range siblings) {
+            if (sib.path == src.path) continue;
+            sp := runMigrateParse(sib, diags);
+            if (p.packageName != "" && sp.packageName == p.packageName) files.append(sp);
+        }
         ntargets := len(util.KnownTargets());
         for (i, d := range p.migrateTests) {
             cmask := p.migrateTestMasks[i];
@@ -175,21 +195,27 @@ func ParseForMigrate(src *ast.Source, diags *diag.List) []*FixRewrite {
             for (ti := 0; ti < ntargets && !matched; ti++) {
                 bit := 1 << ti;
                 if ((cmask & bit) == 0) continue;
-                testingNames: map[string]bool;
-                dotTesting := false;
-                for (j, imp := range p.migrateImports) {
-                    if ((p.migrateImportMasks[j] & bit) == 0) continue;
-                    if (imp.kind != ast.NK.Import || imp.text != "testing") continue;
-                    if (imp.name == ".") dotTesting = true;
-                    else if (imp.name == "") testingNames["testing"] = true;
-                    else if (imp.name != "_") testingNames[imp.name] = true;
+                fileTesting := make([]map[string]bool);
+                fileDot := make([]bool);
+                aliases := make(map[string]migrateAliasEntry);
+                for (fi, fp := range files) {
+                    tnames: map[string]bool;
+                    dot := false;
+                    for (j, imp := range fp.migrateImports) {
+                        if ((fp.migrateImportMasks[j] & bit) == 0) continue;
+                        if (imp.kind != ast.NK.Import || imp.text != "testing") continue;
+                        if (imp.name == ".") dot = true;
+                        else if (imp.name == "") tnames["testing"] = true;
+                        else if (imp.name != "_") tnames[imp.name] = true;
+                    }
+                    fileTesting.append(tnames);
+                    fileDot.append(dot);
+                    for (j, ad := range fp.migrateAliases) {
+                        if ((fp.migrateAliasMasks[j] & bit) == 0) continue;
+                        aliases[ad.name] = migrateAliasEntry{rhs: ad.a, fileIdx: fi};
+                    }
                 }
-                aliases: map[string]*ast.Node;
-                for (j, ad := range p.migrateAliases) {
-                    if ((p.migrateAliasMasks[j] & bit) == 0) continue;
-                    aliases[ad.name] = ad.a;
-                }
-                if (isLegacyTestingParam(d.list[0].a, aliases, testingNames, dotTesting)) matched = true;
+                if (isLegacyTestingParam(d.list[0].a, 0, aliases, fileTesting, fileDot)) matched = true;
             }
             if (matched) {
                 off := p.migrateTestOffs[i];
@@ -201,27 +227,29 @@ func ParseForMigrate(src *ast.Source, diags *diag.List) []*FixRewrite {
     return p.rewrites;
 }
 
-func resolveMigrateAlias(n *ast.Node, aliases map[string]*ast.Node) *ast.Node {
+func resolveMigrateAlias(n *ast.Node, fileIdx int, aliases map[string]migrateAliasEntry) (*ast.Node, int) {
     cur := n;
+    fi := fileIdx;
     for (depth := 0; depth < 32 && !ast.Nil(cur); depth++) {
         if (cur.kind != ast.NK.Ident) break;
-        nextN, ok := aliases[cur.name];
+        entry, ok := aliases[cur.name];
         if (!ok) break;
-        cur = nextN;
+        cur = entry.rhs;
+        fi = entry.fileIdx;
     }
-    return cur;
+    return cur, fi;
 }
 
-func isLegacyTestingParam(pt *ast.Node, aliases map[string]*ast.Node, testingNames map[string]bool, dotTesting bool) bool {
-    t := resolveMigrateAlias(pt, aliases);
+func isLegacyTestingParam(pt *ast.Node, fileIdx int, aliases map[string]migrateAliasEntry, fileTesting []map[string]bool, fileDot []bool) bool {
+    t, fi := resolveMigrateAlias(pt, fileIdx, aliases);
     if (ast.Nil(t) || t.kind != ast.NK.TPtr || ast.Nil(t.a)) return false;
-    inner := resolveMigrateAlias(t.a, aliases);
+    inner, ifi := resolveMigrateAlias(t.a, fi, aliases);
     if (ast.Nil(inner) || inner.kind == ast.NK.TConst) return false;
     if (inner.kind == ast.NK.Member && inner.name == "T" && !ast.Nil(inner.a) && inner.a.kind == ast.NK.Ident) {
-        _, ok := testingNames[inner.a.name];
+        _, ok := fileTesting[ifi][inner.a.name];
         return ok;
     }
-    if (dotTesting && inner.kind == ast.NK.Ident && inner.name == "T") return true;
+    if (fileDot[ifi] && inner.kind == ast.NK.Ident && inner.name == "T") return true;
     return false;
 }
 
@@ -1061,7 +1089,10 @@ func externDeclWithAttrs(p *Parser, attrs []*ast.Node) *ast.Node {
             if (hasAsm) prefix += "@symbol(" + asmRaw + ") ";
             recordSpan(p, extTok.off, extTok.off, prefix);
             if (legacyTls) recordSpan(p, tlsStart, tlsEnd, "");
-            if (hasAsm) recordSpan(p, asmStart, asmEnd, "");
+            if (hasAsm) {
+                cmts := extractComments(p.src.text[asmTok.off:asmEnd]);
+                recordSpan(p, asmStart, asmEnd, cmts != "" ? " " + cmts : "");
+            }
         }
         return finish(p, n);
     }
@@ -1109,7 +1140,8 @@ func externDeclWithAttrs(p *Parser, attrs []*ast.Node) *ast.Node {
     n.export = !ast.Nil(findAttrIn(attrs, "export"));
     if (p.migrate && hasAsm) {
         recordSpan(p, extTok.off, extTok.off, "@symbol(" + asmRaw + ") ");
-        recordSpan(p, asmStart, asmEnd, "");
+        cmts := extractComments(p.src.text[asmTok.off:asmEnd]);
+        recordSpan(p, asmStart, asmEnd, cmts != "" ? " " + cmts : "");
     }
     return finish(p, n);
 }
@@ -1641,6 +1673,49 @@ func targetHeader(p *Parser) bool {
     return matched;
 }
 
+// extractComments extracts all line and nested block comments from a span of
+// Ocean source text (skipping string/char literals) so migration rewrites do
+// not discard user comments inside removed clauses.
+func extractComments(s string) string {
+    out: util.Buf;
+    i := 0;
+    n := len(s);
+    inStr: i8 = 0;
+    for (i < n) {
+        c := s[i];
+        if (inStr != 0) {
+            if (c == '\\' && inStr != '`' && i + 1 < n) { i += 2; continue; }
+            if (c == inStr) inStr = 0;
+            i++; continue;
+        }
+        if (c == '"' || c == '\'' || c == '`') { inStr = c; i++; continue; }
+        if (c == '/' && i + 1 < n && s[i + 1] == '/') {
+            start := i;
+            for (i < n && s[i] != '\n') i++;
+            if (i < n) i++;
+            if (out.Len() > 0 && out.String()[out.Len() - 1] != '\n') out.Addc(' ');
+            out.Add(s[start:i]);
+            if (s[i - 1] != '\n') out.Addc('\n');
+            continue;
+        }
+        if (c == '/' && i + 1 < n && s[i + 1] == '*') {
+            start := i;
+            depth := 1;
+            i += 2;
+            for (i < n && depth > 0) {
+                if (s[i] == '/' && i + 1 < n && s[i + 1] == '*') { depth++; i += 2; }
+                else if (s[i] == '*' && i + 1 < n && s[i + 1] == '/') { depth--; i += 2; }
+                else i++;
+            }
+            if (out.Len() > 0 && out.String()[out.Len() - 1] != '\n') out.Addc(' ');
+            out.Add(s[start:i]);
+            continue;
+        }
+        i++;
+    }
+    return out.String();
+}
+
 func targetHeaderMask(p *Parser) (bool, int) {
     tgtTok := tok(p);
     next(p);
@@ -1651,7 +1726,13 @@ func targetHeaderMask(p *Parser) (bool, int) {
     if (!accept(p, scanner.Kind.LBrace)) { err(p, "Expected '{' after target selectors"); return false, 0; }
     warnLegacy(p, tgtTok, "'target ... { ... }' is deprecated; use '@target(...) { ... }' (run 'ocean migrate v0.6.0')");
     if (p.migrate && selEnd > selStart) {
-        recordSpan(p, tgtTok.off, selEnd, "@target(" + p.src.text[selStart:selEnd] + ")");
+        cmts := extractComments(p.src.text[tgtTok.end:selStart]);
+        repl := "@target(" + p.src.text[selStart:selEnd] + ")";
+        if (cmts != "") {
+            sep := cmts[len(cmts) - 1] == '\n' ? "" : " ";
+            repl = cmts + sep + repl;
+        }
+        recordSpan(p, tgtTok.off, selEnd, repl);
     }
     return matched, mask;
 }
