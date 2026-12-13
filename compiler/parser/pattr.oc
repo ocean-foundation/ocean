@@ -1,0 +1,346 @@
+package parser;
+import "github.com/ocean-foundation/ocean/compiler/ast";
+import "github.com/ocean-foundation/ocean/compiler/scanner";
+import "github.com/ocean-foundation/ocean/compiler/util";
+
+func isBuiltinAttr(name string) bool {
+    switch (name) {
+    case "pack", "align", "abi", "export", "private", "target",
+         "callconv", "symbol", "thread_local", "inline", "deprecated", "test":
+        return true;
+    }
+    return false;
+}
+
+func attrRequiresArg(name string) bool {
+    switch (name) {
+    case "align", "abi", "callconv", "symbol", "inline", "target": return true;
+    }
+    return false;
+}
+
+func attrTakesNoArgs(name string) bool {
+    switch (name) {
+    case "pack", "export", "private", "thread_local", "test": return true;
+    }
+    return false;
+}
+
+func findAttrIn(attrs []*ast.Node, name string) *ast.Node {
+    for (_, a := range attrs) {
+        if (a.name == name) return a;
+    }
+    return zero(*ast.Node);
+}
+
+func targetAttrsMatch(attrs []*ast.Node) bool {
+    for (_, a := range attrs) {
+        if (a.name == "target" && !a.flag) return false;
+    }
+    return true;
+}
+
+func warnLegacy(p *Parser, t *scanner.Token, msg string) {
+    if (p.trial > 0 || p.fix || p.migrate || p.inactiveTarget > 0 || p.src.suppressLegacyWarnings) return;
+    p.diags.Warning(p.src.path, t.line, t.col, "deprecation", msg);
+}
+
+// recordSpan records a byte-range rewrite for ocean migrate.
+func recordSpan(p *Parser, start int, end int, text string) {
+    w := new(FixRewrite);
+    w.start = start;
+    w.end = end;
+    w.text = text;
+    p.rewrites.append(w);
+}
+
+// parseAttributes parses zero or more `@name` / `@name(...)` attributes.
+func parseAttributes(p *Parser) []*ast.Node {
+    out := make([]*ast.Node);
+    for (is(p, scanner.Kind.At)) {
+        a := parseOneAttribute(p);
+        if (p.failed) return out;
+        if (!ast.Nil(findAttrIn(out, a.name))) {
+            errNode(p, a, "Duplicate attribute '@" + a.name + "'");
+            return out;
+        }
+        if ((a.name == "export" && !ast.Nil(findAttrIn(out, "private"))) ||
+            (a.name == "private" && !ast.Nil(findAttrIn(out, "export")))) {
+            errNode(p, a, "Conflicting attributes '@export' and '@private'");
+            return out;
+        }
+        out.append(a);
+    }
+    return out;
+}
+
+func parseOneAttribute(p *Parser) *ast.Node {
+    atTok := tok(p);
+    a := node(p, ast.NK.Attr);
+    next(p);
+    if (p.failed) return a;
+    nameTok := tok(p);
+    if (nameTok.off != atTok.end) {
+        errTok(p, atTok, atTok.col, "No whitespace or comments may appear between '@' and attribute name");
+        return a;
+    }
+    if (tk(p) != scanner.Kind.Ident) {
+        if (scanner.IsKeyword(nameTok.text)) {
+            errTok(p, nameTok, nameTok.col, "Reserved keyword '" + nameTok.text + "' cannot be used as an attribute name");
+        } else {
+            errTok(p, nameTok, nameTok.col, "Expected attribute name after '@'");
+        }
+        return a;
+    }
+    name := nameTok.text;
+    a.name = name;
+    a.nameLine = nameTok.line;
+    a.nameCol = nameTok.col;
+    next(p);
+    if (!isBuiltinAttr(name)) {
+        errNode(p, a, "Unknown attribute '@" + name + "'");
+        return a;
+    }
+    if (name == "target") {
+        if (!accept(p, scanner.Kind.LParen)) {
+            err(p, "Attribute '@target' requires target selectors in parentheses: @target(...)");
+            return a;
+        }
+        if (is(p, scanner.Kind.RParen)) {
+            err(p, "Attribute '@target' requires at least one target selector");
+            return a;
+        }
+        a.flag = parseTargetSelectors(p, true);
+        if (p.failed) return a;
+        if (!accept(p, scanner.Kind.RParen)) {
+            err(p, "Expected ')' after @target selectors");
+            return a;
+        }
+        return finish(p, a);
+    }
+    if (accept(p, scanner.Kind.LParen)) {
+        if (is(p, scanner.Kind.RParen)) {
+            err(p, "Empty parentheses '()' are not allowed on attribute '@" + name + "'; omit '()' when no arguments are given");
+            return a;
+        }
+        if (attrTakesNoArgs(name)) {
+            err(p, "Attribute '@" + name + "' takes no arguments");
+            return a;
+        }
+        for (!is(p, scanner.Kind.RParen) && !is(p, scanner.Kind.EOF)) {
+            arg := ternary(p);
+            if (p.failed) return a;
+            a.list.append(arg);
+            if (!accept(p, scanner.Kind.Comma)) break;
+            if (is(p, scanner.Kind.RParen)) break;
+        }
+        if (!accept(p, scanner.Kind.RParen)) {
+            err(p, "Expected ')' after attribute arguments");
+            return a;
+        }
+        if (name == "deprecated") {
+            if (len(a.list) > 1) { errNode(p, a, "Attribute '@deprecated' accepts at most one argument"); return a; }
+        } else if (len(a.list) != 1) {
+            errNode(p, a, "Attribute '@" + name + "' requires exactly one argument");
+            return a;
+        }
+        return finish(p, a);
+    }
+    if (attrRequiresArg(name)) {
+        errNode(p, a, "Attribute '@" + name + "' requires an argument");
+        return a;
+    }
+    return finish(p, a);
+}
+
+func attrAllowedOn(name string, subject string) bool {
+    switch (subject) {
+    case "package", "import":
+        return name == "target";
+    case "func":
+        return name == "export" || name == "private" || name == "target" || name == "inline" || name == "deprecated" || name == "test";
+    case "method":
+        return name == "export" || name == "private" || name == "target" || name == "inline" || name == "deprecated";
+    case "extern_func":
+        return name == "export" || name == "private" || name == "target" || name == "callconv" || name == "symbol" || name == "inline" || name == "deprecated";
+    case "extern_fn":
+        return name == "export" || name == "private" || name == "target" || name == "callconv" || name == "symbol" || name == "deprecated";
+    case "extern_var":
+        return name == "export" || name == "private" || name == "target" || name == "symbol" || name == "thread_local" || name == "deprecated";
+    case "var":
+        return name == "export" || name == "private" || name == "target" || name == "deprecated";
+    case "struct":
+        return name == "export" || name == "private" || name == "target" || name == "deprecated" || name == "pack" || name == "align" || name == "abi";
+    case "union":
+        return name == "export" || name == "private" || name == "target" || name == "deprecated" || name == "pack" || name == "align";
+    case "enum", "interface", "type":
+        return name == "export" || name == "private" || name == "target" || name == "deprecated";
+    case "local_struct", "anon_struct":
+        return name == "pack" || name == "align" || name == "abi";
+    case "local_union", "anon_union":
+        return name == "pack" || name == "align";
+    case "local_type", "local_enum", "local_interface", "local_var", "local_func":
+        return false;
+    case "extern_func_type":
+        return name == "callconv";
+    case "struct_field":
+        return name == "pack" || name == "align" || name == "export" || name == "private" || name == "deprecated";
+    case "union_field":
+        return name == "pack" || name == "align" || name == "deprecated";
+    case "anon_field":
+        return name == "pack" || name == "align";
+    case "variant":
+        return name == "export" || name == "private" || name == "deprecated";
+    }
+    return false;
+}
+
+func subjectLabel(subject string) string {
+    switch (subject) {
+    case "package": return "a package declaration";
+    case "import": return "an import declaration";
+    case "func": return "a function declaration";
+    case "method": return "a method declaration";
+    case "extern_func": return "an extern func definition";
+    case "extern_fn": return "an extern function declaration";
+    case "extern_var": return "an extern variable declaration";
+    case "var": return "a variable declaration";
+    case "struct": return "a struct declaration";
+    case "union": return "a union declaration";
+    case "enum": return "an enum declaration";
+    case "interface": return "an interface declaration";
+    case "type": return "a type declaration";
+    case "local_struct": return "a local struct declaration";
+    case "local_union": return "a local union declaration";
+    case "local_type": return "a local type declaration";
+    case "local_enum": return "a local enum declaration";
+    case "local_interface": return "a local interface declaration";
+    case "local_var": return "a local variable declaration";
+    case "local_func": return "a local function declaration";
+    case "anon_struct": return "an anonymous struct type";
+    case "anon_union": return "an anonymous union type";
+    case "extern_func_type": return "an extern func type";
+    case "struct_field": return "a struct field";
+    case "union_field": return "a union field";
+    case "anon_field": return "an anonymous record field";
+    case "variant": return "an enum variant";
+    }
+    return subject;
+}
+
+func validateAttrs(p *Parser, attrs []*ast.Node, subject string) bool {
+    hasTest := false;
+    hasPrivate := false;
+    for (_, a := range attrs) {
+        if (!attrAllowedOn(a.name, subject)) {
+            errNode(p, a, "Attribute '@" + a.name + "' is not allowed on " + subjectLabel(subject));
+            return false;
+        }
+        if (a.name == "test") hasTest = true;
+        if (a.name == "private") hasPrivate = true;
+    }
+    if (hasTest && hasPrivate) {
+        errNode(p, findAttrIn(attrs, "private"), "Attribute '@private' is not allowed on a '@test' function");
+        return false;
+    }
+    return true;
+}
+
+// mergeAttrs appends extra attributes onto base, checking duplicates and conflicts.
+func mergeAttrs(p *Parser, base []*ast.Node, extra []*ast.Node) []*ast.Node {
+    out := make([]*ast.Node);
+    out.append(base...);
+    for (_, a := range extra) {
+        if (!ast.Nil(findAttrIn(out, a.name))) {
+            errNode(p, a, "Duplicate attribute '@" + a.name + "'");
+            return out;
+        }
+        if ((a.name == "export" && !ast.Nil(findAttrIn(out, "private"))) ||
+            (a.name == "private" && !ast.Nil(findAttrIn(out, "export")))) {
+            errNode(p, a, "Conflicting attributes '@export' and '@private'");
+            return out;
+        }
+        out.append(a);
+    }
+    return out;
+}
+
+func makeLegacyAttr(p *Parser, t *scanner.Token, name string) *ast.Node {
+    a := ast.NewNode(ast.NK.Attr, t, p.src);
+    a.name = name;
+    a.flag2 = true;
+    return a;
+}
+
+// rejectBlankAttrs rejects visibility and @deprecated attributes on blank '_' names.
+func rejectBlankAttrs(p *Parser, attrs []*ast.Node, what string) bool {
+    for (_, a := range attrs) {
+        if (a.name == "export" || a.name == "private" || a.name == "deprecated") {
+            errNode(p, a, "Attribute '@" + a.name + "' is not allowed on blank '_' " + what);
+            return false;
+        }
+    }
+    return true;
+}
+
+// skipAttrRun advances token index i past a sequence of @name[(...)] attributes.
+// Used for lookahead (e.g., namedParamFollows, anonymous struct/extern func detection).
+func skipAttrRun(p *Parser, i int) int {
+    for (peek(p, i) == scanner.Kind.At) {
+        i++;
+        if (peek(p, i) != scanner.Kind.Ident) return i;
+        i++;
+        if (peek(p, i) == scanner.Kind.LParen) {
+            depth := 1;
+            i++;
+            for (depth > 0 && peek(p, i) != scanner.Kind.EOF) {
+                k := peek(p, i);
+                if (k == scanner.Kind.LParen) depth++;
+                else if (k == scanner.Kind.RParen) depth--;
+                i++;
+            }
+        }
+    }
+    return i;
+}
+
+// parseTargetSelectors parses TargetSelectors and evaluates against the build target.
+// When allowTrailingComma is true, a trailing comma before ')' is permitted.
+func parseTargetSelectors(p *Parser, allowTrailingComma bool) bool {
+    t := util.BuildTarget();
+    positive := false; matched := false; excluded := false;
+    for (;;) {
+        neg := accept(p, scanner.Kind.Bang);
+        if (!is(p, scanner.Kind.Ident)) {
+            err(p, "Expected target selector (an architecture, a platform, arch/platform, or native)");
+            return false;
+        }
+        first := tok(p).text;
+        next(p);
+        m := false;
+        if (accept(p, scanner.Kind.Slash)) {
+            if (!is(p, scanner.Kind.Ident)) { err(p, "Expected platform after '/' in target selector"); return false; }
+            plat := tok(p).text;
+            if (!targetArch(first) || !targetPlatform(plat)) {
+                err(p, "Target selector " + first + "/" + plat + " must be architecture/platform, such as aarch64/linux");
+                return false;
+            }
+            known := false;
+            for (_, k := range util.KnownTargets()) { if (k.arch == first && k.system == plat) known = true; }
+            if (!known) { err(p, "Unsupported target " + first + "/" + plat); return false; }
+            next(p);
+            m = t.arch == first && t.system == plat;
+        } else if (first == "native") m = !t.Wasm();
+        else if (targetArch(first)) m = t.arch == first;
+        else if (targetPlatform(first)) m = t.system == first;
+        else {
+            err(p, "Unknown target selector " + first + "; expected x86_64, aarch64, riscv64, wasm, linux, macos, windows, js, or native");
+            return false;
+        }
+        if (neg) { if (m) excluded = true; }
+        else { positive = true; if (m) matched = true; }
+        if (!accept(p, scanner.Kind.Comma)) break;
+        if (allowTrailingComma && is(p, scanner.Kind.RParen)) break;
+    }
+    return (matched || !positive) && !excluded;
+}
