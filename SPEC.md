@@ -1299,6 +1299,37 @@ elements. It can grow.
   **homogeneous**: all elements must have the same concrete type (checked at
   compile time for literals and at runtime otherwise). `mixed` is only valid
   before a dynamic array type `[]I` whose element is an interface.
+- **Parameter-dependent dynamic arrays.** When `map[K]V.keys()` / `.values()`
+  (§6.9) or a variadic parameter `...T` (§9.7) has an element type `T` that is
+  a type parameter whose constraint admits interface types, the dynamic array
+  specializes to `mixed []I` when `T` is instantiated with an interface `I` and
+  to `[]C` when `T` is instantiated with a concrete type `C`. In the generic
+  body, this type is **distinct from** (not identical to) homogeneous `[]T`:
+  - It supports all dynamic-array fields, methods, indexing, slicing (which
+    preserves this parameter-dependent type), `len`, `free`, `for range`,
+    `==`/`!=` (with `[]T`, fixed/runtime-sized arrays of `T`, or itself),
+    `+`/`+=` with element `T`, `[]T`, or itself when the parameter-dependent
+    array is the target `A` (§9.3.3; `[]T + xs` does not fall back to treating
+    `xs` as `A` and is a compile-time error), and spreading (`xs...`) into a
+    `...T` parameter, a `...I` parameter whose element type `T` statically
+    satisfies as a constraint, or `append`/`prepend`/`add` on a
+    parameter-dependent dynamic array of `T` or `mixed []I` (not on
+    homogeneous `[]T`).
+  - Homogeneous `[]T` is assignable to it (safely widening `[]I` to `mixed []I`
+    at interface instantiations without runtime checks), and in destinationless
+    ternaries (§9.11) or match expressions (§10.9.3) it unifies with itself or
+    widens `[]T` to itself.
+  - It is **not** implicitly assignable to homogeneous `[]T` (since
+    `mixed []I → []I` would introduce a trapping runtime homogeneity check at
+    interface instantiations, §6.15, §7.2 rule 10); it is assignable to a
+    destination `D` iff every admitted substitution (`[]C` for concrete `C`,
+    `mixed []I` for interface `I`) is assignable to `D` without introducing a
+    runtime homogeneity check (such as `any`, `Empty`, `mixed []any`, or
+    `mixed []I` when `T` statically satisfies `I` as a constraint). Explicit
+    casts `xs -> []T` follow §7.5 (identity for concrete `C`, homogeneity check
+    for interface `I`).
+  - If `T`'s constraint admits only concrete types, `m.keys()`, `m.values()`,
+    and `...T` have exact static type `[]T`.
 
 ### 6.7 Structs
 
@@ -1689,7 +1720,9 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   unmodified map, both use the same order, so `keys()[i]` maps to `values()[i]`.
   An empty map yields empty arrays. When `K` (or `V`) is an interface type the
   result is `mixed []K` (or `mixed []V`), since map interface sides always permit
-  mixed concrete types. They take no arguments and also work through `*map[K]V`.
+  mixed concrete types. When `K` (or `V`) is a type parameter whose constraint
+  admits interface types, the result is a parameter-dependent dynamic array
+  (§6.6). They take no arguments and also work through `*map[K]V`.
 - `&m[k]` is an error.
 - Keys use Ocean equality (§9.3): strings and aggregates by content, pointers by
   address, boxed numbers numerically (so `1` and `1.0` are the same key in a
@@ -3341,6 +3374,8 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
   given, the callee receives an independent copy; with preceding extra items, a
   fresh array of those items followed by the spread elements is built. A `...any`
   (or `...I` with interface `I`) parameter has type `mixed []any` (`mixed []I`).
+  When `T` is a type parameter whose constraint admits interface types, the
+  parameter has a parameter-dependent dynamic array type (§6.6).
 - **Method calls** `x.m(args)` allow a value or pointer `x`. Generic method
   arguments follow §6.15. Capture a value receiver by copying it before
   evaluating the arguments, dereferencing a pointer if necessary. For a
