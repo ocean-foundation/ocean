@@ -2486,7 +2486,7 @@ as a constant length.
   if `replace(&xs)` replaces `xs` and returns `1`, the read
   `xs[replace(&xs)]` yields `2`. This rule preserves the original contents
   of owned collections. An unsized buffer retains only its address (§12).
-  For storage locations see §9.7 and §10.2.
+  For storage locations see §9.7, §9.9 and §10.2.
 - For a slice, evaluate the base, lower bound and upper bound in that order, skipping
   omitted bounds. Evaluate each once and retain the base value (§12)
   before evaluating the bounds. Check slice bounds after both bounds are
@@ -2796,6 +2796,9 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 
 - `&x` for addressable `x` gives `*T`. Not allowed: map entries, `arr.data`,
   immutable value-parameter fields, bitfields (§6.7.1), string elements.
+  Capture a location as in §10.2 and resolve it, including bounds checks,
+  when taking the address. The resulting pointer does not track later
+  replacements of the collection (§12).
 - `*p` requires a typed pointer; `*void` must be cast first.
 
 ### 9.10 Built-in functions and forms
