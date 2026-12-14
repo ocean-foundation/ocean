@@ -2315,21 +2315,35 @@ outside the `int` range). In a binary operation with a typed integer operand, th
 literal takes the other operand's type if it fits. For example,
 `y: i8 = -2;` and `z: u32 = 531;` use the stated integer types.
 
-A floating-point literal, optionally negated, takes the expected floating
-type (`f16`, `bf16`, `f32`, `float`, `f80` or `f128`, subject to §6.2)
-in every assignment destination (§7.2), including a map key, switch case,
-match arm or optional payload. A floating literal used directly as the
-operand of an explicit cast to a floating type takes the cast type.
-For a cast to an optional of a floating type it takes the payload type
-(§7.5). Parentheses preserve both contexts. For instance, `1e400 -> f128`
-is finite and `0.1 -> f128` has the same value as `x: f128 = 0.1;`.
-A direct floating literal on the right of a compound assignment to a
-floating target takes the target type (§9.2). Otherwise a
-binary `f80` or `f128` operand supplies its type to a floating literal on
-the other side (§6.2). In the absence of these contexts the literal
-defaults to `float`. Round and check range at the selected precision
-as in §2.6. Thus `m[0.1]` for `map[f128]int` rounds the key directly to
-binary128.
+For a floating-point literal, including an optionally negated literal
+inside parentheses, select the precision before rounding or checking
+range (§2.6). Parentheses preserve these contexts.
+
+- In an assignment destination (§7.2), use the expected built-in floating
+  type (`f16`, `bf16`, `f32`, `float`, `f80` or `f128`, subject to §6.2).
+  This includes map keys, switch cases, match arms and optional payloads,
+  including the payload conversion in §7.5 case 3. Thus `m[0.1]` for
+  `map[f128]int` rounds the key directly to binary128. If a destination
+  type parameter admits only built-in floating types, check range for
+  all of them and round directly to the selected type at specialization.
+  A defined floating type still requires explicit conversion (§6.14).
+- As the direct operand of a cast to a concrete floating type, use the
+  precision of the target, following aliases and definitions to the
+  underlying floating type. For `type Wide f128;`, `0.1 -> Wide` rounds
+  directly to binary128. Both `(-0.1) -> f128` and `-0.1 -> f128` give
+  the same result (§3.4). With `type Narrow f32;`, `1e300 -> Narrow` is
+  out of range.
+- A direct cast to a type parameter, as in `0.1 -> T`, first types the
+  literal as `float` and then performs the cast (§7.5), even if the
+  constraint admits only floating types. For `T f32 | f128`, the `f128`
+  specialization therefore widens a binary64 value. A direct return of
+  `0.1` to a result of type `T` uses the assignment rule above.
+- A direct floating literal on the right of a compound assignment to a
+  built-in floating target takes the target type (§9.2). In other binary
+  operations, an `f80` or `f128` operand supplies its type to a floating
+  literal on the other side (§6.2).
+- In the absence of these contexts the literal defaults to `float`.
+
 String literals are `string`.
 
 ### 7.5 Explicit conversions (`x->T`)
