@@ -818,8 +818,8 @@ back to the default capitalization (or `extern`) rule:
   non-exhaustive `match` warning. `zero(E)` still yields variant 0 even if
   variant 0 is `@private`.
 - Referencing an unexported or nonexistent member is a compile error.
-- The built-in `Result` and `Optional` types and all their variants and methods
-  are accessible everywhere regardless of capitalization.
+- The built-in `Error`, `Result` and `Optional` types and all their variants
+  and methods are public regardless of capitalization.
 
 ### 4.6 Program kinds
 
@@ -831,9 +831,11 @@ back to the default capitalization (or `extern`) rule:
 
 ### 4.7 Built-in names and shadowing
 
-The universe scope contains `Result` and `Optional` (§6.12). A package that
-declares its own top-level `Result` or `Optional` (type, struct, enum,
-interface, or function) shadows the built-in for that package only.
+The universe scope contains `Error`, `Result` and `Optional` (§6.12). Ordinary
+declarations can shadow those names (§5.1). References in built-in declarations
+always resolve in the universe scope. Rules specific to a built-in type
+follow its identity through aliases. A new definition or a same-named
+declaration does not acquire these rules.
 
 ### 4.8 Conditional compilation (`@target`)
 
@@ -1114,6 +1116,11 @@ of `i8` (§6.6) whose capacity always equals its length.
   assignments other than `=` and `+=` are errors. `s.data` has type
   `buffer<i8>`.
 - Reassignment and `+=` produce a new independent string.
+- The built-in value method `String() string` returns the receiver unchanged,
+  including embedded NULs. It participates in ordinary method lookup,
+  interface satisfaction, generic constraints and dynamic dispatch. Thus
+  `string` implements `Error` (§6.12). Aliases share this method. A distinct
+  type defined over `string` and the type `[]i8` do not inherit it.
 - `string` and `[]i8` are mutually assignable and convertible; conversion copies
   bytes (a mutable copy never aliases the string).
 - Comparisons: see §9.3.
@@ -1684,8 +1691,8 @@ Field      = identifier { ',' identifier } Type .
     type arguments must match.
 - Payload fields are immutable.
 - **Methods** may be declared on enums (value or pointer receivers), including
-  generic receivers `func (r Result<T>) m() T`. A method name must not equal a
-  variant name or any record payload field name. Enum methods are called on
+  generic receivers such as `func (b Box<T>) Get() T` for an enum `Box<T>`.
+  A user-declared method name must not equal a variant name or any record payload field name. Enum methods are called on
   values; `E.m(v)` is not valid.
 - `zero(E)` and an uninitialized enum variable hold variant 0 with a zero payload.
 - Enum type switches are rejected; use `match` (§10.9).
@@ -1705,11 +1712,11 @@ type list; mixing them is an error.
   (but named/unnamed may not be mixed). Methods may have constrained type
   parameters. Duplicate method names are errors.
 - `any` ≡ `interface{}`.
-- **Method satisfaction:** a type `S` (struct, enum, or defined type) or `*S`
+- **Method satisfaction:** a type `S` (struct, enum, defined type, or `string`) or `*S`
   satisfies a method interface if, for every required method, `S` declares a
   method with the same name, the same number of type parameters with equivalent
-  constraints (defaults are ignored for satisfaction), the same number of parameters and results, the same variadic
-  flag, and identical parameter/result types (names ignored). A method with a
+  constraints (defaults are ignored for satisfaction), the same number of
+  parameters and results, the same variadic flag, and identical parameter/result types (names ignored). A method with a
   **pointer receiver** is satisfied only by a `*S` value; value-receiver methods
   are satisfied by both `S` and `*S`. A package-private method (by
   capitalization or `@private`, §4.5) satisfies an interface method only when
@@ -1732,29 +1739,51 @@ type list; mixing them is an error.
 - Uninstantiated generic interfaces cannot be satisfied as value types
   (instantiated generic interfaces such as `Reader<int>` can).
 
-### 6.12 Built-in `Result<T>` and `Optional<T>`
+### 6.12 Built-in `Error`, `Result` and `Optional`
 
-Both are available in every package without imports and behave exactly as if
-declared as follows (with public lowercase variants/methods):
+The universe provides these types and method signatures. All variants and
+methods shown here are public, including lowercase names.
 
 ```ocean
-enum Result<T> { value(T), error(string) }
-func (r Result<T>) hasError() bool        // tag == error
-func (r Result<T>) error() string         // error string; else return panic "Result.error() called on a value result"
-func (r Result<T>) unwrap() T             // value; else return panic <error string>
-func (r Result<T>) unwrapOrElse(fallback T) T   // value; else fallback (fallback always evaluated)
-func (r Result<T>) unwrapOrZero() T       // value; else zero(T)
+interface Error {
+    String() string;
+}
+
+enum Result<V, E Error = string> { value(V), error(E) }
+func (r Result<V, E>) hasError() bool
+func (r Result<V, E>) error() E
+func (r Result<V, E>) unwrap() V
+func (r Result<V, E>) unwrapOrElse(fallback V) V
+func (r Result<V, E>) unwrapOrZero() V
 
 enum Optional<T> { none, value(T) }
 func (o Optional<T>) hasValue() bool
-func (o Optional<T>) unwrap() T           // value; else return panic "Optional.unwrap() called on none"
+func (o Optional<T>) unwrap() T
 ```
 
-- For `Optional<T>`: `null` is assignable and converts to `none`; `o == null`
-  tests for `none`; zero value is `none` (tag 0). `Optional<T>.value(null)` is a
-  present value.
-- `unwrap` uses `return panic` (§11.5), so the panic location is the caller's call site.
-- The `error()` method intentionally shares its name with the `error` variant.
+- `Result<V>` and `Result<V, string>` are identical (§6.15). Only `E` is
+  constrained by `Error`. A string argument works directly with the default
+  error type and boxes normally for `Result<V, Error>` (§6.3). For any
+  other `E`, apply the usual argument rules. There is no automatic conversion
+  of arbitrary messages to user-defined errors or of errors to strings.
+- The zero value of `Result<V, E>` is `value` with a zero payload. `hasError()` tests the tag,
+  including when an error payload is a null interface. `error()` returns that
+  payload unchanged or, on success, executes
+  `return panic "Result.error() called on a value result";`. This built-in
+  method alone shares a variant name. `Result<V, E>.error(e)` constructs a
+  variant and `r.error()` invokes the method.
+- All three result unwrapping methods return the payload on success. On
+  failure `unwrap()` executes `return panic e.String();`, calling the error
+  method once. A panic evaluating that call, including dispatch on a null
+  interface, follows ordinary call rules (§11.4). `unwrapOrElse` returns its
+  eagerly evaluated argument and `unwrapOrZero` returns the zero value of
+  `V`. Neither calls `String`.
+- The zero optional is `none`. `hasValue()` tests for `value`. `unwrap()`
+  returns that payload or executes
+  `return panic "Optional.unwrap() called on none";`. All the above
+  `return panic` statements attribute the failure to the caller (§11.5).
+- `o == null` tests for `none`. A literal `null` converts to `none`.
+  `Optional<T>.value(null)` is present when `T` accepts `null`.
 
 ### 6.13 Function types
 
