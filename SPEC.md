@@ -2030,7 +2030,13 @@ are `string`.
   storage (borrowing `p` like a `buffer<T, N>` parameter, and copying `N`
   elements only when stored into a `buffer<T, N>` value, §6.8, §11.3), and
   `p->buffer<T, n>` (nonconstant `n`) produces a runtime-sized `buffer<T, n>`
-  view aliasing `p` with length `n`; `p->[n]T` views a buffer as an array of length `n`.
+  view aliasing `p` with length `n`;
+- `p->[N]T` (constant `N`) and `p->[n]T` (nonconstant `n`) accept any typed
+  buffer `p` (unsized, read-only, or sized, including `const` sized buffers)
+  and construct a new headered array value (`[N]T` or `[n]T`, §6.5) by copying
+  `N` or `n` elements from `p`'s storage (reinterpreting `p`'s base address as
+  elements of type `T`, unchecked as with raw buffer casts; `T` must not
+  contain runtime lengths, §8).
 
 For interfaces and unions:
 - Unboxing an `any`/interface value to a concrete type (`int`, `float`, `bool`,
@@ -2108,7 +2114,9 @@ lengths. A runtime length can also occur as the outermost count of a dynamic-arr
 allocation `[n]T` (§3.4, where `T` itself must not contain runtime lengths—use
 `new([n][m]T)` or a local `x: [n][m]T;` instead), as the size of
 `buffer<T, n>`, as an array dimension in `new([n]T)` / `new([2][n]int)`
-(§9.10), or in a cast that supplies a length (§7.5). Runtime lengths nested
+(§9.10), or as the outermost length of a cast that supplies a length
+(`p->[n]T` or `p->buffer<T, n>`, where `T` itself must not contain runtime
+lengths, §7.5). Runtime lengths nested
 inside other compound types (such as `*[n]T`, `[][n]T`, `map[K][n]T`, or
 `func([n]T)`) are rejected (use `*array<T>`, `[]array<T>`, etc. instead).
 Negative constant counts are compile-time errors for arrays and buffers. A
