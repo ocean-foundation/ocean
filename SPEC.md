@@ -2390,8 +2390,12 @@ as a constant length.
   their right operand. For assignment, apply §10.2's target and value
   evaluation rules instead.
 - `&&` skips its right operand on false and `||` on true.
-- Call arguments are evaluated left to right; array arguments are copied as
-  they are evaluated.
+- Evaluate and retain the callee (including the receiver of a method
+  call) once before evaluating any arguments. Evaluate arguments left to
+  right, copying array arguments as they are evaluated. This order also
+  applies at defer registration (§11.3). A failure in the callee or receiver
+  skips every argument. For instance, `(try f)(i++);` leaves `i` unchanged
+  if `f` is an absent optional function.
 - `sizeof(expr)` does not evaluate `expr`.
 - The ternary evaluates the condition, then exactly one branch.
 - A `match` evaluates its subject once and evaluates only the selected
@@ -3226,7 +3230,8 @@ ResultGroup = identifier { ',' identifier } Constraint             (* named *)
 ### 11.3 `defer`
 
 `defer f(args);` — the operand must be a call expression. The callee and
-arguments are evaluated immediately (with ordinary copy semantics, except that
+arguments are evaluated immediately in §9.1 order (with ordinary copy
+semantics, except that
 a closure callee stays local and keeps sharing the function's variables,
 §11.8); the call
 runs when the enclosing **function** returns (not at block end), in reverse
