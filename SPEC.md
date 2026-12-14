@@ -2366,10 +2366,15 @@ when any of the following hold:
 - `p->buffer<T, n>` restores a length on a buffer view; `p->[n]T` views a buffer as
   an array of length `n`.
 
-**Casts to an optional.** For a destination `Optional<U>`, select the
-first applicable case after resolving aliases. The cast supplies no
-enum lookup context to its operand (§6.10.1). Thus `.none -> (Optional<int>)`
-is invalid.
+**Casts to an optional.** For a destination `Optional<U>`, first type
+the operand independently of the cast. In particular, type a ternary
+or match without an outer destination (§9.11, §10.9.3) and an untyped
+composite literal standalone (§9.6). The cast supplies no enum lookup
+context (§6.10.1), so `.none -> (Optional<int>)` is invalid. Only a direct
+`null` or numeric literal (including character literals and optional
+negation as in §7.4) retains its literal status for case 3. Parentheses
+do not affect these rules. After resolving aliases, select the first
+applicable case.
 
 1. Identity preserves the tag and payload.
 2. If the source has the destination as its underlying type (following
@@ -2380,6 +2385,11 @@ is invalid.
    admitted substitution. A literal `null` gives `none`. Wrapping an
    interface payload does not unbox it.
 4. Otherwise the cast is a compile-time error.
+
+With `a: any`, `(c ? null : a) -> (Optional<any>)` wraps an `any`
+value even when `c` is true. The result then holds a present null
+interface. In `o: Optional<any> = c ? null : a;`, the destination
+applies to each branch, so the true branch produces `none`.
 
 For example, given `type N Optional<any>; x: N;`, assignment
 `o: Optional<any> = x;` wraps the boxed `N` as a present value.
