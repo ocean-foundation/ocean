@@ -243,7 +243,7 @@ Type        = '*' Type                          (* pointer *)
             | ( 'varint' | 'varuint' ) '(' int_lit ')'    (* parameterized integer, §6.2 *)
             | 'buffer' [ '<' Type [ ',' BufferSize ] '>' ]
             | 'map' '[' Type ']' Type
-            | 'func' Params [ Results | Type ]
+            | 'func' Params [ Results | Constraint ]
             | [ Attributes ] 'extern' 'func' Params [ Type | 'void' ]   (* C function pointer, §6.13 *)
             | 'interface' '{' InterfaceBody '}'
             | [ Attributes ] ( 'struct' | 'union' ) '{' { FieldDecl } '}' .   (* anonymous struct/union, §6.7.3 *)
@@ -338,7 +338,7 @@ Postfix     = '.' identifier
 Arg         = AssignExpr [ '...' ] .                  (* only the last argument may be spread *)
 CompositeBody = '{' [ Entry { ',' Entry } [ ',' ] ] '}' .
 Entry       = AssignExpr [ ':' AssignExpr ] .        (* all keyed or all positional *)
-FuncLit     = 'func' Params [ Results ] Block .
+FuncLit     = 'func' Params [ Results | Constraint ] Block .
 ```
 
 **Type-argument disambiguation.** In an expression, `<` after an identifier or
@@ -1855,7 +1855,7 @@ func choose(flag bool) Color {
 ```
 InterfaceDecl = 'interface' identifier [ TypeParams ] '{' InterfaceBody '}' .
 InterfaceBody = { MethodSpec } | Constraint [ ';' ] .
-MethodSpec    = [ 'func' ] identifier [ TypeParams ] Params [ Results | Type ] ';' .
+MethodSpec    = [ 'func' ] identifier [ TypeParams ] Params [ Results | Constraint ] ';' .
 ```
 
 An interface body contains **either** method signatures **or** exactly one
@@ -3983,8 +3983,8 @@ Platform = 'linux' | 'macos' | 'windows' .
 ### 11.1 Declarations
 
 ```
-FuncDecl   = 'func' identifier [ TypeParams ] Params [ Results | Type ] Block .
-MethodDecl = 'func' '(' identifier Type ')' identifier [ TypeParams ] Params [ Results | Type ] Block .
+FuncDecl   = 'func' identifier [ TypeParams ] Params [ Results | Constraint ] Block .
+MethodDecl = 'func' '(' identifier Type ')' identifier [ TypeParams ] Params [ Results | Constraint ] Block .
 Params     = '(' [ ParamGroup { ',' ParamGroup } ] ')' .
 ParamGroup = identifier { ',' identifier } [ '...' ] Constraint   (* named: name(s) then type *)
            | [ '...' ] Constraint .                               (* unnamed *)
