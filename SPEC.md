@@ -1063,6 +1063,11 @@ other paths may still change it, and reads see the current value.
   but const is shallow (§6.16): a pointer field `p.q` is an ordinary `*U`.
   Member access follows the last pointer of a chain, so given `pp **const S`,
   `pp.x` is read-only, and given `pp *const *S` it is not (only `*pp` is).
+  Likewise, `.data` of an array, dynamic array, or string accessed through a
+  `*const T` or `buffer<const T>` (such as `p.data`, `p.arr.data`, `p.xs.data`,
+  or `b[i].arr.data`) has read-only type `buffer<const E>` (except that a
+  string's `.data` passed directly as an argument of an `extern` call is
+  `buffer<i8>`, since the call receives an isolated copy, §11.6).
   A sized buffer accessed through a `*const T` or `buffer<const T>` (such as
   `p.buf` for `p: *const Holder`) is read-only storage: it converts implicitly
   only to `buffer<const U>`, `*const U`, or `*const void` (not to mutable
