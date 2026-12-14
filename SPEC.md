@@ -1908,16 +1908,20 @@ type list; mixing them is an error.
   constraint satisfaction.
 - A type-list interface is satisfied by any type in its list (§7.3). A
   single-term type list naming another interface embeds it (methods are
-  inherited). A multi-term union contributes no methods for direct method
+  inherited). A boxed type-list interface whose term(s) are concrete types
+  (including a single-term concrete list such as `interface Single { MyErr }`
+  as well as a multi-term union) contributes no methods for direct method
   calls, static interface widening, constraint satisfaction or `try` error
   propagation (§9.12.2), even when every term has a method with the same
-  signature. This rule applies to both boxed values and type parameters
-  constrained by such a list, directly or through a named interface. For
-  example, neither `E1 | E2` nor a parameter bounded only by that union
+  signature. The same holds for a type parameter constrained by a
+  multi-term union, directly or through a named interface. For example,
+  neither `E1 | E2`, `Single`, nor a parameter bounded only by `E1 | E2`
   supplies `String() string` for the `Error` constraint (ordinary
-  assignment to a method interface still follows §7.2). An exact single
-  concrete bound provides its own methods. An underlying-type term `~T`
-  provides none.
+  assignment to a method interface still follows §7.2 rule 4). By contrast,
+  a type parameter whose expanded constraint (§7.3) is a single exact
+  concrete type (such as `T MyErr` or `T Single` for
+  `interface Single { MyErr }`) provides that concrete type's own methods.
+  An underlying-type term `~T` provides none.
 - Interface values (including `any`) are **boxed**: they hold a concrete value
   and its dynamic type. Their zero value is `null`. Calling a method on a null
   interface panics ("method call on null interface").
