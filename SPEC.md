@@ -1631,12 +1631,18 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   `@pack` field or `@pack` struct/union (including field-level `@pack` on a
   non-`@pack` record, nested inline fields such as `o.inner.val`, and
   fixed-array or fixed-buffer elements such as `o.arr[0]`) and is
-  passed to a parameter whose declared type is a type parameter `T` (including
-  indirect `func(T)` calls and `defer` calls), any `buffer<U, N>`
+  passed to a parameter whose declared type is a type parameter (either `T`
+  itself or another type parameter `U` as in `<T U, U>`, including indirect
+  `func(U)` calls and `defer` calls), any `buffer<U, N>`
   specialization copies the `N` elements into an aligned call-scoped temporary
   rather than borrowing the caller's storage (preserving §6.15 universal
   generic checking without mutating read-only storage or forming misaligned
-  aliases).
+  aliases). Conversely, when an argument of declared type-parameter type `T` is
+  passed to a parameter whose declared type is a fixed buffer `buffer<U, N>`
+  (which is assignable only when `T`'s constraint admits only `buffer<U, N>`),
+  the call enforces the ordinary fixed-buffer restrictions of §6.4, §6.7,
+  §6.7.4, §6.10, and §6.16 in the generic body (rejecting addressable read-only
+  or packed storage directly).
 - Assigning or passing an unsized or runtime-sized buffer copies the pointer
   (aliasing; a runtime-sized buffer also copies its runtime length).
 - Element types must have a fixed storage size.
