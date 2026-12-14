@@ -2067,8 +2067,9 @@ are `string`.
 `x->T` is valid when any of the following hold:
 
 - `x` is assignable to `T` (excluding casts whose target has a runtime array
-  length `[n]U`, which are governed exclusively by the buffer-to-array cast
-  below), or their underlying representations are compatible
+  length `[n]U` or runtime buffer length `buffer<U, n>`, which are governed
+  exclusively by the length-supplying casts below), or their underlying
+  representations are compatible
   (this covers conversion between a defined type and its underlying type, and
   between layout-equivalent definitions), **except** that layout-equivalent
   struct/union conversions between distinct types are rejected whenever either
