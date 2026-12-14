@@ -688,9 +688,10 @@ UseSource = identifier [ '.' identifier ] [ TypeArgs ] .
 UseItem   = identifier [ 'as' identifier ] .
 ```
 
-At the start of a declaration or statement, `use` followed by an identifier
-introduces this form. Elsewhere `use` is an ordinary identifier. The last dot
-before the item, group or star separates it from the source.
+At the start of a top-level declaration or statement, `use` followed by
+an identifier introduces this form. Elsewhere `use` is an ordinary
+identifier, as in `struct Options { use bool; }`. The last dot before the
+item, group or star separates it from the source.
 
 ```ocean
 import "math";
