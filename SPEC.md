@@ -1106,8 +1106,8 @@ other paths may still change it, and reads see the current value.
   buffer, including a fixed buffer in an addressable struct's value-parameter
   field or enum payload, §6.7, §6.10, or a runtime-sized `buffer<T, n>` /
   `buffer<T>{…}` literal) to
-  `buffer<const T>`, and any pointer or unsized buffer to `*const void`; a
-  read-only pointer or unsized buffer converts to `*void`, `*T`, a mutable
+  `buffer<const T>`, and any pointer, unsized buffer, or `extern func` type to
+  `*const void`; a read-only pointer or unsized buffer converts to `*void`, `*T`, a mutable
   buffer, or an `extern func` type only with an explicit cast (`p -> (*T)`),
   which drops const. As with `*void`, this applies to one level
   of indirection only (`**T` ↛ `**const T`). Pointers that differ only in const
@@ -1899,13 +1899,17 @@ and ignored for identity. A final `...T` marks a variadic parameter.
     the result as a pointer of another type is unchecked: `f -> (*[]int)`
     compiles, and using it reads code as an array.
   - Calling one, `f(args)`, passes the arguments under its calling convention
-    (§11.6). Calling a null value panics like an uninitialized function value.
-    It cannot be dereferenced, and cannot be called directly in `defer`.
+    (§11.6). Calling a zero-valued (`0x0`) `extern func` panics like an
+    uninitialized function value. It cannot be dereferenced, and cannot be
+    called directly in `defer`.
   - Identity: the same parameter and result types, both extern, and the same
     normalized calling convention (`extern func(i32) i32` ≡
-    `@callconv("c") extern func(i32) i32`). It is assignable to `*void`,
-    compares with `==` and `!=`, and its zero value is null. It is distinct
-    from the closure type `func(P) R`.
+    `@callconv("c") extern func(i32) i32`). Like raw pointers (§6.4) and unsized
+    buffers (§6.8), an `extern func` type is **non-nullable** (`null` is neither
+    assignable to nor comparable with it; use `Optional<extern func(P) R>`); its
+    zero value is the zero address (`0x0`, §7.6). It converts implicitly to
+    `*void` and `*const void` (§7.2), compares with `==` and `!=`, and is
+    distinct from the closure type `func(P) R`.
 - A pointer to a function type, such as `new(func(int) string)`, is callable
   without an explicit dereference (§9.7, §11.8).
 - Generic functions must be specialized (`f<int>`) before use as values.
@@ -2065,7 +2069,10 @@ assignments, arguments, returns, composite elements, `+=` operands) if:
    interface/`any` and `D` is an interface, or
 5. `A` is `null` and `D` (or its underlying type) is an interface, `any`,
    `Optional<T>`, or union, or
-6. `D` is `*void` and `A` is a pointer or unsized buffer, or
+6. `D` is `*void` and `A` is a mutable pointer, unsized buffer, or
+   `extern func` type (§6.13); or `D` is `*const void` and `A` is any pointer
+   (mutable or `const`), unsized buffer (mutable or `const`), or `extern func`
+   type (§6.4), or
 7. `D` is a type list / type-set interface `A` belongs to (§7.3), or
 8. `D` is a generic family (bare generic struct name `Box`, `buffer`,
    `buffer<T>`, `array<T>`) that `A` belongs to (§7.3), or
@@ -2308,11 +2315,11 @@ For interfaces and unions:
 | `[N]T` | `N` zero elements |
 | `buffer<T, N>` | `N` zero elements |
 | `map[K]V` | empty map |
-| pointer, `*void`, unsized `buffer<T>` | zero address (`0x0`) |
+| pointer, `*void`, unsized `buffer<T>`, `extern func` | zero address (`0x0`) |
 | interface, `any` | `null` |
 | struct | every field (including value parameters) zero |
 | enum | variant 0 with zero payload (`Optional` → `none`) |
-| function | uninitialized (calling it panics) |
+| function (`func`) | uninitialized (calling it panics) |
 
 `zero(T)` produces this value. In the zero value of a struct with value
 parameters (§6.7), value parameters and ordinary fields are zeroed; for any
@@ -3429,8 +3436,8 @@ through a foreign ABI.
   any sized `buffer<T, N>` parameter of an `extern` declaration decayed to
   unsized `buffer<T>`, matching C's array-parameter decay to `T *` (§11.6)—for
   passing to C as a callback (for example a `qsort` comparator or a
-  `pthread_create` start routine); it converts implicitly to `*void`. For a C
-  variadic extern it has type `*void`. It names the same symbol
+  `pthread_create` start routine); it converts implicitly to `*void` and
+  `*const void`. For a C variadic extern it has type `*void`. It names the same symbol
   `extern.name(...)` calls: an extern func of this package, or the package's
   `extern` declaration (§11.6), so it also gives the address of a C function. C
   may call it from any thread, including threads C created: such a call runs
