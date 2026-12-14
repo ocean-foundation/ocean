@@ -3331,9 +3331,7 @@ Ocean has no garbage collector and no reference counting; ownership is static.
 - `free(x)` requires writable storage for a dynamic array or string and clears
   that storage after releasing its value.
 - Mutating an array parameter affects only the callee's copy; use `*[]T`/`&a`
-  for shared mutation. Assigning through `*array<T>` replaces the owned storage;
-  assigning an `array<T>` through `*[N]T` traps if the source has fewer than `N`
-  elements (and copies the first `N` elements otherwise).
+  for shared mutation. Assigning through `*array<T>` replaces the owned storage.
 
 ---
 
