@@ -1539,9 +1539,14 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   on a buffer parameter `b` is rejected (even when `b` has type `buffer<T, N>`).
 - Passing a sized buffer to an unsized `buffer<T>` parameter passes its
   address, erasing its length. A sized cast `p->buffer<T, N>` (with constant
-  `N`, §8) has fixed-buffer type `buffer<T, N>`, while `p->buffer<T, n>` (with
-  nonconstant `n`) produces a runtime-sized buffer view of type `buffer<T, n>`
-  with length `n`.
+  `N`, §8) has fixed-buffer type `buffer<T, N>` and aliases `p`'s storage
+  (behaving like a borrowed `buffer<T, N>` parameter: element writes such as
+  `(p->buffer<T, N>)[i] = v` and passing to a `buffer<T, N>` parameter mutate
+  `p`'s storage, decaying to `buffer<T>` aliases `p`, and assigning to a
+  `buffer<T, N>` variable, return, or box copies `N` elements), while
+  `p->buffer<T, n>` (with nonconstant `n`) produces a runtime-sized buffer view
+  of type `buffer<T, n>` aliasing `p` with length `n`. Both cast forms are
+  pointer-backed stable storage (§9.1, §11.3).
 - Passing a sized buffer to a sized `buffer<T, N>` parameter borrows its
   storage: the caller retains ownership and element writes through the
   parameter affect that storage. The parameter retains its static type
@@ -2021,9 +2026,11 @@ are `string`.
   mismatched payload byte sizes and cross-element `array<T> → array<U>` casts
   involving owned element types are compile errors;
 - pointer/buffer/extern func ↔ integer (address conversion);
-- `p->buffer<T, N>` (constant `N`, §8) produces a fixed `buffer<T, N>` view and
+- `p->buffer<T, N>` (constant `N`, §8) produces a `buffer<T, N>` aliasing `p`'s
+  storage (borrowing `p` like a `buffer<T, N>` parameter, and copying `N`
+  elements only when stored into a `buffer<T, N>` value, §6.8, §11.3), and
   `p->buffer<T, n>` (nonconstant `n`) produces a runtime-sized `buffer<T, n>`
-  view of length `n`; `p->[n]T` views a buffer as an array of length `n`.
+  view aliasing `p` with length `n`; `p->[n]T` views a buffer as an array of length `n`.
 
 For interfaces and unions:
 - Unboxing an `any`/interface value to a concrete type (`int`, `float`, `bool`,
@@ -2687,10 +2694,29 @@ after return values are evaluated and can modify named results (directly via a
 closure or through pointers). A deferred call to a method on an interface
 dispatches dynamically. A sized buffer passed to a sized buffer parameter, of
 an Ocean or a C function, is borrowed as in an immediate call when it is
-stable storage (a variable, or a field or element of one, or storage reached
-through a pointer, but not an element of a dynamic array or map): the call
-reads and writes that storage when it runs. Any other sized buffer argument is
-copied at registration.
+in stable storage. The call reads and writes that storage when it runs.
+Copy any other sized buffer argument at registration.
+
+For this rule and indexed reads (§9.1), classify **stable storage**
+statically by the expression used to reach it. Ignore parentheses.
+
+- A variable is stable. Dereferencing a pointer or forming a sized buffer cast
+  view (`p->buffer<T, N>` or `p->buffer<T, n>`, §6.8) starts a new stable
+  location regardless of how the pointer or buffer was obtained. This includes
+  implicit pointer dereferences for member access (§6.4) and indexing
+  through an unsized buffer (§6.8).
+- An inline field, an element of a statically sized fixed array or an
+  element of a sized buffer inherits the base location's classification.
+- Indexing a dynamic array, a runtime-sized or length-erased array,
+  or a map gives an unstable location even when the collection is
+  reached through a pointer. Other expressions, including temporaries,
+  are unstable unless a subsequent dereference starts a stable location.
+
+For a dynamic array of sized buffers and `p := &xs[0];`, the expression
+`xs[0]` is unstable and `*p` is stable. Thus `(*p)[poke()]` sees an
+element write made by `poke()` through `xs[0]`. The pointer must remain
+valid throughout the access (§12). This classification does not extend
+the lifetime of the pointee.
 
 ### 11.4 `panic` and `recover`
 
