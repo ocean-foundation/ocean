@@ -2310,11 +2310,15 @@ literal takes the other operand's type if it fits. For example,
 A floating-point literal, optionally negated, takes the expected floating
 type (`f16`, `bf16`, `f32`, `float`, `f80` or `f128`, subject to §6.2)
 in every assignment destination (§7.2), including a map key, switch case,
-match arm or optional payload. With no such destination, a binary
-`f80` or `f128` operand supplies its type to the other operand when the
-latter is a floating literal (§6.2). Otherwise the literal defaults to
-`float`. Round and check range at the selected precision as in §2.6.
-Thus `m[0.1]` for `map[f128]int` rounds the key directly to binary128.
+match arm or optional payload. A floating literal used directly as the
+operand of an explicit cast to a floating type takes the cast type,
+including through parentheses. For instance, `1e400 -> f128` is finite
+and `0.1 -> f128` has the same value as `x: f128 = 0.1;`. Otherwise a
+binary `f80` or `f128` operand supplies its type to a floating literal on
+the other side (§6.2). In the absence of these contexts the literal
+defaults to `float`. Round and check range at the selected precision
+as in §2.6. Thus `m[0.1]` for `map[f128]int` rounds the key directly to
+binary128.
 String literals are `string`.
 
 ### 7.5 Explicit conversions (`x->T`)
