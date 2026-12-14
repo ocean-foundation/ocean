@@ -1604,13 +1604,15 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   `p->buffer<T, N>` cast view, §7.5) to a sized `buffer<T, N>` parameter
   borrows its storage: the caller retains ownership and element writes through
   the parameter affect that storage. Passing a non-addressable fixed-buffer
-  rvalue (including `buffer<T, N>{…}` / untyped `{…}` literals and same-type
-  identity casts) or map entry (such as `makeBuf()` or `m["k"]`) copies the
-  `N` elements into a call-scoped temporary (so callee writes do not affect
-  `m["k"]`, §6.9, §9.9, matching §11.3's defer copy rule; runtime-sized
-  `buffer<T, n>` and unsized `buffer<T>` / `buffer<T>{…}` are distinct types
-  and rejected by §7.1/§7.2, unaddressable packed fields are rejected by
-  §6.7.4, and `const`, `*const`, value-parameter, and enum-payload fixed
+  rvalue (including `buffer<T, N>{…}` / untyped `{…}` literals, same-type
+  identity casts, and non-addressable value-parameter or enum-payload rvalues
+  such as `Config{…}.buf` or `e.(E.Rec).buf`) or map entry (such as `m["k"]`,
+  `m["k"].buf`, or a `const` map entry `CM["k"]`) copies the `N` elements into
+  a call-scoped temporary (so callee writes do not affect the original storage,
+  §6.9, §9.9, matching §11.3's defer copy rule; runtime-sized `buffer<T, n>`
+  and unsized `buffer<T>` / `buffer<T>{…}` are distinct types and rejected by
+  §7.1/§7.2, unaddressable packed fields are rejected by §6.7.4, and
+  addressable `const`, `*const`, value-parameter, and enum-payload fixed
   buffers are rejected by §6.4, §6.7, §6.10, §6.16). The parameter retains its static type
   `buffer<T, N>` for type checking, `sizeof`, equality (§9.3), slicing (§9.5),
   `for range` (§10.6), and copying to locals (only direct `len(b)` on the
@@ -1946,10 +1948,11 @@ integer address casts, and non-aliasing value/copy conversions such as
 same-type identity casts (`-> buffer<T, N>`), defined-type buffer copies, or
 `-> [N]U` / `-> [n]U` array copies follow §6.4
 and §7.5, and dropping const to obtain a mutable pointer or buffer view
-requires casting through a read-only pointer/buffer first, §6.4); nor may it be
-passed to any Ocean or C parameter of sized `buffer<T, N>` type (which borrows
-the caller's storage and may write through it, §6.8; copy it to a mutable local
-first).
+requires casting through a read-only pointer/buffer first, §6.4); nor may an
+addressable const sized buffer be passed to any Ocean or C parameter of sized
+`buffer<T, N>` type (which borrows the caller's storage and may write through
+it, §6.8; copy it to a mutable local first—non-addressable `const` map entries
+such as `CM["k"]` follow §6.8's call-scoped temporary copy rule).
 Const does not reach through pointers: given `s: const S` with a field
 `q *int`, `*s.q = 1` is allowed.
 
