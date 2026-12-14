@@ -2248,6 +2248,20 @@ satisfy each other but are distinct types. They cannot share a payload
 binding across alternative patterns (§10.9.1). Calls through either
 interface use its own defaults.
 
+Anonymous boxed type-list interfaces (`interface { ... }`, §6.11) and inline
+boxed type lists (`T1 | T2`, §7.3, including synthesized boxed type-list
+results) are identical to each other iff, after recursively expanding any
+non-`~` boxed type-list interface terms in source order (without expanding
+type parameters into their constraints, deduplicating, or reordering), they
+have the same number of terms and identical term types and `~` flags at every
+position. Named boxed type-list interfaces follow the named-declaration rule
+above and remain distinct from anonymous/inline lists and from other named
+declarations with the same terms (while an anonymous `interface { Num }`
+expands `Num` and is therefore identical to `interface { i16 | i32 }` and
+`i16 | i32` when `interface Num { i16 | i32 }`). Single-term `interface { M }`
+naming a method-only interface `M` is an anonymous method interface (§6.11)
+and follows the method-interface rule above.
+
 ### 7.2 Assignability (implicit conversion)
 
 A value of type `A` is assignable to destination `D` (in declarations,
