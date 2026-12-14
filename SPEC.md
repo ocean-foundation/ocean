@@ -2154,7 +2154,9 @@ are `string`.
   (nonconstant `n`) produces a runtime-sized `buffer<T, n>` view aliasing `p`
   with length `n`. Valid sources `p` for these aliasing buffer-view casts are
   raw pointers (`*U`, `*void`, or read-only `*const U` / `*const void` dropping
-  const per §6.4), unsized buffers (`buffer<U>`, or `buffer<const U>` dropping
+  const per §6.4; subject to §6.4's prohibition against inter-converting
+  `*string` / `*const string` with pointers or buffers to mutable values such
+  as `buffer<i8, N>` or `buffer<i8, n>`), unsized buffers (`buffer<U>`, or `buffer<const U>` dropping
   const per §6.4), runtime-sized buffers (`buffer<U, m>`), and addressable
   non-`const` fixed buffers (`buffer<U, M>`; whenever a generic source's
   constraint admits a fixed buffer, `p` must be addressable non-`const` storage
