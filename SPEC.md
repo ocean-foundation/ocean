@@ -3453,8 +3453,10 @@ ResultGroup = identifier { ',' identifier } Constraint             (* named *)
 `defer f(args);` requires a call expression. Evaluate the callee and
 arguments immediately in §9.1 order. Retain a closure callee with its
 existing environment (§11.8). For an implicit receiver address, capture
-the location at registration and resolve it when the deferred call runs
-(§9.7). The call runs when the enclosing **function** returns, in reverse
+and resolve the location at registration, checking bounds before any
+argument runs. Resolve the captured location and check bounds again
+when the deferred call runs (§9.7), without reevaluating any index.
+The call runs when the enclosing **function** returns, in reverse
 registration order (including defers registered in loops). Deferred calls run
 after return values are evaluated and can modify named results (directly via a
 closure or through pointers). A deferred call to a method on an interface
