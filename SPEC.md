@@ -3102,19 +3102,30 @@ branch.
 3. If only `a` is an untyped composite literal and `b` has an independently
    determined type, use that type as the assignment destination of
    `a` and as the result type. This includes optional wrapping (§7.2.1).
-   Two untyped composite literals always proceed to rule 4, even when
+   Two untyped composite literals always proceed to rule 6, even when
    one or both could be typed standalone (§9.6).
-4. Otherwise infer `a` as for a variable initializer (§5.3), with any
+4. If both `a` and `b` are direct untyped numeric or character literals
+   (preserving parentheses and unary `-` on numbers, §7.4), type both as
+   `float` if either is a floating literal; otherwise default each per §2.5
+   and use their identical type or §9.2 numeric result type (rejecting if
+   the result exceeds 8,388,608 bits).
+5. If only `a` is a direct untyped numeric or character literal and `b`
+   independently has a built-in integer, floating or `complex<U>` type (or
+   a type parameter admitting only such types), use `b`'s type as the
+   assignment destination of `a` (§7.4) and as the result type.
+6. Otherwise infer `a` as for a variable initializer (§5.3), with any
    available variant lookup context. Its type is the result type and
    supplies an assignment destination to `b` **before** defaulting
    literals in `b`. Reject a branch that cannot be typed or converted.
 
-For example, given `f: f32`, `c ? f : 1.5` has type `f32`. Given
-`o: Optional<[]int>`, both `c ? o : {1, 2}` and `c ? {1, 2} : o`
-have type `Optional<[]int>`. Evaluating the literal branch constructs
-a present dynamic array. With no destination, `c ? {1, 2} : {3}` infers
-`[2]int` and pads the second branch with a zero. Reversing these branches
-is an error because two entries cannot fit in the inferred `[1]int`.
+For example, given `f: f32` and `z: complex128`, both `c ? f : 1.5` and
+`c ? 1.5 : f` have type `f32`, `c ? 1.0 : z` has type `complex128`, and
+`c ? 1 : 2.5` has type `float`. Given `o: Optional<[]int>`, both
+`c ? o : {1, 2}` and `c ? {1, 2} : o` have type `Optional<[]int>`.
+Evaluating the literal branch constructs a present dynamic array. With no
+destination, `c ? {1, 2} : {3}` infers `[2]int` and pads the second branch
+with a zero. Reversing these branches is an error because two entries
+cannot fit in the inferred `[1]int`.
 
 ### 9.12 `try`
 
