@@ -2351,10 +2351,13 @@ range (§2.6). Parentheses preserve these contexts.
   constraint admits only floating types. For `T f32 | f128`, the `f128`
   specialization therefore widens a binary64 value. A direct return of
   `0.1` to a result of type `T` uses the assignment rule above.
-- A direct floating literal on the right of a compound assignment to a
-  built-in floating target takes the target type (§9.2). In other binary
-  operations, an `f80` or `f128` operand supplies its type to a floating
-  literal on the other side (§6.2).
+- For a direct floating literal on the right of a compound assignment
+  (§9.2), apply the same literal typing, range and rounding rules as for
+  assignment to the target. This includes type parameters admitting only
+  built-in floating types. For instance, `x += 0.5;` is valid for `x: T`
+  with `T f32 | f128`. In non-assigning binary operations an `f80` or
+  `f128` operand supplies its type to a floating literal on the other
+  side (§6.2).
 - In the absence of these contexts the literal defaults to `float`.
 
 String literals are `string`.
