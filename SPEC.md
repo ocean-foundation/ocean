@@ -2279,18 +2279,23 @@ does not stand for its underlying type (§6.14).
 9. `A` and `D` are `string` and `[]i8` (either direction; copies), or
 10. buffers and fixed arrays of the same kind with identical element types and
     equal static lengths (or length erasure such as `[2][2]int` →
-    `array<array<int>>` and `array<any>`); or dynamic arrays where either the
-    element types are identical, `[]C` → `[]I` / `mixed []I` (when `I` is any
-    interface—method-only or boxed type-list, including `any`—`C` is not an
-    interface, and `C` is assignable to `I` under rule 4 or §7.3),
-    `[]I` → `mixed []I` (for any interface `I`), `[]I1` → `[]I2` / `mixed []I2`
-    (when `I2` is a method-only interface and `I1` is a method-only interface
-    or a boxed type-list interface satisfying `I2` under rule 4), or
-    `[]L1` → `[]L2` / `mixed []L2` (when `L1` and `L2` are boxed type-list
-    interfaces and `L1` belongs to `L2` by set inclusion, §7.3).
-    (`[]i8` is **not** assignable to `[]i32`, and `[]any` or `[]Big` does not
-    convert to `[]Small` when `Small` is a boxed type-list interface not
-    covering its terms.)
+    `array<array<int>>` and `array<any>`); or dynamic arrays where either:
+    `[]C` → `[]I` / `mixed []I` (when `I` is any interface—method-only or
+    boxed type-list, including `any`—`C` is not an interface, and `C` is
+    assignable to `I` under rule 4 or §7.3); or `[]I1` / `mixed []I1` →
+    `[]I2` / `mixed []I2` when either (a) `I2` is a method-only interface
+    and `I1` is a method-only interface or a boxed type-list interface
+    satisfying `I2` under rule 4 (performing a per-element runtime
+    conformance check whenever `I1` is a method-only interface that does
+    not statically widen to `I2`, §6.11), or (b) `I2` is a boxed type-list
+    interface and `I1` (method-only or boxed type-list) belongs to `I2`
+    under §7.3 (direct membership for method-only `I1`, or set inclusion
+    for boxed type-list `I1`). Whenever a `mixed []I1` source converts to a
+    homogeneous `[]I2` destination, a runtime homogeneity check verifies
+    that all elements share one concrete dynamic type (trapping on
+    mismatch, §6.6, §13.4). (`[]i8` is **not** assignable to `[]i32`, and
+    `[]any` or `[]Big` does not convert to `[]Small` when `Small` is a
+    boxed type-list interface not covering its terms.)
 11. A fixed array `[N]T` is assignable to `array<T>`. An explicit
     initializer for an array field with runtime dimensions in a struct
     literal accepts the array shapes specified in §8.
