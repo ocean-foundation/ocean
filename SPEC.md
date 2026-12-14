@@ -2026,7 +2026,8 @@ are `string`.
   depth) contains a `@private` field inaccessible to the converting package, and
   total payload byte sizes are equal (`M * sizeof(T) == N * sizeof(U)`);
   mismatched payload byte sizes and cross-element `array<T> → array<U>` casts
-  involving owned element types are compile errors;
+  (other than assignable conversions such as `array<T> → array<any>`) are
+  compile errors;
 - pointer/buffer/extern func ↔ integer (address conversion);
 - `p->buffer<T, N>` (constant `N`, §8) produces a `buffer<T, N>` aliasing `p`'s
   storage (borrowing `p` like a `buffer<T, N>` parameter, and copying `N`
