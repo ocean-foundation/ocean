@@ -1522,9 +1522,15 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   `x := flag ? a : b;`) or reassigning a runtime-sized buffer variable
   (`a = b;`) copies the address (aliasing the storage) and adopts the source's
   runtime length (updating `len(a)`, making `a == b` true, and warning if
-  assigning a narrower-scoped stack buffer to an outer-scope variable). Untyped
-  `{…}` composite literals are rejected for runtime-sized buffer destinations
-  (§9.6).
+  assigning a narrower-scoped stack buffer to an outer-scope variable). Unlike
+  constant `buffer<T, 0>` (which is a compile-time error, §8), a runtime length
+  `n == 0` in `x: buffer<T, n>;`, a bodyless `buffer<T, n>` expression, or
+  `p->buffer<T, n>` is permitted and yields a valid length-`0` buffer view (a
+  negative runtime length stops the program with a runtime error, §8); for a
+  length-`0` `buffer<T, n>` allocation its base address is unspecified (not
+  guaranteed to equal `0x0`, and must not be dereferenced), while
+  `p->buffer<T, n>` preserves `p`'s address. Untyped `{…}` composite literals
+  are rejected for runtime-sized buffer destinations (§9.6).
 - `buffer<T>` — an unsized raw pointer to elements, with no length. As a
   constraint or type-switch case it also matches buffers of element `T` of any
   size. A variable declared directly with an unsized buffer type requires
@@ -2149,9 +2155,11 @@ allocation `[n]T` (§3.4, where `T` itself must not contain runtime lengths—us
 lengths, §7.5). Runtime lengths nested
 inside other compound types (such as `*[n]T`, `[][n]T`, `map[K][n]T`, or
 `func([n]T)`) are rejected (use `*array<T>`, `[]array<T>`, etc. instead).
-Negative constant counts are compile-time errors for arrays and buffers. A
-negative runtime length stops the program with a runtime error naming the
-length.
+Negative constant counts are compile-time errors for arrays and buffers (as is
+constant `buffer<T, 0>` in a type or literal; a bodyless `buffer<T, 0>`
+expression is runtime-sized and allowed). A negative runtime length stops the
+program with a runtime error naming the length; a runtime length of `0`
+produces a valid length-`0` array or buffer view (§6.8).
 
 For **any destination whose type has runtime array dimensions** (including
 initialized or reassigned local variables, struct fields, pointer dereferences
