@@ -3070,12 +3070,13 @@ when `Color` names the enum.
 - Match by tag. A variant without a payload pattern ignores all its fields.
   A unit variant accepts no payload pattern. A tuple pattern must supply
   one binding per position, including `_` for each discarded position.
-  A fixed variant takes a single binding for its stored value, as in `.V(x)`.
+  A discard introduces no name and can occur more than once, as in
+  `.V(_, _)`. A fixed variant takes one binding for its stored value.
 - A record pattern selects a nonempty subset of fields, in any order.
   `{cx = x, y}` binds `cx` to the field `x` and `y` to the field `y`.
-  Omitted fields are ignored. Unknown or repeated fields, repeated local
-  names, an incorrect payload form or arity, and nested patterns are errors.
-  A discard introduces no name and can occur more than once.
+  Omit unwanted fields. A record pattern cannot contain a discard.
+  Unknown or repeated fields, repeated local names, an incorrect payload
+  form or arity, and nested patterns are errors.
 - The spellings `true` and `false` cannot be binding names in a payload
   pattern, even when shadowed. Fields of those names require aliases.
   In a match arm `.value(false)` is an error. Use `.value(flag)` and test
