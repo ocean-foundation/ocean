@@ -1320,9 +1320,12 @@ elements. It can grow.
     parameter-dependent dynamic array of `T` or `mixed []I` (not on
     homogeneous `[]T`).
   - Homogeneous `[]T` is assignable to it (safely widening `[]I` to `mixed []I`
-    at interface instantiations without runtime checks), and in destinationless
-    ternaries (§9.11) or match expressions (§10.9.3) it unifies with itself or
-    widens `[]T` to itself.
+    at interface instantiations without runtime checks). Destinationless
+    ternaries (§9.11) and match expressions (§10.9.3) follow their ordinary
+    first-branch/first-arm rules (so `cond ? xs : h` and
+    `match (s) { .Left => xs, .Right => h }` succeed with the
+    parameter-dependent type, while `[]T`-first forms are rejected unless an
+    outer assignment destination applies).
   - It is **not** implicitly assignable to homogeneous `[]T` (since
     `mixed []I → []I` would introduce a trapping runtime homogeneity check at
     interface instantiations, §6.15, §7.2 rule 10); it is assignable to a
