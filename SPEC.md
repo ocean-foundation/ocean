@@ -2194,8 +2194,8 @@ does not stand for its underlying type (§6.14).
    do not convert implicitly to each other), or
 4. `D` is `any`, or `D` is an interface `A` satisfies, or `A` is itself an
    interface/`any` and `D` is an interface, or
-5. `A` is `null` and either `D` is `Optional<T>` or its underlying type is
-   an interface (including `any`) or a union, or
+5. `A` is `null` and the underlying type of `D` is an interface
+   (including `any`) or a union, or
 6. `D` is `*void` and `A` is a pointer or unsized buffer, or
 7. `D` is a type list / type-set interface `A` belongs to (§7.3), or
 8. `D` is a generic family (e.g. `Box` with a required parameter, `buffer`,
@@ -2297,7 +2297,10 @@ payload type. For example, returning `Optional<int>` as
 cannot handle the second destination and wrapping cannot handle the
 first. If `D` also admits non-optionals, only ordinary rules that work
 uniformly without optional conversions apply, such as returning a value
-already of type `D`. These conversion rules supply neither variant lookup
+already of type `D`. In particular, converting `null` to `none` belongs
+only to rule 12 of §7.2. A parameter admitting both optional and
+non-optional types cannot accept `null` by combining rules 5 and 12.
+These conversion rules supply neither variant lookup
 through a type parameter (§6.10.1) nor a different `try` result signature
 (§9.12).
 
