@@ -1924,8 +1924,9 @@ type list; mixing them is an error.
   interface), a `~T` term or a family. For example, neither `E1 | E2`,
   `Error | SubError`, `Single`, nor a parameter bounded only by `E1 | E2`
   supplies `String() string` for the `Error` constraint (ordinary
-  assignment to a method-only interface still follows §7.2 rule 4). By
-  contrast, a type parameter whose expanded constraint (§7.3) is a single
+  assignment to a method-only interface still follows §7.2 rule 4 and
+  preserves already-established implementations from its method-only
+  interface terms without a fresh runtime visibility check). By contrast, a type parameter whose expanded constraint (§7.3) is a single
   exact concrete type (such as `T MyErr` or `T Single` for
   `interface Single { MyErr }`) provides that concrete type's own methods.
 - Interface values (including `any`) are **boxed**: they hold a concrete value
@@ -2266,9 +2267,12 @@ does not stand for its underlying type (§6.14).
    do not convert implicitly to each other), or
 4. `D` is `any`, or `D` is a method-only interface `A` satisfies (where a
    boxed type-list source `A` satisfies `D` iff every expanded term of `A`
-   is an exact non-`~` term satisfying `D`), or `A` is itself a method-only
-   interface/`any` and `D` is a method-only interface (checked at runtime
-   if `A` does not statically widen to `D`, §6.11), or
+   is an exact non-`~` term statically satisfying `D` in the converting
+   package; this preserves already-established implementations from `A`'s
+   method-only interface terms without a fresh runtime visibility check,
+   §6.11), or `A` is itself a method-only interface/`any` and `D` is a
+   method-only interface (checked at runtime if `A` does not statically
+   widen to `D`, §6.11), or
 5. `A` is `null` and the underlying type of `D` is an interface
    (including `any`) or a union, or
 6. `D` is `*void` and `A` is a pointer or unsized buffer, or
