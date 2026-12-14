@@ -243,7 +243,7 @@ Type        = '*' Type                          (* pointer *)
             | ( 'varint' | 'varuint' ) '(' int_lit ')'    (* parameterized integer, §6.2 *)
             | 'buffer' [ '<' Type [ ',' BufferSize ] '>' ]
             | 'map' '[' Type ']' Type
-            | 'func' Params [ Results | Constraint ]
+            | 'func' Params [ Results | Type ]
             | [ Attributes ] 'extern' 'func' Params [ Type | 'void' ]   (* C function pointer, §6.13 *)
             | 'interface' '{' InterfaceBody '}'
             | [ Attributes ] ( 'struct' | 'union' ) '{' { FieldDecl } '}' .   (* anonymous struct/union, §6.7.3 *)
@@ -1999,7 +1999,9 @@ For example, `r := Result<int>.error("failed");` gives `r.error()` type
 
 Function types begin with `func`, followed by the parameter list and optional
 results. Write `func(P1, P2) R` for one result, `func(P) (R1, R2)` for multiple
-results, or `func()` for no parameters or results. Parameter names are permitted
+results, or `func()` for no parameters or results. Parenthesize a boxed
+type-list result in a function type (`func(P) (int | float)`) so `|` binds to
+an enclosing type list rather than the result. Parameter names are permitted
 and ignored for identity. A final `...T` marks a variadic parameter.
 
 - Two function types are identical when they have the same number of
