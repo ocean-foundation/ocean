@@ -1986,10 +1986,12 @@ For interfaces and unions:
 | function | uninitialized (calling it panics) |
 
 `zero(T)` produces this value. In the zero value of a struct with value
-parameters (§6.7), value parameters and ordinary fields are zeroed, and any
-runtime-sized array field has length `0` without evaluating its declared
-runtime length expressions (matching §8's zero-padding rule and keeping §13.1
-step 1 global zero-initialization side-effect-free and non-trapping). `zero(T)`
+parameters (§6.7), value parameters and ordinary fields are zeroed; for any
+array field with runtime dimensions, each runtime dimension has length `0`
+without evaluating its declared runtime length expressions, while each static
+dimension keeps its declared length `N` with zero-initialized elements
+(matching §8's zero-padding rule and keeping §13.1 step 1 global
+zero-initialization side-effect-free and non-trapping). `zero(T)`
 is rejected for `void`, `any` (the literal type `any`; a type parameter is
 fine), bare `buffer`, `array<T>`, bare generic families, runtime-sized arrays
 `[n]T`, and runtime-sized buffers.
