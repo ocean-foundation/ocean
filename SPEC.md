@@ -1475,8 +1475,11 @@ struct Header {
   These are compile errors:
   - `&s.field`, or `&` of anything stored in such a field;
   - calling a pointer-receiver method on such a field;
-  - passing a sized buffer stored in it to a sized buffer parameter (which
-    borrows its storage, below), converting or casting it to any pointer,
+  - passing a sized buffer stored in it on an addressable record to a sized
+    buffer parameter (which borrows its storage, below; packed fields of
+    non-addressable rvalues and map entries such as `P{}.buf`, `makeP().buf`,
+    or `mp["k"].buf` copy into an aligned call-scoped temporary per §6.8),
+    converting or casting it to any pointer,
     aliasing buffer view, or integer address (`buffer<V>`, `buffer<const V>`,
     `buffer<V, N>`, `buffer<V, n>`, `*V`, `*const V`, `*void`, `*const void`,
     or an integer type; non-aliasing value copies such as copying `s.buf` to a
@@ -1612,15 +1615,17 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   borrows its storage: the caller retains ownership and element writes through
   the parameter affect that storage. Passing a non-addressable fixed-buffer
   rvalue (including `buffer<T, N>{…}` / untyped `{…}` literals, same-type
-  identity casts, and non-addressable value-parameter or enum-payload rvalues
-  such as `Config{…}.buf` or `e.(E.Rec).buf`) or map entry (such as `m["k"]`,
-  `m["k"].buf`, or a `const` map entry `CM["k"]`) copies the `N` elements into
-  a call-scoped temporary (so callee writes do not affect the original storage,
-  §6.9, §9.9, matching §11.3's defer copy rule; runtime-sized `buffer<T, n>`
-  and unsized `buffer<T>` / `buffer<T>{…}` are distinct types and rejected by
-  §7.1/§7.2, unaddressable packed fields are rejected by §6.7.4, and
-  addressable `const`, `*const`, value-parameter, and enum-payload fixed
-  buffers are rejected by §6.4, §6.7, §6.10, §6.16). The parameter retains its static type
+  identity casts, packed fields of rvalues such as `P{}.buf` or `makeP().buf`,
+  and non-addressable value-parameter or enum-payload rvalues such as
+  `Config{…}.buf` or `e.(E.Rec).buf`) or map entry (such as `m["k"]`,
+  `m["k"].buf`, `mp["k"].buf`, or a `const` map entry `CM["k"]`) copies the `N`
+  elements into an aligned call-scoped temporary (so callee writes do not
+  affect the original storage, §6.9, §9.9, matching §11.3's defer copy rule;
+  runtime-sized `buffer<T, n>` and unsized `buffer<T>` / `buffer<T>{…}` are
+  distinct types and rejected by §7.1/§7.2, unaddressable packed fields of
+  addressable records are rejected by §6.7.4, and addressable `const`,
+  `*const`, value-parameter, and enum-payload fixed buffers are rejected by
+  §6.4, §6.7, §6.10, §6.16). The parameter retains its static type
   `buffer<T, N>` for type checking, `sizeof`, equality (§9.3), slicing (§9.5),
   `for range` (§10.6), and copying to locals (only direct `len(b)` on the
   parameter is rejected above). Assigning to the whole parameter (`b = expr`)
