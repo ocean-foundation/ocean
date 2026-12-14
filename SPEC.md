@@ -1876,11 +1876,13 @@ assignments, arguments, returns, composite elements, `+=` operands) if:
     `I`), `[]I1` → `[]I2` (interface element types), or `[]I` → `mixed []I`.
     (`[]i8` is **not** assignable to `[]i32`.)
 11. A fixed or runtime-sized array (`[N]T` or `[n]T`) is assignable to
-    `array<T>` (including recursively across nested array dimensions). An
-    explicitly initialized or reassigned destination with
-    runtime array dimensions (a local variable or a struct field) accepts the
-    array shapes specified in §8, adopting the supplied length at each runtime
-    dimension. An unsized-buffer destination accepts a sized buffer (by address).
+    `array<T>` (including recursively across nested array dimensions). Any
+    destination whose type has runtime array dimensions (including local
+    variables, struct fields, pointer dereferences `*p`, indexed array
+    elements `cells[i]`, and expression destinations such as ternary
+    branches) accepts the array shapes specified in §8, adopting the supplied
+    length at each runtime dimension. An unsized-buffer destination accepts a
+    sized buffer (by address).
 
 Converting an already-typed `float` (`f64`) value to `f32` requires an
 explicit cast. A literal can take the destination type, as in
@@ -2058,17 +2060,24 @@ global has its name. Any other expression (including `sizeof` of a type
 parameter) is evaluated at runtime (once, in source order, for an uninitialized
 local variable's type, an allocation including `new([n]T)`, or a cast after
 evaluating the source) and must have integer type; in declared storage types,
-only local variables and the fields of structs with value parameters may have
-runtime lengths. Globals, other struct fields, and type declarations require
-constant lengths. A runtime length can also occur in an allocation expression
-(§3.4, including `new([n]T)` and nested runtime-sized arrays such as
-`new([2][n]int)`, §9.10) or a cast that supplies a length (§7.5). Negative
-constant counts are compile-time errors for arrays and buffers. A negative
-runtime length stops the program with a runtime error naming the length.
+runtime lengths are permitted only as dimensions of an array type (possibly
+nested, such as `[n]T`, `[2][n]T`, or `[r][c]T`) or a local `buffer<T, n>`, and
+only for local variables and for array fields of structs with value parameters
+(§6.7). Globals, other struct fields, and type declarations require constant
+lengths. A runtime length can also occur as an array or buffer dimension in an
+allocation expression (§3.4, including `[n]T`, `[n][m]T`, `buffer<T, n>`, and
+`new([n]T)` / `new([2][n]int)`, §9.10) or a cast that supplies a length (§7.5).
+Runtime lengths nested inside other compound types (such as `*[n]T`, `[][n]T`,
+`map[K][n]T`, or `func([n]T)`) are rejected (use `*array<T>`, `[]array<T>`,
+etc. instead). Negative constant counts are compile-time errors for arrays and
+buffers. A negative runtime length stops the program with a runtime error naming
+the length.
 
-For an **explicitly initialized or reassigned array with runtime dimensions**
-(either a local variable or a struct field), skip the declared runtime length
-expressions (so any side effects in a skipped runtime length do not execute at
+For **any destination whose type has runtime array dimensions** (including
+initialized or reassigned local variables, struct fields, pointer dereferences
+`*p`, indexed array elements `cells[i]`, and expression destinations such as
+ternary branches), skip the declared runtime length expressions (so any side
+effects in a skipped runtime length do not execute at
 runtime, though the expression is still type-checked). Check each dimension
 from the outside in, recursively through nested array elements.
 
@@ -2352,7 +2361,7 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 | `len(x)` | element count of array, dynamic array, string, map, or sized buffer expression (except calling `len` directly on a buffer parameter, §6.8); `int` |
 | `sizeof(T)` / `sizeof(expr)` | storage size in bytes (`int`), target layout with padding (bounded by `isize::MAX`); expr not evaluated; `void` is an error |
 | `zero(T)` | zero value (§7.6) |
-| `new(T)` | allocate zeroed heap storage, initialize to `zero(T)` (for runtime-sized arrays `[n]T` or nested runtime-sized arrays such as `[2][n]int`, evaluate runtime lengths once in source order per §8 and allocate/zero the elements), return `*T` (released with `free(p)`); each call returns a distinct allocation; `void`, `array<T>`, unsized/runtime-sized/bare buffers, `[...]T`, and bare generic families rejected; allocation failure traps |
+| `new(T)` | allocate zeroed heap storage, initialize to `zero(T)` (for runtime-sized arrays `[n]T` or nested runtime-sized arrays such as `[2][n]int`, evaluate runtime lengths once in source order per §8 and allocate/zero the elements; runtime lengths inside non-array compound types such as `new([][n]int)` are rejected per §8), return `*T` (released with `free(p)`); each call returns a distinct allocation; `void`, `array<T>`, unsized/runtime-sized/bare buffers, `[...]T`, and bare generic families rejected; allocation failure traps |
 | `make([]T)`, `make(map[K]V)` | empty dynamic array / map; other types rejected |
 | `free(x)` | release a dynamic array/string's storage, or a pointer's allocation (after releasing the pointee's owned contents, including a heap closure's environment, without following nested pointers); rejects `free(&local)` and `free(&global)`; exactly one argument |
 | `delete(m, k)` | remove map entry |
