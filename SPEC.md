@@ -1633,31 +1633,40 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   parameter is rejected above). Assigning to the whole parameter (`b = expr`)
   copies `N` elements into the borrowed caller storage (or into the call-scoped
   temporary when called with a non-addressable fixed-buffer rvalue or map
-  entry). A parameter declared with a type parameter `x: T` specialized to
-  `buffer<U, N>` borrows caller storage in the same way (so whole-parameter
-  assignment writes through to the caller's buffer, concrete call sites passing
-  a fixed-buffer argument enforce the same `const`/packed restrictions of §6.4,
-  §6.7, §6.7.4, §6.10, and §6.16, and direct `len(x)` is rejected in the
-  generic body whenever `T`'s constraint admits a buffer type). Inside a
-  generic body, however, when an argument of declared type-parameter type `T`
-  (not concrete `buffer<U, N>`) denotes read-only storage (`const`, `*const`,
+  entry). A parameter whose type specializes to `buffer<U, N>` (from a
+  type-parameter declaration `x: T`) borrows caller storage in the same way (so
+  whole-parameter assignment writes through to the caller's buffer, any call
+  site passing an argument of fixed-buffer type `buffer<U, N>` enforces the
+  same `const`/packed restrictions of §6.4, §6.7, §6.7.4, §6.10, and
+  §6.16—whether the parameter's substituted type is `buffer<U, N>` or a type
+  parameter constrained to `buffer<U, N>`—and direct `len(x)` is rejected in
+  the generic body whenever `T`'s constraint admits a buffer type). Inside a
+  generic body, however, when an argument of type-parameter type `T` (not
+  concrete `buffer<U, N>`) denotes read-only storage (`const`, `*const`,
   value-parameter, or enum-payload) or any storage reached inline through a
   `@pack` field or `@pack` struct/union (including field-level `@pack` on a
   non-`@pack` record, nested inline fields such as `o.inner.val`, and
-  fixed-array or fixed-buffer elements such as `o.arr[0]`) and is
-  passed to a parameter whose declared type is a type parameter (either `T`
-  itself or another type parameter `U` as in `<T U, U>`, including indirect
-  `func(U)` calls and `defer` calls), any `buffer<U, N>`
-  specialization copies the `N` elements into an aligned call-scoped temporary
-  (or into an aligned temporary at defer registration for `defer` calls, §11.3)
-  rather than borrowing the caller's storage (preserving §6.15 universal
-  generic checking without mutating read-only storage or forming misaligned
-  aliases). Conversely, when an argument of declared type-parameter type `T` is
-  passed to a parameter whose declared type is a fixed buffer `buffer<U, N>`
-  (which is assignable only when `T`'s constraint admits only `buffer<U, N>`),
-  the call enforces the ordinary fixed-buffer restrictions of §6.4, §6.7,
-  §6.7.4, §6.10, and §6.16 in the generic body (rejecting addressable read-only
-  or packed storage directly).
+  fixed-array or fixed-buffer elements such as `o.arr[0]`), the call is
+  classified by the parameter's **substituted type at the call site in the
+  enclosing generic body** (after substituting any callee or receiver type
+  arguments):
+  - When that substituted parameter type is a type parameter in scope of the
+    enclosing generic body (`T` itself or another type parameter `U` in scope,
+    as in `mutate<T>(*p)`, `sT.Put(*p)`, `<T U, U>` calls, indirect `func(U)`
+    calls, and `defer` calls), any `buffer<E, N>` specialization copies the `N`
+    elements into an aligned call-scoped temporary (or into an aligned
+    temporary at defer registration for `defer` calls, §11.3) rather than
+    borrowing the caller's storage (preserving §6.15 universal generic checking
+    without mutating read-only storage or forming misaligned aliases).
+  - Conversely, when that substituted parameter type is a fixed buffer
+    `buffer<E, N>` (which is assignable only when `T`'s constraint admits only
+    `buffer<E, N>`, including direct calls like `takeBuf(*p)`, specialized
+    generic calls like `mutate<buffer<i32, 4>>(*p)`, method calls on
+    specialized receivers like `s.Put(*p)` for `s: Sink<buffer<i32, 4>>`,
+    indirect `func(buffer<i32, 4>)` calls, and `defer` calls), the call
+    enforces the ordinary fixed-buffer restrictions of §6.4, §6.7, §6.7.4,
+    §6.10, and §6.16 directly in the generic body (rejecting addressable
+    read-only or packed storage).
 - A defined type whose underlying type is a fixed buffer (`type MyBuf buffer<T, N>;`,
   §6.14) is an ordinary value type: parameters and value receivers of type
   `MyBuf` pass by value copy (never borrowing caller storage, so `len(m)` is
@@ -2926,9 +2935,12 @@ closure or through pointers). A deferred call to a method on an interface
 dispatches dynamically. A sized buffer passed to a sized buffer parameter, of
 an Ocean or a C function, is borrowed as in an immediate call when it is
 in stable storage (except that inside a generic body, passing read-only or
-packed storage of declared type-parameter type to a type-parameter parameter is
-copied into an aligned temporary at defer registration at `buffer<U, N>`
-specializations, §6.8). The call reads and writes that storage when it runs.
+packed storage of type-parameter type to a parameter whose substituted type at
+the call site is a type parameter in scope of the enclosing generic body is
+copied into an aligned temporary at defer registration at `buffer<E, N>`
+specializations, whereas a parameter whose substituted type is `buffer<E, N>`
+enforces the ordinary fixed-buffer restrictions directly, §6.8). The call reads
+and writes that storage when it runs.
 Copy any other sized buffer argument at registration.
 
 For this rule and indexed reads (§9.1), classify **stable storage**
