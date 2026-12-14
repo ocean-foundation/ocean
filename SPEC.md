@@ -1584,15 +1584,18 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   unsized buffer, or runtime-sized buffer, either cast starts a new stable
   storage location; when `p` is an inline fixed buffer `buffer<U, M>`, the
   view inherits `p`'s stability classification (§9.1, §11.3).
-- Passing an addressable non-`const` sized buffer (or a runtime-sized
-  `buffer<T, n>` / `buffer<T>{…}` literal) to a sized `buffer<T, N>` parameter
+- Passing an addressable non-`const` `buffer<T, N>` (or an aliasing
+  `p->buffer<T, N>` cast view, §7.5) to a sized `buffer<T, N>` parameter
   borrows its storage: the caller retains ownership and element writes through
   the parameter affect that storage. Passing a non-addressable fixed-buffer
-  rvalue or map entry (such as `makeBuf()` or `m["k"]`) copies the `N` elements
-  into a call-scoped temporary (so callee writes do not affect `m["k"]`, §6.9,
-  §9.9, matching §11.3's defer copy rule; unaddressable packed fields remain
-  rejected, §6.7.4, and `const`, `*const`, value-parameter, and enum-payload
-  fixed buffers remain rejected, §6.4, §6.7, §6.10, §6.16). The parameter retains its static type
+  rvalue (including `buffer<T, N>{…}` / untyped `{…}` literals and same-type
+  identity casts) or map entry (such as `makeBuf()` or `m["k"]`) copies the
+  `N` elements into a call-scoped temporary (so callee writes do not affect
+  `m["k"]`, §6.9, §9.9, matching §11.3's defer copy rule; runtime-sized
+  `buffer<T, n>` and unsized `buffer<T>` / `buffer<T>{…}` are distinct types
+  and rejected by §7.1/§7.2, unaddressable packed fields are rejected by
+  §6.7.4, and `const`, `*const`, value-parameter, and enum-payload fixed
+  buffers are rejected by §6.4, §6.7, §6.10, §6.16). The parameter retains its static type
   `buffer<T, N>` for type checking, `sizeof`, equality (§9.3), slicing (§9.5),
   `for range` (§10.6), and copying to locals (only direct `len(b)` on the
   parameter is rejected above).
