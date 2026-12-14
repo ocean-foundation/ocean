@@ -2437,10 +2437,11 @@ interfaces and `Optional<L>` payloads where `L` is a boxed type list,
   floating term, rounding and range-checking directly at that term's
   precision (§2.6). If no exact floating term is listed, default the
   literal to `float` once and check §7.2/§7.3 assignability.
-- In non-assigning binary operations and compound assignments (§9.2) with
-  a boxed type-list operand, a direct numeric or character literal is not
-  typed against the list: it takes its default type (§2.5 or `float`)
-  before §7.3 and §9.2 check the operation.
+- In non-assigning binary operations, compound assignments (§9.2) and
+  non-optional casts (§7.5), a boxed type-list target or operand does not
+  supply its term types to a direct numeric or character literal: the
+  literal takes its default type (§2.5 or `float`) before §7.3, §7.5 or
+  §9.2 checks the operation.
 
 When assigning a direct numeric literal to a type parameter `T` (including
 a compound assignment target, §9.2), use the set of all types admitted by
@@ -2538,8 +2539,27 @@ given `type N Optional<any>;`, a cast from `N` to `D` with
 `D Optional<any> | any` the cast is invalid. Representation conversion
 cannot handle every destination.
 
-For destinations outside **Casts to an optional**, the ordinary rules
-allow `x->T` when any of the following hold:
+For destinations outside **Casts to an optional**, first type a direct
+untyped numeric or character literal operand (preserving parentheses and
+unary `-`, §7.2, §7.4) by following aliases and definitions of `T` to its
+underlying type `U`:
+
+- an integer or character literal takes `U` when `U` is a concrete built-in
+  integer type accepting it (§7.2), converts directly to `U` when `U` is a
+  concrete built-in floating type (§7.2), or converts directly to `V` as
+  the real part when `U` is a concrete built-in `complex<V>` type (§6.2.2);
+- a floating literal takes `U` (or `V`) directly when `U` is a concrete
+  built-in floating or `complex<V>` type (§7.4);
+- for every other non-optional target (including an integer target too
+  narrow for the literal such as `300 -> u8`, boxed type lists, interfaces
+  and `any`, non-optional type parameters, and pointers), default the
+  literal once (§2.5 or `float`) before checking convertibility below. For
+  example, `100 -> SmallInt` and `0.1 -> SmallFloat` fail for
+  `SmallInt { i8 | i16 }` and `SmallFloat { f16 | f32 }`, while
+  `100 -> SmallAny` (`i8 | any`) boxes `int` and `0.1 -> SmallFloatAny`
+  (`f16 | any`) boxes `float`.
+
+The ordinary rules allow `x->T` when any of the following hold:
 
 - `x` is assignable to `T`, or their underlying representations are compatible
   (this covers conversion between a defined type and its underlying type, and
