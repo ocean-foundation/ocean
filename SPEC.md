@@ -2269,17 +2269,23 @@ does not stand for its underlying type (§6.14).
 6. `D` is `*void` and `A` is a pointer or unsized buffer, or
 7. `D` is a boxed type-list interface `A` belongs to (§7.3), or
 8. `D` is a generic family (e.g. `Box` with a required parameter, `buffer`,
-   `buffer<T>`, `array<T>`) that `A` belongs to (§7.3), or
+   `buffer<T>`, `array<T>`) that `A` belongs to (§7.3; `mixed []I` follows
+   rule 10), or
 9. `A` and `D` are `string` and `[]i8` (either direction; copies), or
 10. buffers and fixed arrays of the same kind with identical element types and
     equal static lengths (or length erasure such as `[2][2]int` →
     `array<array<int>>` and `array<any>`); or dynamic arrays where either the
-    element types are identical, `[]C` → `[]I` / `mixed []I` (when `I` is a
-    method-only interface, including `any`, and `C` satisfies `I` under
-    rule 4), `[]I1` → `[]I2` (method-only interface element types), or
-    `[]I` → `mixed []I` (method-only interface `I`).
-    (`[]i8` is **not** assignable to `[]i32`, and dynamic arrays of boxed
-    type-list interfaces do not convert to another type-list element type.)
+    element types are identical, `[]C` → `[]I` / `mixed []I` (when `I` is any
+    interface—method-only or boxed type-list, including `any`—`C` is not an
+    interface, and `C` is assignable to `I` under rule 4 or §7.3),
+    `[]I` → `mixed []I` (for any interface `I`), `[]I1` → `[]I2` / `mixed []I2`
+    (when `I2` is a method-only interface and `I1` is a method-only interface
+    or a boxed type-list interface satisfying `I2` under rule 4), or
+    `[]L1` → `[]L2` / `mixed []L2` (when `L1` and `L2` are boxed type-list
+    interfaces and `L1` belongs to `L2` by set inclusion, §7.3).
+    (`[]i8` is **not** assignable to `[]i32`, and `[]any` or `[]Big` does not
+    convert to `[]Small` when `Small` is a boxed type-list interface not
+    covering its terms.)
 11. A fixed array `[N]T` is assignable to `array<T>`. An explicit
     initializer for an array field with runtime dimensions in a struct
     literal accepts the array shapes specified in §8.
@@ -2439,8 +2445,8 @@ A constraint is a union of terms `T1 | T2 | ~T3`.
   - `buffer` admits any buffer; `buffer<T>` admits buffers of element `T` of any length.
   - `array<T>` admits arrays of `T` of any length; `array<any>` any array. Not
     dynamic arrays or buffers.
-  - `mixed []I` as a constraint admits `mixed []I`, homogeneous `[]I`, and `[]C`
-    where `C` satisfies `I`.
+  - `mixed []I` as a constraint admits `mixed []I`, homogeneous `[]I`, and
+    every dynamic array assignable to `mixed []I` under §7.2 rule 10.
 - Type arguments do not undergo numeric conversion: `Box<i8>` does not satisfy `Box<int>`.
 - A type list may be used directly as a parameter or result type
   (`func f(x, y int | float) int | float`). Such a value is boxed; operations
