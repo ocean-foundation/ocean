@@ -2037,12 +2037,15 @@ compile-time length (`[0]T` is allowed; `buffer<T, 0>` is an error). A type
 cannot contain its own size: `struct S { b buffer<u8, sizeof(S)>; }` is an
 error. A struct's value parameter is never constant, even when a `const`
 global has its name. Any other expression (including `sizeof` of a type
-parameter) is evaluated at runtime (once, at the declaration) and must have
-integer type; only local variables and the fields of structs with value
-parameters may have runtime lengths. Globals, other struct fields, and type
-declarations require constant lengths. Negative constant counts are
-compile-time errors for arrays and buffers. A negative runtime length stops
-the program with a runtime error naming the length.
+parameter) is evaluated at runtime (once, in source order) and must have
+integer type; in declared storage types, only local variables and the fields of
+structs with value parameters may have runtime lengths. Globals, other struct
+fields, and type declarations require constant lengths. A runtime length can
+also occur in an allocation expression (§3.4, including `new([n]T)` and nested
+runtime-sized arrays such as `new([2][n]int)`, §9.10) or a cast that supplies a
+length (§7.5). Negative constant counts are compile-time errors for arrays and
+buffers. A negative runtime length stops the program with a runtime error naming
+the length.
 
 `zero` is evaluated at compile time where applicable, but is not accepted
 as a constant length.
@@ -2309,7 +2312,7 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 | `len(x)` | element count of array, dynamic array, string, map, or sized buffer expression (except calling `len` directly on a buffer parameter, §6.8); `int` |
 | `sizeof(T)` / `sizeof(expr)` | storage size in bytes (`int`), target layout with padding (bounded by `isize::MAX`); expr not evaluated; `void` is an error |
 | `zero(T)` | zero value (§7.6) |
-| `new(T)` | allocate zeroed heap storage, initialize to `zero(T)`, return `*T`; each call returns a distinct allocation; `void`, `array<T>`, unsized/runtime-sized/bare buffers, `[...]T`, and bare generic families rejected; allocation failure traps |
+| `new(T)` | allocate zeroed heap storage, initialize to `zero(T)` (for runtime-sized arrays `[n]T` or nested runtime-sized arrays such as `[2][n]int`, evaluate runtime lengths once in source order per §8 and allocate/zero the elements), return `*T` (released with `free(p)`); each call returns a distinct allocation; `void`, `array<T>`, unsized/runtime-sized/bare buffers, `[...]T`, and bare generic families rejected; allocation failure traps |
 | `make([]T)`, `make(map[K]V)` | empty dynamic array / map; other types rejected |
 | `free(x)` | release a dynamic array/string's storage, or a pointer's allocation (after releasing the pointee's owned contents, including a heap closure's environment, without following nested pointers); rejects `free(&local)` and `free(&global)`; exactly one argument |
 | `delete(m, k)` | remove map entry |
