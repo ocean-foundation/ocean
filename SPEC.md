@@ -2204,8 +2204,10 @@ does not stand for its underlying type (§6.14).
     element types are identical, `[]C` → `[]I` / `mixed []I` (when `C` satisfies
     `I`), `[]I1` → `[]I2` (interface element types), or `[]I` → `mixed []I`.
     (`[]i8` is **not** assignable to `[]i32`.)
-11. A fixed array `[N]T` is assignable to `array<T>`; an unsized-buffer
-    destination accepts a sized buffer (by address).
+11. A fixed array `[N]T` is assignable to `array<T>`. An explicit
+    initializer for a runtime-sized array field in a struct literal
+    accepts a fixed array of the same element type at any length (§8).
+    An unsized-buffer destination accepts a sized buffer (by address).
 12. `D` is a built-in optional and the value can be wrapped as in §7.2.1.
 
 Converting an already-typed `float` (`f64`) value to `f32` requires an
@@ -2515,9 +2517,11 @@ in source order (§9.1), including all value parameters. Only after all
 entries succeed, initialize omitted fields in declaration order. For
 each omitted runtime-sized array field, evaluate its lengths once in
 source order using the initialized value parameters, then allocate and
-zero its elements. An explicitly supplied array field takes its length
-from the supplied value and skips this implicit allocation and its length
-expressions. Thus for `struct S(n int) { data [size(n)]int; v int; }`,
+zero its elements. An explicitly initialized runtime-sized array field
+takes its length from the supplied value and skips this implicit
+allocation and its length expressions. An untyped literal for such a
+field uses the field's element type and its own entry count (§9.6).
+Thus for `struct S(n int) { data [size(n)]int; v int; }`,
 a failed `try` in `S{n: 1, v: try o}` returns before calling `size`.
 
 `zero` is evaluated at compile time where applicable, but is not accepted
