@@ -1721,16 +1721,24 @@ local declarations or `use` bindings. No search across enums is performed.
   so `return .error(.InvalidPath);` works for `Result<File, FileError>`
   when `FileError` implements `Error` and declares a visible unit variant
   `InvalidPath`. Parentheses preserve context.
-- In an equality or inequality test, an independently typed enum operand
-  supplies the other operand's expected type. A value switch supplies it
-  to its cases. A match subject, extraction operand or binding test subject
-  supplies it to its variant references (§10.9, §10.5.1). For example,
-  `e.(.V)` is the same trapping extraction as `e.(E.V)`.
-- A ternary passes its expected enum type to both result branches. Without
-  one, an independently typed enum branch can supply the other. Resolve
-  the result type by §9.11. For match expressions
-  use §10.9. Context does not flow backwards through a call, field access,
-  cast, or other operation to infer its operand's enum.
+- Distinguish an **assignment destination** (§7.2) from an enum supplied
+  for **variant lookup alone**. In `==` and `!=`, an independently typed
+  enum operand supplies its enum to the other operand for lookup alone.
+  This resolves omitted qualifiers or arguments without making either
+  operand assignable to the other or inserting an optional wrapper.
+  If both operands require such context the comparison is invalid.
+- A value switch supplies a destination to ordinary case expressions and
+  a lookup type to bare selectors (§10.7). A match subject, extraction
+  operand or binding test subject supplies the lookup type for its variant
+  references (§10.9, §10.5.1). For example, `e.(.V)` is the same trapping
+  extraction as `e.(E.V)`.
+- A ternary passes an expected enum to both result branches. Without one,
+  an independently typed enum branch can supply the other with a lookup
+  type. Apply §9.11 for branch conversions. A lookup type on a match
+  expression can resolve variants in its first arm (§10.9.3). Neither
+  form turns lookup alone into an assignment destination. Context does
+  not flow backwards through a call, field access, cast or other operation
+  to infer its operand's enum.
 - The enum and its arguments must be known statically after alias resolution
   and default expansion. Arguments may themselves be in-scope type
   parameters. An interface, an unspecialized family or a type parameter
@@ -2984,12 +2992,18 @@ Check every arm even if unreachable.
 
 #### 10.9.3 Type of a match expression
 
-With a known destination type, check each arm independently for assignment
-to that type, including contextual variants, literals and optional wrapping.
-The expression has the destination type. Without one, infer the type of the
-first arm in source order as for `x := expr;` (§5.3), then check every
-remaining arm against it. A first arm requiring context (such as `null` or
-`.Red`) is then an error. There is no search for a common supertype.
+With an assignment destination, check each arm independently for
+assignment to that type, including contextual variants, literals and
+optional wrapping. The expression has the destination type.
+
+Otherwise resolve any available variant lookup context (§6.10.1) in the
+first arm in source order, infer its type as for `x := expr;` (§5.3), then
+use that type as the assignment destination of all remaining arms. A
+first arm with an unresolved variant or untyped `null` is an error.
+There is no search for a common supertype. For `o: Optional<int>`,
+`o == match (o) { _ => .value(1) }` compares two optionals, while
+`o == match (o) { _ => 1 }` fails because the match has type `int`.
+
 The selected value undergoes the assignment conversion and copy before
 arm storage is released. The result is not a writable location.
 
