@@ -2154,7 +2154,7 @@ TypeParam     = identifier [ Constraint ] [ '=' Type ] .
   receiver constraint. Receiver arguments must be fresh identifiers, distinct
   from existing type names and from method type parameters. Constraints,
   defaults, and partial lists are invalid in the receiver itself.
-- Each distinct list of concrete type arguments produces a separate
+- Each distinct list of resolved type arguments produces a separate
   specialization (monomorphization). A boxed type-list interface value
   type cannot instantiate a type parameter constrained by a type list,
   concrete type, `~T` term or family (§7.3); however, for any type-parameter
@@ -2311,7 +2311,8 @@ does not stand for its underlying type (§6.14).
 
 **Type parameters.** When `A` or `D` contains a type parameter and rule 12
 does not apply, `A` is assignable to `D` iff every admitted substitution
-pair `(a, d)` — choosing one identical concrete type for occurrences of the
+pair `(a, d)` — choosing one identical admitted type (including any
+admitted interface type) for occurrences of the
 same type parameter, and respecting `~T` so distinct defined types never
 satisfy an exact or mismatched underlying type — is assignable under rules
 1–11 (and §6.4 for adding `const` on pointers and buffers, with no optional
@@ -2487,8 +2488,9 @@ A constraint is a union of terms `T1 | T2 | ~T3`.
   type or an array) makes the result `any`. When at least one operand is a
   boxed type-list value and either operand's static type is or contains a
   type parameter, check validity across all admitted substitutions (binding
-  every occurrence of the same type parameter to one identical concrete
-  type) and choose the non-comparison static result type in this order:
+  every occurrence of the same type parameter to one identical admitted
+  type, including any admitted interface type) and choose the non-comparison
+  static result type in this order:
   (1) one identical parameter-free concrete type if every admitted
   substitution produces that concrete type; (2) the non-boxed operand's
   declared static type if only one operand is a boxed type-list value and,
@@ -2571,7 +2573,7 @@ constraint terms):
 - An integer or character literal takes the first exact (non-`~`) listed
   term that is a built-in integer, floating or `complex<U>` type accepting
   that literal (§6.2.2, §7.2), or a type parameter `T` (or parameterized
-  `complex<V>`) whose every admitted concrete type is a built-in integer,
+  `complex<V>`) whose every admitted type is a built-in integer,
   floating or `complex<U>` type accepting that literal (using the selected
   type at specialization). If no exact term matches, determine its default
   type once (§2.5) and check §7.2/§7.3 assignability.
@@ -2579,7 +2581,7 @@ constraint terms):
   built-in floating or `complex<U>` type (rounding and range-checking
   directly at its precision, or `U` for `complex<U>`, §2.6, §6.2.2), or a
   type parameter `T` (or parameterized `complex<V>`) whose every admitted
-  concrete type is a built-in floating or `complex<U>` type (checking
+  type is a built-in floating or `complex<U>` type (checking
   range across all admitted types in the generic body and rounding at
   specialization). If no exact term matches, default the literal to
   `float` once and check §7.2/§7.3 assignability.
@@ -2824,8 +2826,8 @@ For interfaces and unions:
   the runtime value under the real-numeric/`bool` rules above and trapping on
   `null`; `complex<V>` is excluded).
 - Inside generic bodies, `x -> T` is valid only when convertibility holds for
-  all concrete types admitted by the type parameters' constraints (§9.2), and is
-  re-verified at instantiation.
+  all types admitted by the type parameters' constraints (including admitted
+  interface types, §9.2), and is re-verified at instantiation.
 
 ### 7.6 Zero values
 
@@ -3053,7 +3055,8 @@ every type the operands' constraints admit: `int | float` allows arithmetic and
 ordering; integer-only operators need integer-only lists; `any` allows only
 equality. Every occurrence of the same type parameter across both operands
 (including inside compound types such as `complex<V>` and `*T`) shares one
-identical concrete type; distinct type parameters and interface/type-list
+identical admitted type (including any admitted interface type); distinct
+type parameters and interface/type-list
 parameters may differ, so the operation must be valid for all admitted
 substitutions (and distinct operands involving a `~T` constraint cannot mix,
 because distinct defined types are incompatible).
