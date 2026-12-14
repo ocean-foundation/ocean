@@ -1547,8 +1547,10 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   `p`'s storage, decaying to `buffer<T>` aliases `p`, and assigning to a
   `buffer<T, N>` variable, return, or box copies `N` elements), while
   `p->buffer<T, n>` (with nonconstant `n`) produces a runtime-sized buffer view
-  of type `buffer<T, n>` aliasing `p` with length `n`. Both cast forms are
-  pointer-backed stable storage (§9.1, §11.3).
+  of type `buffer<T, n>` aliasing `p` with length `n`. When `p` is a pointer,
+  unsized buffer, or runtime-sized buffer, either cast starts a new stable
+  storage location; when `p` is an inline fixed buffer `buffer<U, M>`, the
+  view inherits `p`'s stability classification (§9.1, §11.3).
 - Passing a sized buffer to a sized `buffer<T, N>` parameter borrows its
   storage: the caller retains ownership and element writes through the
   parameter affect that storage. The parameter retains its static type
@@ -2033,7 +2035,16 @@ are `string`.
   storage (borrowing `p` like a `buffer<T, N>` parameter, and copying `N`
   elements only when stored into a `buffer<T, N>` value, §6.8, §11.3), and
   `p->buffer<T, n>` (nonconstant `n`) produces a runtime-sized `buffer<T, n>`
-  view aliasing `p` with length `n`;
+  view aliasing `p` with length `n`. Valid sources `p` for these aliasing
+  buffer-view casts are raw pointers (`*U`, `*void`, or read-only `*const U` /
+  `*const void` dropping const per §6.4), unsized buffers (`buffer<U>`, or
+  `buffer<const U>` dropping const per §6.4), runtime-sized buffers
+  (`buffer<U, m>`), and addressable non-`const` fixed buffers (`buffer<U, M>`;
+  non-addressable fixed-buffer rvalues and map entries are rejected, and
+  `const`, `*const`, and unaddressable packed fixed buffers follow §6.4,
+  §6.7.4, and §6.16). Converting to or from a defined type whose underlying
+  type is a fixed buffer follows the underlying-type copy rule above rather
+  than forming an aliasing view;
 - `p->[N]T` (constant `N`) and `p->[n]T` (nonconstant `n`) accept any typed
   buffer `p` (unsized, read-only, or sized, including `const` sized buffers)
   and construct a new headered array value (`[N]T` or `[n]T`, §6.5) by copying
@@ -2711,13 +2722,15 @@ Copy any other sized buffer argument at registration.
 For this rule and indexed reads (§9.1), classify **stable storage**
 statically by the expression used to reach it. Ignore parentheses.
 
-- A variable is stable. Dereferencing a pointer or forming a sized buffer cast
-  view (`p->buffer<T, N>` or `p->buffer<T, n>`, §6.8) starts a new stable
-  location regardless of how the pointer or buffer was obtained. This includes
-  implicit pointer dereferences for member access (§6.4) and indexing
-  through an unsized buffer (§6.8).
-- An inline field, an element of a statically sized fixed array or an
-  element of a sized buffer inherits the base location's classification.
+- A variable is stable. Dereferencing a pointer, or forming a sized buffer cast
+  view (`p->buffer<T, N>` or `p->buffer<T, n>`, §6.8) from a pointer, unsized
+  buffer, or runtime-sized buffer, starts a new stable location regardless of
+  how the pointer or buffer was obtained. This includes implicit pointer
+  dereferences for member access (§6.4) and indexing through an unsized buffer
+  (§6.8).
+- An inline field, an element of a statically sized fixed array, an element of
+  a sized buffer, or a sized buffer cast view formed from an inline fixed
+  buffer `buffer<U, M>` inherits the base location's classification.
 - Indexing a dynamic array, a runtime-sized or length-erased array,
   or a map gives an unstable location even when the collection is
   reached through a pointer. Other expressions, including temporaries,
