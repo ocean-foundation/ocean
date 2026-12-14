@@ -2237,7 +2237,7 @@ TypeParam     = identifier [ Constraint ] [ '=' Type ] .
   for every type the constraint admits (§9.2). `==`/`!=` are always available.
   Resolve names, complete omitted arguments, choose implicit conversions,
   array/string `+` interpretations (§9.3.3) and explicit casts to optionals
-  (§7.5), and select `try` rules **in the generic body** using the declared
+  or boxed type lists (§7.5), and select `try` rules **in the generic body** using the declared
   static types. Specialization substitutes types into those decisions. It
   cannot introduce or remove a conversion or change which return rule
   applies because two types now coincide.
@@ -2914,7 +2914,13 @@ For interfaces and boxed type lists:
   `null`; `complex<V>` is excluded).
 - Inside generic bodies, `x -> T` is valid only when convertibility holds for
   all types admitted by the type parameters' constraints (including admitted
-  interface types, §9.2), and is re-verified at instantiation.
+  interface types, §9.2), and is re-verified at instantiation. When a generic
+  cast converts a non-boxed value into a boxed type-list interface `L`, or
+  converts a dynamic array (`[]E` or a parameter-dependent dynamic array, §6.6)
+  into `[]L` or `mixed []L`, element conversion into `L` uses §7.3's
+  generic-body rule (direct membership or one uniform widening target selected
+  once in the generic body, §6.15, §7.2) rather than selecting a different
+  target per substitution.
 
 ### 7.6 Zero values
 
