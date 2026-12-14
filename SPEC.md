@@ -2635,7 +2635,9 @@ unrelated struct is an error).
 #### 9.3.3 Array and string concatenation
 
 - `string + string` concatenates. A `string` may also be combined with one
-  compatible byte value: `s + 'd'`, `'z' + s`.
+  byte assignable to `i8`, as in `s + 'd'` and `'z' + s`. Both operations
+  yield `string`. A string target accepts these same right operands in
+  `+=` (§6.3).
 - `A + B` where both are dynamic arrays of the same type: new dynamic array of
   all elements of `A` followed by `B`.
 - When `e` is selected as an element by the rules below, `A + e` appends
@@ -2659,6 +2661,15 @@ operand. If both operands qualify, try as `A` the one that is not an
 untyped composite literal when exactly one is such a literal. In all
 other ties, try the left first. Try the other candidate only if the
 first permits no interpretation.
+
+A `string` is never the array `A` here. The collection interpretation
+of `+` and `+=` does not perform implicit `string` to `[]i8` conversion
+or its reverse, including in contextually checked branches or arms.
+For `s: string` and `b: []i8`, `s + b`, `b + s`, `s += b` and `b += s`
+are errors. Use `s + (b -> string)` for a string result or
+`(s -> []i8) + b` for a mutable byte array. A string can still be
+a single array element under ordinary assignment rules, as in
+`[]string{} + s`.
 
 1. Concatenate if `e` independently has the same dynamic array type as
    `A`, or both are fixed arrays with identical element types, regardless
