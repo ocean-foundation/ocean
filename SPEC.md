@@ -1639,6 +1639,11 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
 - Construction: `map[K]V{k: v, …}`, contextual `{k: v}`, `make(map[K]V)`,
   `zero(map[K]V)`, or an uninitialized declaration (empty map). Map literals
   require `key: value` entries.
+- In `m[k]` and `delete(m, k)`, the key has assignment destination `K`
+  (§7.2). This applies to ordinary and two-value reads, assignment targets,
+  compound assignments and deletions. With `counts: map[Color]int`,
+  both `counts[.Red] = 1;` and `delete(counts, .Blue);` resolve the variant
+  in `Color` (§6.10.1). Convert the key before hashing and comparison.
 - `m[k]` reads; if `k` is absent this **panics** ("map key does not exist").
 - `v, ok := m[k]` returns the value and `true`, or `zero(V)` and `false`. Reads
   never insert.
@@ -1659,7 +1664,8 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   `map[any]V`); `+0.0 == -0.0`; NaN never matches.
 - Interface key/value types always permit mixed concrete types; there is no
   `mixed` modifier for maps.
-- Map types are invariant: `map[K]V` is assignable only to the identical map type.
+- Map types are invariant. Assignment between map types requires identical
+  map types. Boxing or wrapping a whole map follows §7.2.
 - Map copies are deep; map equality compares entries regardless of order.
 
 ### 6.10 Enums
@@ -1724,8 +1730,8 @@ a postfix selector. Lookup is confined to the expected enum, regardless of
 local declarations or `use` bindings. No search across enums is performed.
 
 - A typed initializer, assignment target, parameter, result position, or
-  typed composite slot (including a map key or value) supplies its expected
-  type. A constructor supplies the specialized types of its payload slots,
+  typed composite slot supplies its expected type. Map keys include
+  indexing and deletion operands as well as literal keys (§6.9). A constructor supplies the specialized types of its payload slots,
   so `return .error(.InvalidPath);` works for `Result<File, FileError>`
   when `FileError` implements `Error` and declares a visible unit variant
   `InvalidPath`. Parentheses preserve context.
@@ -2115,7 +2121,8 @@ An empty `interface{}` is identical to `any`.
 ### 7.2 Assignability (implicit conversion)
 
 A value of type `A` is assignable to destination `D` (in declarations,
-assignments, arguments, returns, composite elements, `+=` operands) if:
+assignments, arguments, returns, composite elements, map keys, switch
+cases, match arm results and `+=` operands) if:
 
 1. `A` and `D` are identical (after alias resolution), or
 2. both are integer types and every value of `A` fits in `D`: same signedness
