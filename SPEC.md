@@ -3223,15 +3223,17 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
 - **C variadics** (`, ...`): require at least one fixed parameter. Extra
   arguments must be scalars, pointers, `extern func` types (§6.13, passed as
   raw code pointers), buffers (excluding defined types over
-  fixed buffers, which are compile errors when passed statically and panic at
-  the call if encountered at run time inside an `any`, type-list union, or
-  runtime-expanded spread), strings, C-compatible structs,
+  fixed buffers, which are compile errors when passed statically—directly or as
+  a typed array spread—and panic at the call if encountered at run time inside
+  an `any`, type-list union, or boxed spread), strings, C-compatible structs,
   interfaces (`any`), or type-list unions, and follow C's default argument
   promotions: `bool` and integers narrower than 32 bits become `i32`, with
   `varint(n)` sign-extended and `varuint(n)` zero-extended; other parameterized
   widths up to 64 bits widen to the next of 32 or 64 bits (so `varint(40)` is
-  passed as a 64-bit integer, read with `%lld`); and `f32` becomes `double`. A final array spread
-  (including `...any` packs) passes its elements. A struct among elements
+  passed as a 64-bit integer, read with `%lld`); and `f32` becomes `double`. A
+  final array spread (of any fixed `[N]T`, runtime-sized `[n]T`, length-erased
+  `array<T>`, or dynamic `[]T` array, including `...any` packs) expands its
+  elements at run time. A struct among elements
   expanded at run time passes as C passes a struct of the same members laid
   out naturally; one with bitfields, value parameters, fields with no C
   equivalent, union members, or fields off their natural offsets (`@pack`,
@@ -3256,9 +3258,12 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   inside a generic
   body read-only or packed storage of type-parameter type `T` copies into an
   aligned call-scoped/defer-registration temporary at `buffer<U, N>`
-  specializations. A `buffer<T, N>` unboxed at run time from an `any`,
-  type-list union, or runtime-expanded spread passes a `T *` pointer to an
-  aligned call-scoped copy (or registration-time copy for `defer`) of its `N`
+  specializations. A `buffer<T, N>` passed via a boxed `any` argument, a
+  type-list union argument, or any array spread (typed or boxed, whether
+  mutable or read-only, including `[N]buffer<T, M>...`, `[n]buffer<T, M>...`,
+  `array<buffer<T, M>>...`, and `[]buffer<T, M>...`) is never borrowed from the
+  source container; each such element passes a `T *` pointer to an aligned
+  call-scoped copy (or registration-time copy for `defer`) of its `N`
   elements.
 
 ### 11.7 Entry point
