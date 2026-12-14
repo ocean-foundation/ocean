@@ -2147,7 +2147,8 @@ interface use its own defaults.
 
 A value of type `A` is assignable to destination `D` (in declarations,
 assignments, arguments, returns, composite elements, map keys, switch
-cases, match arm results and `+=` operands) under any of the rules below.
+cases, match arm results and the element or collection selected for
+array `+=` in §9.3.3) under any of the rules below.
 Resolve aliases first. In numeric and collection rules a distinct definition
 does not stand for its underlying type (§6.14).
 
@@ -2495,13 +2496,15 @@ Semantics:
   defined on floats).
 - `bool` supports only `!`, `&&`, `||`, `==`, `!=`.
 
-**Compound assignment** `x op= y` evaluates `x` once and is valid exactly when
+**Compound assignment** `x op= y` evaluates `x` once. Subject to the
+collection and pointer rules below, it is valid exactly when
 `x op y` is valid and its result type is assignable to `x`'s type (§7.2); the
 result is stored in `x`. So `x: i32` accepts `x += y` for `y: i16` (`i32 + i16`
 is `i32`), and `x: u16` accepts `x += y` for `y: u8`, but `x: u8` rejects
 `x += y` for `y: u16` (`u8 + u16` is `u16`), as does `x: varint(64)` with
 `y: varuint(64)` (the result is `varint(65)`) and `x: f32` with `y: float`. A
-literal operand takes `x`'s type when it fits, so `x: u8; x += 1` is valid.
+numeric literal operand takes `x`'s numeric type when it fits, so
+`x: u8; x += 1` is valid.
 String, array, and pointer compound assignments follow §6.3, §9.3.3, and §6.4.
 
 **Increment/decrement** `x++`, `x--`, `++x`, `--x` require a writable numeric
@@ -2558,14 +2561,42 @@ unrelated struct is an error).
   compatible byte value: `s + 'd'`, `'z' + s`.
 - `A + B` where both are dynamic arrays of the same type: new dynamic array of
   all elements of `A` followed by `B`.
-- `A + e` / `e + A` where `e` is compatible with the element type: append/prepend one element.
-  For `[][]int + []int` the right side is one element.
+- When `e` is selected as an element by the rules below, `A + e` appends
+  one element and `e + A` prepends one.
+  For `[][]int + []int` the right side is one element. A compatible
+  individual element can likewise be added to either end of a fixed array.
 - Fixed arrays: `[N]T + [M]T` is `[N+M]T` (or `array<T>` if a length is not static).
 - For a writable dynamic array, `A += B` / `A += e` replaces `A` with the
   concatenation. `+=` cannot widen the element type to `any`. When `+` is used
   on fixed arrays, it constructs a bigger fixed array. Using `+=` on `[N]T`
   or `array<T>` is a compile error.
-- Operands are unchanged; elements are copied by value. Two raw buffers cannot be added.
+- Binary `+` leaves both operands unchanged. Elements are copied by value.
+  Two raw buffers cannot be added.
+
+**Choosing an array or an element.** Given a dynamic array `A` with
+element type `T`, use these rules for the other operand of `A += e`,
+`A + e` and `e + A`. For binary `+`, consider only arrays whose types
+can be determined independently of the other operand. If both operands
+qualify, try the left as `A` first and use the right only if no choice
+works. For `+=` the target is always `A`.
+
+1. If the other operand already has the same array type as `A` without
+   contextual typing, concatenate. In particular, an explicit array of
+   that type concatenates even if it could be boxed as a single element.
+2. Otherwise the possible assignment destinations are `T` (one element)
+   and the type of `A` (concatenation). Prefer the element when `T` is
+   a struct, union, array, buffer or map, or one optional layer around
+   such a type. Otherwise prefer the array. Use the first destination
+   for which the whole operand is well-typed and assignable. If no
+   interpretation works, the operation is an error.
+3. Decide once at compile time for the whole operand, including all
+   ternary branches or match arms. Only the selected interpretation
+   contributes diagnostics or runtime evaluation.
+
+For example, with `xs: []Optional<[]int>`, `xs += flag ? {} : {};`
+appends one present empty array. To concatenate zero elements write
+`xs += []Optional<[]int>{};`. With `ys: []int`, `ys += {1, 2};`
+concatenates two integers.
 
 ### 9.4 Indexing
 
@@ -2611,10 +2642,11 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
   `delete(m, {1, 2})`), match arms with an assignment destination (§10.9.3),
   ternary branches with an assignment destination (§9.11), and, absent
   such a destination, an operand whose other operand is typed
-  (`p == {1, 2}`, `cond ? p : {0, 0}`). Beside an array, `+` adds the literal as
-  an element when the elements are structs, arrays, or maps (as `+=` does), and
-  a literal beside a fixed array is a fixed array sized by its own entries
-  (`a + {3}`, `a == {1}`).
+  (`p == {1, 2}`, `cond ? p : {0, 0}`). For dynamic array `+` and `+=`,
+  first choose the destination by §9.3.3. Beside a fixed array, `+` takes
+  the literal as an element when the element is a struct, array or map and
+  the literal fits that type. Otherwise a literal beside a fixed array is
+  a fixed array sized by its own entries (`a + {3}`, `a == {1}`).
 - For an `Optional<T>` assignment destination, type an untyped composite
   literal as the argument of `Optional<T>.value` (§7.2.1). Use `T` as the
   literal destination once, without peeling a second optional. Thus
