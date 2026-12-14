@@ -997,7 +997,7 @@ w := b -> complex128;            // part by part; also from a real number
   quotient, which avoids overflow and subnormal underflow on finite quotients
   without extra rounding on ordinary values. Unlike C's Annex G, a NaN result is
   not recovered as an infinity.
-- `x -> complex<U>` converts a complex number part by part, or a real number
+- `x -> (complex<U>)` converts a complex number part by part, or a real number
   with a zero imaginary part; a typed real value is not converted implicitly.
 - Through extern functions (§11.6) `complex<T>` is C's `T _Complex`
   (`float _Complex`, `double _Complex`, and `long double _Complex` as
