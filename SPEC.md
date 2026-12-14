@@ -3559,12 +3559,25 @@ an Ocean or a C function, is borrowed as in an immediate call when it is
 in stable storage. The call reads and writes that storage when it runs.
 Copy any other sized buffer argument at registration.
 
-For this rule and indexed reads (§9.1), **stable storage** consists of
-variables, storage reached through an explicit pointer, and their inline
-fields and elements. An element of a dynamic array, a runtime-sized or
-length-erased array, or a map, including its inline subfields, can be
-replaced with its collection and does not qualify. An explicit pointer
-still carries the usual lifetime obligations (§12).
+For this rule and indexed reads (§9.1), classify **stable storage**
+statically by the expression used to reach it. Ignore parentheses.
+
+- A variable is stable. Dereferencing a pointer starts a new stable
+  location regardless of how the pointer was obtained. This includes
+  implicit pointer dereferences for member access (§6.4) and indexing
+  through an unsized buffer (§6.8).
+- An inline field, an element of a statically sized fixed array or an
+  element of a sized buffer inherits the base location's classification.
+- Indexing a dynamic array, a runtime-sized or length-erased array,
+  or a map gives an unstable location even when the collection is
+  reached through a pointer. Other expressions, including temporaries,
+  are unstable unless a subsequent dereference starts a stable location.
+
+For a dynamic array of sized buffers and `p := &xs[0];`, the expression
+`xs[0]` is unstable and `*p` is stable. Thus `(*p)[poke()]` sees an
+element write made by `poke()` through `xs[0]`. The pointer must remain
+valid throughout the access (§12). This classification does not extend
+the lifetime of the pointee.
 
 ### 11.4 `panic` and `recover`
 
