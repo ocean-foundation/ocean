@@ -2288,11 +2288,12 @@ outside the `int` range). In a binary operation with a typed integer operand, th
 literal takes the other operand's type if it fits. For example,
 `y: i8 = -2;` and `z: u32 = 531;` use the stated integer types.
 
-A floating-point literal, optionally negated, takes type `f32` (or `f16`,
-`bf16`) in an initializer, assignment, compound assignment, argument, return,
-or composite element that expects that type; one out of its range is an
-error. Otherwise it defaults to `float`. String literals
-are `string`.
+A floating-point literal, optionally negated, takes the expected type
+`f32`, `f16` or `bf16` in every assignment destination (§7.2), including
+a map key, switch case, match arm or optional payload. An out-of-range
+literal is an error (§2.6). Thus `m[1.5]` uses an `f32` key for
+`map[f32]int`. In the absence of such a destination the literal defaults
+to `float`. String literals are `string`.
 
 ### 7.5 Explicit conversions (`x->T`)
 
