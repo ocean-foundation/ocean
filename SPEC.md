@@ -2252,10 +2252,18 @@ d: Optional<Optional<int>> = .value(3); // value(value(3))
 e: Optional<any> = .value(null);       // present null interface
 ```
 
-For `func wrap<T>(x T) Optional<any> { return x; }`, the static type
-`T` differs from `Optional<any>`, so the return boxes the argument in
-`any` and wraps it. Thus `wrap<Optional<any>>(null)` returns a present
-value containing a boxed absent optional (§6.15).
+In generic code (§6.15), select one rule for every admitted substitution.
+Preserve the tag by identity when the constraints guarantee the exact
+destination type, as in `func keep<T Optional<int>>(x T) Optional<int>
+{ return x; }`. Otherwise wrapping requires that the argument conversion
+to the payload type be valid for every substitution. If neither rule
+works uniformly, reject the assignment. In particular, a parameter of
+type `T` with `T Optional<int> | int` cannot be returned as `Optional<int>`.
+
+For `func wrap<T>(x T) Optional<any> { return x; }`, the constraint does
+not guarantee identity, but every `T` can be boxed in `any`. Thus
+`wrap<Optional<any>>(null)` returns a present value containing a boxed
+absent optional.
 
 Initializing `Optional<Optional<int>>` directly with `3` would require
 two implicit wrappers and is invalid. A bare `return;` never supplies a
@@ -2323,7 +2331,9 @@ String literals are `string`.
 
 ### 7.5 Explicit conversions (`x->T`)
 
-`x->T` is valid when any of the following hold:
+For a built-in optional destination use the exhaustive rules below
+under **Casts to an optional**. For other destinations `x->T` is valid
+when any of the following hold:
 
 - `x` is assignable to `T`, or their underlying representations are compatible
   (this covers conversion between a defined type and its underlying type, and
@@ -2357,16 +2367,19 @@ String literals are `string`.
   an array of length `n`.
 
 **Casts to an optional.** For a destination `Optional<U>`, select the
-first applicable case after resolving aliases.
+first applicable case after resolving aliases. The cast supplies no
+enum lookup context to its operand (§6.10.1). Thus `.none -> (Optional<int>)`
+is invalid.
 
 1. Identity preserves the tag and payload.
 2. If the source has the destination as its underlying type (following
    all intervening definitions), convert the representation and preserve
    the tag and payload. This case includes identity when checking a
    constraint covering both the optional and types defined over it.
-3. Otherwise use the assignment conversion of §7.2.1 if available.
-   Wrapping an interface payload does not unbox it.
-4. Any remaining cast must independently qualify under the rules above.
+3. Otherwise apply §7.2.1 if a single assignment rule works for every
+   admitted substitution. A literal `null` gives `none`. Wrapping an
+   interface payload does not unbox it.
+4. Otherwise the cast is a compile-time error.
 
 For example, given `type N Optional<any>; x: N;`, assignment
 `o: Optional<any> = x;` wraps the boxed `N` as a present value.
@@ -2379,6 +2392,9 @@ conversion at instantiation does not repeat the choice. For example, in
 wraps even when `T` is instantiated with `N` or `Optional<any>`. With
 `T ~Optional<any>` the constraint instead guarantees tag-preserving
 representation conversion, including identity for the optional itself.
+With `type M Optional<int>;` and `T M | int`, casting `x: T` to
+`Optional<int>` is invalid. The first alternative would require a
+representation conversion and the second wrapping. No case covers both.
 
 For interfaces and unions:
 - Unboxing an `any`/interface value to a concrete type (`int`, `float`, `bool`,
