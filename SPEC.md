@@ -3831,9 +3831,11 @@ switch ( [ Init ';' ] [ identifier ':' '=' ] Expr '.' '(' 'type' ')' ) {
 - `x.(type)` is only valid in a switch header.
 - Cases are type constraints (§7.3), tested in source order; the first that
   matches the dynamic type runs. `case any:` matches everything.
-- With a binding, in a case with a single type term `T` or `~T` the binding has
-  type `T`; with several types, a boxed type-list interface, or `default`, the
-  binding is `any`.
+- With a binding, in a case with a single type term `T` (including a named or
+  anonymous boxed type-list interface such as `Num` or `interface { i16 | i32 }`,
+  or a type parameter `T` across all instantiations) or a single `~T` term, the
+  binding has type `T`; with several comma-separated types (`A, B`), an inline
+  multi-term type list (`A | B`), or `default`, the binding is `any`.
 - `fallthrough` is not allowed. Enum subjects are rejected (use `match`).
 - A `case buffer<int>:` binding is an indexable view of the boxed snapshot.
 
