@@ -2203,8 +2203,8 @@ does not stand for its underlying type (§6.14).
     `I`), `[]I1` → `[]I2` (interface element types), or `[]I` → `mixed []I`.
     (`[]i8` is **not** assignable to `[]i32`.)
 11. A fixed array `[N]T` is assignable to `array<T>`. An explicit
-    initializer for a runtime-sized array field in a struct literal
-    accepts a fixed array of the same element type at any length (§8).
+    initializer for an array field with runtime dimensions in a struct
+    literal accepts the array shapes specified in §8.
     An unsized-buffer destination accepts a sized buffer (by address).
 12. `D` is a built-in optional or a type parameter guaranteed to be one,
     and the conversion is permitted by §7.2.1.
@@ -2554,12 +2554,26 @@ in source order (§9.1), including all value parameters. Only after all
 entries succeed, initialize omitted fields in declaration order. For
 each omitted runtime-sized array field, evaluate its lengths once in
 source order using the initialized value parameters, then allocate and
-zero its elements. An explicitly initialized runtime-sized array field
-takes its length from the supplied value and skips this implicit
-allocation and its length expressions. An untyped literal for such a
-field uses the field's element type and its own entry count (§9.6).
-Thus for `struct S(n int) { data [size(n)]int; v int; }`,
+zero its elements. Thus for `struct S(n int) { data [size(n)]int; v int; }`,
 a failed `try` in `S{n: 1, v: try o}` returns before calling `size`.
+
+For an **explicitly initialized array field with runtime dimensions**,
+skip the declared runtime length expressions. Check each dimension from
+the outside in, recursively through nested array elements.
+
+- A runtime dimension accepts a statically sized `[N]T`, runtime-sized
+  `[m]T` or length-erased `array<T>` source, preserving the supplied
+  length at that dimension. A static dimension requires the same static
+  length. A dynamic array `[]T` cannot supply either dimension.
+- For an untyped literal, use its entry count at a runtime dimension and
+  the declared length at a static one (§9.6). Check each entry against
+  the corresponding element destination. If zero padding at a static
+  dimension leaves a runtime dimension unspecified, its length is zero.
+- The innermost element types of supplied arrays must be identical.
+  Individual literal entries use ordinary assignment conversions.
+  For example, a field `cells [r][c]int` accepts both `[1][2]int{{1, 2}}`
+  and `{{1, 2}}`. Both supply one row of length two, independently of
+  the values of `r` and `c`.
 
 `zero` is evaluated at compile time where applicable, but is not accepted
 as a constant length.
