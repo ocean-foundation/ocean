@@ -998,7 +998,8 @@ _, y := f();
 - Inference rules: an untyped integer literal infers `int`; a float literal
   `float`; a string literal `string`; an untyped composite literal infers a
   fixed array (§9.6); `null` cannot be inferred and requires an explicit
-  nullable type (`Optional<T>`, interface, `any`, or union).
+  nullable type (`Optional<T>` or interface, including `any` and boxed
+  type-list interfaces).
 - Declaring an uninitialized `array<T>`, an unsized `buffer<T>`, or a struct
   with value parameters (§6.7) without an initializer is an error. A
   runtime-sized buffer cannot have an initializer.
@@ -2290,7 +2291,7 @@ does not stand for its underlying type (§6.14).
    method-only interface (checked at runtime if `A` does not statically
    widen to `D`, §6.11), or
 5. `A` is `null` and the underlying type of `D` is an interface
-   (including `any`) or a union, or
+   (including `any` and boxed type-list interfaces), or
 6. `D` is `*void` and `A` is a pointer or unsized buffer, or
 7. `D` is a boxed type-list interface `A` belongs to (§7.3), or
 8. `D` is a generic family (e.g. `Box` with a required parameter, `buffer`,
@@ -2820,7 +2821,7 @@ With `type M Optional<int>;` and `T M | int`, casting `x: T` to
 `Optional<int>` is invalid. The first alternative would require a
 representation conversion and the second wrapping. No case covers both.
 
-For interfaces and unions:
+For interfaces and boxed type lists:
 - Unboxing an `any`/interface value to a concrete type (`int`, `float`, `bool`,
   `string`, structs, etc.)—or converting between a method-only interface and
   a non-assignable boxed type-list interface (such as `any` to `Num` or
@@ -3136,7 +3137,8 @@ parameters:
   equal to a boxed `u8` 255, although `i8` −1 `==` `u8` 255 is `true` for
   concrete operands (§9.2). This keeps boxed equality transitive and consistent
   with `map[any]` key hashing.
-- `null`: compared with interfaces, `any`, `Optional`, and unions.
+- `null`: compared with interfaces (including `any` and boxed type-list
+  interfaces) and `Optional`.
 - `*void` may be compared with any pointer.
 
 Operand types must otherwise be compatible (e.g. comparing a struct with an
@@ -3203,8 +3205,9 @@ conversions. For example, `[][]i8{} + s` appends a byte array and
      `A`, this second rule permits concatenation only when `e` is an
      untyped composite literal. Use `[M]T` where `M` is the literal's
      own entry count, independent of the length of `A`.
-3. Prefer one element when `T` is a struct, union, array, buffer or map,
-   or one optional layer around such a type. Otherwise prefer concatenation.
+3. Prefer one element when `T` is a struct, C-style `union` (§6.7.2), array,
+   buffer or map, or one optional layer around such a type. Otherwise prefer
+   concatenation.
    Use the first applicable destination for which the whole operand is
    well-typed and assignable, including every ternary branch or match arm.
    Make the choice at compile time. Only the chosen interpretation
@@ -3298,8 +3301,9 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
   literal destination once, without peeling a second optional. Thus
   `xs: Optional<[]int> = {1, 2};` holds a present dynamic array.
   Comparing `xs == {1, 2}` does not provide this conversion.
-- The effective destination for `{…}` must be a struct, union, fixed
-  array, buffer (subject to §6.8), dynamic array or map. With an interface
+- The effective destination for `{…}` must be a struct, C-style `union`
+  (§6.7.2), fixed array, buffer (subject to §6.8), dynamic array or map. With
+  an interface
   or type parameter as destination, or without a destination as in
   `x := {…}`, type the literal **standalone** as a fixed array `[n]E`
   (`n` is the entry count, `E` the inferred type of the first entry).
@@ -3526,7 +3530,7 @@ safe implicit conversion from `E` to `F` (§7.2). Identity, boxing a
 satisfying concrete error into an interface, and widening an interface
 whose static method set guarantees satisfaction are valid. Widening
 retains the source interface's established methods (§6.11). Apply §6.11
-to the source and destination, including the rules for union bounds.
+to the source and destination, including the rules for boxed type-list bounds.
 No conversion that needs a runtime conformance check, assertion or explicit
 cast qualifies. A destination type parameter must be valid for every
 substitution, even when both parameters have the same constraint.
@@ -3791,7 +3795,8 @@ switch ( [ Init ';' ] [ identifier ':' '=' ] Expr '.' '(' 'type' ')' ) {
 - Cases are type constraints (§7.3), tested in source order; the first that
   matches the dynamic type runs. `case any:` matches everything.
 - With a binding, in a case with a single type term `T` or `~T` the binding has
-  type `T`; with several types, a union, or `default`, the binding is `any`.
+  type `T`; with several types, a boxed type-list interface, or `default`, the
+  binding is `any`.
 - `fallthrough` is not allowed. Enum subjects are rejected (use `match`).
 - A `case buffer<int>:` binding is an indexable view of the boxed snapshot.
 
