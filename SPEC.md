@@ -3210,8 +3210,9 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   string's `.data` may be passed too.
 - **C variadics** (`, ...`): require at least one fixed parameter. Extra
   arguments must be scalars, pointers, buffers (excluding defined types over
-  fixed buffers, which are compile errors statically and panic if encountered
-  in a runtime-expanded spread), strings, C-compatible structs,
+  fixed buffers, which are compile errors when passed statically and panic at
+  the call if encountered at run time inside an `any`, type-list union, or
+  runtime-expanded spread), strings, C-compatible structs,
   interfaces (`any`), or type-list unions, and follow C's default argument
   promotions: `bool` and integers narrower than 32 bits become `i32`, with
   `varint(n)` sign-extended and `varuint(n)` zero-extended; other parameterized
