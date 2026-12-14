@@ -76,7 +76,7 @@ type      union     varint    varuint
 
 **Not keywords** (they are ordinary identifiers that have special meaning only
 in certain positions): `true`, `false`, `sizeof`, `zero`, `make`, `new`, `len`,
-`free`, `delete`, `recover`, `forward`, `map`, `buffer`, `array`,
+`free`, `delete`, `recover`, `forward`, `use`, `map`, `buffer`, `array`,
 `void`, and all built-in type names (`int`, `string`, …). See §5.1 and §9.10.
 During the v0.6.0 deprecation window, `export`, `pack`, `align`, `target`, and
 `thread_local` also retain their legacy contextual meanings with compile-time
@@ -218,7 +218,7 @@ ImportSpec   = [ identifier | '_' | '.' ] string_lit [ 'as' ( identifier | '_' |
 ```
 TopLevelDecl = [ Attributes ] ( FuncDecl | MethodDecl | ExternDecl | ExternFuncDecl
                               | VarDecl ';' | TypeDecl | StructDecl | UnionDecl
-                              | EnumDecl | InterfaceDecl )
+                              | EnumDecl | InterfaceDecl | UseDecl )
              | '@' 'target' '(' TargetSelectors ')' '{' { TopLevelDecl | ImportDecl } '}' .
 ```
 
@@ -372,7 +372,7 @@ unary, or instantiation expression.
 ### 3.5 Statements
 
 ```
-Statement  = Block | VarDecl ';' | SimpleStmt ';' | IfStmt | ForStmt | SwitchStmt
+Statement  = Block | UseDecl | VarDecl ';' | SimpleStmt ';' | IfStmt | ForStmt | SwitchStmt
            | MatchStmt | ReturnStmt | 'panic' AssignExpr ';' | 'return' 'panic' AssignExpr ';'
            | 'forward' 'panic' Statement | DeferStmt | LabeledStmt
            | 'break' [ identifier ] ';' | 'continue' [ identifier ] ';'
@@ -665,7 +665,7 @@ Otherwise resolution fails. **Import cycles are errors.**
   imported directory is itself a module root, the default is the last segment of
   the import path.
 - `import h "path"` / `import "path" as h` binds the name `h`.
-- `import . "path"` makes the package's **exported** names usable unqualified in
+- `import . "path"` makes the package's **exported** names (except externs, §4.5) usable unqualified in
   this file. If two dot imports provide the same name it is an error ("ambiguous").
   Names declared in the current package take precedence over dot-imported names.
 - `import _ "path"` loads the package (it is initialized) without binding a name.
@@ -673,6 +673,67 @@ Otherwise resolution fails. **Import cycles are errors.**
   package-level declaration name is an error.
 - A qualified reference is `name.Member` (expression) or `name.Type` (type). A
   local variable with the same name as an import shadows the import.
+
+#### 4.4.1 Bringing names into scope with `use`
+
+```
+UseDecl   = 'use' UseSource '.' ( UseItem | '{' UseItem { ',' UseItem } [ ',' ] '}' | '*' ) ';' .
+UseSource = identifier [ '.' identifier ] [ TypeArgs ] .
+UseItem   = identifier [ 'as' identifier ] .
+```
+
+At the start of a declaration or statement, `use` followed by an identifier
+introduces this form. Elsewhere `use` is an ordinary identifier. The last dot
+before the item, group or star separates it from the source.
+
+```ocean
+import "math";
+use math.{Sin, Cos as cosine};
+
+func length(x, y float) float {
+    use math.Sqrt;
+    return Sqrt(x*x + y*y);
+}
+
+func wave(x float) float {
+    use math.*;
+    return Sin(x) + cosine(x) + math.Cos(x);
+}
+```
+
+- Resolve the source once in the environment immediately before the
+  declaration. It must name a bound package import or an accessible enum
+  type, optionally package-qualified. A package supplies the declarations
+  accessible as `pkg.name`, including exported externs. An enum supplies
+  its accessible variants. For example, `use graphics.Color.{Red, Blue};`
+  makes `Red` denote `graphics.Color.Red`. Methods, fields and the package's
+  own import and `use` bindings are never members of these sets.
+- A single item or group binds each selected member under its name or its
+  `as` name. Missing and inaccessible members are errors. A star selects
+  every eligible member under its own name, without recursion. There is no
+  wildcard alias, exclusion, or mixing of a star with named items. Apply
+  target filtering (§4.8) before determining the set.
+- Bindings take effect together immediately after the semicolon through
+  the end of the enclosing file or block (§5.1). At file scope the only
+  permitted attribute is `@target`. In a function, use a statement list
+  (including an active `@target` block), never a header or a lone controlled
+  statement. A binding introduces no runtime action, package dependency,
+  initialization, storage, or re-export. Original qualified names remain
+  usable under the usual shadowing rules.
+- Apply the same duplicate-name rules to single, grouped and wildcard
+  bindings. Reject duplicate bound names in one scope even for the same
+  declaration or unused names. At file scope also reject collisions with
+  imports (including dot-imported names) or package declarations. In a
+  block the bindings can shadow outer names. Ordinary restrictions on
+  declared names (§2.3) apply to the bound name for its kind.
+- A binding denotes the selected declaration, with its original identity,
+  mutability, calling convention and visibility. Use sites have the semantics
+  of qualified references even if the source name is subsequently shadowed.
+  A variant selected from a generic enum retains its qualifier, including
+  any explicit arguments. A bare qualifier can still obtain its arguments
+  from context (§6.10). Explicit selections and subsequent references count
+  separately for deprecation (§3.6). A star itself does not reference each
+  member for warnings.
 
 ### 4.5 Exports and visibility
 
@@ -716,7 +777,8 @@ back to the default capitalization (or `extern`) rule:
   point, §11.9).
 - **Exported `extern` / `extern func`.** An `@export extern` declaration or
   `@export extern func` definition is accessible from other packages as
-  `pkg.name` (not through a dot import, §4.4), whatever its capitalization.
+  `pkg.name` or a `use` binding for it (§4.4.1), whatever its capitalization.
+  A dot import excludes both kinds of extern.
   Otherwise it is called/accessed only as `extern.name` within its own package
   (and through its C symbol from C or other `extern` declarations).
   **Migration note:** legacy `export extern` and `export extern func` continue
@@ -851,7 +913,7 @@ Unknown selectors are errors.
 
 ### 5.1 Scopes
 
-Scopes nest: universe → package → file (imports, externs) → function →
+Scopes nest: universe → package → file (imports and file-level `use`) → function →
 blocks. A block is introduced by `{…}`, and also implicitly by `if`, `for`,
 `switch`, `match`, each `case`/match arm, and each function body.
 
@@ -861,7 +923,7 @@ blocks. A block is introduced by `{…}`, and also implicitly by `if`, `for`,
 - **Order within a block.** Structs, type declarations, enums, and
   interfaces declared in a block are visible throughout that block (they are
   pre-declared). Variables are visible only after their declaration.
-- **Package scope.** All top-level names are visible throughout the package
+- **Package scope.** All package-level names are visible throughout the package
   regardless of order. Global variables may reference each other in any order
   (see §13.2 for runtime values). If a global's type cannot be inferred because
   of circular inference, it is an error; give it an explicit type.
