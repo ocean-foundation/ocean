@@ -2065,7 +2065,9 @@ are `string`.
 
 `x->T` is valid when any of the following hold:
 
-- `x` is assignable to `T`, or their underlying representations are compatible
+- `x` is assignable to `T` (excluding casts whose target has a runtime array
+  length `[n]U`, which are governed exclusively by the buffer-to-array cast
+  below), or their underlying representations are compatible
   (this covers conversion between a defined type and its underlying type, and
   between layout-equivalent definitions), **except** that layout-equivalent
   struct/union conversions between distinct types are rejected whenever either
@@ -2130,7 +2132,10 @@ are `string`.
   from a defined type whose underlying type is a fixed buffer follows the
   underlying-type copy rule above rather than forming an aliasing view;
 - `p->[N]T` (constant `N`) and `p->[n]T` (nonconstant `n`) accept any typed
-  buffer `p` (unsized, read-only, or sized, including `const` sized buffers)
+  buffer `p` (unsized, read-only, or sized, including `const` sized buffers;
+  non-buffer sources such as arrays cannot be cast to a runtime-sized `[n]T`
+  target despite being assignable to `[n]T` destinations—use `a -> (array<T>)`
+  or assign to a `[n]T` variable instead)
   and construct a new headered array value (`[N]T` or `[n]T`, §6.5) by copying
   `N` or `n` elements from `p`'s storage (`T` must not contain runtime lengths,
   §8): when `p`'s element type (ignoring `const`) is identical to `T`, owned
@@ -2218,9 +2223,9 @@ lengths. A runtime length can also occur as the outermost count of a dynamic-arr
 allocation `[n]T` (§3.4, where `T` itself must not contain runtime lengths—use
 `new([n][m]T)` or a local `x: [n][m]T;` instead), as the size of
 `buffer<T, n>`, as an array dimension in `new([n]T)` / `new([2][n]int)`
-(§9.10), or as the outermost length of a cast that supplies a length
-(`p->[n]T` or `p->buffer<T, n>`, where `T` itself must not contain runtime
-lengths, §7.5). Runtime lengths nested
+(§9.10), or as the outermost length of a buffer/pointer cast that supplies a
+length (`p->[n]T` or `p->buffer<T, n>`, where `p` must be a valid buffer or
+pointer source per §7.5 and `T` itself must not contain runtime lengths). Runtime lengths nested
 inside other compound types (such as `*[n]T`, `[][n]T`, `map[K][n]T`, or
 `func([n]T)`) are rejected (use `*array<T>`, `[]array<T>`, etc. instead).
 Negative constant counts are compile-time errors for arrays and buffers (as is
