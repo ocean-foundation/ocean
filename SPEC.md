@@ -1177,7 +1177,9 @@ FieldName   = identifier | '_' .
   have their address taken. Elements reachable through a buffer/pointer held in
   such a field remain writable.
 - Every literal of a struct with value parameters must initialize all value
-  parameters; a declaration of such a struct requires an initializer.
+  parameters; a variable declaration naming such a struct directly requires an
+  initializer (a type-parameter variable `x: T;` initializes to `zero(T)`,
+  §5.3, §7.6).
 - Value-embedding type cycles (through structs, enums, tuples, fixed arrays,
   sized buffers, or defined-type aliases) are rejected; recursion must go
   through pointers, dynamic arrays, maps, or interfaces. The compiler reports
@@ -1478,9 +1480,10 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   uninitialized; no initializer allowed; not allowed for globals or in type declarations.
 - `buffer<T>` — an unsized raw pointer to elements, with no length. As a
   constraint or type-switch case it also matches buffers of element `T` of any
-  size. A local unsized buffer requires an initializer (an existing buffer, an
-  extern result, or a `buffer<T>{…}` literal, which allocates block-scoped
-  stack storage). Unsized `buffer<T>` is **non-nullable** (`null` is neither
+  size. A local variable declared directly with an unsized buffer type requires
+  an initializer (an existing buffer, an extern result, or a `buffer<T>{…}`
+  literal, which allocates block-scoped stack storage; a type-parameter
+  variable `x: T;` initializes to `zero(T)`, §5.3, §7.6). Unsized `buffer<T>` is **non-nullable** (`null` is neither
   assignable to nor comparable with `buffer<T>`; use `Optional<buffer<T>>`, and
   `zero(buffer<T>)` is address `0x0`).
 - Buffers behave as indexable `*T` (for example, `*buffer<T>` is an indexable
@@ -1982,9 +1985,14 @@ For interfaces and unions:
 | enum | variant 0 with zero payload (`Optional` → `none`) |
 | function | uninitialized (calling it panics) |
 
-`zero(T)` produces this value. It is rejected for `void`, `any` (the literal
-type `any`; a type parameter is fine), bare `buffer`, `array<T>`, bare generic
-families, runtime-sized arrays `[n]T`, and runtime-sized buffers.
+`zero(T)` produces this value. In the zero value of a struct with value
+parameters (§6.7), value parameters and ordinary fields are zeroed, and any
+runtime-sized array field has length `0` without evaluating its declared
+runtime length expressions (matching §8's zero-padding rule and keeping §13.1
+step 1 global zero-initialization side-effect-free and non-trapping). `zero(T)`
+is rejected for `void`, `any` (the literal type `any`; a type parameter is
+fine), bare `buffer`, `array<T>`, bare generic families, runtime-sized arrays
+`[n]T`, and runtime-sized buffers.
 
 ---
 
