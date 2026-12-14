@@ -508,16 +508,17 @@ fields, enum variants, grouping blocks, and specific type forms.
   | `@pack` | `struct`, `union`, record fields | §6.7.4 |
   | `@align(N)` | `struct`, `union`, record fields | §6.7.4 |
   | `@abi("vector" \| "transparent")` | `struct` (named or anonymous) | §6.7.4 |
-  | `@export`, `@private` | Top-level decls, methods, `extern`, `extern func`, named struct fields (both rejected on union/anonymous fields), enum variants | §4.5 |
+  | `@export`, `@private` | Top-level decls (except `use`), methods, `extern`, `extern func`, named struct fields (both rejected on union/anonymous fields), enum variants | §4.5 |
   | `@target(selectors)` | `package`, top-level decls, imports, `{ ... }` blocks | §4.1, §4.8 |
   | `@callconv("...")` | `extern`, `extern func` decls and types | §6.13, §11.6, §11.9 |
   | `@symbol("...")` | `extern`, `extern func` | §11.6, §11.9 |
   | `@thread_local` | `extern` global variables | §11.6 |
   | `@inline("always" \| "never")` | Functions, methods, `extern func` | §11.1 |
-  | `@deprecated`, `@deprecated("msg")` | Top-level decls, methods, `extern`, `extern func`, named record fields, enum variants | §3.6 |
+  | `@deprecated`, `@deprecated("msg")` | Top-level decls (except `use`), methods, `extern`, `extern func`, named record fields, enum variants | §3.6 |
   | `@test` | Top-level functions in `_test.oc` files | §14 |
 
-- **`@deprecated` / `@deprecated("msg")`.** Marks a declaration, method, named
+- **`@deprecated` / `@deprecated("msg")`.** Marks a declaration (other than
+  `use`, §4.4.1), method, named
   record field, or enum variant as deprecated (rejected on anonymous-record
   fields, whose types are structurally interned). The optional argument must be
   a string literal. Every resolved source reference or callsite to a deprecated
@@ -803,8 +804,8 @@ back to the default capitalization (or `extern`) rule:
   fields** (whose overlapping members share storage) and on **anonymous-record
   fields** (keeping anonymous structural identity and C mirror matching
   package-independent).
-  Both are rejected on interface method signatures (§6.11),
-  local variables, local type declarations, parameters,
+  Both are rejected on `use` declarations (§4.4.1), interface method
+  signatures (§6.11), local variables, local type declarations, parameters,
   results, and blank `_` declarations. On grouped declarations
   (`@private a, b: int;` for variables or `@private a, b int;` for fields), the
   attribute applies to every declared name.
