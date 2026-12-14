@@ -854,8 +854,11 @@ _, y := f();
   fixed array (§9.6); `null` cannot be inferred and requires an explicit
   nullable type (`Optional<T>`, interface, `any`, or union).
 - Declaring an uninitialized `array<T>`, an unsized `buffer<T>`, or a struct
-  with value parameters (§6.7) without an initializer is an error. A
-  runtime-sized buffer cannot have an initializer.
+  with value parameters (§6.7) without an initializer is an error. A variable
+  declared explicitly with a runtime-sized buffer type (`x: buffer<T, n>;`)
+  cannot have an initializer (inferred declarations from runtime-sized buffer
+  expressions such as `v := p->buffer<T, n>;` or `w := buffer<T, n>;` are
+  permitted, §6.8).
 - `void` is never a variable type.
 
 ---
@@ -1499,8 +1502,18 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
 - `buffer<T, N>` — fixed-size inline storage of `N > 0` elements (constant `N`).
 - `x: buffer<T, n>` — runtime-sized **block-scoped** stack storage, evaluated
   once and live until the end of the enclosing block (repeated evaluations inside
-  a block or loop do not invalidate earlier live buffers in that block); elements
-  uninitialized; no initializer allowed; not allowed for globals or in type declarations.
+  a block or loop do not invalidate earlier live buffers in that block); an
+  explicit initializer (`x: buffer<T, n> = …`) is not allowed; not allowed for
+  globals or in type declarations. A runtime-sized buffer value (from
+  `x: buffer<T, n>;`, a `buffer<T, n>` allocation expression, or a nonconstant
+  cast `p->buffer<T, n>`) carries its base address and runtime length: binding
+  it with `:=` (e.g. `v := p->buffer<T, n>;`, `w := buffer<T, n>;`,
+  `x := flag ? a : b;`) or reassigning a runtime-sized buffer variable
+  (`a = b;`) copies the address (aliasing the storage) and adopts the source's
+  runtime length (updating `len(a)`, making `a == b` true, and warning if
+  assigning a narrower-scoped stack buffer to an outer-scope variable). Untyped
+  `{…}` composite literals are rejected for runtime-sized buffer destinations
+  (§9.6).
 - `buffer<T>` — an unsized raw pointer to elements, with no length. As a
   constraint or type-switch case it also matches buffers of element `T` of any
   size. A variable declared directly with an unsized buffer type requires
@@ -1535,7 +1548,8 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   `buffer<T, N>` for type checking, `sizeof`, equality (§9.3), slicing (§9.5),
   `for range` (§10.6), and copying to locals (only direct `len(b)` on the
   parameter is rejected above).
-- Assigning or passing an unsized buffer copies the pointer (aliasing).
+- Assigning or passing an unsized or runtime-sized buffer copies the pointer
+  (aliasing; a runtime-sized buffer also copies its runtime length).
 - Element types must have a fixed storage size.
 - An array's `.data` has type `buffer<T>`.
 
@@ -2317,7 +2331,9 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
   an element when the elements are structs, arrays, or maps (as `+=` does), and
   a literal beside a fixed array is a fixed array sized by its own entries
   (`a + {3}`, `a == {1}`). The destination must be a struct,
-  union, fixed array, sized buffer, dynamic array, or map; with an interface or
+  union, fixed array, buffer (fixed `buffer<T, N>` or unsized `buffer<T>`,
+  subject to §6.8; runtime-sized `buffer<T, n>` destinations are rejected),
+  dynamic array, or map; with an interface or
   generic destination, and in inferred declarations (`x := {…}`), it is typed
   **standalone** as a fixed array `[n]E` (n = entry count, `E` = type of the
   first entry) and then checked against the destination.
