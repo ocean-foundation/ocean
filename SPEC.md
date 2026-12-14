@@ -735,8 +735,12 @@ func wave(x float) float {
   mutability, calling convention and visibility. Use sites have the semantics
   of qualified references even if the source name is subsequently shadowed.
   A variant selected from a generic enum retains its qualifier, including
-  any explicit arguments. A bare qualifier can still obtain its arguments
-  from context (§6.10). Explicit selections and subsequent references count
+  any explicit arguments. When the source names a generic enum without
+  arguments, retain the bare qualifier even if all parameters have defaults.
+  Select the specialization at each reference, first from context (§6.10.1)
+  and otherwise from defaults (§6.15). An explicit list, or an alias of
+  an already specialized type, fixes the specialization at the declaration.
+  Explicit selections and subsequent references count
   separately for deprecation (§3.6). A star itself does not reference each
   member for warnings.
 
@@ -2004,14 +2008,21 @@ TypeParam     = identifier [ Constraint ] [ '=' Type ] .
   Check the completed list at the use site, including method visibility.
   Missing required arguments, extra arguments, holes, and empty `<>` are
   errors. A trailing comma supplies no argument. Completion precedes
-  identity, method lookup, satisfaction, and specialization. Omission has
-  exactly the meaning of writing the completed arguments.
+  identity, method lookup, satisfaction, and specialization. Omission
+  substitutes the resolved types, never their source spellings. A default
+  may name a private type visible where declared. Another package can
+  omit that argument without permission to name the type, but gains no
+  access to its private members. Check satisfaction in the instantiating
+  package (§6.11). A deprecated name in a default is a reference at the
+  declaration, with no new reference when the default is applied (§3.6).
 - These rules cover type references, literals, function values, calls and
   method calls. Omitting the entire list applies all defaults when all
   parameters have them. Otherwise a bare name retains its family meaning
   where allowed (§7.3), and is invalid where a specialization is required.
-  Bare enum qualifiers with a known specialization take that specialization
-  first (§6.10). An explicit list always uses defaults for omitted slots.
+  For a bare enum qualifier (§6.10.1), a variant selected by `use` (§4.4.1)
+  or an enum name as a default pattern (§10.9.1), apply contextual
+  specialization before defaults. An explicit list always uses defaults
+  for omitted slots.
   There is no inference from call arguments, payloads, or function signatures.
 - **Receiver type parameters** declare fresh names for every position, even
   defaulted ones. In `func (b *Box<T>) m()`, `T` inherits the corresponding
@@ -2962,7 +2973,10 @@ and binding finish. Resolve qualified, leading-dot and `use`-bound variant
 references against the same specialization. A lone identifier can denote
 a variant only via a variant binding (§4.4.1). Resolve a name that could
 also denote an enum type by ordinary name lookup. A reference to the
-subject's type alone denotes the legacy default, never a binding.
+subject's type alone denotes the legacy default, never a binding. A bare
+generic enum name there takes the subject's specialization, even when
+every parameter has a default. Explicit arguments after completion must
+match the subject exactly.
 For instance, `lib.Color =>` is a default when `lib` names a package
 and `Color` is the subject type, whereas `Color.Red =>` selects a variant
 when `Color` names the enum.
