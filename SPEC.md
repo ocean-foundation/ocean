@@ -2242,8 +2242,11 @@ same type parameter, and respecting `~T` so distinct defined types never
 satisfy an exact or mismatched underlying type — is assignable under rules
 1–11 (and §6.4 for adding `const` on pointers and buffers, with no optional
 conversion). For example, with `T i8 | i16`, `T` is assignable to `int`
-(rule 2); with `U f128 | any`, `float` is assignable to `U` (rules 3 and
-4); with `V i8`, `i8` is assignable to `V` (rule 1). With `T ~int`, neither
+(rule 2); with `U float | f128`, `float` is assignable to `U` (rules 1 and
+3); with `V i8`, `i8` is assignable to `V` (rule 1). A method-interface
+constraint term such as `any` or `Error` admits arbitrary implementing
+types rather than only the boxed interface type itself, so `float` is not
+assignable to `U f128 | any`. With `T ~int`, neither
 `T → int` nor `int → T` holds because `~int` admits defined types. A type
 parameter `D` admitting both optional and non-optional types rejects `null`
 (§7.2.1).
@@ -2464,8 +2467,8 @@ without further implicit wrapping, §7.2.1.)
 - In either default case check the resulting typed value for ordinary
   assignment to every possible destination (without further implicit
   optional wrapping when checking optional payloads, §7.2.1). For
-  `T u8 | any`, assigning `100` to `T` or `Optional<T>` defaults `100` to
-  `int` and fails for `u8`. For `Optional<complex<f128>>`, `0.1` rounds
+  `T u8 | string`, assigning `100` to `T` or `Optional<T>` defaults `100`
+  to `int` and fails. For `Optional<complex<f128>>`, `0.1` rounds
   directly to `f128` as the real part. For `D Optional<f32> | Optional<f128>`,
   `0.1` uses the selected precision. For `D Optional<f128> | Optional<any>`,
   it defaults to `float` and is widened or boxed. Replacing `f128` in the
