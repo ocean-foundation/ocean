@@ -1944,13 +1944,20 @@ type list; mixing them is an error.
   interface assignments requiring runtime checks (§7.2) do not establish
   constraint satisfaction.
 - A **method-only interface** is an interface whose body contains only
-  method signatures (including `any`), or recursively a single-term type
-  list naming a method-only interface (which embeds it and inherits its
-  methods, e.g. `interface Sub { Error }`). Every other type-list
+  method signatures (including `any`), or—after type-argument substitution for
+  a generic or parameterized interface such as `interface Wrap<X> { X }` or
+  `interface { T }`—recursively a single-term non-`~` type list naming a
+  method-only interface (which embeds it and inherits its methods, e.g.
+  `interface Sub { Error }`, `Wrap<Error>`, `Wrap<any>`). Every other type-list
   interface—any multi-term union (whether its terms are concrete types or
-  interfaces), single-term concrete type (such as `interface Single { MyErr }`),
+  interfaces), single-term concrete type (such as `interface Single { MyErr }`
+  or `Wrap<MyErr>`), single-term boxed type-list interface (such as `Wrap<Num>`),
   `~T` term or family—is a **boxed type-list interface** satisfied by any
-  type in its list (§7.3). Every boxed type-list interface contributes no
+  type in its list (§7.3). Inside a generic body, a single-term interface
+  naming a type parameter `T` (`Wrap<T>` or `interface { T }`) is checked
+  universally across every kind produced by `T`'s admitted substitutions (for
+  example, `Wrap<T>` is guaranteed to be a boxed type-list interface only when
+  `T`'s constraint admits no method-only interfaces). Every boxed type-list interface contributes no
   methods for direct method calls, static interface widening, constraint
   satisfaction or `try` error propagation (§9.12.2), even when every term
   has a method with the same signature. The same holds for a type
