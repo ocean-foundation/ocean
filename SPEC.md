@@ -1807,7 +1807,13 @@ type list; mixing them is an error.
   constraint satisfaction.
 - A type-list interface is satisfied by any type in its list (§7.3). A
   single-term type list naming another interface embeds it (methods are
-  inherited); union terms contribute no methods.
+  inherited). A multi-term union contributes no methods, even when
+  every term has a method with the same signature. This rule applies to
+  both boxed values and type parameters constrained by such a list,
+  directly or through a named interface. For example, neither `E1 | E2`
+  nor a parameter bounded only by that union supplies `String() string`
+  for the `Error` constraint. An exact single concrete bound provides its
+  own methods. An underlying-type term `~T` provides none.
 - Interface values (including `any`) are **boxed**: they hold a concrete value
   and its dynamic type. Their zero value is `null`. Calling a method on a null
   interface panics ("method call on null interface").
@@ -2690,8 +2696,8 @@ For `error(e)`, the enclosing function must have **exactly one** result,
 named or unnamed, of built-in type `Result<W, F>`. Require a statically
 safe implicit conversion from `E` to `F` (§7.2). Identity, boxing a
 satisfying concrete error into an interface, and widening an interface
-whose method set guarantees satisfaction are valid. For interface type
-sets the source set must be contained in the destination set (§7.3).
+whose static method set guarantees satisfaction are valid. Apply §6.11
+to the source and destination, including the rules for union bounds.
 No conversion that needs a runtime conformance check, assertion or explicit
 cast qualifies. A destination type parameter must be valid for every
 substitution, even when both parameters have the same constraint.
