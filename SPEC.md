@@ -1837,7 +1837,12 @@ elements, same lengths/sizes, same `mixed` flag, same normalized calling
 convention for `extern func` types, and for anonymous records the same
 normalized `@pack`, explicit record `@align(n)`, `@abi(...)`, and field
 `@pack`/`@align(n)`); or the same built-in type (treating `i64`≡`int`,
-`u64`≡`uint`, `f64`≡`float`). Defined types are identical only to themselves.
+`u64`≡`uint`, `f64`≡`float`). All runtime-sized array types with identical
+element types are identical to each other regardless of their runtime length
+expressions (so `[n]T` and `[m]T` are identical, and `*[n]T` and `*[m]T` are
+identical), while remaining distinct from fixed `[N]T` and length-erased
+`array<T>` (so `*[n]T` is not implicitly assignable to `*array<T>`; use an
+explicit pointer cast `p -> (*array<T>)`, §7.5). Defined types are identical only to themselves.
 An empty `interface{}` is identical to `any`.
 
 ### 7.2 Assignability (implicit conversion)
@@ -1864,13 +1869,15 @@ assignments, arguments, returns, composite elements, `+=` operands) if:
    `buffer<T>`, `array<T>`) that `A` belongs to (§7.3), or
 9. `A` and `D` are `string` and `[]i8` (either direction; copies), or
 10. buffers and fixed arrays of the same kind with identical element types and
-    equal static lengths (or length erasure such as `[2][2]int` →
-    `array<array<int>>` and `array<any>`); or dynamic arrays where either the
+    equal static lengths (or recursive length erasure to `array<…>` from fixed
+    or runtime-sized dimensions, such as `[2][2]int` → `array<array<int>>`,
+    `[2][n]int` → `array<array<int>>`, and `[N]T` / `[n]T` → `array<any>`); or dynamic arrays where either the
     element types are identical, `[]C` → `[]I` / `mixed []I` (when `C` satisfies
     `I`), `[]I1` → `[]I2` (interface element types), or `[]I` → `mixed []I`.
     (`[]i8` is **not** assignable to `[]i32`.)
 11. A fixed or runtime-sized array (`[N]T` or `[n]T`) is assignable to
-    `array<T>`. An explicitly initialized or reassigned destination with
+    `array<T>` (including recursively across nested array dimensions). An
+    explicitly initialized or reassigned destination with
     runtime array dimensions (a local variable or a struct field) accepts the
     array shapes specified in §8, adopting the supplied length at each runtime
     dimension. An unsized-buffer destination accepts a sized buffer (by address).
