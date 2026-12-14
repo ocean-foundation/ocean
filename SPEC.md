@@ -2108,7 +2108,9 @@ TypeParam     = identifier [ Constraint ] [ '=' Type ] .
   from existing type names and from method type parameters. Constraints,
   defaults, and partial lists are invalid in the receiver itself.
 - Each distinct list of concrete type arguments produces a separate
-  specialization (monomorphization).
+  specialization (monomorphization). A boxed type-list interface value
+  type cannot instantiate a type parameter constrained by a type list,
+  concrete type, `~T` term or family (§7.3).
 - Generic bodies are checked once, universally: every operation must be valid
   for every type the constraint admits (§9.2). `==`/`!=` are always available.
   Resolve names, complete omitted arguments, choose implicit conversions,
@@ -2392,7 +2394,14 @@ A constraint is a union of terms `T1 | T2 | ~T3`.
   is widened to the first exact listed term it fits (e.g. an `i8` value to
   `int`; `f32` to `float`). For untyped numeric and character literals see
   §7.4.
-- A set fits another set only if every term of the first is covered by the second.
+- A set fits another set only if every term of the first is covered by the
+  second. This applies to boxed type-list assignability (§7.2 rule 7),
+  explicit union conversions (§7.5) and one type parameter's constraint
+  satisfying another type parameter's constraint (§6.15). A boxed type-list
+  interface value type itself cannot instantiate a type parameter
+  constrained by a type list, concrete type, `~T` term or family—it can
+  instantiate only an unconstrained type parameter (`any`) or a method-only
+  interface constraint it satisfies (§6.11).
 
 ### 7.4 Untyped literals and default types
 
