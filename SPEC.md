@@ -2388,8 +2388,10 @@ A constraint is a union of terms `T1 | T2 | ~T3`.
   a `varuint(4)` operand gives a `varuint(16)`, a `varint(8)` operand a
   `varint(17)`). A pair
   result that cannot be written as a type-list term (for example a defined
-  type or an array) makes the result `any`. A narrower numeric argument is widened to the
-  first listed term it fits (e.g. an `i8` literal/value to `int`; `f32` to `float`).
+  type or an array) makes the result `any`. A narrower typed numeric argument
+  is widened to the first exact listed term it fits (e.g. an `i8` value to
+  `int`; `f32` to `float`). For untyped numeric and character literals see
+  §7.4.
 - A set fits another set only if every term of the first is covered by the second.
 
 ### 7.4 Untyped literals and default types
@@ -2412,12 +2414,31 @@ the binary operation for every admitted type of `T` (§9.2). Thus with
 whereas `x + 128` defaults `128` to `int` once (producing `int` even when
 `T` is `i16`). With `T u8 | f32`, `x + 1` types `1` as `T`.
 
+For a **boxed type-list destination** (§7.3, including named type-list
+interfaces and `Optional<L>` payloads where `L` is a boxed type list,
+§7.2.1), inspect its expanded terms in source order:
+
+- An integer or character literal takes the first exact (non-`~`) listed
+  built-in integer or floating term accepting that literal (§7.2). If no
+  exact term accepts it, determine its default type once (§2.5) and check
+  §7.2/§7.3 assignability.
+- A floating literal takes the first exact (non-`~`) listed built-in
+  floating term, rounding and range-checking directly at that term's
+  precision (§2.6). If no exact floating term is listed, default the
+  literal to `float` once and check §7.2/§7.3 assignability.
+- In non-assigning binary operations and compound assignments (§9.2) with
+  a boxed type-list operand, a direct numeric or character literal is not
+  typed against the list: it takes its default type (§2.5 or `float`)
+  before §7.3 and §9.2 check the operation.
+
 When assigning a direct numeric literal to a type parameter `T` (including
 a compound assignment target, §9.2), use the set of all types admitted by
 `T` as the possible destinations. When assigning or casting a direct
-numeric literal to `Optional<T>` or to a type parameter guaranteed to be a
-built-in optional (§7.2.1, §7.5), use the set of all admitted payload types
-as the possible destinations.
+numeric literal to `Optional<T>` (where `T` is a type parameter) or to a
+type parameter guaranteed to be a built-in optional (§7.2.1, §7.5), use
+the set of all admitted payload types as the possible destinations. (For
+a concrete `Optional<U>`, apply the ordinary assignment rules for `U`,
+without further implicit wrapping, §7.2.1.)
 
 - An integer or character literal takes the selected destination type when
   every possible destination is a built-in integer, floating or
@@ -2445,11 +2466,13 @@ contexts.
 
 - In an assignment destination (§7.2), use the expected built-in floating
   type (`f16`, `bf16`, `f32`, `float`, `f80` or `f128`, subject to §6.2),
-  or the real part type `U` of a built-in `complex<U>` destination
-  (promoting with a zero imaginary part, §6.2.2).
+  the real part type `U` of a built-in `complex<U>` destination
+  (promoting with a zero imaginary part, §6.2.2), or the first exact
+  listed built-in floating term of a boxed type-list destination (§7.3).
   This includes map keys, switch cases, match arms and optional payloads,
   including the payload conversion in §7.5 case 3. Thus `m[0.1]` for
-  `map[f128]int` rounds the key directly to binary128. If a destination
+  `map[f128]int` rounds the key directly to binary128, and `0.1` assigned
+  to `f16 | f32` rounds directly to `f16`. If a destination
   type parameter admits only built-in floating or `complex<U>` types,
   check range for all of them and use the selected type at specialization.
   For example, returning `1.00048828125000000001` as `Optional<T>` with
@@ -2471,9 +2494,10 @@ contexts.
   `0.1` to a result of type `T` uses the assignment rule above.
 - For a direct floating literal on the right of a compound assignment
   (§9.2), apply the same literal typing, range and rounding rules as for
-  assignment to the target. This includes type parameters admitting only
-  built-in floating or `complex<U>` types. For instance, `x += 0.5;` is
-  valid for `x: T` with `T f32 | f128`.
+  assignment to the target, except that a boxed type-list target does not
+  supply its term types (the literal defaults to `float`). This includes
+  type parameters admitting only built-in floating or `complex<U>` types.
+  For instance, `x += 0.5;` is valid for `x: T` with `T f32 | f128`.
 - In non-assigning numeric binary operations, including comparisons,
   a typed built-in floating operand supplies its type to a direct
   floating literal on the other side. In `+`, `-`, `*` and `/`, a
@@ -2806,7 +2830,8 @@ Semantics:
 
 **Compound assignment** `x op= y` evaluates `x` once. First type a direct
 numeric literal `y` against the numeric target type when assignable
-(§7.2, §7.4). Thus `x: u8; x += 1;` and `a: f32; a += 1.5;` are valid.
+(§7.2, §7.4; for a boxed type-list target, `y` defaults per §7.4 before
+checking `x op y`). Thus `x: u8; x += 1;` and `a: f32; a += 1.5;` are valid.
 Subject to the collection and pointer rules below, it is valid exactly when
 `x op y` is valid and its result type is assignable to `x`'s type (§7.2); the
 result is stored in `x`. So `x: i32` accepts `x += y` for `y: i16` (`i32 + i16`
