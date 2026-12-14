@@ -1204,9 +1204,18 @@ FieldName   = identifier | '_' .
   order. The full field order is value parameters then body fields. Value
   parameters must be named and not variadic; they must not duplicate type
   parameters or body fields.
-- Value-parameter fields cannot be assigned, incremented, compound-assigned, or
-  have their address taken. Elements reachable through a buffer/pointer held in
-  such a field remain writable.
+- Value-parameter fields follow §6.16's shallow immutability rules (except that
+  taking `&` of a value-parameter field is always a compile error, §9.9):
+  neither the field nor any part held inline by value (nested fields,
+  array/dynamic-array/fixed-buffer elements, `.data = ...`, mutation methods,
+  `delete`, `free`, or pointer-receiver methods) may be modified; `.data` of an
+  array, dynamic array, or string held in such a field has read-only type
+  `buffer<const T>` (with §11.6's extern-string copy exception); and a fixed
+  `buffer<T, N>` held in such a field obeys §6.16's read-only sized-buffer
+  restrictions (converting implicitly only to `buffer<const T>`, disallowing
+  direct mutable pointer/buffer-view casts and borrowing `buffer<T, N>`
+  parameters). Elements reachable through a pointer (`*T`) or unsized
+  `buffer<T>` held in such a field remain writable.
 - Every literal of a struct with value parameters must initialize all value
   parameters; a variable declaration naming such a struct directly requires an
   initializer (a type-parameter variable `x: T;` initializes to `zero(T)`,
@@ -1662,7 +1671,14 @@ Field      = identifier { ',' identifier } Type .
     diagnostic).
   - `E.V` without type arguments infers the specialization from `e`; explicit
     type arguments must match.
-- Payload fields are immutable.
+- Payload fields are immutable under the same shallow immutability rules as
+  §6.16: neither the field nor any part held inline by value (nested fields,
+  array/dynamic-array/fixed-buffer elements, `.data` which yields
+  `buffer<const T>`, or fixed buffers which convert implicitly only to
+  `buffer<const T>` and cannot be cast to mutable views or passed to borrowing
+  `buffer<T, N>` parameters) may be modified; elements reachable through a
+  pointer (`*T`) or unsized `buffer<T>` held in a payload field remain
+  writable.
 - **Methods** may be declared on enums (value or pointer receivers), including
   generic receivers `func (r Result<T>) m() T`. A method name must not equal a
   variant name or any record payload field name. Enum methods are called on
