@@ -1314,11 +1314,10 @@ elements. It can grow.
     `==`/`!=` (with `[]T`, fixed/runtime-sized arrays of `T`, or itself),
     `+`/`+=` with element `T`, `[]T`, or itself when the parameter-dependent
     array is the target `A` (§9.3.3; `[]T + xs` does not fall back to treating
-    `xs` as `A` and is a compile-time error), and spreading (`xs...`) into a
-    `...T` parameter, a `...I` parameter whose element type `T` statically
-    satisfies as a constraint, or `append`/`prepend`/`add` on a
-    parameter-dependent dynamic array of `T` or `mixed []I` (not on
-    homogeneous `[]T`).
+    `xs` as `A` and is a compile-time error), and spreading (`xs...`) into any
+    variadic parameter or `append`/`prepend`/`add` receiver whose
+    dynamic-array type (a `mixed []I` or parameter-dependent dynamic array,
+    never a homogeneous `[]D`) `xs` is assignable to under the rule below.
   - Homogeneous `[]T` is assignable to it (safely widening `[]I` to `mixed []I`
     at interface instantiations without runtime checks). Destinationless
     ternaries (§9.11) and match expressions (§10.9.3) follow their ordinary
