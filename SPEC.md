@@ -1614,10 +1614,19 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   temporary when called with a non-addressable fixed-buffer rvalue or map
   entry). A parameter declared with a type parameter `x: T` specialized to
   `buffer<U, N>` borrows caller storage in the same way (so whole-parameter
-  assignment writes through to the caller's buffer, call sites enforce the same
-  `const`/packed restrictions of §6.4, §6.7, §6.7.4, §6.10, and §6.16, and
-  direct `len(x)` is rejected in the generic body whenever `T`'s constraint
-  admits a buffer type).
+  assignment writes through to the caller's buffer, concrete call sites passing
+  a fixed-buffer argument enforce the same `const`/packed restrictions of §6.4,
+  §6.7, §6.7.4, §6.10, and §6.16, and direct `len(x)` is rejected in the
+  generic body whenever `T`'s constraint admits a buffer type). Inside a
+  generic body, however, when an argument of declared type-parameter type `T`
+  (not concrete `buffer<U, N>`) denotes read-only storage (`const`, `*const`,
+  value-parameter, or enum-payload) or a field of a `@pack` record and is
+  passed to a parameter whose declared type is a type parameter `T` (including
+  indirect `func(T)` calls and `defer` calls), any `buffer<U, N>`
+  specialization copies the `N` elements into an aligned call-scoped temporary
+  rather than borrowing the caller's storage (preserving §6.15 universal
+  generic checking without mutating read-only storage or forming misaligned
+  aliases).
 - Assigning or passing an unsized or runtime-sized buffer copies the pointer
   (aliasing; a runtime-sized buffer also copies its runtime length).
 - Element types must have a fixed storage size.
