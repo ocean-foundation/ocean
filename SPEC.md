@@ -2703,10 +2703,18 @@ unrelated struct is an error).
 
 #### 9.3.3 Array and string concatenation
 
-- `string + string` concatenates. A `string` may also be combined with one
-  byte assignable to `i8`, as in `s + 'd'` and `'z' + s`. Both operations
-  yield `string`. A string target accepts these same right operands in
-  `+=` (§6.3).
+- For a string result in `s + e`, `e + s` or `s += e`, require `s` to
+  have type `string` independently. Type `e` independently too, except
+  that a direct integer or character literal can take type `i8` (§7.4).
+  Concatenate if `e` has type `string` or add one byte if its value is
+  assignable to `i8`. Both operations yield `string`. These are the only
+  choices for a string target of `+=`. For binary `+`, if neither works,
+  the string can still be an operand of array addition below.
+- In particular, a string operand gives a ternary or match no assignment
+  destination. With `s: string` and `b: []i8`, `s + (c ? "x" : b)` works
+  because the ternary itself converts `b` to `string` (§9.11).
+  `s + 'a'` works, but `s + (c ? 'a' : 'b')` fails because the ternary
+  has type `int`.
 - `A + B` where both are dynamic arrays of the same type: new dynamic array of
   all elements of `A` followed by `B`.
 - When `e` is selected as an element by the rules below, `A + e` appends
@@ -2731,14 +2739,16 @@ untyped composite literal when exactly one is such a literal. In all
 other ties, try the left first. Try the other candidate only if the
 first permits no interpretation.
 
-A `string` is never the array `A` here. The collection interpretation
-of `+` and `+=` does not perform implicit `string` to `[]i8` conversion
-or its reverse, including in contextually checked branches or arms.
-For `s: string` and `b: []i8`, `s + b`, `b + s`, `s += b` and `b += s`
-are errors. Use `s + (b -> string)` for a string result or
-`(s -> []i8) + b` for a mutable byte array. A string can still be
-a single array element under ordinary assignment rules, as in
-`[]string{} + s`.
+A `string` is never the array `A`. When testing **concatenation**,
+neither `+` nor `+=` converts between `string` and `[]i8` implicitly.
+This restriction extends to branches and arms checked against a
+concatenation destination. It leaves conversions internal to an
+independently typed operand unchanged. Thus `b + (c ? b : s)` works,
+but `s + b`, `b + s`, `s += b` and `b += s` are errors. Use
+`s + (b -> string)` for a string result or `(s -> []i8) + b` for a
+mutable byte array. Adding **one element** uses all ordinary assignment
+conversions. For example, `[][]i8{} + s` appends a byte array and
+`[]string{} + b` appends a string.
 
 1. Concatenate if `e` independently has the same dynamic array type as
    `A`, or both are fixed arrays with identical element types, regardless
