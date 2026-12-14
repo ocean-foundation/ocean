@@ -2799,13 +2799,23 @@ representation conversion and the second wrapping. No case covers both.
 
 For interfaces and unions:
 - Unboxing an `any`/interface value to a concrete type (`int`, `float`, `bool`,
-  `string`, structs, etc.) must use type assertions `x.(T)` or type switches
-  `x.(type)` (§9.8, §10.8), **not** `->` casts (e.g. `x->int` is invalid).
-- `->` is permitted for boxing/widening (`concrete → Iface`, `narrow → Wide`),
-  **narrowing interface-to-interface casts (`wide → Narrow`, preserving `null`
-  pass-through and trapping if a non-null dynamic type does not satisfy
-  `Narrow`)**, narrowing `Union → Union` casts (runtime-checked), and numeric
-  union conversions (`(int | float) → numeric`).
+  `string`, structs, etc.)—or converting between a method-only interface and
+  a non-assignable boxed type-list interface (such as `any` to `Num` or
+  `Error | int` to `Error`)—must use type assertions `x.(T)` or type switches
+  `x.(type)` (§9.8, §10.8), **not** `->` casts (e.g. `x->int` and `a->Num`
+  are invalid).
+- `->` is permitted for boxing/widening (`x` assignable to `T` under §7.2
+  rules 4 or 7), **narrowing method-only interface casts (`wide → Narrow`,
+  both method-only interfaces, preserving `null` pass-through and trapping if
+  a non-null dynamic type does not satisfy `Narrow`)**, **boxed type-list
+  casts (`Union → Union`, both boxed type-list interfaces, preserving `null`
+  pass-through and trapping on narrowing if a non-null dynamic value is not a
+  member of the target list)**, and **numeric union conversions** (from a
+  boxed type-list interface whose every expanded term has an underlying
+  built-in integer, floating or `bool` type to a destination whose underlying
+  type is a concrete built-in integer, floating or `bool` type, converting
+  the runtime value under the real-numeric/`bool` rules above and trapping on
+  `null`; `complex<V>` is excluded).
 - Inside generic bodies, `x -> T` is valid only when convertibility holds for
   all concrete types admitted by the type parameters' constraints (§9.2), and is
   re-verified at instantiation.
