@@ -1560,9 +1560,11 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
 - Buffers behave as indexable `*T` (for example, `*buffer<T>` is an indexable
   `**T`).
 - Returning a stack-allocated buffer (`buffer<T, N>`, `buffer<T, n>`, or
-  `buffer<T>{…}` literal, including via a buffer-to-buffer cast, ternary, or
-  bare `return;` with a named result) emits a compiler **warning**; assigning a
-  stack buffer view to an outer-scope local also warns. Returning a
+  `buffer<T>{…}` literal) as an unsized buffer view (`buffer<T>` or
+  `buffer<const T>`, including via a buffer-to-buffer cast, ternary, or
+  bare `return;` with a named result) emits a compiler **warning** (returning a
+  fixed `buffer<T, N>` by value copies its `N` elements and does not warn);
+  assigning a stack buffer view to an outer-scope local also warns. Returning a
   heap-allocated buffer, a stack buffer cast to `*T` (`return buf -> (*T);`), or
   its address (`return &buf;` of type `*buffer<T>`) does **not** warn.
 - `buffer` — the family of all buffers; only usable as a constraint or
@@ -3605,9 +3607,10 @@ Ocean has no garbage collector and no reference counting; ownership is static.
   `defer`; repeated evaluations in a loop do not invalidate earlier live views
   in the same block, and reassigning a runtime-sized buffer variable rebinds
   its view without releasing earlier block-scoped storage until block exit). Returning a
-  stack buffer (`buffer<T, N>`, `buffer<T, n>`, or `buffer<T>{…}`) or assigning
-  its view to an outer-scope local warns; returning a heap buffer, casting to
-  `*T`, or returning `&buf` (`*buffer<T>`) does not warn.
+  stack buffer (`buffer<T, N>`, `buffer<T, n>`, or `buffer<T>{…}`) as an
+  unsized buffer view (not returning a fixed `buffer<T, N>` by value copy) or
+  assigning its view to an outer-scope local warns; returning a heap buffer,
+  casting to `*T`, or returning `&buf` (`*buffer<T>`) does not warn.
 - Variables captured by closures are released at the end of their block, or
   when their function returns if it contains `defer` (§11.8). An escaping closure's environment is released with the value that
   holds it: at scope exit, on reassignment, with its containing struct,
