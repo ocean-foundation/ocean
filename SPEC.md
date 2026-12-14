@@ -2520,13 +2520,20 @@ as a constant length.
   check or lookup on that value (§9.4). For example, given `xs := []int{1, 2};`,
   if `replace(&xs)` replaces `xs` and returns `1`, the read
   `xs[replace(&xs)]` yields `2`. This rule preserves the original contents
-  of owned collections. An unsized buffer retains only its address (§12).
-  For storage locations see §9.7, §9.9 and §10.2.
+  of owned collections. For an indexed read of any buffer, retain only
+  the storage address. The read sees writes made while evaluating the
+  index. For storage locations see §9.7, §9.9 and §10.2.
 - For a slice, evaluate the base, lower bound and upper bound in that order, skipping
   omitted bounds. Evaluate each once and retain the base value (§12)
-  before evaluating the bounds. Check slice bounds after both bounds are
-  available. If `try` returns while evaluating the lower bound, the upper
-  bound and the slice check do not run.
+  before evaluating the bounds. For a constant- or runtime-sized buffer,
+  retain its length and contents at that point. An unsized buffer retains
+  only its address. Apply §9.5 after evaluating the bounds. If `try`
+  returns while evaluating the lower bound, the upper bound and the
+  slice do not run.
+- For example, let `b: buffer<int, 2> = {1, 2};` and let `poke()` set
+  `b[1]` to `9` and return `1`. Starting each expression with the initial
+  contents, `b[poke()]` reads `9` and `b[poke():2]` produces `[]int{2}`.
+  In both cases `b[1]` is `9` afterwards.
 - Evaluate composite and variant initializers in source order, a map key
   before its value. Field declaration order does not reorder expressions.
 - Complete each implicit conversion and retain the converted value as
