@@ -313,6 +313,7 @@ Consequences:
 Primary     = Operand { Postfix } .
 Operand     = literal | identifier | '_' | 'any' | 'null'
             | '(' Expr ')'
+            | '.' identifier                     (* contextual enum variant, §6.10.1 *)
             | 'extern' '.' identifier
             | FuncLit
             | CompositeLit                      (* untyped: { ... } *)
@@ -326,12 +327,12 @@ Operand     = literal | identifier | '_' | 'any' | 'null'
             | ('zero' | 'new' | 'make') '(' Type ')' .
 ArrayType   = '[' [ Dimension | '...' ] ']' Type .
 Postfix     = '.' identifier
-            | '.' '(' Type [ CompositeBody ] ')'      (* assertion / extraction *)
+            | '.' '(' ( Type | '.' identifier ) [ CompositeBody ] ')'  (* assertion / extraction *)
             | '.' '(' 'type' ')'                      (* only in a type-switch header *)
             | '[' Expr ']' | '[' [ Expr ] ':' [ Expr ] ']'
             | TypeArgs                                (* see disambiguation *)
             | '(' [ Arg { ',' Arg } [ ',' ] ] ')'
-            | CompositeBody                           (* only after a name, a.b, or x<…> *)
+            | CompositeBody                           (* after a name, a.b, .V, or x<…> *)
             | '->' CastTarget | '++' | '--' .
 Arg         = AssignExpr [ '...' ] .                  (* only the last argument may be spread *)
 CompositeBody = '{' [ Entry { ',' Entry } [ ',' ] ] '}' .
@@ -1673,11 +1674,15 @@ Field      = identifier { ',' identifier } Type .
   - fixed: `E.V` (the variant's fixed payload is evaluated on construction)
   - A bare generic enum qualifier uses the matching expected specialization
     when available (e.g. `return Result.value(42);`). Otherwise apply §6.15.
-  - A tuple or record variant used without construction is an error, except as a
-    comparison selector or pattern.
-- **Selector comparison:** `e == E.V` / `e != E.V` tests only the tag. Comparing
-  two enum *values* compares tag and payload. Comparing different enum types, or
-  different specializations, is an error.
+  - A tuple or record variant without construction is valid only as a
+    selector (comparison, switch case, extraction, pattern or `use` item).
+- **Selector comparison.** Comparing an enum value with a bare variant
+  selector (`e == E.V`, `e != .V`, either operand order) compares tags only.
+  No payload is constructed or evaluated for the selector, even for a fixed
+  variant. Two bare selectors of the same specialization compare by tag.
+  Comparing two constructed or stored values compares tag and payload.
+  Different enum types or specializations are incompatible. See §10.5.1
+  for binding patterns in `if` conditions.
 - **Extraction** `e.(E.V)`:
   - tuple with one field → that field; with several → a multi-value, unpacked
     as `a, b := e.(E.V)` (use `_` to discard);
@@ -1692,10 +1697,57 @@ Field      = identifier { ',' identifier } Type .
 - Payload fields are immutable.
 - **Methods** may be declared on enums (value or pointer receivers), including
   generic receivers such as `func (b Box<T>) Get() T` for an enum `Box<T>`.
-  A user-declared method name must not equal a variant name or any record payload field name. Enum methods are called on
-  values; `E.m(v)` is not valid.
+  A user-declared method name must not equal a variant name or any record
+  payload field name. Enum methods are called on values; `E.m(v)` is not valid.
 - `zero(E)` and an uninitialized enum variable hold variant 0 with a zero payload.
 - Enum type switches are rejected; use `match` (§10.9).
+
+#### 6.10.1 Contextual variants
+
+A leading dot in operand or pattern position selects a variant of a known
+enum type. `.V`, `.V(args)` and `.V{entries}` have exactly the meaning of
+the corresponding fully qualified forms. A dot following a primary remains
+a postfix selector. Lookup is confined to the expected enum, regardless of
+local declarations or `use` bindings. No search across enums is performed.
+
+- A typed initializer, assignment target, parameter, result position, or
+  typed composite slot (including a map key or value) supplies its expected
+  type. A constructor supplies the specialized types of its payload slots,
+  so `return .error(.InvalidPath);` works for `Result<File, FileError>`
+  when `FileError` declares `InvalidPath`. Parentheses preserve context.
+- In an equality or inequality test, an independently typed enum operand
+  supplies the other operand's expected type. A value switch supplies it
+  to its cases. A match subject, extraction operand or binding test subject
+  supplies it to its variant references (§10.9, §10.5.1). For example,
+  `e.(.V)` is the same trapping extraction as `e.(E.V)`.
+- A ternary passes its expected enum type to both result branches. Without
+  one, an independently typed enum branch can supply the other. The
+  ordinary result-type rule (§9.11) still applies. For match expressions
+  use §10.9. Context does not flow backwards through a call, field access,
+  cast, or other operation to infer its operand's enum.
+- The enum and its arguments must be known statically after alias resolution
+  and default expansion. Arguments may themselves be in-scope type
+  parameters. An interface, an unspecialized family or a type parameter
+  alone supplies no enum. `x := .Red;` and `.Red == .Blue` are errors.
+  In an optional destination, a leading dot first names a variant of
+  `Optional` itself. To wrap a color use `Color.Red` or `.value(.Red)`.
+- The same context can supply the entire omitted argument list of a
+  matching named enum qualifier. An explicit list is completed by §6.15
+  and must agree with the subject in a pattern, comparison or extraction.
+  Thus for `r: Result<int, FileError>`, `r == Result.error` is valid while
+  `r == Result<int>.error` compares incompatible specializations.
+- Visibility and deprecation rules apply to every spelling. A contextual
+  reference must select an accessible variant, even when the type is
+  obtained from another package's return value.
+
+```ocean
+enum Color { Red, Green, Blue }
+func choose(flag bool) Color {
+    c: Color = .Red;
+    if (flag) c = .Blue;
+    return c == .Red ? .Green : c;
+}
+```
 
 ### 6.11 Interfaces
 
@@ -2384,7 +2436,7 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 
 - A literal prefix must name an array, buffer, dynamic array, `string`, map, or
   struct type (`[]int{…}`, `[3]int{…}`, `buffer<int, 4>{…}`, `buffer<int>{…}`,
-  `Box<int>{…}`, `pkg.T{…}`). Enum record construction uses `E.V{…}`.
+  `Box<int>{…}`, `pkg.T{…}`). Enum record construction uses `E.V{…}` or its §6.10.1 shorthand.
 - **Untyped `{…}`** takes its type from the destination wherever one is known:
   variable declarations with an explicit type and assignments (`x: T = {…}`,
   `x = {…}`), fixed enum variants with an explicit type, elements and fields of
@@ -2575,8 +2627,10 @@ SwitchStmt = 'switch' [ '(' [ SimpleStmtOrDecl ';' ] [ Expr ] ')' ] '{' { Clause
 Clause     = ( 'case' Expr { ',' Expr } | 'default' ) ':' { Statement } .
 ```
 
-- With a value: each case expression must be assignable to the value's type;
-  cases are tested in source order with `==`; the first match runs.
+- With a value: each ordinary case expression must be assignable to the
+  value's type. The cases are tested in source order with `==` and the first match runs.
+  A bare variant selector for an enum subject tests only its tag (§6.10),
+  without constructing a value or binding any names.
 - Without a value (`switch { … }` or `switch () {…}`/`switch (init;) {…}`), each
   case is a `bool` condition.
 - `default` (at most one) runs only if no case matches, wherever it appears.
