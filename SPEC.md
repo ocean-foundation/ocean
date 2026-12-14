@@ -1111,8 +1111,8 @@ other paths may still change it, and reads see the current value.
   `*const void`; a read-only pointer or unsized buffer converts to `*void`, `*T`, a mutable
   buffer, or an `extern func` type only with an explicit cast (`p -> (*T)`),
   which drops const. As with `*void`, this applies to one level
-  of indirection only (`**T` ↛ `**const T`). Pointers that differ only in const
-  compare with `==`/`!=`.
+  of indirection only (`**T` ↛ `**const T`). Pointers or unsized buffers that
+  differ only in const compare with `==`/`!=` (§9.3).
 - `*const T` is a distinct type: boxed in `any`, it asserts as `*const T`, not
   `*T`. It has only `T`'s value methods, so it implements an interface only
   through those.
@@ -2518,14 +2518,17 @@ parameters:
   dynamic arrays with matching element types are comparable; different lengths
   compare unequal. Fixed buffers with matching element types are comparable;
   different static lengths compare unequal.
-- unsized buffers (`buffer<T>`), runtime-sized buffers (`buffer<T, n>`,
-  including nonconstant-length casts `p->buffer<T, n>`), and pointers: address
-  equality (pointees are not compared). Comparing a fixed buffer `buffer<T, N>`
-  with an unsized or runtime-sized buffer of matching element type compares
-  unequal.
+- unsized buffers (`buffer<T>`, `buffer<const T>`), runtime-sized buffers
+  (`buffer<T, n>`, including nonconstant-length casts `p->buffer<T, n>`),
+  pointers (`*T`, `*const T`, `*void`, `*const void`), and `extern func` values
+  (§6.13): address equality (pointees are not compared; pointers or unsized
+  buffers differing only in `const` compare by address, §6.4). Comparing a
+  fixed buffer `buffer<T, N>` with an unsized or runtime-sized buffer of
+  matching element type compares unequal.
 - enums: tag and payload; against a selector `E.V`: tag only.
 - maps: same set of entries.
-- functions: closure identity.
+- Ocean function values (`func`): closure identity (`extern func` values
+  compare by code address above).
 - `any`/interface values: compare by dynamic type; different dynamic types are
   unequal, except that boxed numbers compare by exact mathematical value
   (`1 == 1.0`, and an `int` 5 equals a `uint` 5). Unlike concrete operands, boxed
@@ -2534,7 +2537,9 @@ parameters:
   concrete operands (§9.2). This keeps boxed equality transitive and consistent
   with `map[any]` key hashing.
 - `null`: compared with interfaces, `any`, `Optional`, and unions.
-- `*void` may be compared with any pointer.
+- `*void` and `*const void` may be compared (by address equality) with any
+  pointer (`*T`, `*const T`, `*void`, `*const void`), unsized buffer
+  (`buffer<T>`, `buffer<const T>`), or `extern func` type.
 
 Operand types must otherwise be compatible (e.g. comparing a struct with an
 unrelated struct is an error).
