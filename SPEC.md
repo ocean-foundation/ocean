@@ -2480,8 +2480,14 @@ as a constant length.
   allowed deferred call this check occurs at registration, and failure
   registers nothing. A call through an `extern func` value cannot be
   deferred (§6.13).
-- For an index, evaluate the base before the index or key. For a slice,
-  evaluate the base, lower bound and upper bound in that order, skipping
+- For an indexed read, including a two-value read, evaluate and retain
+  the base value before evaluating the index or key. Perform the bounds
+  check or lookup on that value (§9.4). For example, given `xs := []int{1, 2};`,
+  if `replace(&xs)` replaces `xs` and returns `1`, the read
+  `xs[replace(&xs)]` yields `2`. This rule preserves the original contents
+  of owned collections. An unsized buffer retains only its address (§12).
+  For storage locations see §9.7 and §10.2.
+- For a slice, evaluate the base, lower bound and upper bound in that order, skipping
   omitted bounds. Evaluate each once and retain the base value (§12)
   before evaluating the bounds. Check slice bounds after both bounds are
   available. If `try` returns while evaluating the lower bound, the upper
@@ -2758,7 +2764,8 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 - **Implicit receiver address.** For a pointer receiver with a non-pointer
   operand, require mutable, addressable storage. Capture the location
   as for an assignment target (§10.2), evaluating bases, pointer values
-  and indices once and checking bounds (§9.4) before the arguments.
+  and indices once. Additionally, resolve the location and check bounds
+  (§9.4) before evaluating the arguments.
   At invocation, resolve the location in the current storage, rechecking
   indexed bounds, and take its address. For example, in
   `xs[i].bump(grow(&xs))`, if `grow` reallocates the array, `bump` receives
@@ -2979,9 +2986,18 @@ discard the results.
   already performed remain visible.
 - In both forms a captured variable designates its storage, a dereference uses its
   captured pointer, and a field or indexed target uses its captured base
-  location and index or key. Resolve the location within a collection at
-  store time, so an earlier replacement of that collection is visible.
-  Thus `x, y = y, x` swaps the values, `i, a[i] = 1, 2` uses the old
+  location and index or key. Capture alone does no collection lookup
+  or bounds check. An expression needed to compute a pointer, index or
+  key is still a read and follows §9.1. Resolve the location in the current
+  collection at each store, checking bounds and looking up intermediate
+  map entries then. A final map entry can be inserted (§6.9). Compound
+  assignment also resolves and checks the location when reading the old
+  value, before evaluating the right operand. A missing map entry on
+  that read panics.
+- For an empty dynamic array `xs`, `xs[0] = try o;` with an absent optional
+  returns without a bounds check. In `xs[0] += try o;` the old-value read
+  fails before reaching `try`. In `xs, xs[0] = []int{9}, 42;` the second
+  store uses the replacement array and succeeds. More generally, `x, y = y, x` swaps the values, `i, a[i] = 1, 2` uses the old
   index, and `r, a[try o] = 1, 2` leaves `r` unchanged on absence.
 - Assignment is an expression whose value is the stored value, with the
   destination's type: with `x: varint(16)` and `y: varint(8)`, `z := (x = y)`
