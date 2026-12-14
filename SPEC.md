@@ -2503,13 +2503,22 @@ expression (§3.4) or a cast that supplies a length (§7.5). Negative
 constant counts are compile-time errors for arrays and buffers. A negative
 runtime length stops the program with a runtime error naming the length.
 
-Evaluate each runtime length once, in source order, when executing the
-declaration, constructing the value with the field, evaluating the
-allocation or performing the cast. In a local declaration, evaluate
-lengths before initializers. In a cast, evaluate the source before the
-target length. Finish the lengths before allocating the storage they
+Evaluate the runtime lengths written in a local variable's type once,
+in source order, before its initializer. In an allocation, evaluate
+the lengths once in source order. In a cast, evaluate the source before
+the target length. Finish the lengths before allocating the storage they
 size or creating the view. A failed `try` in a length (§9.12) therefore
 skips that operation and any remaining length or initializer expressions.
+
+For a struct literal, first evaluate and convert every explicit entry
+in source order (§9.1), including all value parameters. Only after all
+entries succeed, initialize omitted fields in declaration order. For
+each omitted runtime-sized array field, evaluate its lengths once in
+source order using the initialized value parameters, then allocate and
+zero its elements. An explicitly supplied array field takes its length
+from the supplied value and skips this implicit allocation and its length
+expressions. Thus for `struct S(n int) { data [size(n)]int; v int; }`,
+a failed `try` in `S{n: 1, v: try o}` returns before calling `size`.
 
 `zero` is evaluated at compile time where applicable, but is not accepted
 as a constant length.
