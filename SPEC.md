@@ -1098,8 +1098,10 @@ other paths may still change it, and reads see the current value.
   permitted under §7.5, and dropping const to obtain a mutable pointer or
   buffer view requires casting through a read-only pointer/buffer first per the
   next bullet), and cannot be passed directly to any Ocean or C parameter of
-  sized `buffer<U, N>` type, since sized buffer parameters borrow the caller's
-  storage (§6.8); copy it to a mutable local first.
+  sized `buffer<U, N>` type or as a C variadic argument (§11.6), since either
+  passes a mutable pointer to the caller's storage (§6.8); copy it to a mutable
+  local first (or pass a read-only pointer/buffer such as `b -> buffer<const U>`
+  or `&b` to a C variadic).
 - `*T` converts implicitly to `*const T`, `buffer<T>` (or an addressable sized
   buffer, including a fixed buffer in an addressable struct's value-parameter
   field or enum payload, §6.7, §6.10, or a runtime-sized `buffer<T, n>` /
@@ -1230,8 +1232,8 @@ FieldName   = identifier | '_' .
   rvalue, map entry such as `c.m["k"]`, or unaddressable packed field), it
   obeys §6.16's read-only sized-buffer rules (converting implicitly only to
   `buffer<const T>`, permitting read-only casts and integer address casts, and
-  disallowing direct mutable pointer/buffer-view casts and borrowing
-  `buffer<T, N>` parameters). Elements reachable through a pointer (`*T`) or
+  disallowing direct mutable pointer/buffer-view casts, borrowing
+  `buffer<T, N>` parameters, and C variadic arguments). Elements reachable through a pointer (`*T`) or
   unsized `buffer<T>` held in such a field remain writable.
 - Every literal of a struct with value parameters must initialize all value
   parameters; a variable declaration naming such a struct directly requires an
@@ -1476,9 +1478,10 @@ struct Header {
   - `&s.field`, or `&` of anything stored in such a field;
   - calling a pointer-receiver method on such a field;
   - passing a sized buffer stored in it on an addressable record to a sized
-    buffer parameter (which borrows its storage, below; packed fields of
-    non-addressable rvalues and map entries such as `P{}.buf`, `makeP().buf`,
-    or `mp["k"].buf` copy into an aligned call-scoped temporary per §6.8),
+    buffer parameter or as a C variadic argument (§11.6) (which borrows its
+    storage, below; packed fields of non-addressable rvalues and map entries
+    such as `P{}.buf`, `makeP().buf`, or `mp["k"].buf` copy into an aligned
+    call-scoped temporary per §6.8),
     converting or casting it to any pointer,
     aliasing buffer view, or integer address (`buffer<V>`, `buffer<const V>`,
     `buffer<V, N>`, `buffer<V, n>`, `*V`, `*const V`, `*void`, `*const void`,
@@ -1773,7 +1776,7 @@ Field      = identifier { ',' identifier } Type .
   such as `r.m["k"]`, or an unaddressable packed field), it obeys §6.16's
   read-only sized-buffer rules (converting implicitly only to `buffer<const T>`, permitting read-only casts
   and integer address casts, and disallowing direct mutable pointer/buffer-view
-  casts and borrowing `buffer<T, N>` parameters). Elements reachable through a
+  casts, borrowing `buffer<T, N>` parameters, and C variadic arguments). Elements reachable through a
   pointer (`*T`) or unsized `buffer<T>` held in a payload field remain
   writable.
 - **Methods** may be declared on enums (value or pointer receivers), including
@@ -2003,9 +2006,11 @@ same-type identity casts (`-> buffer<T, N>`), defined-type buffer copies, or
 and §7.5, and dropping const to obtain a mutable pointer or buffer view
 requires casting through a read-only pointer/buffer first, §6.4); nor may an
 addressable const sized buffer be passed to any Ocean or C parameter of sized
-`buffer<T, N>` type (which borrows the caller's storage and may write through
-it, §6.8; copy it to a mutable local first—non-addressable `const` map entries
-such as `CM["k"]` follow §6.8's call-scoped temporary copy rule).
+`buffer<T, N>` type or as a C variadic argument (§11.6) (which borrows the
+caller's storage and may write through it, §6.8; copy it to a mutable local
+first, or pass a read-only pointer/buffer such as `b -> buffer<const T>` or
+`&b` to a C variadic—non-addressable `const` map entries such as `CM["k"]`
+follow §6.8's call-scoped temporary copy rule).
 Const does not reach through pointers: given `s: const S` with a field
 `q *int`, `*s.q = 1` is allowed.
 
@@ -2940,16 +2945,16 @@ runs when the enclosing **function** returns (not at block end), in reverse
 registration order (including defers registered in loops). Deferred calls run
 after return values are evaluated and can modify named results (directly via a
 closure or through pointers). A deferred call to a method on an interface
-dispatches dynamically. A sized buffer passed to a sized buffer parameter, of
-an Ocean or a C function, is borrowed as in an immediate call when it is
-in stable storage (except that inside a generic body, passing read-only or
-packed storage of type-parameter type to a parameter whose substituted type at
-the call site is a type parameter in scope of the enclosing generic body is
-copied into an aligned temporary at defer registration at `buffer<E, N>`
-specializations, whereas a parameter whose substituted type is `buffer<E, N>`
-enforces the ordinary fixed-buffer restrictions directly, §6.8). The call reads
-and writes that storage when it runs.
-Copy any other sized buffer argument at registration.
+dispatches dynamically. A sized buffer passed to a sized buffer parameter (of
+an Ocean or a C function) or as a C variadic argument (§11.6) is borrowed as in
+an immediate call when it is in stable storage (except that inside a generic
+body, passing read-only or packed storage of type-parameter type to a parameter
+whose substituted type at the call site is a type parameter in scope of the
+enclosing generic body, or as a C variadic argument, is copied into an aligned
+temporary at defer registration at `buffer<E, N>` specializations, whereas a
+parameter whose substituted type is `buffer<E, N>` enforces the ordinary
+fixed-buffer restrictions directly, §6.8). The call reads and writes that
+storage when it runs. Copy any other sized buffer argument at registration.
 
 For this rule and indexed reads (§9.1), classify **stable storage**
 statically by the expression used to reach it. Ignore parentheses.
@@ -3224,6 +3229,24 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   out naturally; one with bitfields, value parameters, fields with no C
   equivalent, union members, or fields off their natural offsets (`@pack`,
   `@align(n)`, `@abi(...)`, blank padding elsewhere) panics at the call.
+  Unsized and runtime-sized buffers pass their element pointer `T *`. A fixed
+  buffer `buffer<T, N>` passed directly as a C variadic argument passes a `T *`
+  pointer to its elements under the same borrowing, temporary-copy,
+  defer-registration, and read-only/packed restriction rules as a
+  `buffer<T, N>` `extern` parameter (§6.4, §6.7, §6.7.4, §6.8, §6.10, §6.16,
+  §11.3): addressable non-`const` storage (or an aliasing `p->buffer<T, N>`
+  cast view) is borrowed, non-addressable fixed-buffer rvalues and map entries
+  copy into an aligned call-scoped temporary (or registration-time temporary
+  for `defer`), unaddressable packed fields of addressable records and
+  addressable read-only fixed buffers (`const`, `*const`, value-parameter,
+  enum-payload) are compile errors (copy to a mutable local or pass a read-only
+  pointer/buffer such as `b -> buffer<const T>` or `&b`), and inside a generic
+  body read-only or packed storage of type-parameter type `T` copies into an
+  aligned call-scoped/defer-registration temporary at `buffer<U, N>`
+  specializations. A `buffer<T, N>` unboxed at run time from an `any`,
+  type-list union, or runtime-expanded spread passes a `T *` pointer to an
+  aligned call-scoped copy (or registration-time copy for `defer`) of its `N`
+  elements.
 
 ### 11.7 Entry point
 
