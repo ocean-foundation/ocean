@@ -2206,10 +2206,15 @@ parameters:
 - strings and `[]i8`: content equality.
 - structs: field-by-field recursive equality (padding ignored).
 - unions (§6.7.2): bytewise equality of their storage.
-- arrays / dynamic arrays / fixed buffers: equal length and element-wise equal
-  (capacity and address ignored). Fixed, runtime-sized, and dynamic arrays with
-  matching element types are comparable; different lengths compare unequal.
-- unsized buffer views and pointers: address equality (pointees are not compared).
+- arrays / dynamic arrays / fixed buffers (`buffer<T, N>`): equal length and
+  element-wise equal (capacity and address ignored). Fixed, runtime-sized, and
+  dynamic arrays with matching element types are comparable; different lengths
+  compare unequal. Fixed buffers with matching element types are comparable;
+  different static lengths compare unequal.
+- unsized buffers (`buffer<T>`), runtime-sized buffers (`buffer<T, n>`), sized
+  cast views (`p->buffer<T, n>`), and pointers: address equality (pointees are
+  not compared). Comparing a fixed buffer `buffer<T, N>` with an unsized,
+  runtime-sized, or cast-view buffer of matching element type compares unequal.
 - enums: tag and payload; against a selector `E.V`: tag only.
 - maps: same set of entries.
 - functions: closure identity.
