@@ -1782,8 +1782,8 @@ func (o Optional<T>) unwrap() T
   returns that payload or executes
   `return panic "Optional.unwrap() called on none";`. All the above
   `return panic` statements attribute the failure to the caller (§11.5).
-- `o == null` tests for `none`. A literal `null` converts to `none`.
-  `Optional<T>.value(null)` is present when `T` accepts `null`.
+- `o == null` tests for `none`. Implicit wrapping and the distinction between
+  absence and a present null payload are defined in §7.2.1.
 
 ### 6.13 Function types
 
@@ -2004,6 +2004,7 @@ assignments, arguments, returns, composite elements, `+=` operands) if:
     (`[]i8` is **not** assignable to `[]i32`.)
 11. A fixed array `[N]T` is assignable to `array<T>`; an unsized-buffer
     destination accepts a sized buffer (by address).
+12. `D` is a built-in optional and the value can be wrapped as in §7.2.1.
 
 Converting an already-typed `float` (`f64`) value to `f32` requires an
 explicit cast. A literal can take the destination type, as in
@@ -2027,6 +2028,39 @@ literal does not convert to a defined type.
 
 An `any` value is **not** implicitly assignable to an array, dynamic array, or
 map destination; use an assertion.
+
+#### 7.2.1 Implicit optional wrapping
+
+Where a value must be assignable to `Optional<T>`, including a function
+result, apply the following rules in order.
+
+1. A literal `null` denotes `none`. An expression already of the destination
+   type retains its tag and payload. An explicit variant of that optional
+   is checked as written.
+2. Otherwise check the source as a single argument to
+   `Optional<T>.value`, using `T` for literal typing and ordinary implicit
+   conversions. Disable further implicit wrapping for that same argument.
+   Success constructs one present value, evaluating the source once.
+   Failure is a compile-time error. A typed null interface, for instance,
+   can be a present interface value.
+
+Apply these rules independently at each destination, including each
+parameter, field and explicit payload slot. No wrapping is inferred in
+the absence of a destination. This rule does not unwrap or map an optional,
+change equality or constraint satisfaction, or insert a `Result` constructor.
+
+```ocean
+n: Optional<int> = 3;                  // value(3)
+a: Optional<int> = null;               // none
+b: Optional<Optional<int>> = a;        // value(none)
+c: Optional<Optional<int>> = null;     // none
+d: Optional<Optional<int>> = .value(3); // value(value(3))
+e: Optional<any> = .value(null);       // present null interface
+```
+
+Initializing `Optional<Optional<int>>` directly with `3` would require
+two implicit wrappers and is invalid. A bare `return;` never supplies a
+value for implicit wrapping (§10.10).
 
 ### 7.3 Constraints, type lists, and families
 
