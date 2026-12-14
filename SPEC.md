@@ -1571,7 +1571,9 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
 - `len(b)` works on any sized buffer expression with known length
   (`buffer<T, N>`, runtime-sized `buffer<T, n>` locals or allocations, and
   sized cast views `p->buffer<T, n>`), except that calling `len(b)` directly
-  on a buffer parameter `b` is rejected (even when `b` has type `buffer<T, N>`).
+  on a buffer parameter `b` is rejected (even when `b` has type `buffer<T, N>`,
+  or is a parameter declared with a type parameter `T` whose constraint admits
+  a buffer type).
 - Passing an addressable sized buffer (or a runtime-sized `buffer<T, n>` /
   `buffer<T>{…}` literal) to an unsized `buffer<T>` parameter passes its
   address, erasing its length (non-addressable fixed-buffer rvalues, map
@@ -1605,7 +1607,15 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   buffers are rejected by §6.4, §6.7, §6.10, §6.16). The parameter retains its static type
   `buffer<T, N>` for type checking, `sizeof`, equality (§9.3), slicing (§9.5),
   `for range` (§10.6), and copying to locals (only direct `len(b)` on the
-  parameter is rejected above).
+  parameter is rejected above). Assigning to the whole parameter (`b = expr`)
+  copies `N` elements into the borrowed caller storage (or into the call-scoped
+  temporary when called with a non-addressable fixed-buffer rvalue or map
+  entry). A parameter declared with a type parameter `x: T` specialized to
+  `buffer<U, N>` borrows caller storage in the same way (so whole-parameter
+  assignment writes through to the caller's buffer, call sites enforce the same
+  `const`/packed restrictions of §6.4, §6.7, §6.7.4, §6.10, and §6.16, and
+  direct `len(x)` is rejected in the generic body whenever `T`'s constraint
+  admits a buffer type).
 - Assigning or passing an unsized or runtime-sized buffer copies the pointer
   (aliasing; a runtime-sized buffer also copies its runtime length).
 - Element types must have a fixed storage size.
@@ -1892,8 +1902,9 @@ TypeParamGroup = identifier { ',' identifier } [ Constraint ] .
 `const T` as the type of a global variable (`Limit: const int = 10;`) makes
 the variable immutable. It is only allowed there and in `extern` variables
 (§11.6); a local variable, parameter, struct field, element, map, result,
-type argument, or cast type cannot be `const T` (parameters and locals are
-copies, so const would protect nothing the caller can see); as a pointee it
+type argument, or cast type cannot be `const T` (ordinary parameters and locals
+are copies, so const would protect nothing the caller can see; for borrowed
+`buffer<T, N>` parameters see §6.8); as a pointee it
 makes a read-only pointer, `*const T` or `buffer<const T>` (§6.4). A
 const variable requires an initializer. `p: const *T` is an immutable pointer
 variable; what it points to is not const (that is `*const T`, §6.4).
