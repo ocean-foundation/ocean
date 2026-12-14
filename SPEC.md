@@ -1802,6 +1802,10 @@ type list; mixing them is an error.
 - Method calls on interface values dispatch to the concrete receiver.
   Complete method arguments using the static interface signature before
   dispatch, even if the implementation declares different defaults.
+  For a receiver of type parameter `T`, use the signature provided by
+  `T`'s constraint. If `I` declares `F<U = int>(x U) U`, then in
+  `func g<T I>(x T) int { return x.F(1); }` the call selects `F<int>`
+  even when the concrete method declares no default.
 - Uninstantiated generic interfaces cannot be satisfied as value types
   (instantiated generic interfaces such as `Reader<int>` can).
 
@@ -1966,16 +1970,28 @@ TypeParam     = identifier [ Constraint ] [ '=' Type ] .
   omitted constraint means `any`. In `<T, U G>` only `U` must satisfy `G`.
   To preserve the former grouped meaning write `<T G, U G>`. This change
   affects neither value parameter groups nor field or result groups.
-- A default is a type argument. After the first default every remaining
-  parameter must have one. Resolve defaults in the declaration's lexical
-  environment, with enclosing type parameters and earlier parameters in
-  scope. A default referring to its own or a later parameter is invalid,
-  even if an outer type has that name. Reject cyclic default expansion, including
-  cycles through other declarations or aliases. Check defaults at declaration
-  even when unused. Each must be a valid argument satisfying its constraint
-  for every permitted substitution of earlier parameters (§7.3).
+- Resolve constraints and defaults in the declaration's lexical environment,
+  including any enclosing type parameters. All names in this parameter list
+  shadow outer names throughout the list. A **constraint** may refer to
+  later parameters. For `<T U, U>`, check `T` against the supplied type for
+  `U` even if an outer type is named `U`. Reject cycles of parameter bounds
+  through aliases or type-list terms, including `<T T>` and `<T U, U T>`.
+  An occurrence inside a constructed type such as `Comparable<T>` does
+  not by itself create such a cycle.
+- A **default** may refer to earlier parameters in its list only. Reject
+  self and forward references even if an outer name has the same spelling.
+  Reject cyclic default expansion, including cycles through other
+  declarations or aliases. After the first default all parameters must have
+  defaults.
+- Validate each default at declaration, even when unused. For each possible
+  cut between supplied and omitted arguments, complete the entire omitted
+  suffix using its defaults. Each default must be a valid type argument
+  satisfying its substituted constraint for every admissible supplied
+  prefix. In particular, a later parameter mentioned in that constraint
+  will also have its default when this argument is omitted.
 - **Application.** Supply a positional prefix, then substitute trailing
-  defaults left to right, including into subsequent defaults and constraints.
+  defaults left to right into subsequent defaults. Substitute the completed
+  list into all constraints before checking them.
   For `<T, U = T, V = []U>`, supplying `int` yields `int, int, []int`.
   Check the completed list at the use site, including method visibility.
   Missing required arguments, extra arguments, holes, and empty `<>` are
@@ -1998,6 +2014,11 @@ TypeParam     = identifier [ Constraint ] [ '=' Type ] .
   specialization (monomorphization).
 - Generic bodies are checked once, universally: every operation must be valid
   for every type the constraint admits (§9.2). `==`/`!=` are always available.
+  Resolve names, complete omitted arguments, choose implicit conversions
+  (including optional wrapping), and select `try` rules **in the generic
+  body** using the declared static types. Specialization substitutes types
+  into those decisions. It cannot introduce or remove a conversion or
+  change which return rule applies because two types now coincide.
 
 For example, `Pair<int>` below denotes `Pair<int, int>`. The call
 `identity(1)` uses the declared default even if its result is assigned to
@@ -2149,6 +2170,11 @@ c: Optional<Optional<int>> = null;     // none
 d: Optional<Optional<int>> = .value(3); // value(value(3))
 e: Optional<any> = .value(null);       // present null interface
 ```
+
+For `func wrap<T>(x T) Optional<any> { return x; }`, the static type
+`T` differs from `Optional<any>`, so the return boxes the argument in
+`any` and wraps it. Thus `wrap<Optional<any>>(null)` returns a present
+value containing a boxed absent optional (§6.15).
 
 Initializing `Optional<Optional<int>>` directly with `3` would require
 two implicit wrappers and is invalid. A bare `return;` never supplies a
@@ -2610,7 +2636,10 @@ branch. In generic code the rules must hold for every admitted substitution.
 #### 9.12.1 Optional absence
 
 For `none`, apply the first matching row. The optional's element type in
-the signature need not be the operand's element type.
+the signature need not be the operand's element type. Use the signature
+as declared (§6.15). A single named result `(r T)` preserves `r` even
+when instantiated with `T = Optional<int>`. A declared `(r Optional<T>)`
+instead returns `.none`.
 
 | Enclosing results | Effect |
 |---|---|
