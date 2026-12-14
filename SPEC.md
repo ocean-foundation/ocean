@@ -367,9 +367,12 @@ ignore parentheses enclosing the whole operand. Once a type is selected,
 a type error does not trigger a retry as an expression.
 
 In particular, `sizeof([2]int)` and `sizeof(([2]int))` both measure the
-fixed array type. The same priority applies to `buffer<T, n>`. Thus
-`sizeof([try n]int)` is invalid because this type position does not
-allow `try` (§9.12). In `sizeof(flag ? [try n]int : []int{})` the operand
+fixed array type. The same priority applies to `buffer<T, n>`. Every
+array dimension or buffer length written in a `sizeof` type operand
+must be a constant length (§8). For a local variable `n`, both
+`sizeof([n]int)` and `sizeof(buffer<int, n>)` are errors. A length
+in this position cannot contain `try` (§9.12). Neither form of `sizeof`
+evaluates its operand. In `sizeof(flag ? [try n]int : []int{})` the operand
 is an expression of type `[]int`. Check the allocation and `try` statically
 but evaluate neither (§9.1).
 
@@ -2548,9 +2551,10 @@ global has its name.
 A nonconstant length (including `sizeof` of a type parameter) must have
 integer type. In declared storage types, runtime lengths are permitted
 only for local variables and for array fields of structs with value
-parameters (§6.7). Globals, other fields and `type` declarations require
-constant lengths. A runtime length can also occur in an allocation
-expression (§3.4) or a cast that supplies a length (§7.5). Negative
+parameters (§6.7). Globals, other fields, `type` declarations and
+the type form of `sizeof` (§3.4) require constant lengths. A runtime
+length can also occur in an allocation expression (§3.4) or a cast
+that supplies a length (§7.5). Negative
 constant counts are compile-time errors for arrays and buffers. A negative
 runtime length stops the program with a runtime error naming the length.
 
