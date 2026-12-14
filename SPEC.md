@@ -2428,7 +2428,14 @@ A constraint is a union of terms `T1 | T2 | ~T3`.
   `x + u` with `T i16 | i32`, `x: T`, `u: i8 | i16`); (3) otherwise, a
   boxed type list of the distinct pair results across all admitted
   substitutions, or `any` if that set is unbounded or includes a type that
-  cannot be written as a type-list term. A narrower typed numeric argument
+  cannot be written as a type-list term. In either case, order the terms
+  of a synthesized boxed type list deterministically by iterating the left
+  operand's expanded terms in source order as the outer loop and the right
+  operand's expanded terms in source order as the inner loop (expanding
+  each type parameter by its declared constraint terms in source order and
+  skipping pairs with conflicting substitutions for the same type
+  parameter), keeping each distinct pair result at its first occurrence.
+  A narrower typed numeric argument
   is widened to the first exact listed term it fits (e.g. an `i8` value to
   `int`; `f32` to `float`). For untyped numeric and character literals see
   §7.4.
