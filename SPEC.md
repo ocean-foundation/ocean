@@ -2460,7 +2460,10 @@ A constraint is a union of terms `T1 | T2 | ~T3`.
   - `array<T>` admits arrays of `T` of any length; `array<any>` any array. Not
     dynamic arrays or buffers.
   - `mixed []I` as a constraint admits `mixed []I`, homogeneous `[]I`, and
-    every dynamic array assignable to `mixed []I` under §7.2 rule 10.
+    any dynamic array `[]E` or `mixed []E` whose element type `E` statically
+    satisfies `I` as a constraint (without runtime conformance checks,
+    boxed type-list rule-4 conversions into non-empty method-only `I`, or
+    numeric widening).
 - Type arguments do not undergo numeric conversion: `Box<i8>` does not satisfy `Box<int>`.
 - A type list may be used directly as a parameter or result type
   (`func f(x, y int | float) int | float`). Such a value is boxed; operations
