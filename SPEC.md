@@ -2064,14 +2064,16 @@ runtime lengths are permitted only as dimensions of an array type (possibly
 nested, such as `[n]T`, `[2][n]T`, or `[r][c]T`) or a local `buffer<T, n>`, and
 only for local variables and for array fields of structs with value parameters
 (§6.7). Globals, other struct fields, and type declarations require constant
-lengths. A runtime length can also occur as an array or buffer dimension in an
-allocation expression (§3.4, including `[n]T`, `[n][m]T`, `buffer<T, n>`, and
-`new([n]T)` / `new([2][n]int)`, §9.10) or a cast that supplies a length (§7.5).
-Runtime lengths nested inside other compound types (such as `*[n]T`, `[][n]T`,
-`map[K][n]T`, or `func([n]T)`) are rejected (use `*array<T>`, `[]array<T>`,
-etc. instead). Negative constant counts are compile-time errors for arrays and
-buffers. A negative runtime length stops the program with a runtime error naming
-the length.
+lengths. A runtime length can also occur as the outermost count of a dynamic-array
+allocation `[n]T` (§3.4, where `T` itself must not contain runtime lengths—use
+`new([n][m]T)` or a local `x: [n][m]T;` instead), as the size of
+`buffer<T, n>`, as an array dimension in `new([n]T)` / `new([2][n]int)`
+(§9.10), or in a cast that supplies a length (§7.5). Runtime lengths nested
+inside other compound types (such as `*[n]T`, `[][n]T`, `map[K][n]T`, or
+`func([n]T)`) are rejected (use `*array<T>`, `[]array<T>`, etc. instead).
+Negative constant counts are compile-time errors for arrays and buffers. A
+negative runtime length stops the program with a runtime error naming the
+length.
 
 For **any destination whose type has runtime array dimensions** (including
 initialized or reassigned local variables, struct fields, pointer dereferences
