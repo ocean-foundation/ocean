@@ -1635,6 +1635,7 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   itself or another type parameter `U` as in `<T U, U>`, including indirect
   `func(U)` calls and `defer` calls), any `buffer<U, N>`
   specialization copies the `N` elements into an aligned call-scoped temporary
+  (or into an aligned temporary at defer registration for `defer` calls, §11.3)
   rather than borrowing the caller's storage (preserving §6.15 universal
   generic checking without mutating read-only storage or forming misaligned
   aliases). Conversely, when an argument of declared type-parameter type `T` is
@@ -2888,7 +2889,10 @@ after return values are evaluated and can modify named results (directly via a
 closure or through pointers). A deferred call to a method on an interface
 dispatches dynamically. A sized buffer passed to a sized buffer parameter, of
 an Ocean or a C function, is borrowed as in an immediate call when it is
-in stable storage. The call reads and writes that storage when it runs.
+in stable storage (except that inside a generic body, passing read-only or
+packed storage of declared type-parameter type to a type-parameter parameter is
+copied into an aligned temporary at defer registration at `buffer<U, N>`
+specializations, §6.8). The call reads and writes that storage when it runs.
 Copy any other sized buffer argument at registration.
 
 For this rule and indexed reads (§9.1), classify **stable storage**
