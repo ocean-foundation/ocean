@@ -2908,36 +2908,40 @@ value, and prefix forms yield the new value.
 **In generic/interface bodies**, an operator is permitted only if it is valid for
 every type the operands' constraints admit: `int | float` allows arithmetic and
 ordering; integer-only operators need integer-only lists; `any` allows only
-equality. Operands typed by the same type parameter share one concrete type;
-operands typed by distinct type parameters or by an interface/type-list
-parameter may differ, so the operation must be valid for all admitted pairs
-(and distinct operands involving a `~T` constraint cannot mix, because
-distinct defined types are incompatible).
+equality. Every occurrence of the same type parameter across both operands
+(including inside compound types such as `complex<V>` and `*T`) shares one
+identical concrete type; distinct type parameters and interface/type-list
+parameters may differ, so the operation must be valid for all admitted
+substitutions (and distinct operands involving a `~T` constraint cannot mix,
+because distinct defined types are incompatible).
 
-For a **non-comparison binary operation involving a type parameter** (other
-than §9.3.3 array/string `+` with a concrete array or `string` operand, and
-where neither operand is a boxed type-list value, §7.3), all admitted pairs
+For a **non-comparison binary operation involving a type parameter** (where
+at least one operand's static type is or contains a type parameter, other
+than §9.3.3 array/string `+` with an array or `string` operand, and where
+neither operand is a boxed type-list value, §7.3), all admitted substitutions
 must also determine one static result type in the generic body, chosen in
 this order:
 
-1. the shared type parameter when both operands have the same type parameter
-   and every admitted type produces that same type;
-2. one identical concrete type when every admitted pair produces that same
-   concrete type;
-3. the left operand's type parameter when every admitted pair produces the
-   left operand's type;
-4. the right operand's type parameter when every admitted pair produces the
-   right operand's type.
+1. the shared static type when both operands have the same static type and
+   every admitted substitution produces that same substituted type;
+2. one identical parameter-free concrete type when every admitted substitution
+   produces that same concrete type;
+3. the left operand's declared static type when every admitted substitution
+   produces that substituted type;
+4. the right operand's declared static type when every admitted substitution
+   produces that substituted type.
 
 Otherwise the operation is a compile-time error. For example, with
 `T i8 | i16` and `x: T`, `x + 128` produces `int` (rule 2), and with
-`T i16 | i32` and `y: i8`, `x + y` produces `T` (rule 3). With `T u8 | f32`,
-`x + -1` is an error because `u8 + int` yields `int` while `f32 + int` yields
-`f32`; with `T i8 | varint(128)`, `x + 128` is an error because `i8 + int`
-yields `int` while `varint(128) + int` yields `varint(128)`. Outside
-§9.3.3 array/string `+` with a concrete array or `string` operand, if
-either operand is a boxed type-list value—even when the other is a type
-parameter—§7.3 applies instead.
+`T i16 | i32` and `y: i8`, `x + y` produces `T` (rule 3); likewise
+`z * s` and `s * z` for `z: complex<V>`, `s: V` (`V f32 | f128`) produce
+`complex<V>`, and `p + n` for `p: *T`, `n: I` (`I i32 | int`) produces `*T`.
+With `T u8 | f32`, `x + -1` is an error because `u8 + int` yields `int`
+while `f32 + int` yields `f32`; with `T i8 | varint(128)`, `x + 128` is an
+error because `i8 + int` yields `int` while `varint(128) + int` yields
+`varint(128)`. Outside §9.3.3 array/string `+` with an array or `string`
+operand, if either operand is a boxed type-list value—even when the other
+is or contains a type parameter—§7.3 applies instead.
 
 ### 9.3 Comparison operators
 
