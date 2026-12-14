@@ -1499,12 +1499,19 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
 - `buffer` — the family of all buffers; only usable as a constraint or
   parameter type; must be narrowed (type switch) before indexing.
 - Indexing a buffer is **not** bounds-checked. Buffers have no members.
-- `len(b)` works on sized buffers (`buffer<T, N>` and runtime-sized local
-  `buffer<T, n>`), except buffer parameters (whose length is erased).
-- Passing a sized buffer to a `buffer<T>` parameter passes its address; buffer
-  parameters erase their length. A sized cast `p->buffer<T, n>` restores length metadata.
-- Passing a sized buffer to a sized parameter borrows its storage. The caller
-  retains ownership and element writes through the parameter affect that storage.
+- `len(b)` works on any sized buffer expression with known length
+  (`buffer<T, N>`, runtime-sized `buffer<T, n>` locals or allocations, and
+  sized cast views `p->buffer<T, n>`), except that calling `len(b)` directly
+  on a buffer parameter `b` is rejected (even when `b` has type `buffer<T, N>`).
+- Passing a sized buffer to an unsized `buffer<T>` parameter passes its
+  address, erasing its length. A sized cast `p->buffer<T, n>` creates a sized
+  buffer view of length `n`.
+- Passing a sized buffer to a sized `buffer<T, N>` parameter borrows its
+  storage: the caller retains ownership and element writes through the
+  parameter affect that storage. The parameter retains its static type
+  `buffer<T, N>` for type checking, `sizeof`, equality (§9.3), slicing (§9.5),
+  `for range` (§10.6), and copying to locals (only direct `len(b)` on the
+  parameter is rejected above).
 - Assigning or passing an unsized buffer copies the pointer (aliasing).
 - Element types must have a fixed storage size.
 - An array's `.data` has type `buffer<T>`.
@@ -2284,7 +2291,7 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 
 | Form | Meaning |
 |---|---|
-| `len(x)` | element count of array, dynamic array, string, map, or sized buffer (except buffer parameters); `int` |
+| `len(x)` | element count of array, dynamic array, string, map, or sized buffer expression (except calling `len` directly on a buffer parameter, §6.8); `int` |
 | `sizeof(T)` / `sizeof(expr)` | storage size in bytes (`int`), target layout with padding (bounded by `isize::MAX`); expr not evaluated; `void` is an error |
 | `zero(T)` | zero value (§7.6) |
 | `new(T)` | allocate zeroed heap storage, initialize to `zero(T)`, return `*T`; each call returns a distinct allocation; `void`, `array<T>`, unsized/runtime-sized/bare buffers, `[...]T`, and bare generic families rejected; allocation failure traps |
@@ -2374,9 +2381,9 @@ ForHeader = [ Init ] ';' [ 'defer' ] [ Expr ] ';' [ Expr ]     (* three-clause *
   (including after `continue`).
 - `defer` before the condition skips **only the first** check: the body always
   runs at least once (`for (defer c) body` is a do-while).
-- **Range** over arrays, dynamic arrays, strings, and sized buffers
-  (`buffer<T, N>` and runtime-sized local `buffer<T, n>`, except buffer
-  parameters whose length is erased, §6.8): `for (i, v := range x)` binds
+- **Range** over arrays, dynamic arrays, strings, and sized buffer expressions
+  (`buffer<T, N>` and runtime-sized `buffer<T, n>`, including `p->buffer<T, n>`
+  cast views and `buffer<T, N>` parameters, §6.8): `for (i, v := range x)` binds
   the index (`int`) and a copy of the element (`i8` for strings); one binding
   receives only the index. Over maps: key, value (or key only). The range
   expression is evaluated once and iterates over a snapshot of the collection,
