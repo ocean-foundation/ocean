@@ -2398,9 +2398,10 @@ A constraint is a union of terms `T1 | T2 | ~T3`.
   §7.4.
 - A set fits another set only if every term of the first is covered by the
   second. This applies to boxed type-list assignability (§7.2 rule 7),
-  explicit union conversions (§7.5) and one type parameter's constraint
-  satisfying another type parameter's constraint (§6.15). A boxed type-list
-  interface value type itself cannot instantiate a type parameter
+  widening union conversions (§7.5) and one type parameter's constraint
+  satisfying another type parameter's constraint (§6.15); narrowing
+  `Union → Union` and numeric union conversions follow §7.5. A boxed
+  type-list interface value type itself cannot instantiate a type parameter
   constrained by a type list, concrete type, `~T` term or family—it can
   instantiate only an unconstrained type parameter (`any`) or a method-only
   interface constraint it satisfies (§6.11).
