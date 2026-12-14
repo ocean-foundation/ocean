@@ -1970,6 +1970,14 @@ type list; mixing them is an error.
   interface terms without a fresh runtime visibility check). By contrast, a type parameter whose expanded constraint (§7.3) is a single
   exact concrete type (such as `T MyErr` or `T Single` for
   `interface Single { MyErr }`) provides that concrete type's own methods.
+- **Interface cycles.** An interface must not directly or transitively appear
+  as a type-list term of itself (with or without `~`, including through aliases
+  or generic instantiations, bounded by the compiler's generic expansion limit
+  as in §6.7). For example, `interface A { B }; interface B { A };`,
+  `interface Loop { Loop | int }`, and
+  `interface GenLoop<X> { GenLoop<*X> | int }` are compile-time errors.
+  Self-reference inside method signatures (such as
+  `interface Node { Next() Node; }`) is allowed.
 - Interface values (including `any`) are **boxed**: they hold a concrete value
   and its dynamic type. Their zero value is `null`. Calling a method on a null
   interface panics ("method call on null interface").
