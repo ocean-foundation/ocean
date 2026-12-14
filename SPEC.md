@@ -2508,12 +2508,17 @@ contexts.
   `T f16 | f32` gives a present `1.0` for `f16`. The intermediate binary64
   value is exactly halfway between adjacent binary16 values.
   A defined floating or complex type still requires explicit conversion (§6.14).
-- As the direct operand of a cast to a concrete floating or `complex<U>`
-  type, use the precision of the target (or its real part type `U`),
-  following aliases and definitions to the underlying type. For
-  `type Wide f128;`, `0.1 -> Wide` rounds directly to binary128. Both
-  `(-0.1) -> f128` and `-0.1 -> f128` give the same result (§3.4). With
-  `type Narrow f32;`, `1e300 -> Narrow` is out of range.
+- As the direct operand of a cast to a concrete floating type or a
+  `complex<U>` type (where `U` is a concrete floating type or a type
+  parameter admitting only valid complex part types, §6.2.2), use the
+  precision of the target (or its real part type `U`, checking range for
+  every admitted type of `U` and rounding at specialization), following
+  aliases and definitions to the underlying type. For `type Wide f128;`,
+  `0.1 -> Wide` rounds directly to binary128, and for `T f16 | f32`,
+  `1.00048828125000000001 -> (complex<T>)` rounds directly to `f16` when
+  `T` is `f16`. Both `(-0.1) -> f128` and `-0.1 -> f128` give the same
+  result (§3.4). With `type Narrow f32;`, `1e300 -> Narrow` is out of
+  range.
 - A direct cast to a type parameter, as in `0.1 -> T`, follows the
   optional cast rules (§7.5) if the parameter guarantees a built-in
   optional. Otherwise it first types the literal as `float` and then
@@ -2563,10 +2568,15 @@ underlying type `U`:
 
 - an integer or character literal takes `U` when `U` is a concrete built-in
   integer type accepting it (§7.2), converts directly to `U` when `U` is a
-  concrete built-in floating type (§7.2), or converts directly to `V` as
-  the real part when `U` is a concrete built-in `complex<V>` type (§6.2.2);
-- a floating literal takes `U` (or `V`) directly when `U` is a concrete
-  built-in floating or `complex<V>` type (§7.4);
+  concrete built-in floating type (§7.2), or produces a value of type `U`
+  (`complex<V>`) with the literal converted directly to `V` as the real
+  part and zero imaginary part when `U` is a built-in `complex<V>` type
+  (§6.2.2, including when `V` is a type parameter);
+- a floating literal takes `U` directly when `U` is a concrete built-in
+  floating type, or produces a value of type `U` (`complex<V>`) with the
+  literal rounded directly to `V` as the real part (checking range across
+  all admitted types of `V`, §7.4) and zero imaginary part when `U` is a
+  built-in `complex<V>` type (including when `V` is a type parameter);
 - for every other non-optional target (including an integer target too
   narrow for the literal such as `300 -> u8`, boxed type lists, interfaces
   and `any`, non-optional type parameters, and pointers), default the
@@ -2592,6 +2602,8 @@ The ordinary rules allow `x->T` when any of the following hold:
     `±Inf`, and out-of-range values to the destination type's minimum/maximum;
   - int → float: nearest representable value;
   - float → float: round to nearest;
+  - real or complex → `complex<V>` (following definitions to the underlying
+    type, §6.2.2): part by part, or with a zero imaginary part;
   - number → `bool`: `true` iff the value is nonzero;
   - `bool` → number: 0 or 1;
 - both are raw pointers or buffers (`*T ↔ *U`, `buffer<T> ↔ buffer<U>`):
