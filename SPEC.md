@@ -1909,22 +1909,25 @@ type list; mixing them is an error.
   `Error` satisfies itself and `any` does not satisfy `Error`. Permissive
   interface assignments requiring runtime checks (§7.2) do not establish
   constraint satisfaction.
-- A type-list interface is satisfied by any type in its list (§7.3). A
-  single-term type list naming another interface embeds it (methods are
-  inherited). A boxed type-list interface whose term(s) are concrete types
-  (including a single-term concrete list such as `interface Single { MyErr }`
-  as well as a multi-term union) contributes no methods for direct method
-  calls, static interface widening, constraint satisfaction or `try` error
-  propagation (§9.12.2), even when every term has a method with the same
-  signature. The same holds for a type parameter constrained by a
-  multi-term union, directly or through a named interface. For example,
-  neither `E1 | E2`, `Single`, nor a parameter bounded only by `E1 | E2`
+- A **method-only interface** is an interface whose body contains only
+  method signatures (including `any`), or recursively a single-term type
+  list naming a method-only interface (which embeds it and inherits its
+  methods, e.g. `interface Sub { Error }`). Every other type-list
+  interface—any multi-term union (whether its terms are concrete types or
+  interfaces), single-term concrete type (such as `interface Single { MyErr }`),
+  `~T` term or family—is a **boxed type-list interface** satisfied by any
+  type in its list (§7.3). Every boxed type-list interface contributes no
+  methods for direct method calls, static interface widening, constraint
+  satisfaction or `try` error propagation (§9.12.2), even when every term
+  has a method with the same signature. The same holds for a type
+  parameter constrained by a multi-term union (directly or through a named
+  interface), a `~T` term or a family. For example, neither `E1 | E2`,
+  `Error | SubError`, `Single`, nor a parameter bounded only by `E1 | E2`
   supplies `String() string` for the `Error` constraint (ordinary
-  assignment to a method interface still follows §7.2 rule 4). By contrast,
-  a type parameter whose expanded constraint (§7.3) is a single exact
-  concrete type (such as `T MyErr` or `T Single` for
+  assignment to a method-only interface still follows §7.2 rule 4). By
+  contrast, a type parameter whose expanded constraint (§7.3) is a single
+  exact concrete type (such as `T MyErr` or `T Single` for
   `interface Single { MyErr }`) provides that concrete type's own methods.
-  An underlying-type term `~T` provides none.
 - Interface values (including `any`) are **boxed**: they hold a concrete value
   and its dynamic type. Their zero value is `null`. Calling a method on a null
   interface panics ("method call on null interface").
@@ -2264,8 +2267,7 @@ does not stand for its underlying type (§6.14).
 5. `A` is `null` and the underlying type of `D` is an interface
    (including `any`) or a union, or
 6. `D` is `*void` and `A` is a pointer or unsized buffer, or
-7. `D` is a type list / type-set interface `A` belongs to (§7.3; and if
-   `D` also declares methods, `A` satisfies those methods), or
+7. `D` is a boxed type-list interface `A` belongs to (§7.3), or
 8. `D` is a generic family (e.g. `Box` with a required parameter, `buffer`,
    `buffer<T>`, `array<T>`) that `A` belongs to (§7.3), or
 9. `A` and `D` are `string` and `[]i8` (either direction; copies), or
