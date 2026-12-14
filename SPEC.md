@@ -1612,10 +1612,10 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   identical to `buffer<T, N>`, the cast is a non-aliasing value copy under
   §7.5 bullet 1), while `p->buffer<T, n>` (with nonconstant `n`)
   produces a runtime-sized buffer view of type `buffer<T, n>` aliasing `p` with
-  length `n`. When `p` is a pointer,
-  unsized buffer, or runtime-sized buffer, either cast starts a new stable
-  storage location; when `p` is an inline fixed buffer `buffer<U, M>`, the
-  view inherits `p`'s stability classification (§9.1, §11.3).
+  length `n`. When `p` is a pointer, `extern func`, unsized buffer, or
+  runtime-sized buffer, either cast starts a new stable storage location; when
+  `p` is an inline fixed buffer `buffer<U, M>`, the view inherits `p`'s
+  stability classification (§9.1, §11.3).
 - Passing an addressable non-`const` `buffer<T, N>` (or an aliasing
   `p->buffer<T, N>` cast view, §7.5) to a sized `buffer<T, N>` parameter
   borrows its storage: the caller retains ownership and element writes through
@@ -1889,9 +1889,12 @@ and ignored for identity. A final `...T` marks a variadic parameter.
   - Values come from `&extern.name` (§11.9), from C (results, struct fields,
     globals), and from `->` conversion of a raw pointer, buffer, or integer.
   - For `->` it is a raw pointer (§7.5): it converts to and from any pointer
-    type, unsized buffer, or integer, reinterpreting the code address as a C
-    cast does (`f -> (*u8)` to read code bytes, `p -> (extern func(i32) i32)`;
-    a multi-token cast type is parenthesized). Neither assignment nor `->`
+    type, buffer (subject to §7.5's fixed-buffer addressability, read-only, and
+    packed-field rules for `buffer -> extern func`, and producing an aliasing
+    view for `extern func -> buffer<T, N>` / `buffer<T, n>`), or integer,
+    reinterpreting the code address as a C cast does (`f -> (*u8)` to read code
+    bytes, `p -> (extern func(i32) i32)`; a multi-token cast type is
+    parenthesized). Neither assignment nor `->`
     generates an ABI adapter between incompatible calling conventions. Using
     the result as a pointer of another type is unchecked: `f -> (*[]int)`
     compiles, and using it reads code as an array.
@@ -2245,8 +2248,9 @@ are `string`.
   (nonconstant `n`) produces a runtime-sized `buffer<T, n>` view aliasing `p`
   with length `n`. Valid sources `p` for these aliasing buffer-view casts are
   raw pointers (`*U`, `*void`, or read-only `*const U` / `*const void` dropping
-  const per §6.4), unsized buffers (`buffer<U>`, or `buffer<const U>` dropping
-  const per §6.4), runtime-sized buffers (`buffer<U, m>`), and addressable
+  const per §6.4), `extern func` types (§6.13), unsized buffers (`buffer<U>`,
+  or `buffer<const U>` dropping const per §6.4), runtime-sized buffers
+  (`buffer<U, m>`), and addressable
   non-`const` fixed buffers (`buffer<U, M>`; whenever a generic source's
   constraint admits a fixed buffer, `p` must be addressable non-`const` storage
   in the generic body; non-addressable fixed-buffer rvalues and map entries are
@@ -2963,9 +2967,9 @@ For this rule and indexed reads (§9.1), classify **stable storage**
 statically by the expression used to reach it. Ignore parentheses.
 
 - A variable is stable. Dereferencing a pointer, or forming a sized buffer cast
-  view (`p->buffer<T, N>` or `p->buffer<T, n>`, §6.8) from a pointer, unsized
-  buffer, or runtime-sized buffer, starts a new stable location regardless of
-  how the pointer or buffer was obtained. This includes implicit pointer
+  view (`p->buffer<T, N>` or `p->buffer<T, n>`, §6.8) from a pointer,
+  `extern func`, unsized buffer, or runtime-sized buffer, starts a new stable
+  location regardless of how the pointer or buffer was obtained. This includes implicit pointer
   dereferences for member access (§6.4) and indexing through an unsized buffer
   (§6.8).
 - An inline field, an element of a statically sized fixed array, an element of
