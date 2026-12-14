@@ -372,9 +372,22 @@ array dimension or buffer length written in a `sizeof` type operand
 must be a constant length (§8). For a local variable `n`, both
 `sizeof([n]int)` and `sizeof(buffer<int, n>)` are errors. A length
 in this position cannot contain `try` (§9.12). Neither form of `sizeof`
-evaluates its operand. In `sizeof(flag ? [try n]int : []int{})` the operand
-is an expression of type `[]int`. Check the allocation and `try` statically
-but evaluate neither (§9.1).
+evaluates its operand.
+
+In the expression form, use the static storage layout of the result.
+A runtime-sized or length-erased array, a dynamic array and a
+runtime-sized buffer each occupy one pointer-sized reference for
+`sizeof`, including as fields or nested elements. This layout is fixed
+for §8 even though the referenced contents can vary in length.
+For example, `sizeof(x)` for a local `x: [n]int` with nonconstant `n`
+gives `sizeof(*int)`. A statically sized array includes its header and
+elements (§6.5). A statically sized buffer includes its elements (§6.8).
+
+With `p: buffer<int>` and `o: Optional<int>` in a function allowing
+`try o`, both `sizeof(p -> [try o]int)` and
+`sizeof(flag ? [try o]int : []int{})` give `sizeof(*int)`. Check the
+cast, allocation and `try` statically. No length is evaluated, no
+storage is allocated and no early return occurs (§9.1).
 
 **`zero`, `new`, `make`.** `zero(T)` is always builtin syntax. `new(T)` is
 builtin when the parenthesized content is a type. `make(T)` is builtin when `T`
@@ -1232,7 +1245,9 @@ an immutable `int` header holding the **payload size in bytes**.
 - Operations: `len(a)` (element count = `a.size / sizeof(T)`), `a.size`
   (read-only, bytes), `a.data` (§6.8), checked indexing, two-value indexing
   (§9.4), slicing, `range`, `==`/`!=`, and `+` (§9.3).
-- `sizeof([N]T) = 8 + N*sizeof(T)` plus alignment; the header is included.
+- For constant `N`, `sizeof([N]T) = 8 + N*sizeof(T)` plus alignment,
+  including the header. For runtime-sized and length-erased array
+  expressions see §3.4.
   Static type layout sizes must not overflow signed pointer width (`isize::MAX`:
   `INT64_MAX` / `2^63 - 1` on 64-bit targets, `INT32_MAX` / `2^31 - 1` (2 GiB)
   on 32-bit/`wasm32`); larger static types are compile errors.
@@ -3024,7 +3039,7 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 | Form | Meaning |
 |---|---|
 | `len(x)` | element count of array, dynamic array, string, map, or sized buffer (except buffer parameters); `int` |
-| `sizeof(T)` / `sizeof(expr)` | storage size in bytes (`int`), target layout with padding (bounded by `isize::MAX`); expr not evaluated; `void` is an error |
+| `sizeof(T)` / `sizeof(expr)` | storage size in bytes (`int`), target layout with padding (bounded by `isize::MAX`). Use §3.4 for type selection and reference sizes. The operand is unevaluated. `void` is an error. |
 | `zero(T)` | zero value (§7.6) |
 | `new(T)` | allocate zeroed heap storage, initialize to `zero(T)`, return `*T`; each call returns a distinct allocation; `void`, `array<T>`, unsized/runtime-sized/bare buffers, `[...]T`, and bare generic families rejected; allocation failure traps |
 | `make([]T)`, `make(map[K]V)` | empty dynamic array / map; other types rejected |
