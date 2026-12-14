@@ -1702,7 +1702,9 @@ Field      = identifier { ',' identifier } Type .
   generic receivers such as `func (b Box<T>) Get() T` for an enum `Box<T>`.
   A user-declared method name must not equal a variant name or any record
   payload field name. Enum methods are called on values; `E.m(v)` is not valid.
-- `zero(E)` and an uninitialized enum variable hold variant 0 with a zero payload.
+- `zero(E)` and an uninitialized enum variable hold variant 0 with a zero
+  payload. For an empty enum the zero value has no corresponding variant,
+  compares equal to itself and can only select a default arm (§10.9).
 - Enum type switches are rejected; use `match` (§10.9).
 
 #### 6.10.1 Contextual variants
@@ -2261,7 +2263,7 @@ For interfaces and unions:
 | pointer, `*void`, unsized `buffer<T>` | zero address (`0x0`) |
 | interface, `any` | `null` |
 | struct | every field (including value parameters) zero |
-| enum | variant 0 with zero payload (`Optional` → `none`) |
+| enum | variant 0 with zero payload (`Optional` → `none`), or the empty enum value (§6.10) |
 | function | uninitialized (calling it panics) |
 
 `zero(T)` produces this value. It is rejected for `void`, `any` (the literal
