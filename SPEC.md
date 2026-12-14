@@ -1679,8 +1679,11 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   (§6.7.4, §11.6, §11.9); it remains valid as a field of a non-transparent
   C-compatible struct or union (C's `T field[N]`) and as an `extern` global
   variable (C's `extern T name[N]`). To pass one across a C boundary, pass a
-  pointer (`*MyBuf` / `*const MyBuf`), wrap it in a non-transparent struct, or
-  convert it with `->` to `buffer<T, N>` or `buffer<T>`.
+  pointer (`*MyBuf` / `*const MyBuf`), wrap it in a non-transparent struct,
+  cast its address (`(&m) -> buffer<T>` or `(&m) -> buffer<const T>`, §7.5), or
+  copy it to a `buffer<T, N>` (`m -> buffer<T, N>`, passing a call-scoped copy
+  to a `buffer<T, N>` parameter or storing into an addressable local
+  `buffer<T, N>`).
 - Assigning or passing an unsized or runtime-sized buffer copies the pointer
   (aliasing; a runtime-sized buffer also copies its runtime length).
 - Element types must have a fixed storage size.
@@ -2188,7 +2191,10 @@ are `string`.
   addressable fixed buffer (rejecting non-addressable rvalues, map entries, and
   unaddressable packed fields, §6.7.4, §6.9, §9.9; `const`, `*const`,
   value-parameter, and enum-payload fixed buffers inside addressable storage
-  follow §6.4, §6.7, §6.10, and §6.16);
+  follow §6.4, §6.7, §6.10, and §6.16; defined types over fixed buffers such as
+  `type MyBuf buffer<U, M>;` are ordinary value types, §6.8, and do not convert
+  directly under this rule—take `&m` first or convert to `buffer<U, M>` via
+  bullet 1);
 - both are fixed arrays (`[M]T → [N]U`, e.g. `[8]i32 → [4]i64`): permitted only
   when both element types are **plain data** (§6.7.2, excluding owned types,
   interfaces, and enums), neither element type (at any nesting
@@ -2202,7 +2208,9 @@ are `string`.
   rejecting non-addressable rvalues, map entries, and unaddressable packed
   fields, §6.7.4, §6.9, §9.9, while addressable `const`, `*const`,
   value-parameter, and enum-payload fixed buffers remain permitted, §6.4,
-  §6.7, §6.10, §6.16); and integer → raw pointer (`*T`, `*const T`, `*void`,
+  §6.7, §6.10, §6.16; defined types over fixed buffers are ordinary value types
+  and do not convert directly under this rule—take `&m` first); and integer →
+  raw pointer (`*T`, `*const T`, `*void`,
   `*const void`), unsized buffer (`buffer<T>`, `buffer<const T>`), or
   `extern func` (sized buffer targets `buffer<T, N>` and `buffer<T, n>` are not
   directly reachable from an integer—cast through a pointer or unsized buffer
@@ -3109,7 +3117,8 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   function result, and a defined type over `buffer<T, N>` (which passes by
   value copy in Ocean, §6.8) is also rejected as an `extern` function parameter
   and as a C variadic argument (pass `*MyBuf`/`*const MyBuf`, wrap it in a
-  non-transparent struct, or convert it to `buffer<T, N>` or `buffer<T>`).
+  non-transparent struct, cast `(&m) -> buffer<T>` or `(&m) -> buffer<const T>`,
+  or copy it to a `buffer<T, N>`).
 - An extern parameter or result may be `varint(n)` or `varuint(n)` (directly or
   through a defined type or alias) only when `n` is 8, 16, 32, 64, or 128; the
   first four are passed exactly like `i8`…`int` and `u8`…`uint`, including in
