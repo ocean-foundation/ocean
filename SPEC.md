@@ -2722,15 +2722,22 @@ without changing length:
 IfStmt = 'if' '(' [ SimpleStmtOrDecl ';' ] Expr ')' Statement [ 'else' Statement ] .
 ```
 
-Parentheses are required. The condition must be `bool`, including
-any binding tests (§10.5.1). The optional
-initializer's declarations are scoped to the whole `if`/`else`. `else` binds to
-the nearest `if`.
+Parentheses are required. The condition must be `bool` and may include
+binding tests (§10.5.1). The optional initializer's declarations are scoped
+to the whole `if`/`else`. `else` binds to the nearest `if`.
 
 #### 10.5.1 Binding enum payloads with `==`
 
 In an `if` condition, a positive equality test can introduce bindings
 using the same payload patterns as `match` (§10.9.1).
+
+```
+BindingTest = Expr '==' VariantRef PayloadPattern .
+```
+
+Here `Expr` is the left operand determined by the ordinary precedence
+and associativity of `==` (§3.4). This production classifies a comparison
+in the positions below. It introduces no new precedence level.
 
 ```ocean
 enum WebEvent {
@@ -2755,8 +2762,8 @@ func horizontal(event WebEvent) int {
 - Start at the condition root, stripping parentheses around whole tests
   and recursively splitting top-level `&&` operands. In each resulting
   term of the form `subject == rhs`, recognize a binding test when the
-  **entire unparenthesized right operand** is a `VariantRef` followed by
-  a `PayloadPattern`. The reference must be a leading-dot variant, a
+  **entire unparenthesized right operand** fits the variant and payload
+  part of `BindingTest`. The reference must be a leading-dot variant, a
   selector on an enum type (including a package-qualified type), or a
   `use` binding for a variant. Ordinary function and method calls remain
   expressions. `.ClickEvent{cx = x, y}` and the qualified pattern above
@@ -2765,17 +2772,18 @@ func horizontal(event WebEvent) int {
   All names in binding positions declare locals, even if an outer name
   already exists. `cx = x` selects field `x` without reading a variable
   or performing an assignment. A malformed pattern (wrong arity, repeated
-  name, unknown field, wrong enum, etc.) is an error once recognized.
+  name, unknown field or mismatched enum) is an error once recognized.
   Never retry it as a constructor.
 - Evaluate the subject once, with no type inferred from the pattern. On
   a matching tag, initialize the bindings and yield `true`. A different
   tag yields `false` without extracting anything or trapping. The new
-  locals share a scope nested inside the initializer's scope. Each is
+  locals share a scope nested inside the implicit `if` scope. Each is
   visible in subsequent `&&` terms and the true branch, never in its own
   subject, the `else` branch or after the `if`. Duplicate names across
-  terms are errors. Normal short-circuit and block cleanup rules apply.
+  terms are errors. If a later term fails, leave the binding scope before
+  entering `else`. Normal short-circuit and block cleanup rules apply.
 - All other comparisons have their ordinary meaning (§9.3). In particular,
-  `!=`, negation of a test, tests under `||`, reversed operands, and
+  `!=`, negation of a test, tests under `||`, patterns on the left, and
   comparisons outside an `if` condition introduce no bindings. A bare
   selector (`event == .Key`) still tests only the tag.
 - To compare a constructed value containing an existing variable, put
@@ -2823,7 +2831,8 @@ Clause     = ( 'case' Expr { ',' Expr } | 'default' ) ':' { Statement } .
 ```
 
 - With a value: each ordinary case expression must be assignable to the
-  value's type. The cases are tested in source order with `==` and the first match runs.
+  value's type. Apply its conversion before comparison. Cases are tested
+  in source order with `==` and the first match runs.
   A bare variant selector for an enum subject tests only its tag (§6.10),
   without constructing a value or binding any names.
 - Without a value (`switch { … }` or `switch () {…}`/`switch (init;) {…}`), each
@@ -2882,11 +2891,14 @@ references against the same specialization. A lone identifier can denote
 a variant only via a variant binding (§4.4.1). Resolve a name that could
 also denote an enum type by ordinary name lookup. A reference to the
 subject's type alone denotes the legacy default, never a binding.
+For instance, `lib.Color =>` is a default when `lib` names a package
+and `Color` is the subject type, whereas `Color.Red =>` selects a variant
+when `Color` names the enum.
 
 - Match by tag. A variant without a payload pattern ignores all its fields.
   A unit variant accepts no payload pattern. A tuple pattern must supply
   one binding per position, including `_` for each discarded position.
-  A fixed variant takes a single binding for its stored value.
+  A fixed variant takes a single binding for its stored value, as in `.V(x)`.
 - A record pattern selects a nonempty subset of fields, in any order.
   `{cx = x, y}` binds `cx` to the field `x` and `y` to the field `y`.
   Omitted fields are ignored. Unknown or repeated fields, repeated local
@@ -2912,8 +2924,9 @@ default is allowed. It stands alone, binds nothing, and runs only if no
 variant matches, regardless of its position. A redundant default is allowed.
 
 A match is exhaustive if it has a default or covers every declared variant
-of a nonempty enum. Count inaccessible variants too (§4.5). Diagnostics
-must not disclose their names. Check every arm even if unreachable.
+of a nonempty enum. Count inaccessible variants too (§4.5). Report
+missing inaccessible variants collectively, without listing their names.
+Check every arm even if unreachable.
 
 - **Statement.** Incomplete coverage produces a warning. An unmatched
   value executes no arm. There is no fallthrough. A `break` targeting this
