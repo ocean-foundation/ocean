@@ -1050,8 +1050,13 @@ of `i8` (§6.6) whose capacity always equals its length.
 - `*T` and unsized buffer pointers convert implicitly to `*void` in assignment,
   arguments, returns, comparisons, and ternaries; the reverse requires a cast.
   This does not apply through more levels of indirection (`**T` ↛ `**void`).
-- Pointers to `string` and pointers or buffers to mutable values (e.g. `*[]i8`,
-  `buffer<i8>`) are not inter-convertible even with a cast.
+- Pointers or buffers whose pointee/element type is `string` or `const string`
+  (`*string`, `*const string`, `buffer<string>`, `buffer<const string>`,
+  `buffer<string, M>`, `buffer<string, m>`) and pointers or buffers to other
+  non-`void` mutable element types (such as `*[]i8`, `*i8`, `buffer<i8>`,
+  `buffer<i8, N>`, `buffer<i8, n>`) are not inter-convertible in either
+  direction even with a cast (casting through `*void` or `*const void` is
+  unaffected).
 - Member access through a pointer auto-dereferences: `p.field`, `p.method()`.
 
 **Read-only pointers.** `*const T` points to a `T` that cannot be changed
@@ -2116,8 +2121,11 @@ are `string`.
   - number → `bool`: `true` iff the value is nonzero;
   - `bool` → number: 0 or 1;
 - both are raw pointers or buffers (`*T ↔ *U`, `buffer<T> ↔ buffer<U>`):
-  reinterpretation of address (except between `*string` and mutable
-  pointers/buffers such as `*[]i8` or `buffer<i8>`). Extern func types
+  reinterpretation of address (except between any pointer or buffer whose
+  pointee/element type is `string` or `const string`—`*string`, `*const string`,
+  `buffer<string>`, `buffer<const string>`, `buffer<string, M>`,
+  `buffer<string, m>`—and any pointer or buffer to another non-`void` mutable
+  element type such as `*[]i8`, `*i8`, or `buffer<i8>`, in either direction). Extern func types
   (§6.13) count as raw pointers, so `f -> (*T)` and `p -> (extern func(P) R)`
   convert directly, without going through `*void`. Casting a fixed buffer
   `buffer<U, M>` to a pointer, unsized buffer, or `extern func` requires an
@@ -2165,16 +2173,21 @@ are `string`.
   (nonconstant `n`) produces a runtime-sized `buffer<T, n>` view aliasing `p`
   with length `n`. Valid sources `p` for these aliasing buffer-view casts are
   raw pointers (`*U`, `*void`, or read-only `*const U` / `*const void` dropping
-  const per §6.4; subject to §6.4's prohibition against inter-converting
-  `*string` / `*const string` with pointers or buffers to mutable values such
-  as `buffer<i8, N>` or `buffer<i8, n>`), unsized buffers (`buffer<U>`, or `buffer<const U>` dropping
+  const per §6.4), unsized buffers (`buffer<U>`, or `buffer<const U>` dropping
   const per §6.4), runtime-sized buffers (`buffer<U, m>`), and addressable
   non-`const` fixed buffers (`buffer<U, M>`; whenever a generic source's
   constraint admits a fixed buffer, `p` must be addressable non-`const` storage
   in the generic body; non-addressable fixed-buffer rvalues and map entries are
   rejected, and `const`, `*const`, value-parameter, enum-payload, and
   unaddressable packed fixed buffers follow §6.4, §6.7, §6.7.4, §6.10, and
-  §6.16). Converting to a defined type whose underlying type is a fixed buffer
+  §6.16). As in §6.4 and bullet 4, aliasing buffer-view casts cannot
+  inter-convert in either direction between any pointer or buffer whose
+  pointee/element type is `string` or `const string` (`*string`,
+  `*const string`, `buffer<string>`, `buffer<const string>`,
+  `buffer<string, M>`, `buffer<string, m>`) and any pointer or buffer to
+  another non-`void` mutable element type (for example `*string -> buffer<i8, 4>`,
+  `buffer<string> -> buffer<i8, 16>`, `*[]i8 -> buffer<string, 1>`, and
+  `buffer<i8> -> buffer<string, n>` are all rejected). Converting to a defined type whose underlying type is a fixed buffer
   follows bullet 1's underlying-type copy rule rather than forming an aliasing
   view;
 - `p->[N]T` (constant `N`) and `p->[n]T` (nonconstant `n`) accept any typed
