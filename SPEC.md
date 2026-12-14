@@ -1969,8 +1969,12 @@ TypeDecl = 'type' identifier [ '=' ] Type ';'
   anonymous record type on the right-hand side (`type Name = @align(16) struct { ... };`, §3.6).
 
 - `type N T` (**definition**) creates a new type with `T`'s representation and
-  operations but a distinct identity. It is not assignable to/from `T` or other
-  definitions; convert explicitly with `->`. Methods are not inherited from `T`.
+  operations but a distinct identity. Shared representation alone never
+  permits implicit assignment between `N` and `T` or another definition.
+  Use `->` for representation conversion (§7.5). Independent conversions
+  such as interface boxing and optional wrapping (§7.2) can still store
+  `N` as a payload without erasing its identity. Methods are not inherited
+  from `T`.
   Untyped literals do not implicitly convert to a defined type (write `1->N`).
   Arithmetic between two values of the same numeric definition yields that type.
 - `type N = T` (**alias**) is another name for exactly `T` (shares methods,
@@ -2122,9 +2126,11 @@ An empty `interface{}` is identical to `any`.
 
 A value of type `A` is assignable to destination `D` (in declarations,
 assignments, arguments, returns, composite elements, map keys, switch
-cases, match arm results and `+=` operands) if:
+cases, match arm results and `+=` operands) under any of the rules below.
+Resolve aliases first. In numeric and collection rules a distinct definition
+does not stand for its underlying type (§6.14).
 
-1. `A` and `D` are identical (after alias resolution), or
+1. `A` and `D` are identical, or
 2. both are integer types and every value of `A` fits in `D`: same signedness
    with `width(D) ≥ width(A)`, or `A` unsigned, `D` signed and
    `width(D) > width(A)` (e.g. `u8`→`i16`, `i8`→`i32`; not `int`→`i8`, not
@@ -2302,6 +2308,15 @@ are `string`.
 - pointer/buffer/extern func ↔ integer (address conversion);
 - `p->buffer<T, n>` restores a length on a buffer view; `p->[n]T` views a buffer as
   an array of length `n`.
+
+**Casts to an optional.** For an explicit cast from a type defined over
+the destination optional, convert the representation, preserving the tag
+and payload. This takes precedence over wrapping. Otherwise, if §7.2.1
+permits wrapping, the cast performs that conversion. For example, given
+`type N Optional<any>; x: N;`, assignment `o: Optional<any> = x;` wraps
+the boxed `N` as a present value. The cast `x->(Optional<any>)`
+preserves the absent tag of the zero value. Wrapping an interface value
+as a payload does not assert or unbox its dynamic type.
 
 For interfaces and unions:
 - Unboxing an `any`/interface value to a concrete type (`int`, `float`, `bool`,
