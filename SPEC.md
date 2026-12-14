@@ -2796,6 +2796,7 @@ only the selected branch. Each must supply one value.
   The expression has the destination type. For example, both literals
   in `xs: []int = c ? {1, 2} : {3};` denote dynamic arrays. In
   `n: Optional<int> = c ? 3 : .none;`, only the first branch wraps a value.
+
 Without an outer assignment destination, resolve contextual variants
 (§6.10.1) and use the first applicable rule below. A lookup type alone
 does not count as a destination. Type inference does not evaluate either
@@ -2806,9 +2807,11 @@ branch.
 2. If one branch independently has void pointer type, both branches
    must convert implicitly to a common void pointer under §6.4. The
    result is read-only if either branch requires it.
-3. If `a` is an untyped composite literal and `b` has an independently
+3. If only `a` is an untyped composite literal and `b` has an independently
    determined type, use that type as the assignment destination of
    `a` and as the result type. This includes optional wrapping (§7.2.1).
+   Two untyped composite literals always proceed to rule 4, even when
+   one or both could be typed standalone (§9.6).
 4. Otherwise infer `a` as for a variable initializer (§5.3), with any
    available variant lookup context. Its type is the result type and
    supplies an assignment destination to `b` **before** defaulting
@@ -2817,7 +2820,9 @@ branch.
 For example, given `f: f32`, `c ? f : 1.5` has type `f32`. Given
 `o: Optional<[]int>`, both `c ? o : {1, 2}` and `c ? {1, 2} : o`
 have type `Optional<[]int>`. Evaluating the literal branch constructs
-a present dynamic array.
+a present dynamic array. With no destination, `c ? {1, 2} : {3}` infers
+`[2]int` and pads the second branch with a zero. Reversing these branches
+is an error because two entries cannot fit in the inferred `[1]int`.
 
 ### 9.12 `try`
 
