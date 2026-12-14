@@ -1089,7 +1089,9 @@ other paths may still change it, and reads see the current value.
   sized `buffer<U, N>` type, since sized buffer parameters borrow the caller's
   storage (§6.8); copy it to a mutable local first.
 - `*T` converts implicitly to `*const T`, `buffer<T>` (or an addressable sized
-  buffer, or a runtime-sized `buffer<T, n>` / `buffer<T>{…}` literal) to
+  buffer, including a fixed buffer in an addressable struct's value-parameter
+  field or enum payload, §6.7, §6.10, or a runtime-sized `buffer<T, n>` /
+  `buffer<T>{…}` literal) to
   `buffer<const T>`, and any pointer or unsized buffer to `*const void`; a
   read-only pointer converts to `*void` or `*T` only with an explicit cast
   (`p -> (*T)`), which drops const. As with `*void`, this applies to one level
@@ -1204,18 +1206,21 @@ FieldName   = identifier | '_' .
   order. The full field order is value parameters then body fields. Value
   parameters must be named and not variadic; they must not duplicate type
   parameters or body fields.
-- Value-parameter fields follow §6.16's shallow immutability rules (except that
-  taking `&` of a value-parameter field is always a compile error, §9.9):
-  neither the field nor any part held inline by value (nested fields,
+- Value-parameter fields follow §6.16's shallow immutability rules, except that
+  taking `&` of a value-parameter field or any inline part of it (`&s.vp`,
+  `&s.vp.nested`, `&s.vp[0]`) is a compile-time error (§9.9): neither the field
+  nor any part held inline by value (nested fields,
   array/dynamic-array/fixed-buffer elements, `.data = ...`, mutation methods,
   `delete`, `free`, or pointer-receiver methods) may be modified; `.data` of an
   array, dynamic array, or string held in such a field has read-only type
-  `buffer<const T>` (with §11.6's extern-string copy exception); and a fixed
-  `buffer<T, N>` held in such a field obeys §6.16's read-only sized-buffer
-  restrictions (converting implicitly only to `buffer<const T>`, disallowing
-  direct mutable pointer/buffer-view casts and borrowing `buffer<T, N>`
-  parameters). Elements reachable through a pointer (`*T`) or unsized
-  `buffer<T>` held in such a field remain writable.
+  `buffer<const T>` (with §11.6's extern-string copy exception); and when the
+  enclosing struct is addressable (not an rvalue, map entry, or unaddressable
+  packed field), a fixed `buffer<T, N>` held in such a field obeys §6.16's
+  read-only sized-buffer rules (converting implicitly only to
+  `buffer<const T>`, permitting read-only casts and integer address casts, and
+  disallowing direct mutable pointer/buffer-view casts and borrowing
+  `buffer<T, N>` parameters). Elements reachable through a pointer (`*T`) or
+  unsized `buffer<T>` held in such a field remain writable.
 - Every literal of a struct with value parameters must initialize all value
   parameters; a variable declaration naming such a struct directly requires an
   initializer (a type-parameter variable `x: T;` initializes to `zero(T)`,
@@ -1978,8 +1983,10 @@ assignments, arguments, returns, composite elements, `+=` operands) if:
     length at each runtime dimension. An unsized-buffer destination accepts an
     addressable sized buffer (by address; non-addressable fixed-buffer rvalues,
     map entries, and unaddressable packed fields are rejected, §6.7.4, §6.8,
-    §6.9, §9.9, while runtime-sized `buffer<T, n>` and `buffer<T>{…}` literals
-    carry their own block-scoped address, §6.8).
+    §6.9, §9.9, while a fixed buffer in an addressable struct's value-parameter
+    field or enum payload converts only to `buffer<const T>`, §6.7, §6.10, and
+    runtime-sized `buffer<T, n>` and `buffer<T>{…}` literals carry their own
+    block-scoped address, §6.8).
 
 Converting an already-typed `float` (`f64`) value to `f32` requires an
 explicit cast. A literal can take the destination type, as in
@@ -2081,8 +2088,9 @@ are `string`.
   convert directly, without going through `*void`. Casting a fixed buffer
   `buffer<U, M>` to a pointer, unsized buffer, or `extern func` requires an
   addressable fixed buffer (rejecting non-addressable rvalues, map entries, and
-  unaddressable packed fields, §6.7.4, §6.9, §9.9; `const` and `*const` fixed
-  buffers follow §6.4 and §6.16);
+  unaddressable packed fields, §6.7.4, §6.9, §9.9; `const`, `*const`,
+  value-parameter, and enum-payload fixed buffers inside addressable storage
+  follow §6.4, §6.7, §6.10, and §6.16);
 - both are fixed arrays (`[M]T → [N]U`, e.g. `[8]i32 → [4]i64`): permitted only
   when both element types are **plain data** (§6.7.2, excluding owned types,
   interfaces, and enums), neither element type (at any nesting
@@ -2094,8 +2102,9 @@ are `string`.
 - pointer/buffer/extern func ↔ integer (address conversion; converting a fixed
   buffer `buffer<U, M>` to an integer requires an addressable fixed buffer,
   rejecting non-addressable rvalues, map entries, and unaddressable packed
-  fields, §6.7.4, §6.9, §9.9, while addressable `const` and `*const` fixed
-  buffers remain permitted, §6.4, §6.16);
+  fields, §6.7.4, §6.9, §9.9, while addressable `const`, `*const`,
+  value-parameter, and enum-payload fixed buffers remain permitted, §6.4,
+  §6.7, §6.10, §6.16);
 - For `p->buffer<T, N>` (constant `N`, §8), choose between a non-aliasing
   identity value copy (bullet 1) and an aliasing buffer view (this bullet)
   **once in the generic body** (§6.15): bullet 1 applies iff every admitted
@@ -2507,7 +2516,10 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 ### 9.9 Address-of and dereference
 
 - `&x` for addressable `x` gives `*T`. Not allowed: map entries, `arr.data`,
-  immutable value-parameter fields, bitfields (§6.7.1), string elements.
+  immutable value-parameter fields and inline parts of them (§6.7; read-only
+  `buffer<const T>` decay and read-only/integer casts of a fixed buffer inside
+  an addressable struct's value-parameter field remain governed by §6.7/§6.16),
+  bitfields (§6.7.1), string elements.
 - `*p` requires a typed pointer; `*void` must be cast first.
 
 ### 9.10 Built-in functions and forms
