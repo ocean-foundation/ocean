@@ -2558,9 +2558,13 @@ as a constant length.
   check or lookup on that value (§9.4). For example, given `xs := []int{1, 2};`,
   if `replace(&xs)` replaces `xs` and returns `1`, the read
   `xs[replace(&xs)]` yields `2`. This rule preserves the original contents
-  of owned collections. For an indexed read of any buffer, retain only
-  the storage address. The read sees writes made while evaluating the
-  index. For storage locations see §9.7, §9.9 and §10.2.
+  of owned collections. For storage locations see §9.7, §9.9 and §10.2.
+- For an indexed read of an unsized buffer or a sized buffer in stable
+  storage (§11.3), retain the address. The read sees writes made while
+  evaluating the index. For any other sized buffer, retain its contents
+  before evaluating the index. For example, if `xs` is a dynamic array
+  of sized buffers, `xs[0][replace(&xs)]` reads from the original buffer
+  even if `replace` reallocates `xs`.
 - For a slice, evaluate the base, lower bound and upper bound in that order, skipping
   omitted bounds. Evaluate each once and retain the base value (§12)
   before evaluating the bounds. For a constant- or runtime-sized buffer,
@@ -3552,10 +3556,15 @@ after return values are evaluated and can modify named results (directly via a
 closure or through pointers). A deferred call to a method on an interface
 dispatches dynamically. A sized buffer passed to a sized buffer parameter, of
 an Ocean or a C function, is borrowed as in an immediate call when it is
-stable storage (a variable, or a field or element of one, or storage reached
-through a pointer, but not an element of a dynamic array or map): the call
-reads and writes that storage when it runs. Any other sized buffer argument is
-copied at registration.
+in stable storage. The call reads and writes that storage when it runs.
+Copy any other sized buffer argument at registration.
+
+For this rule and indexed reads (§9.1), **stable storage** consists of
+variables, storage reached through an explicit pointer, and their inline
+fields and elements. An element of a dynamic array, a runtime-sized or
+length-erased array, or a map, including its inline subfields, can be
+replaced with its collection and does not qualify. An explicit pointer
+still carries the usual lifetime obligations (§12).
 
 ### 11.4 `panic` and `recover`
 
