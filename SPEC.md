@@ -1050,10 +1050,14 @@ of `i8` (§6.6) whose capacity always equals its length.
 - `*T` and unsized buffer pointers convert implicitly to `*void` in assignment,
   arguments, returns, comparisons, and ternaries; the reverse requires a cast.
   This does not apply through more levels of indirection (`**T` ↛ `**void`).
-- Pointers or buffers whose pointee/element type is `string` or `const string`
-  (`*string`, `*const string`, `buffer<string>`, `buffer<const string>`,
-  `buffer<string, M>`, `buffer<string, m>`) and pointers or buffers to other
-  non-`void` mutable element types (such as `*[]i8`, `*i8`, `buffer<i8>`,
+- Pointers or buffers whose pointee/element type (ignoring `const`, and
+  following defined types to their underlying type) is `string` (`*string`,
+  `*const string`, `buffer<string>`, `buffer<const string>`,
+  `buffer<string, M>`, `buffer<string, m>`, or pointers/buffers to a defined
+  type over `string`) and pointers or buffers whose pointee/element type
+  (ignoring `const`, and following defined types to their underlying type) is
+  any other non-`void` type (whether mutable or `const`, such as `*[]i8`,
+  `*const []i8`, `*i8`, `*const i8`, `buffer<i8>`, `buffer<const i8>`,
   `buffer<i8, N>`, `buffer<i8, n>`) are not inter-convertible in either
   direction even with a cast (casting through `*void` or `*const void` is
   unaffected).
@@ -2135,10 +2139,13 @@ are `string`.
   - `bool` → number: 0 or 1;
 - both are raw pointers or buffers (`*T ↔ *U`, `buffer<T> ↔ buffer<U>`):
   reinterpretation of address (except between any pointer or buffer whose
-  pointee/element type is `string` or `const string`—`*string`, `*const string`,
-  `buffer<string>`, `buffer<const string>`, `buffer<string, M>`,
-  `buffer<string, m>`—and any pointer or buffer to another non-`void` mutable
-  element type such as `*[]i8`, `*i8`, or `buffer<i8>`, in either direction). Extern func types
+  pointee/element type, ignoring `const` and following defined types to their
+  underlying type, is `string`—`*string`, `*const string`, `buffer<string>`,
+  `buffer<const string>`, `buffer<string, M>`, `buffer<string, m>`, or
+  defined-type equivalents—and any pointer or buffer whose pointee/element type
+  is another non-`void` type, whether mutable or `const`, such as `*[]i8`,
+  `*const []i8`, `*i8`, `*const i8`, `buffer<i8>`, or `buffer<const i8>`, in
+  either direction). Extern func types
   (§6.13) count as raw pointers, so `f -> (*T)` and `p -> (extern func(P) R)`
   convert directly, without going through `*void`. Casting a fixed buffer
   `buffer<U, M>` to a pointer, unsized buffer, or `extern func` requires an
@@ -2195,12 +2202,14 @@ are `string`.
   unaddressable packed fixed buffers follow §6.4, §6.7, §6.7.4, §6.10, and
   §6.16). As in §6.4 and bullet 4, aliasing buffer-view casts cannot
   inter-convert in either direction between any pointer or buffer whose
-  pointee/element type is `string` or `const string` (`*string`,
-  `*const string`, `buffer<string>`, `buffer<const string>`,
-  `buffer<string, M>`, `buffer<string, m>`) and any pointer or buffer to
-  another non-`void` mutable element type (for example `*string -> buffer<i8, 4>`,
-  `buffer<string> -> buffer<i8, 16>`, `*[]i8 -> buffer<string, 1>`, and
-  `buffer<i8> -> buffer<string, n>` are all rejected). Converting to a defined type whose underlying type is a fixed buffer
+  pointee/element type (ignoring `const`, and following defined types to their
+  underlying type) is `string` (`*string`, `*const string`, `buffer<string>`,
+  `buffer<const string>`, `buffer<string, M>`, `buffer<string, m>`, or
+  defined-type equivalents) and any pointer or buffer whose pointee/element
+  type is another non-`void` type, whether mutable or `const` (for example
+  `*string -> buffer<i8, 4>`, `buffer<string> -> buffer<i8, 16>`,
+  `*const []i8 -> buffer<string, 1>`, and `buffer<const i8> -> buffer<string, n>`
+  are all rejected). Converting to a defined type whose underlying type is a fixed buffer
   follows bullet 1's underlying-type copy rule rather than forming an aliasing
   view;
 - `p->[N]T` (constant `N`) and `p->[n]T` (nonconstant `n`) accept any typed
