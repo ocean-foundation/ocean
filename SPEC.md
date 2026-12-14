@@ -1480,7 +1480,7 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   uninitialized; no initializer allowed; not allowed for globals or in type declarations.
 - `buffer<T>` — an unsized raw pointer to elements, with no length. As a
   constraint or type-switch case it also matches buffers of element `T` of any
-  size. A local variable declared directly with an unsized buffer type requires
+  size. A variable declared directly with an unsized buffer type requires
   an initializer (an existing buffer, an extern result, or a `buffer<T>{…}`
   literal, which allocates block-scoped stack storage; a type-parameter
   variable `x: T;` initializes to `zero(T)`, §5.3, §7.6). Unsized `buffer<T>` is **non-nullable** (`null` is neither
