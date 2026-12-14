@@ -315,7 +315,7 @@ Operand     = literal | identifier | '_' | 'any' | 'null'
             | '(' Expr ')'
             | '.' identifier                     (* contextual enum variant, §6.10.1 *)
             | 'extern' '.' identifier
-            | FuncLit
+            | FuncLit | MatchExpr
             | CompositeLit                      (* untyped: { ... } *)
             | 'mixed' '[' ']' Type [ CompositeBody ]
             | 'interface' '{' InterfaceBody '}' [ CompositeBody ]
@@ -494,7 +494,7 @@ fields, enum variants, grouping blocks, and specific type forms.
   a string literal. Every resolved source reference or callsite to a deprecated
   symbol—calls, type references, variable/constant reads or writes, address-of,
   aliases, type assertions, field accesses, keyed or positional composite
-  literals, method calls, and `match`/extraction patterns—emits one standard
+  literals, method calls, and patterns (§10.5.1, §10.9) or extractions—emits one standard
   compile-time warning pointing at the source use site (generic instantiations
   do not multiply warnings), including `"msg"` when provided. References inside
   the deprecated declaration's own body, inside another `@deprecated`
@@ -812,12 +812,11 @@ back to the default capitalization (or `extern`) rule:
     uppercase letter (`@private` excludes an uppercase field from JSON, while
     `@export` on a lowercase struct field does not override `encoding/json`'s
     uppercase convention).
-- **Private enum variants.** External packages cannot construct (`E.V`),
-  compare (`e == E.V`), extract (`e.(E.V)`), or match (`E.V =>`) a `@private`
-  variant. An external `match` (§10.9) on an enum with any `@private` variant
-  is non-exhaustive without a default arm (`E =>`) and emits the standard
-  non-exhaustive `match` warning. `zero(E)` still yields variant 0 even if
-  variant 0 is `@private`.
+- **Unexported enum variants.** Outside the declaring package an inaccessible
+  variant cannot be selected, constructed, brought into scope, extracted,
+  tested or named in a pattern. This includes lowercase variants without
+  `@export`. A match on such an enum needs a default for exhaustiveness
+  (§10.9). `zero(E)` still yields variant 0 even if it is private.
 - Referencing an unexported or nonexistent member is a compile error.
 - The built-in `Error`, `Result` and `Optional` types and all their variants
   and methods are public regardless of capitalization.
@@ -1603,7 +1602,7 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
 - Buffers behave as indexable `*T` (for example, `*buffer<T>` is an indexable
   `**T`).
 - Returning a stack-allocated buffer (`buffer<T, N>`, `buffer<T, n>`, or
-  `buffer<T>{…}` literal, including via a buffer-to-buffer cast, ternary, or
+  `buffer<T>{…}` literal, including via a buffer-to-buffer cast, ternary, match expression, or
   bare `return;` with a named result) emits a compiler **warning**; assigning a
   stack buffer view to an outer-scope local also warns. Returning a
   heap-allocated buffer, a stack buffer cast to `*T` (`return buf -> *T;`), or
@@ -2273,6 +2272,8 @@ as a constant length.
   they are evaluated.
 - `sizeof(expr)` does not evaluate `expr`.
 - The ternary evaluates the condition, then exactly one branch.
+- A `match` evaluates its subject once and evaluates only the selected
+  arm, if any (§10.9).
 
 ### 9.2 Arithmetic and bitwise operators
 
@@ -2504,7 +2505,7 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
   (checks each element).
 - Defined types keep their identity in boxes; an alias matches its target.
 - On enums `x.(E.V)` extracts the variant payload and traps on a mismatch
-  (§6.10). Use `match` for conditional extraction.
+  (§6.10). Use `match` or a binding test (§10.5.1) for conditional extraction.
 
 ### 9.9 Address-of and dereference
 
@@ -2659,28 +2660,105 @@ switch ( [ Init ';' ] [ identifier ':' '=' ] Expr '.' '(' 'type' ')' ) {
 ### 10.9 `match`
 
 ```
-MatchStmt = 'match' '(' Expr ')' '{' { Pattern '=>' Statement [ ';' ] } '}' .
-Pattern   = EnumRef '.' identifier
-          | EnumRef '.' identifier '(' Binding { ',' Binding } ')'
-          | EnumRef '.' identifier '{' RecBinding { ',' RecBinding } '}'
-          | EnumRef .                                      (* default arm *)
-EnumRef   = identifier [ TypeArgs ] | qualified name .
-Binding   = identifier | '_' .
-RecBinding = identifier | identifier '=' identifier .     (* alias = field *)
+MatchStmt   = 'match' '(' Expr ')' '{' { ArmHead '=>' Statement [ ';' ] } '}' .
+MatchExpr   = 'match' '(' Expr ')' '{' ValueArm { ',' ValueArm } [ ',' ] '}' .
+ValueArm    = ArmHead '=>' AssignExpr .
+ArmHead     = Pattern { '|' Pattern } | '_' | EnumRef .
+Pattern     = VariantRef [ PayloadPattern ] .
+VariantRef  = [ EnumRef ] '.' identifier | identifier .
+EnumRef     = identifier [ '.' identifier ] [ TypeArgs ] .
+PayloadPattern = '(' Binding { ',' Binding } [ ',' ] ')'
+               | '{' RecBinding { ',' RecBinding } [ ',' ] '}' .
+Binding     = identifier | '_' .
+RecBinding  = identifier [ '=' identifier ] .   (* local name = field name *)
 ```
 
-- The subject must be an enum value; it is evaluated once.
-- Each arm matches by tag. A tuple pattern must list exactly as many bindings as
-  fields (`_` to skip); a fixed-value variant may also be bound with a
-  single-element tuple pattern `E.V(x)`. A record pattern binds named fields
-  (`field` or `alias = field`). A bare variant ignores the payload.
-- Bindings are scoped to the arm.
-- The bare enum name is the default arm (at most one; cannot bind).
-- Duplicate variants are errors. Patterns must be of the same enum (and
-  compatible type arguments). Missing variants with no default produce a
-  **warning**, not an error; if no arm matches at runtime, nothing runs.
-- There is no fallthrough between arms; `break` (including labeled `break L`)
-  exits the `match`.
+At the start of a statement, `match` introduces a statement. In operand
+position it introduces an expression (§3.4). Parenthesize a match expression
+to start an expression statement with it. Arm syntax follows this choice
+even for a single arm. In a value arm, `{…}` is a composite literal and
+an unparenthesized comma after the arm value separates arms.
+
+#### 10.9.1 Patterns and bindings
+
+The subject must have a statically known enum type, with type arguments
+fixed as in §6.10.1. Evaluate it once and retain its value until selection
+and binding finish. Resolve qualified, leading-dot and `use`-bound variant
+references against the same specialization. A lone identifier can denote
+a variant only via a variant binding (§4.4.1). Resolve a name that could
+also denote an enum type by ordinary name lookup. A reference to the
+subject's type alone denotes the legacy default, never a binding.
+
+- Match by tag. A variant without a payload pattern ignores all its fields.
+  A unit variant accepts no payload pattern. A tuple pattern must supply
+  one binding per position, including `_` for each discarded position.
+  A fixed variant takes a single binding for its stored value.
+- A record pattern selects a nonempty subset of fields, in any order.
+  `{cx = x, y}` binds `cx` to the field `x` and `y` to the field `y`.
+  Omitted fields are ignored. Unknown or repeated fields, repeated local
+  names, an incorrect payload form or arity, and nested patterns are errors.
+  A discard introduces no name and can occur more than once.
+- Each named binding is a fresh local initialized by copying the selected
+  payload component with its declared, specialized type (§12). Assigning
+  to a local does not write back to the payload. The arm's implicit scope
+  encloses just its body. Usual shadowing, capture, and cleanup rules apply.
+- `|` separates alternatives only in an arm head. All alternatives must
+  bind the same set of names with identical types (§7.1), independently of
+  position or field order. Discards do not participate. Initialize the
+  shared bindings only from the selected alternative. Thus
+  `.Down(x, y) | .Up(x, y)` is valid for identical coordinate types, but
+  `.Down(x, y) | .Leave` is invalid.
+
+#### 10.9.2 Selection and coverage
+
+Each tag may occur at most once in the entire match, including within
+one arm and across different spellings of the same variant. The default
+is `_ =>` or the existing `EnumRef =>` for the subject type. At most one
+default is allowed. It stands alone, binds nothing, and runs only if no
+variant matches, regardless of its position. A redundant default is allowed.
+
+A match is exhaustive if it has a default or covers every declared variant
+of a nonempty enum. Count inaccessible variants too (§4.5). Diagnostics
+must not disclose their names. Check every arm even if unreachable.
+
+- **Statement.** Incomplete coverage produces a warning. An unmatched
+  value executes no arm. There is no fallthrough. A `break` targeting this
+  match exits it. For §10.10 an exhaustive statement cannot reach its end
+  if every selectable arm transfers control away and no reachable `break`
+  targets the match.
+- **Expression.** Incomplete coverage is a compile-time error. Exactly one
+  arm supplies the value on normal completion. A match expression introduces
+  no jump target. A statement block, a return statement, a void call or a
+  multi-value result cannot supply an arm value.
+
+#### 10.9.3 Type of a match expression
+
+With a known destination type, check each arm independently for assignment
+to that type, including contextual variants, literals and optional wrapping.
+The expression has the destination type. Without one, infer the type of the
+first arm in source order as for `x := expr;` (§5.3), then check every
+remaining arm against it. A first arm requiring context (such as `null` or
+`.Red`) is then an error. There is no search for a common supertype.
+The selected value undergoes the assignment conversion and copy before
+arm storage is released. The result is not a writable location.
+
+```ocean
+enum Input { Down(int, int), Up(int, int), Leave }
+
+func firstCoordinate(event Input) Optional<int> {
+    return match (event) {
+        .Down(x, _) | .Up(x, _) => x,
+        .Leave => .none,
+    };
+}
+
+func isDown(event Input) bool {
+    match (event) {
+        .Down => return true;
+        _ => return false;
+    }
+}
+```
 
 ### 10.10 `return`
 
@@ -2703,9 +2781,9 @@ RecBinding = identifier | identifier '=' identifier .     (* alias = field *)
   enclosing** block. It may not jump into a nested block, loop body, or other
   branch, and may not jump forward over a variable declaration that would be in
   scope at the label.
-- Labeled loops/switches are targets for `break L` / `continue L`.
-- `break` without a label requires an enclosing loop or switch; `continue`
-  requires an enclosing loop.
+- A labeled `break L` may target an enclosing loop, switch or match
+  statement. An unlabeled `break` exits the innermost such statement.
+  `continue` requires an enclosing loop and can target only a loop.
 
 ### 10.12 `panic`, `return panic`, `forward panic`, `defer`
 
@@ -3083,7 +3161,7 @@ library (`os`).
   copies it: passing it as an argument, returning it, storing it in a struct
   field, array, dynamic-array or map element, enum payload, global, or through
   a pointer (`*p = f`), boxing it in an interface, producing it from a
-  ternary, capturing it in an escaping closure, and assigning it from a nested
+  ternary or match expression, capturing it in an escaping closure, and assigning it from a nested
   closure to a variable of an enclosing function. The copy owns a new
   environment holding **deep copies** (§12) of the captured variables' current
   values. Its writes affect only its own environment and persist across its
