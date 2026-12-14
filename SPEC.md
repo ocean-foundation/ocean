@@ -3244,10 +3244,12 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   views inheriting instability) copied into an aligned registration-time
   temporary (§11.3); non-addressable fixed-buffer rvalues and map entries
   copy into an aligned call-scoped temporary (or registration-time temporary
-  for `defer`); unaddressable packed fields of addressable records and
-  addressable read-only fixed buffers (`const`, `*const`, value-parameter,
-  enum-payload) are compile errors (copy to a mutable local or pass a read-only
-  pointer/buffer such as `b -> buffer<const T>` or `&b`), and inside a generic
+  for `defer`); unaddressable packed fields of addressable records (copy to a
+  mutable local) and addressable read-only fixed buffers (`const`, `*const`,
+  value-parameter, enum-payload: copy to a mutable local, pass
+  `b -> buffer<const T>`, or—for `const` and `*const` storage, not
+  value-parameter or enum-payload fields—pass `&b`) are compile errors; and
+  inside a generic
   body read-only or packed storage of type-parameter type `T` copies into an
   aligned call-scoped/defer-registration temporary at `buffer<U, N>`
   specializations. A `buffer<T, N>` unboxed at run time from an `any`,
