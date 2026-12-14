@@ -371,14 +371,15 @@ fixed array type. The same priority applies to `buffer<T, n>`. Every
 array dimension or buffer length written in a `sizeof` type operand
 must be a constant length (§8). For a local variable `n`, both
 `sizeof([n]int)` and `sizeof(buffer<int, n>)` are errors. A length
-in this position cannot contain `try` (§9.12). Neither form of `sizeof`
+in this position cannot contain `try` (§8, §9.12). Neither form of `sizeof`
 evaluates its operand.
 
 In the expression form, use the static storage layout of the result.
 A runtime-sized or length-erased array, a dynamic array and a
 runtime-sized buffer each occupy one pointer-sized reference for
 `sizeof`, including as fields or nested elements. This layout is fixed
-for §8 even though the referenced contents can vary in length.
+for §8 even though the referenced contents can vary in length, unless
+the `sizeof` operand contains `try` (§8).
 For example, `sizeof(x)` for a local `x: [n]int` with nonconstant `n`
 gives `sizeof(*int)`. A statically sized array includes its header and
 elements (§6.5). A statically sized buffer includes its elements (§6.8).
@@ -2594,7 +2595,8 @@ lengths (`[N * 2 + 1]T`); it is a
 compile-time length (`[0]T` is allowed; `buffer<T, 0>` is an error). A type
 cannot contain its own size: `struct S { b buffer<u8, sizeof(S)>; }` is an
 error. A struct's value parameter is never constant, even when a `const`
-global has its name.
+global has its name. An expression containing `try` is never a constant
+length, even inside `sizeof` (§9.12).
 
 A nonconstant length (including `sizeof` of a type parameter) must have
 integer type. In declared storage types, runtime lengths are permitted
@@ -3099,7 +3101,11 @@ Check each `try` in the **innermost function body**, including a method or
 function literal. It is invalid outside a function body, in attributes
 and in enum declarations. In type syntax, allow `try` only in a runtime
 length (§8) of a local variable, an allocation (`[n]T` or `buffer<T, n>`)
-or a cast (`p -> [n]T` or `p -> buffer<T, n>`). For example, with
+or a cast (`p -> [n]T` or `p -> buffer<T, n>`). Because any expression
+containing `try` is nonconstant (§8), lengths such as `sizeof(try o)` or
+`sizeof(p -> [try o]int)` are runtime lengths: valid in those three
+positions, and rejected wherever a constant length is required (such as
+`type`, `sizeof(Type)` or a composite literal). For example, with
 `n: Optional<int>` in a function with no results, `xs: [try n]int;`
 returns on absence before allocating `xs`. In a function returning
 `Optional<[]int>`, `return [try n]int;` returns `none` on absence and
