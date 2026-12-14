@@ -1731,7 +1731,8 @@ local declarations or `use` bindings. No search across enums is performed.
 
 - A typed initializer, assignment target, parameter, result position, or
   typed composite slot supplies its expected type. Map keys include
-  indexing and deletion operands as well as literal keys (§6.9). A constructor supplies the specialized types of its payload slots,
+  indexing and deletion operands as well as literal keys (§6.9).
+  A constructor supplies the specialized types of its payload slots,
   so `return .error(.InvalidPath);` works for `Result<File, FileError>`
   when `FileError` implements `Error` and declares a visible unit variant
   `InvalidPath`. Parentheses preserve context.
@@ -2593,8 +2594,8 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
   (`draw({1, 2})`, `ps.append({x: 1})`, `E.V({1, 2})`), `return` values,
   `switch` cases (`case {1, 2}:` against a struct), map keys (`m[{1, 2}]`,
   `delete(m, {1, 2})`), match arms with an assignment destination (§10.9.3),
-  ternary branches with a destination (§9.11), and an operand whose other
-  operand is typed
+  ternary branches with an assignment destination (§9.11), and, absent
+  such a destination, an operand whose other operand is typed
   (`p == {1, 2}`, `cond ? p : {0, 0}`). Beside an array, `+` adds the literal as
   an element when the elements are structs, arrays, or maps (as `+=` does), and
   a literal beside a fixed array is a fixed array sized by its own entries
@@ -2690,16 +2691,24 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 
 ### 9.11 Ternary
 
-In `c ? a : b`, `c` must be `bool`. With an `Optional<T>` destination,
-check both branches independently for assignment to that optional and
-give the expression that type. Thus `n: Optional<int> = c ? 3 : .none;`
-works in either branch order. Otherwise resolve contextual variants
-(§6.10.1), then apply the following rule.
+In `c ? a : b`, `c` must be `bool`. Check both branches, but evaluate
+only the selected branch. Each must supply one value.
 
-`b` must be assignable to `a`'s type (or, if
-either is `*void`, both are treated as `*void`; if `a` is `null`, `b` must have
-a nullable type — `Optional<T>`, interface, `any`, or union — and the result
-has `b`'s type).
+- With an assignment destination (§7.2), check each branch independently
+  for assignment to that type, just as for a match expression (§10.9.3).
+  The expression has the destination type. For example, both literals
+  in `xs: []int = c ? {1, 2} : {3};` denote dynamic arrays. In
+  `n: Optional<int> = c ? 3 : .none;`, only the first branch wraps a value.
+- Otherwise, first resolve contextual variants (§6.10.1). An enum supplied
+  only for lookup does not impose an assignment destination. An untyped
+  composite literal takes its type from an independently typed opposite
+  branch when available (§9.6). Use the usual default types for literals
+  still without a context (§7.4, §9.6).
+- In this latter case, the result has the type of `a` and `b` must be
+  assignable to it, with two exceptions. If `a` is `null`, `b` must supply
+  a type that accepts `null` and the result has that type. If either branch
+  is a void pointer, both must be convertible to a common void pointer
+  under §6.4. The result is read-only if either branch requires it.
 
 ### 9.12 `try`
 
