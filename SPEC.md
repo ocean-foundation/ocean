@@ -2418,6 +2418,21 @@ as a constant length.
   applies at defer registration (§11.3). A failure in the callee or receiver
   skips every argument. For instance, `(try f)(i++);` leaves `i` unchanged
   if `f` is an absent optional function.
+- For an index, evaluate the base before the index or key. For a slice,
+  evaluate the base, lower bound and upper bound in that order, skipping
+  omitted bounds. Evaluate each once and retain the base value (§12)
+  before evaluating the bounds. Check slice bounds after both bounds are
+  available. If `try` returns while evaluating the lower bound, the upper
+  bound and the slice check do not run.
+- Evaluate composite and variant initializers in source order, a map key
+  before its value. Field declaration order does not reorder expressions.
+- Complete each implicit conversion and retain the converted value as
+  part of evaluating that expression, before moving on to the next one.
+  For one call supplying several values, convert them in result order
+  after the call. This applies equally to arguments, initializers,
+  simultaneous assignment and return. Delaying the stores does not delay
+  conversion failures. Thus in `return a, try o;`, if converting `a` to the
+  first result type traps, `o` is never evaluated.
 - `sizeof(expr)` does not evaluate `expr`.
 - The ternary evaluates the condition, then exactly one branch.
 - A `match` evaluates its subject once and evaluates only the selected
@@ -2802,8 +2817,8 @@ expression and statement. Earlier side effects remain, later operands are
 skipped, and no pending store, call or defer registration waiting on that
 value takes place. This includes failure in a target expression of a
 simultaneous assignment (§10.2). Return expressions and initializer lists
-evaluate left to right. Evaluate all explicit result expressions before
-assigning any named result slots.
+evaluate and convert left to right (§9.1). Finish all explicit result
+expressions and their conversions before assigning any named result slots.
 
 Apply normal return-value copying, registered defers (including changes
 to named results), and scope cleanup (§10.10, §11.3, §12). The return is
@@ -2835,8 +2850,8 @@ discard the results.
   `try` in the target skips the right operand. Failure on either side skips
   the store.
 - **Simultaneous assignment** `a, b = e1, e2` proceeds in three phases.
-  First evaluate and retain the right-hand values left to right. A single
-  multi-result call can supply them all. Counts must match. Then evaluate
+  First evaluate, convert and retain the right-hand values left to right
+  (§9.1). A single multi-result call can supply them all. Counts must match. Then evaluate
   the targets left to right, capturing each base, pointer, index and map
   key expression once. Finally perform the stores left to right. `_`
   discards its value. A failure of `try` in either of the first two phases
@@ -3156,7 +3171,8 @@ func isDown(event Input) bool {
   their current values).
 - `return e1, …, en;` with exactly one value per result (or one multi-result
   call).
-- Return expressions are evaluated (and copied) before deferred calls run.
+- Evaluate, convert and copy return values in §9.1 order before deferred
+  calls run.
   A failure of `try` supplies its own return as specified in §9.12.
 - If a value-returning function can reach the end of its body, the compiler
   issues a **warning** and the function returns zero values (named results:
