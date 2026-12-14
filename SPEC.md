@@ -2111,11 +2111,12 @@ TypeParam     = identifier [ Constraint ] [ '=' Type ] .
   specialization (monomorphization).
 - Generic bodies are checked once, universally: every operation must be valid
   for every type the constraint admits (§9.2). `==`/`!=` are always available.
-  Resolve names, complete omitted arguments, choose implicit conversions
-  and explicit casts to optionals (§7.5), and select `try` rules **in the
-  generic body** using the declared static types. Specialization substitutes types
-  into those decisions. It cannot introduce or remove a conversion or
-  change which return rule applies because two types now coincide.
+  Resolve names, complete omitted arguments, choose implicit conversions,
+  array/string `+` interpretations (§9.3.3) and explicit casts to optionals
+  (§7.5), and select `try` rules **in the generic body** using the declared
+  static types. Specialization substitutes types into those decisions. It
+  cannot introduce or remove a conversion or change which return rule
+  applies because two types now coincide.
 
 For example, `Pair<int>` below denotes `Pair<int, int>`. The call
 `identity(1)` uses the declared default even if its result is assigned to
@@ -2827,10 +2828,11 @@ parameter may differ, so the operation must be valid for all admitted pairs
 (and distinct operands involving a `~T` constraint cannot mix, because
 distinct defined types are incompatible).
 
-For a **non-comparison binary operation involving a type parameter** where
-neither operand is a boxed type-list value (§7.3), all admitted pairs must
-also determine one static result type in the generic body, chosen in this
-order:
+For a **non-comparison binary operation involving a type parameter** (other
+than §9.3.3 array/string `+` with a concrete array or `string` operand, and
+where neither operand is a boxed type-list value, §7.3), all admitted pairs
+must also determine one static result type in the generic body, chosen in
+this order:
 
 1. the shared type parameter when both operands have the same type parameter
    and every admitted type produces that same type;
@@ -2892,10 +2894,11 @@ unrelated struct is an error).
 - For a string result in `s + e`, `e + s` or `s += e`, require `s` to
   have type `string` independently. Type `e` independently too, except
   that a direct integer or character literal can take type `i8` (§7.4).
-  Concatenate if `e` has type `string` or add one byte if its value is
-  assignable to `i8`. Both operations yield `string`. These are the only
-  choices for a string target of `+=`. For binary `+`, if neither works,
-  the string can still be an operand of array addition below.
+  Concatenate if `e` has type `string` (or is a type parameter admitting
+  only `string`) or add one byte if its value is assignable to `i8` (§7.2).
+  Both operations yield `string`. These are the only choices for a string
+  target of `+=`. For binary `+`, if neither works, the string can still
+  be an operand of array addition below.
 - In particular, a string operand gives a ternary or match no assignment
   destination. With `s: string` and `b: []i8`, `s + (c ? "x" : b)` works
   because the ternary itself converts `b` to `string` (§9.11).
@@ -2954,6 +2957,21 @@ conversions. For example, `[][]i8{} + s` appends a byte array and
    Make the choice at compile time. Only the chosen interpretation
    contributes diagnostics or runtime evaluation. Reject the operation if
    no interpretation works for either permitted choice of `A`.
+
+When either operand of `+` or `+=` is a concrete fixed or dynamic array or
+`string`, select the §9.3.3 interpretation (string concatenation, byte
+append, array concatenation or one-element append) **once in the generic
+body** using the declared static types and §7.2 assignability (§6.15);
+specialization never switches between element append and concatenation (or
+between string concatenation and byte append), and these operations do not
+fall through to §9.2's per-pair checking. For example, in
+`func push<T>(xs []any, x T) []any { return xs + x; }`, `T` is assignable
+to `any` but not `[]any`, so `push<[]any>([]any{1}, []any{2, 3})` appends
+one element (`len == 2`); `func add<T []int | int>(xs []int, x T) []int
+{ return xs + x; }` and `func cat<T string | i8>(s string, x T) string
+{ return s + x; }` are compile-time errors. Only `+` where neither operand
+is a concrete array or `string` (such as `a + b` for `T string | []int`)
+uses §9.2's type-parameter rules.
 
 For `colors: [2]Color`, `colors + .Red` appends one color. With
 `a: [2]Optional<int>`, both `a + 3` and `a + {3}` produce a
