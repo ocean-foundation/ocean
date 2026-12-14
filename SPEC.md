@@ -1778,13 +1778,14 @@ local declarations or `use` bindings. No search across enums is performed.
   operand or binding test subject supplies the lookup type for its variant
   references (§10.9, §10.5.1). For example, `e.(.V)` is the same trapping
   extraction as `e.(E.V)`.
-- A ternary passes an expected enum to both result branches. Without one,
-  an independently typed enum branch can supply the other with a lookup
-  type. Apply §9.11 for branch conversions. A lookup type on a match
-  expression can resolve variants in its first arm (§10.9.3). Neither
-  form turns lookup alone into an assignment destination. Context does
-  not flow backwards through a call, field access, cast or other operation
-  to infer its operand's enum.
+- A ternary passes an expected enum to both result branches. Without an
+  outer assignment destination or expected enum, an independently typed
+  enum branch can supply the other with a lookup type. Apply §9.11 for
+  branch conversions. A lookup type on a match expression can resolve
+  variants in its first arm (§10.9.3). Neither form turns lookup alone
+  into an assignment destination. Context does not flow backwards
+  through a call, field access, cast or other operation to infer its
+  operand's enum.
 - The enum and its arguments must be known statically after alias resolution
   and default expansion. Arguments may themselves be in-scope type
   parameters. An interface, an unspecialized family or a type parameter
