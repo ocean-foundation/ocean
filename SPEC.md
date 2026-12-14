@@ -2395,10 +2395,11 @@ A constraint is a union of terms `T1 | T2 | ~T3`.
 - A type list may be used directly as a parameter or result type
   (`func f(x, y int | float) int | float`). Such a value is boxed; operations
   dispatch on its runtime type. These rules also govern binary operations
-  where one operand is a boxed type-list value and the other is a type
-  parameter (§9.2), except that `+` and `+=` with a concrete fixed or
-  dynamic array or `string` operand always follow §9.3.3 without falling
-  through to runtime type-list dispatch. Comparisons have type `bool`. The static type
+  where one operand is a boxed type-list value and the other is or contains
+  a type parameter (§9.2), except that `+` and `+=` where either operand's
+  static type is a fixed or dynamic array (including parameterized array
+  types such as `[]T` or `[N]T`) or `string` always follow §9.3.3 without
+  falling through to runtime type-list dispatch. Comparisons have type `bool`. The static type
   of any other operation is the §9.2 result when that result is identical for
   every admitted pair of members (so
   for `a varuint(4) | varuint(8)` and `b varuint(16)`, `a + b` is `varuint(16)`);
@@ -2917,8 +2918,9 @@ because distinct defined types are incompatible).
 
 For a **non-comparison binary operation involving a type parameter** (where
 at least one operand's static type is or contains a type parameter, other
-than §9.3.3 array/string `+` with an array or `string` operand, and where
-neither operand is a boxed type-list value, §7.3), all admitted substitutions
+than §9.3.3 array/string `+` where an operand's static type is a fixed or
+dynamic array or `string`, and where neither operand is a boxed type-list
+value, §7.3), all admitted substitutions
 must also determine one static result type in the generic body, chosen in
 this order:
 
@@ -2939,9 +2941,10 @@ Otherwise the operation is a compile-time error. For example, with
 With `T u8 | f32`, `x + -1` is an error because `u8 + int` yields `int`
 while `f32 + int` yields `f32`; with `T i8 | varint(128)`, `x + 128` is an
 error because `i8 + int` yields `int` while `varint(128) + int` yields
-`varint(128)`. Outside §9.3.3 array/string `+` with an array or `string`
-operand, if either operand is a boxed type-list value—even when the other
-is or contains a type parameter—§7.3 applies instead.
+`varint(128)`. Outside §9.3.3 array/string `+` where an operand's static
+type is a fixed or dynamic array or `string`, if either operand is a boxed
+type-list value—even when the other is or contains a type parameter—§7.3
+applies instead.
 
 ### 9.3 Comparison operators
 
@@ -3049,23 +3052,27 @@ conversions. For example, `[][]i8{} + s` appends a byte array and
    contributes diagnostics or runtime evaluation. Reject the operation if
    no interpretation works for either permitted choice of `A`.
 
-When either operand of `+` or `+=` is a concrete fixed or dynamic array or
-`string`, select the §9.3.3 interpretation (string concatenation, byte
-append, array concatenation or one-element append) **once** using the
-declared static types and §7.2 assignability (§6.15); specialization never
-switches between element append and concatenation (or between string
-concatenation and byte append), and these operations do not fall through
-to §9.2's type-parameter rules or §7.3's runtime type-list dispatch. For
-example, in `func push<T>(xs []any, x T) []any { return xs + x; }`, `T` is
-assignable to `any` but not `[]any`, so
-`push<[]any>([]any{1}, []any{2, 3})` appends one element (`len == 2`), and
-likewise `xs + u` with `u: []any | int` appends one boxed element;
+When either operand's static type in `+` or `+=` is a fixed or dynamic
+array (including parameterized array types such as `[]T` or `[N]T`) or
+`string` (as opposed to a type parameter or boxed type list), select the
+§9.3.3 interpretation (string concatenation, byte append, array
+concatenation or one-element append) **once** using the declared static
+types and §7.2 assignability (§6.15); specialization never switches
+between element append and concatenation (or between string concatenation
+and byte append), and these operations do not fall through to §9.2's
+type-parameter rules or §7.3's runtime type-list dispatch. For example, in
+`func push<T>(xs []any, x T) []any { return xs + x; }`, `T` is assignable
+to `any` but not `[]any`, so `push<[]any>([]any{1}, []any{2, 3})` appends
+one element (`len == 2`), and likewise `xs + u` with `u: []any | int`
+appends one boxed element; `func pushT<T>(xs []T, x T) []T { return xs + x; }`
+appends one element and `[2]T + [3]T` produces `[5]T`;
 `func add<T []int | int>(xs []int, x T) []int { return xs + x; }`,
 `func cat<T string | i8>(s string, x T) string { return s + x; }`, and the
 same forms with boxed `[]int | int` or `string | i8` are compile-time
-errors. Only `+` where neither operand is a concrete array or `string`
-(such as `a + b` for `T string | []int` or boxed type-list operands) uses
-§9.2's type-parameter rules or §7.3's boxed type-list dispatch.
+errors. Only `+` where neither operand's static type is a fixed or dynamic
+array or `string` (such as `a + b` for `T string | []int` or boxed
+type-list operands) uses §9.2's type-parameter rules or §7.3's boxed
+type-list dispatch.
 
 For `colors: [2]Color`, `colors + .Red` appends one color. With
 `a: [2]Optional<int>`, both `a + 3` and `a + {3}` produce a
