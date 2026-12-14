@@ -1513,7 +1513,7 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   `buffer<T>{…}` literal, including via a buffer-to-buffer cast, ternary, or
   bare `return;` with a named result) emits a compiler **warning**; assigning a
   stack buffer view to an outer-scope local also warns. Returning a
-  heap-allocated buffer, a stack buffer cast to `*T` (`return buf -> *T;`), or
+  heap-allocated buffer, a stack buffer cast to `*T` (`return buf -> (*T);`), or
   its address (`return &buf;` of type `*buffer<T>`) does **not** warn.
 - `buffer` — the family of all buffers; only usable as a constraint or
   parameter type; must be narrowed (type switch) before indexing.
