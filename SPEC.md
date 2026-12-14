@@ -1029,15 +1029,15 @@ Structs cannot be indexed.
   where the hardware has it (x87 for `f80`) and otherwise calls the C
   toolchain's soft-float routines (compiler-rt or libgcc, such as `__addtf3`),
   which a WebAssembly host must supply.
-- Arithmetic on `f16` and `bf16` is done in `f32` and each result is rounded
-  back to the operand type (correctly rounded, as `f32` holds every exact
-  sum, difference, product and quotient of 16-bit values before rounding);
-  comparisons compare the exact values.
+- When both operands are `f16` or both are `bf16`, arithmetic is done in
+  `f32` and each result is rounded back to the operand type. Comparisons
+  compare the exact values.
 - Mixing float types in an operation gives the wider type (`f16` with `f32`
   is `f32`, `float` with `f80` is `f80`, `f80` with `f128` is `f128`); `f16`
-  with `bf16` gives `f32`, which holds both exactly. An untyped float literal
-  beside an `f80` or `f128` operand takes that type (keeping its precision),
-  while beside a narrower float it is a `float`.
+  with `bf16` gives `f32`, which holds both exactly. In a non-assigning
+  binary operation, an untyped floating literal beside an `f80` or `f128`
+  operand takes that type. Beside a narrower float it is a `float`
+  (§7.4).
 - Arithmetic on integers **wraps** modulo 2ⁿ of the operation's type.
 
 #### 6.2.1 Parameterized integers: `varint(n)` and `varuint(n)`
@@ -2321,8 +2321,10 @@ in every assignment destination (§7.2), including a map key, switch case,
 match arm or optional payload. A floating literal used directly as the
 operand of an explicit cast to a floating type takes the cast type.
 For a cast to an optional of a floating type it takes the payload type
-(§7.5). Parentheses preserve both contexts. For instance, `1e400 -> f128` is finite
-and `0.1 -> f128` has the same value as `x: f128 = 0.1;`. Otherwise a
+(§7.5). Parentheses preserve both contexts. For instance, `1e400 -> f128`
+is finite and `0.1 -> f128` has the same value as `x: f128 = 0.1;`.
+A direct floating literal on the right of a compound assignment to a
+floating target takes the target type (§9.2). Otherwise a
 binary `f80` or `f128` operand supplies its type to a floating literal on
 the other side (§6.2). In the absence of these contexts the literal
 defaults to `float`. Round and check range at the selected precision
@@ -2541,8 +2543,10 @@ as a constant length.
 
 **Result type of numeric binary operators** (non-assigning):
 
-- If either operand is floating: the result is the floating type (if both are
-  floating and differ, `float`). Integer operands are converted.
+- With one floating operand, convert the integer operand to the floating
+  type and use that result type. With two floating operands, use their
+  common type if identical or the wider type from §6.2, including `f32`
+  for the combination of `f16` and `bf16`.
 - Both integers of the identical type: that type (`varint(4) + varint(4)` is
   `varint(4)`).
 - Same signedness, different widths: the wider operand's type (`i32 + i16` is
@@ -2582,15 +2586,15 @@ Semantics:
   defined on floats).
 - `bool` supports only `!`, `&&`, `||`, `==`, `!=`.
 
-**Compound assignment** `x op= y` evaluates `x` once. Subject to the
-collection and pointer rules below, it is valid exactly when
+**Compound assignment** `x op= y` evaluates `x` once. First type a direct
+numeric literal `y` against the numeric target type when assignable
+(§7.2, §7.4). Thus `x: u8; x += 1;` and `a: f32; a += 1.5;` are valid.
+Subject to the collection and pointer rules below, it is valid exactly when
 `x op y` is valid and its result type is assignable to `x`'s type (§7.2); the
 result is stored in `x`. So `x: i32` accepts `x += y` for `y: i16` (`i32 + i16`
 is `i32`), and `x: u16` accepts `x += y` for `y: u8`, but `x: u8` rejects
 `x += y` for `y: u16` (`u8 + u16` is `u16`), as does `x: varint(64)` with
-`y: varuint(64)` (the result is `varint(65)`) and `x: f32` with `y: float`. A
-numeric literal operand takes `x`'s numeric type when it fits, so
-`x: u8; x += 1` is valid.
+`y: varuint(64)` (the result is `varint(65)`) and `x: f32` with `y: float`.
 String, array, and pointer compound assignments follow §6.3, §9.3.3, and §6.4.
 
 **Increment/decrement** `x++`, `x--`, `++x`, `--x` require a writable numeric
