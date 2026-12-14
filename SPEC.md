@@ -2548,9 +2548,10 @@ A constraint is a union of terms `T1 | T2 | ~T3`.
   pair results, so every runtime value is one of its terms
   (`varuint(4) | varint(8)` plus `varuint(16)` has type `varuint(16)|varint(17)`:
   a `varuint(4)` operand gives a `varuint(16)`, a `varint(8)` operand a
-  `varint(17)`). A pair
-  result that cannot be written as a type-list term (for example a defined
-  type or an array) makes the result `any`. When at least one operand is a
+  `varint(17)`). When the distinct pair results are unbounded (for example from
+  a `~T` or family term) or include a type that cannot appear as a type-list
+  term (such as a runtime-sized array `[n]T` or a parameter-dependent dynamic
+  array, §6.6), the result is `any`. When at least one operand is a
   boxed type-list value and either operand's static type is or contains a
   type parameter, check validity across all admitted substitutions (binding
   every occurrence of the same type parameter to one identical admitted
@@ -2565,7 +2566,8 @@ A constraint is a union of terms `T1 | T2 | ~T3`.
   `x + u` with `T i16 | i32`, `x: T`, `u: i8 | i16`); (3) otherwise, a
   boxed type list of the distinct pair results across all admitted
   substitutions, or `any` if that set is unbounded or includes a type that
-  cannot be written as a type-list term. In either case, order the terms
+  cannot appear as a type-list term (such as a runtime-sized array `[n]T` or a
+  parameter-dependent dynamic array, §6.6). In either case, order the terms
   of a synthesized boxed type list deterministically by iterating the left
   operand's expanded terms in source order as the outer loop and the right
   operand's expanded terms in source order as the inner loop (expanding
