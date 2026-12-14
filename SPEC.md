@@ -2319,8 +2319,9 @@ A floating-point literal, optionally negated, takes the expected floating
 type (`f16`, `bf16`, `f32`, `float`, `f80` or `f128`, subject to §6.2)
 in every assignment destination (§7.2), including a map key, switch case,
 match arm or optional payload. A floating literal used directly as the
-operand of an explicit cast to a floating type takes the cast type,
-including through parentheses. For instance, `1e400 -> f128` is finite
+operand of an explicit cast to a floating type takes the cast type.
+For a cast to an optional of a floating type it takes the payload type
+(§7.5). Parentheses preserve both contexts. For instance, `1e400 -> f128` is finite
 and `0.1 -> f128` has the same value as `x: f128 = 0.1;`. Otherwise a
 binary `f80` or `f128` operand supplies its type to a floating literal on
 the other side (§6.2). In the absence of these contexts the literal
@@ -2366,25 +2367,33 @@ when any of the following hold:
 - `p->buffer<T, n>` restores a length on a buffer view; `p->[n]T` views a buffer as
   an array of length `n`.
 
-**Casts to an optional.** For a destination `Optional<U>`, first type
-the operand independently of the cast. In particular, type a ternary
-or match without an outer destination (§9.11, §10.9.3) and an untyped
-composite literal standalone (§9.6). The cast supplies no enum lookup
-context (§6.10.1), so `.none -> (Optional<int>)` is invalid. Only a direct
-`null` or numeric literal (including character literals and optional
-negation as in §7.4) retains its literal status for case 3. Parentheses
-do not affect these rules. After resolving aliases, select the first
-applicable case.
+**Casts to an optional.** For a destination `Optional<U>`, keep a direct
+`null` or numeric literal untyped until case 3, including character
+literals and optionally negated numbers (§7.4). Parentheses preserve
+literal status. Type every other operand independently of the cast.
+In particular, type a ternary or match without an outer destination
+(§9.11, §10.9.3) and an untyped composite literal standalone (§9.6).
+The cast supplies no enum lookup context (§6.10.1), so
+`.none -> (Optional<int>)` is invalid. After resolving aliases, select
+the first applicable case.
 
 1. Identity preserves the tag and payload.
 2. If the source has the destination as its underlying type (following
    all intervening definitions), convert the representation and preserve
    the tag and payload. This case includes identity when checking a
    constraint covering both the optional and types defined over it.
-3. Otherwise apply §7.2.1 if a single assignment rule works for every
-   admitted substitution. A literal `null` gives `none`. Wrapping an
-   interface payload does not unbox it.
+3. A direct `null` gives `none`. Otherwise wrap the source as one
+   argument to `Optional<U>.value` (§7.2.1). Use `U` for any remaining
+   literal typing before defaulting or rounding. Require an implicit
+   conversion to `U` valid for every admitted substitution, with no
+   further implicit wrapping. Keep an already typed operand's type
+   when determining that conversion.
 4. Otherwise the cast is a compile-time error.
+
+Thus `255 -> (Optional<u8>)` holds a present `u8` and
+`1e400 -> (Optional<f128>)` rounds directly to `f128`.
+`{1, 2} -> (Optional<[]int>)` fails because the standalone literal
+has type `[2]int`, which is not assignable to `[]int`.
 
 With `a: any`, `(c ? null : a) -> (Optional<any>)` wraps an `any`
 value even when `c` is true. The result then holds a present null
