@@ -1045,10 +1045,8 @@ Structs cannot be indexed.
   compare the exact values.
 - Mixing float types in an operation gives the wider type (`f16` with `f32`
   is `f32`, `float` with `f80` is `f80`, `f80` with `f128` is `f128`); `f16`
-  with `bf16` gives `f32`, which holds both exactly. In a non-assigning
-  binary operation, an untyped floating literal beside an `f80` or `f128`
-  operand takes that type. Beside a narrower float it is a `float`
-  (§7.4).
+  with `bf16` gives `f32`, which holds both exactly. Type an untyped
+  floating literal by §7.4 before applying these rules.
 - Arithmetic on integers **wraps** modulo 2ⁿ of the operation's type.
 
 #### 6.2.1 Parameterized integers: `varint(n)` and `varuint(n)`
@@ -2366,17 +2364,24 @@ range (§2.6). Parentheses preserve these contexts.
 - A direct cast to a type parameter, as in `0.1 -> T`, follows the
   optional cast rules (§7.5) if the parameter guarantees a built-in
   optional. Otherwise it first types the literal as `float` and then
-  performs the cast, even if the
-  constraint admits only floating types. For `T f32 | f128`, the `f128`
+  performs the cast, even if the constraint admits only floating types.
+  For `T f32 | f128`, the `f128`
   specialization therefore widens a binary64 value. A direct return of
   `0.1` to a result of type `T` uses the assignment rule above.
 - For a direct floating literal on the right of a compound assignment
   (§9.2), apply the same literal typing, range and rounding rules as for
   assignment to the target. This includes type parameters admitting only
   built-in floating types. For instance, `x += 0.5;` is valid for `x: T`
-  with `T f32 | f128`. In non-assigning binary operations an `f80` or
-  `f128` operand supplies its type to a floating literal on the other
-  side (§6.2).
+  with `T f32 | f128`.
+- In non-assigning numeric binary operations, including comparisons,
+  a typed built-in floating operand supplies its type to a direct
+  floating literal on the other side. A type parameter `T` supplies
+  `T` if it admits only built-in floating types. Choose this rule in
+  the generic body, check range for every admitted type and round to
+  the selected precision at specialization (§6.15). Thus for `x: T`
+  with `T f32 | f128`, `x == 0.1` compares at the precision of `T`,
+  and `x + 1e400` fails the range check for `f32`. With `T f80 | f128`
+  on an x86 target, `x + 1e400` is valid.
 - In the absence of these contexts the literal defaults to `float`.
 
 String literals are `string`.
