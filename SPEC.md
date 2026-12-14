@@ -1770,11 +1770,12 @@ local declarations or `use` bindings. No search across enums is performed.
   when `FileError` implements `Error` and declares a visible unit variant
   `InvalidPath`. Parentheses preserve context.
 - Distinguish an **assignment destination** (§7.2) from an enum supplied
-  for **variant lookup alone**. In `==` and `!=`, an independently typed
-  enum operand supplies its enum to the other operand for lookup alone.
-  This resolves omitted qualifiers or arguments without making either
-  operand assignable to the other or inserting an optional wrapper.
-  If both operands require such context the comparison is invalid.
+  for **variant lookup alone**. In `==` and `!=`, a non-deferring
+  independently typed enum operand supplies its enum to a default-deferring
+  sibling operand (classified below) for lookup alone. This resolves
+  omitted qualifiers or arguments without making either operand assignable
+  to the other or inserting an optional wrapper. If both operands require
+  such context the comparison is invalid.
 - A value switch supplies a destination to ordinary case expressions and
   a lookup type to bare selectors (§10.7). A match subject, extraction
   operand or binding test subject supplies the lookup type for its variant
@@ -1816,7 +1817,13 @@ local declarations or `use` bindings. No search across enums is performed.
   A default-deferring operand or branch yields to a sibling that
   independently has a non-deferring concrete enum type, regardless of
   operand order (passing that enum as an outer lookup type into
-  parentheses, ternaries and `match` first arms). Fall back to defaults
+  parentheses, ternaries and `match` first arms). Sibling lookup supplies
+  an outer lookup type **only** to default-deferring expressions—for
+  example, with `c: Color` and `o: Optional<Color>`, `flag ? .none : c`
+  has a non-deferring enum branch `c` and does not yield to `o` in
+  `(flag ? .none : c) == o` (whereas `flag ? .none : .value(c)` does, and
+  `flag ? .none : c` still works under an `Optional<Color>` assignment
+  destination). Fall back to defaults
   (§6.15) only when neither side supplies a non-deferring concrete enum
   type; if one side defaults to a concrete enum type, that type can supply
   lookup context to a leading-dot sibling. For example, given
