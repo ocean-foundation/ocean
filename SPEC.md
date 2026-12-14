@@ -2273,16 +2273,21 @@ of a defined type. For example, given `type Count int;`, assigning
 `boxed: any = 5->Count;` stores a `Count` that can be recovered with
 `boxed.(Count)`.
 
-Integer **literal** values (an integer literal, optionally negated) are
-additionally assignable to any integer type whose range contains the value, and
-to any floating type (they become float literals). Literals out of range are an
-error ("integer literal is out of range"). An integer literal of any width
-becomes a float rounded once, to nearest-even, directly to the destination width.
-A literal too large for that width becomes infinity with a warning ("integer
-literal is out of range for `f16`/`bf16`/`f32`/`f64` and becomes infinity; cast it with
-`->f64` if that is intended"); this also applies to an explicit `->f32` cast.
-An explicit `->f64` (or `->float`) cast suppresses the warning. An untyped
-literal does not convert to a defined type.
+Integer and character **literal** values (including optionally negated
+integer literals) are additionally assignable to any built-in integer type
+whose range contains the value, to any built-in floating type (they become
+float literals), and to any built-in `complex<U>` type (converting to its
+floating part type `U` with a zero imaginary part, §6.2.2). Literals out
+of range for an integer type are an error ("integer literal is out of
+range"). An integer or character literal of any width becomes a float (or
+complex real part) rounded once, to nearest-even, directly to the
+destination floating width. A literal too large for that width becomes
+infinity with a warning ("integer literal is out of range for
+`f16`/`bf16`/`f32`/`f64` and becomes infinity; cast it with `->f64` if
+that is intended"); this also applies to an explicit `->f32` cast (or
+complex cast with non-`f64` part type). An explicit `->f64` (or `->float`
+or `->complex128`) cast suppresses the warning. An untyped literal does
+not convert to a defined type.
 
 An `any` value is **not** implicitly assignable to an array, dynamic array, or
 map destination; use an assertion.
