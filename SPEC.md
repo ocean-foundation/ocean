@@ -1701,7 +1701,9 @@ Field      = identifier { ',' identifier } Type .
   - record: `E.V{x: 1, y: 2}` (or positional; all fields must be initialized)
   - fixed: `E.V` (the variant's fixed payload is evaluated on construction)
   - A bare generic enum qualifier uses the matching expected specialization
-    when available (e.g. `return Result.value(42);`). Otherwise apply §6.15.
+    when available (e.g. `return Result.value(42);`). In an optional
+    assignment destination, check for a matching qualifier as in §7.2.1
+    before applying defaults (§6.15).
   - A tuple or record variant without construction is valid only as a
     selector (comparison, switch case, extraction, pattern or `use` item).
 - **Selector comparison.** Comparing an enum value with a bare variant
@@ -2238,16 +2240,26 @@ Where a value must be assignable to `Optional<T>`, including a function
 result, apply the following rules in order.
 
 1. A literal `null` denotes `none`. An expression already of the destination
-   type retains its tag and payload. Check contextual variant references
-   against that optional (§6.10.1) and contextually typed ternaries and
-   matches against the destination (§9.11, §10.9.3) before considering a
-   wrapper.
+   type retains its tag and payload. Resolve a leading dot or a bare
+   qualifier naming the built-in optional against that outer optional
+   only (§6.10.1). Check contextual ternaries and matches against the
+   destination (§9.11, §10.9.3) before considering a wrapper.
 2. Otherwise check the source as a single argument to
    `Optional<T>.value`, using `T` for literal typing and ordinary implicit
-   conversions. Disable further implicit wrapping for that same argument.
+   conversions. For a bare generic qualifier naming a different enum,
+   take the specialization from `T` if it names that enum, otherwise
+   apply §6.15. The same rule applies to the qualifier retained by a
+   `use` binding. Look through at most this one optional layer. Disable
+   further implicit wrapping for that same argument.
    Success constructs one present value, evaluating the source once.
    Failure is a compile-time error. A typed null interface, for instance,
    can be a present interface value.
+
+For an `Optional<Result<int>>` return type, `return Result.error("bad");`
+constructs a present `Result<int, string>` holding an error. So does
+`return error("bad");` after `use Result.error;`. A leading dot still
+selects from the outer optional, so `return .error("bad");` is invalid.
+The explicit form is `return .value(.error("bad"));`.
 
 Apply these rules independently at each destination, including each
 parameter, field and explicit payload slot. No wrapping is inferred in
