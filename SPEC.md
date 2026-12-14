@@ -3242,7 +3242,10 @@ branch.
    (preserving parentheses and unary `-` on numbers, §7.4), type both as
    `float` if either is a floating literal; otherwise default each per §2.5
    and use their identical type or §9.2 numeric result type (rejecting if
-   the result exceeds 8,388,608 bits).
+   the result exceeds 8,388,608 bits), converting each defaulted branch to
+   that result type using §9.2's integer widening and mixed-signedness
+   bit-reinterpretation rules rather than §7.2 assignability. Thus
+   `false ? 1 : 18446744073709551615` has type `int` and value `-1`.
 5. If only `a` is a direct untyped numeric or character literal and `b`
    independently has a built-in integer, floating or `complex<U>` type (or
    a type parameter admitting only such types), use `b`'s type as the
