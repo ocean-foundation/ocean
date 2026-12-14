@@ -3820,7 +3820,7 @@ forward-referenced globals. Runtime-sized buffer globals are rejected.
 |---|---|
 | Array/dynamic array/string index out of range; invalid slice bounds; `remove`/`pop` on invalid index/empty | fatal error, e.g. `Array index out of bounds: index I, length N`, with source location and call trace; exit 1 (not recoverable) |
 | `.data` literal longer than the array | fatal error `Array data literal too large: literal length L exceeds array length N` + location + trace; exit 1 |
-| Calling an uninitialized function value | `Panic: call of an uninitialized function`; recoverable |
+| Calling an uninitialized function value or a zero-valued (`0x0`) `extern func` | `Panic: call of an uninitialized function`; recoverable |
 | `panic`, `return panic`, `unwrap` failure | `Panic: <message>` + location + call trace; recoverable |
 | Missing map key on single-value read | `Panic: map key does not exist`; recoverable |
 | Using a closed mutex or wait group, including a waiter woken by closing it | `Panic: synchronization object is closed`; recoverable |
