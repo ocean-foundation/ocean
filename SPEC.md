@@ -250,7 +250,7 @@ Type        = '*' Type                          (* pointer *)
 NamedType   = ( identifier | 'any' ) { '.' identifier } [ TypeArgs ] { '.' identifier } .
 TypeArgs    = '<' Type { ',' Type } [ ',' ] '>' .
 Dimension   = TernaryExpr .                     (* any expression except assignment/comma *)
-BufferSize  = AdditiveExpr .                    (* operands with + - * / % only; parenthesize others *)
+BufferSize  = AdditiveExpr .                    (* includes unary expressions; parenthesize looser operators *)
 Constraint  = [ '~' ] Type { '|' [ '~' ] Type } .
 ```
 
@@ -2481,13 +2481,24 @@ lengths (`[N * 2 + 1]T`); it is a
 compile-time length (`[0]T` is allowed; `buffer<T, 0>` is an error). A type
 cannot contain its own size: `struct S { b buffer<u8, sizeof(S)>; }` is an
 error. A struct's value parameter is never constant, even when a `const`
-global has its name. Any other expression (including `sizeof` of a type
-parameter) is evaluated at runtime (once, at the declaration) and must have
-integer type; only local variables and the fields of structs with value
-parameters may have runtime lengths. Globals, other struct fields, and type
-declarations require constant lengths. Negative constant counts are
-compile-time errors for arrays and buffers. A negative runtime length stops
-the program with a runtime error naming the length.
+global has its name.
+
+A nonconstant length (including `sizeof` of a type parameter) must have
+integer type. In declared storage types, runtime lengths are permitted
+only for local variables and for array fields of structs with value
+parameters (§6.7). Globals, other fields and `type` declarations require
+constant lengths. A runtime length can also occur in an allocation
+expression (§3.4) or a cast that supplies a length (§7.5). Negative
+constant counts are compile-time errors for arrays and buffers. A negative
+runtime length stops the program with a runtime error naming the length.
+
+Evaluate each runtime length once, in source order, when executing the
+declaration, constructing the value with the field, evaluating the
+allocation or performing the cast. In a local declaration, evaluate
+lengths before initializers. In a cast, evaluate the source before the
+target length. Finish the lengths before allocating the storage they
+size or creating the view. A failed `try` in a length (§9.12) therefore
+skips that operation and any remaining length or initializer expressions.
 
 `zero` is evaluated at compile time where applicable, but is not accepted
 as a constant length.
@@ -2930,9 +2941,17 @@ is an error because two entries cannot fit in the inferred `[1]int`.
 `g` on the successful payload. `try f();` discards that payload on success.
 
 Check each `try` in the **innermost function body**, including a method or
-function literal. It is invalid outside such a body or as part of a type,
-attribute or enum declaration. Its operand must independently yield one
-value of the built-in `Optional<T>` or `Result<V, E>` after alias resolution.
+function literal. It is invalid outside a function body, in attributes
+and in enum declarations. In type syntax, allow `try` only in a runtime
+length (§8) of a local variable, an allocation (`[n]T` or `buffer<T, n>`)
+or a cast (`p -> [n]T` or `p -> buffer<T, n>`). For example, with
+`n: Optional<int>` in a function with no results, `xs: [try n]int;`
+returns on absence before allocating `xs`. In a function returning
+`Optional<[]int>`, `return [try n]int;` returns `none` on absence and
+wraps the newly allocated dynamic array on success.
+
+The operand must independently yield one value of the built-in
+`Optional<T>` or `Result<V, E>` after alias resolution.
 A lookalike enum, a family, an interface containing a boxed result, and a
 multiple-result call are invalid. Never infer a wrapper from the expected
 payload type or insert one around the operand.
