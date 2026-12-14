@@ -1908,13 +1908,16 @@ type list; mixing them is an error.
   constraint satisfaction.
 - A type-list interface is satisfied by any type in its list (§7.3). A
   single-term type list naming another interface embeds it (methods are
-  inherited). A multi-term union contributes no methods, even when
-  every term has a method with the same signature. This rule applies to
-  both boxed values and type parameters constrained by such a list,
-  directly or through a named interface. For example, neither `E1 | E2`
-  nor a parameter bounded only by that union supplies `String() string`
-  for the `Error` constraint. An exact single concrete bound provides its
-  own methods. An underlying-type term `~T` provides none.
+  inherited). A multi-term union contributes no methods for direct method
+  calls, static interface widening, constraint satisfaction or `try` error
+  propagation (§9.12.2), even when every term has a method with the same
+  signature. This rule applies to both boxed values and type parameters
+  constrained by such a list, directly or through a named interface. For
+  example, neither `E1 | E2` nor a parameter bounded only by that union
+  supplies `String() string` for the `Error` constraint (ordinary
+  assignment to a method interface still follows §7.2). An exact single
+  concrete bound provides its own methods. An underlying-type term `~T`
+  provides none.
 - Interface values (including `any`) are **boxed**: they hold a concrete value
   and its dynamic type. Their zero value is `null`. Calling a method on a null
   interface panics ("method call on null interface").
@@ -2275,7 +2278,11 @@ same type parameter, and respecting `~T` so distinct defined types never
 satisfy an exact or mismatched underlying type — is assignable under rules
 1–11 (and §6.4 for adding `const` on pointers and buffers, with no optional
 conversion; for boxed type-list destinations, §7.3 selects direct
-membership or one uniform widening target in the generic body). For
+membership or one uniform widening target in the generic body; ordinary
+assignment to a method interface under rules 4 and 10 checks every
+admitted substitution, so `T E1 | E2` is assignable to `Error` when both
+`E1` and `E2` satisfy `Error`, even though `T` contributes no methods for
+direct calls, constraints or `try` propagation under §6.11). For
 example, with `T i8 | i16`, `T` is assignable to `int`
 (rule 2); with `U float | f128`, `float` is assignable to `U` (rules 1 and
 3); with `V i8`, `i8` is assignable to `V` (rule 1). A method-interface
