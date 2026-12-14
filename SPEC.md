@@ -1063,6 +1063,13 @@ other paths may still change it, and reads see the current value.
   but const is shallow (§6.16): a pointer field `p.q` is an ordinary `*U`.
   Member access follows the last pointer of a chain, so given `pp **const S`,
   `pp.x` is read-only, and given `pp *const *S` it is not (only `*pp` is).
+  A sized buffer accessed through a `*const T` or `buffer<const T>` (such as
+  `p.buf` for `p: *const Holder`) is read-only storage: it converts implicitly
+  only to `buffer<const U>`, `*const U`, or `*const void` (not to mutable
+  `buffer<U>`, `*U`, or `*void`; dropping const requires an explicit cast as
+  below), and cannot be passed directly to any Ocean or C parameter of sized
+  `buffer<U, N>` type, since sized buffer parameters borrow the caller's
+  storage (§6.8); copy it to a mutable local first.
 - `*T` converts implicitly to `*const T`, `buffer<T>` (or a sized buffer) to
   `buffer<const T>`, and any pointer or unsized buffer to `*const void`; a
   read-only pointer converts to `*void` or `*T` only with an explicit cast
@@ -1800,9 +1807,10 @@ Pointers to immutable storage are read-only (§6.4): its address (`&Limit`,
 except that a const string's `.data` passed directly as an argument of an
 extern call is a `buffer<i8>`, since the call receives an isolated copy
 (§11.6). A const sized buffer converts, implicitly or with `->`, only to a
-`buffer<const T>` or `*const T`, not to a mutable buffer or pointer; nor is
-it passed to a C parameter of sized `buffer<T, N>` type (C's `T name[N]`),
-which C receives as a pointer to its elements and may write through.
+`buffer<const T>`, `*const T`, or `*const void`, not to a mutable buffer or
+pointer; nor may it be passed to any Ocean or C parameter of sized
+`buffer<T, N>` type (which borrows the caller's storage and may write through
+it, §6.8; copy it to a mutable local first).
 Const does not reach through pointers: given `s: const S` with a field
 `q *int`, `*s.q = 1` is allowed.
 
