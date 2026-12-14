@@ -2374,8 +2374,9 @@ ForHeader = [ Init ] ';' [ 'defer' ] [ Expr ] ';' [ Expr ]     (* three-clause *
   (including after `continue`).
 - `defer` before the condition skips **only the first** check: the body always
   runs at least once (`for (defer c) body` is a do-while).
-- **Range** over arrays, dynamic arrays, strings, and fixed-size buffers
-  sized buffers: `for (i, v := range x)` binds
+- **Range** over arrays, dynamic arrays, strings, and sized buffers
+  (`buffer<T, N>` and runtime-sized local `buffer<T, n>`, except buffer
+  parameters whose length is erased, §6.8): `for (i, v := range x)` binds
   the index (`int`) and a copy of the element (`i8` for strings); one binding
   receives only the index. Over maps: key, value (or key only). The range
   expression is evaluated once and iterates over a snapshot of the collection,
