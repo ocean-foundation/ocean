@@ -354,9 +354,12 @@ arguments only if the tokens parse as a comma-separated list of types closed by
 a literal body it is a typed composite literal (`[]int{1, 2}`, `[3]int{1}`,
 `[...]int{1, 2}`, `[]*Node{&n}`). Without a body, `[n]T` allocates a new dynamic
 array of `n` zero-valued elements (`n` evaluated once); `[]T` and `[...]T`
-without a body are errors except as a `sizeof` operand. Likewise `buffer<T, n>`
-without a body allocates a raw buffer of `n` elements, and `buffer<T>{…}` /
-`buffer<T, N>{…}` are buffer literals. In `buffer<…>` only a buffer whose size
+without a body are errors except as a `sizeof` operand. Likewise a bodyless
+`buffer<T, n>` expression allocates a block-scoped runtime-sized buffer view
+of `n` zero-initialized elements—always yielding runtime-sized buffer type
+even when `n` is a constant `N` (write `buffer<T, N>{…}` for a fixed-size
+`buffer<T, N>` value, §6.8)—and `buffer<T>{…}` / `buffer<T, N>{…}` are buffer
+literals. In `buffer<…>` only a buffer whose size
 argument is present or that has a literal body is treated as a type in
 expression position; a variable named `buffer` remains an ordinary value
 (`buffer[1]`).
@@ -1510,7 +1513,10 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   backing storage at block exit, §12); an
   explicit initializer (`x: buffer<T, n> = …`) is not allowed; not allowed for
   globals or in type declarations. A runtime-sized buffer value (from
-  `x: buffer<T, n>;`, a `buffer<T, n>` allocation expression, or a nonconstant
+  `x: buffer<T, n>;`, a bodyless `buffer<T, n>` allocation expression—which
+  always produces a runtime-sized buffer view of `n` zero-initialized elements
+  even when `n` is a constant `N` (write `buffer<T, N>{}` for a fixed-size
+  `buffer<T, N>` value)—or a nonconstant
   cast `p->buffer<T, n>`) carries its base address and runtime length: binding
   it with `:=` (e.g. `v := p->buffer<T, n>;`, `w := buffer<T, n>;`,
   `x := flag ? a : b;`) or reassigning a runtime-sized buffer variable
@@ -2450,7 +2456,7 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 | `recover()` | §11.4; returns `any`; no arguments |
 | `complex(re, im)`, `real(z)`, `imag(z)` | build a `complex<T>` from two float parts; its real or imaginary part (§6.2.2) |
 | `[n]T` (expression) | new dynamic array of `n` zero elements (`n ≥ 0`, evaluated once) |
-| `buffer<T, n>` (expression) | new block-scoped raw buffer of `n` elements (§6.8) |
+| `buffer<T, n>` (expression) | new block-scoped runtime-sized buffer view of `n` zero-initialized elements (always runtime-sized even for constant `n`, §6.8) |
 
 ### 9.11 Ternary
 
