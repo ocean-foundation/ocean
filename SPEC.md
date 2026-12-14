@@ -2359,9 +2359,11 @@ as a constant length.
 
 ### 9.1 Evaluation order
 
-- Operands of binary operators are evaluated left to right, each exactly once;
-  the left value is captured before evaluating the right.
-- `&&` and `||` short-circuit.
+- Evaluate binary operands once each, left to right, retaining the left
+  value before evaluating the right. Short-circuit operators can skip
+  their right operand. For assignment, apply §10.2's target and value
+  evaluation rules instead.
+- `&&` skips its right operand on false and `||` on true.
 - Call arguments are evaluated left to right; array arguments are copied as
   they are evaluated.
 - `sizeof(expr)` does not evaluate `expr`.
@@ -2763,6 +2765,14 @@ discard the results.
   checked index, a map entry, a dereference, or `arr.data`. Immutable targets:
   value-parameter fields (also via `&`), enum payload fields, `.size`,
   `.length`, `.capacity`, string bytes.
+- **Single assignment.** First evaluate the target, including base,
+  pointer, index and map key expressions, once in source order. Retain
+  the target as described below. For compound assignment also read and
+  retain its old value. Then evaluate the right operand and perform the
+  store. This order also applies to `.data` copying (§10.3). In
+  `a[index()] = try o;`, `index()` runs even if `o` is absent. A failed
+  `try` in the target skips the right operand. Failure on either side skips
+  the store.
 - **Simultaneous assignment** `a, b = e1, e2` proceeds in three phases.
   First evaluate and retain the right-hand values left to right. A single
   multi-result call can supply them all. Counts must match. Then evaluate
@@ -2771,7 +2781,7 @@ discard the results.
   discards its value. A failure of `try` in either of the first two phases
   prevents every store of this assignment. Side effects of evaluations
   already performed remain visible.
-- A captured variable designates its storage, a dereference uses its
+- In both forms a captured variable designates its storage, a dereference uses its
   captured pointer, and a field or indexed target uses its captured base
   location and index or key. Resolve the location within a collection at
   store time, so an earlier replacement of that collection is visible.
