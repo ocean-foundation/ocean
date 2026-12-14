@@ -769,12 +769,13 @@ back to the default capitalization (or `extern`) rule:
 
 - **Valid subjects.** `@export` and `@private` may be attached to package-level
   functions, types, structs, unions, enums, interfaces, variables, constants,
-  methods, `extern` declarations, `extern func` definitions, enum variants, and
-  named struct fields. Both `@export` and `@private` are rejected on **union
+  method declarations, `extern` declarations, `extern func` definitions, enum
+  variants, and named struct fields. Both `@export` and `@private` are rejected on **union
   fields** (whose overlapping members share storage) and on **anonymous-record
   fields** (keeping anonymous structural identity and C mirror matching
   package-independent).
-  Both are rejected on local variables, local type declarations, parameters,
+  Both are rejected on interface method signatures (§6.11),
+  local variables, local type declarations, parameters,
   results, and blank `_` declarations. On grouped declarations
   (`@private a, b: int;` for variables or `@private a, b int;` for fields), the
   attribute applies to every declared name.
@@ -1793,12 +1794,21 @@ type list; mixing them is an error.
 - Method signatures have an implied receiver. Parameter names are optional
   (but named/unnamed may not be mixed). Methods may have constrained type
   parameters. Duplicate method names are errors.
+- **Interface method names.** An exported signature is identified by its
+  spelling. An unexported signature (§4.5) is identified by its spelling
+  and declaring package. Only that package may select it through the
+  interface or a parameter constrained by it. Embedding and aliasing
+  preserve these names. Use them when comparing interfaces for identity,
+  satisfaction and widening. Thus `interface { code() int; }` declared in
+  two different packages gives two distinct types. Neither statically
+  satisfies the other.
 - `any` ≡ `interface{}`.
 - **Method satisfaction:** a type `S` (struct, enum, defined type, or `string`) or `*S`
   satisfies a method interface if, for every required method, `S` declares a
-  method with the same name, the same number of type parameters with equivalent
-  constraints (defaults are ignored for satisfaction), the same number of
-  parameters and results, the same variadic flag, and identical
+  visible method with the same spelling, the same number of type
+  parameters with equivalent constraints (defaults are ignored for
+  satisfaction), the same number of parameters and results, the same
+  variadic flag, and identical
   parameter/result types (names ignored). A method with a
   **pointer receiver** is satisfied only by a `*S` value; value-receiver methods
   are satisfied by both `S` and `*S`.
@@ -1809,7 +1819,11 @@ type list; mixing them is an error.
   type switches and conversions requiring a runtime check). Runtime
   method tables retain visibility. On a non-null value an implicit
   interface assignment or narrowing cast that fails its dynamic
-  conformance check traps (§7.5).
+  conformance check traps (§7.5). For example, a package's `code() int`
+  requirement can be met by another package's `@export` method of that
+  spelling. An interface from that other package promising its own private
+  `code` requires a dynamic check on assignment. If the implementation is
+  private to that other package, the check fails here.
 - **Static interface widening.** When the source interface already
   guarantees all methods of the destination, assignment or a cast between
   these method interfaces preserves the established implementations,
@@ -2133,8 +2147,9 @@ normalized `@pack`, explicit record `@align(n)`, `@abi(...)`, and field
 `u64`≡`uint`, `f64`≡`float`). Defined types are identical only to themselves.
 An empty `interface{}` is identical to `any`.
 
-For anonymous method interfaces, compare the method sets by name and
-signature (§6.11), ignoring method order and renaming method type
+For anonymous method interfaces, compare the method sets by name
+(including the package for unexported names) and signature (§6.11),
+ignoring method order and renaming method type
 parameters positionally. **Identity** additionally requires defaults
 at the same positions with identical resolved types after this renaming.
 Satisfaction and identity are separate checks. For example,
