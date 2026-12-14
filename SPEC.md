@@ -2885,8 +2885,8 @@ func horizontal(event WebEvent) int {
   shadowed. Resolve it as an ordinary expression under §5.2. Thus
   `if (o == .value(true))` compares the payload to `true` and does not
   match `.value(false)` when the built-ins are in scope. To bind a record
-  field named `true` use `{flag = true}`. This exception applies only to
-  `if`, where the same syntax can also denote construction.
+  field named `true` use `{flag = true}`. Only `if` admits a constructor
+  comparison here. A match arm must instead be a valid pattern (§10.9.1).
 - Recognize this syntax before checking payload names as expressions.
   In a binding test, binding names declare locals even if an outer name
   already exists. `cx = x` selects field `x` without reading a variable
@@ -3026,6 +3026,10 @@ when `Color` names the enum.
   Omitted fields are ignored. Unknown or repeated fields, repeated local
   names, an incorrect payload form or arity, and nested patterns are errors.
   A discard introduces no name and can occur more than once.
+- The spellings `true` and `false` cannot be binding names in a payload
+  pattern, even when shadowed. Fields of those names require aliases.
+  In a match arm `.value(false)` is an error. Use `.value(flag)` and test
+  `flag` in the arm body. For comparisons in `if` see §10.5.1.
 - Each named binding is a fresh local initialized by copying the selected
   payload component with its declared, specialized type (§12). Assigning
   to a local does not write back to the payload. The arm's implicit scope
