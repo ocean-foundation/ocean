@@ -3077,8 +3077,9 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   active deprecated declaration in lexicographic file and source order).
   Declarations binding one C symbol under different Ocean names (whether in the
   same package or across packages) or in different packages must agree at the C
-  level: raw data pointer-like types (`*T`, `*void`, unsized buffers) are
-  compatible with each other; an `extern func` type is compatible with `*void`,
+  level: raw data pointer-like types (`*T`, `*void`, unsized buffers, and sized
+  `buffer<T, N>` function parameters) are compatible with each other; an
+  `extern func` type is compatible with `*void`,
   and any pair of `extern func` types must agree on normalized calling
   convention and C-level compatibility of their parameter and result types;
   `@thread_local` must agree on variables; and other types must be identical or
@@ -3371,7 +3372,9 @@ through a foreign ABI.
   `name(...)` call or using `name` as a function value is an error; wrap it
   in a function literal if an Ocean function value is needed.
 - **C function pointers.** `&extern.name` is the address of the C symbol, of
-  the extern func type with its signature and calling convention (§6.13), for
+  the extern func type with its signature and calling convention (§6.13)—with
+  any sized `buffer<T, N>` parameter of an `extern` declaration decayed to
+  unsized `buffer<T>`, matching C's array-parameter decay to `T *` (§11.6)—for
   passing to C as a callback (for example a `qsort` comparator or a
   `pthread_create` start routine); it converts implicitly to `*void`. For a C
   variadic extern it has type `*void`. It names the same symbol
