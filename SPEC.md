@@ -1445,7 +1445,10 @@ struct Header {
   - `&s.field`, or `&` of anything stored in such a field;
   - calling a pointer-receiver method on such a field;
   - passing a sized buffer stored in it to a sized buffer parameter (which
-    borrows its storage, below), converting it to `buffer<T>` or a pointer,
+    borrows its storage, below), converting or casting it to any pointer or
+    aliasing buffer view (`buffer<V>`, `buffer<const V>`, `buffer<V, N>`,
+    `buffer<V, n>`, `*V`, `*const V`, `*void`, or `*const void`; non-aliasing
+    value copies such as copying `s.buf` to a local remain allowed),
     or taking the `.data` view of a fixed array stored in it (direct indexing
     `s.arr.data[i]` and `.data = ...` copy assignment remain allowed).
 
