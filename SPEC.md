@@ -1656,6 +1656,11 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   the call enforces the ordinary fixed-buffer restrictions of §6.4, §6.7,
   §6.7.4, §6.10, and §6.16 in the generic body (rejecting addressable read-only
   or packed storage directly).
+- A defined type whose underlying type is a fixed buffer (`type MyBuf buffer<T, N>;`,
+  §6.14) is an ordinary value type: parameters and value receivers of type
+  `MyBuf` pass by value copy (never borrowing caller storage, so `len(m)` is
+  permitted on `MyBuf` parameters, `const`/packed borrowing restrictions do not
+  apply, and value-receiver methods on `const MyBuf` follow §6.16 and §9.7).
 - Assigning or passing an unsized or runtime-sized buffer copies the pointer
   (aliasing; a runtime-sized buffer also copies its runtime length).
 - Element types must have a fixed storage size.
@@ -1902,6 +1907,8 @@ TypeDecl = 'type' identifier [ '=' ] Type ';'
   definitions; convert explicitly with `->`. Methods are not inherited from `T`.
   Untyped literals do not implicitly convert to a defined type (write `1->N`).
   Arithmetic between two values of the same numeric definition yields that type.
+  A defined type over a fixed buffer (`type MyBuf buffer<T, N>;`) passes by
+  value copy rather than borrowing caller storage (§6.8).
 - `type N = T` (**alias**) is another name for exactly `T` (shares methods,
   identity, everything). Generic arguments may be applied through an alias to a
   generic struct.
