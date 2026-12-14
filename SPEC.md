@@ -2132,6 +2132,16 @@ normalized `@pack`, explicit record `@align(n)`, `@abi(...)`, and field
 `u64`≡`uint`, `f64`≡`float`). Defined types are identical only to themselves.
 An empty `interface{}` is identical to `any`.
 
+For anonymous method interfaces, compare the method sets by name and
+signature (§6.11), ignoring method order and renaming method type
+parameters positionally. **Identity** additionally requires defaults
+at the same positions with identical resolved types after this renaming.
+Satisfaction and identity are separate checks. For example,
+`interface { F<T = int>() T; }` and `interface { F<T = string>() T; }`
+satisfy each other but are distinct types. They cannot share a payload
+binding across alternative patterns (§10.9.1). Calls through either
+interface use its own defaults.
+
 ### 7.2 Assignability (implicit conversion)
 
 A value of type `A` is assignable to destination `D` (in declarations,
