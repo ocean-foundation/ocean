@@ -1627,7 +1627,10 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   generic body whenever `T`'s constraint admits a buffer type). Inside a
   generic body, however, when an argument of declared type-parameter type `T`
   (not concrete `buffer<U, N>`) denotes read-only storage (`const`, `*const`,
-  value-parameter, or enum-payload) or a field of a `@pack` record and is
+  value-parameter, or enum-payload) or any storage reached inline through a
+  `@pack` field or `@pack` struct/union (including field-level `@pack` on a
+  non-`@pack` record, nested inline fields such as `o.inner.val`, and
+  fixed-array or fixed-buffer elements such as `o.arr[0]`) and is
   passed to a parameter whose declared type is a type parameter `T` (including
   indirect `func(T)` calls and `defer` calls), any `buffer<U, N>`
   specialization copies the `N` elements into an aligned call-scoped temporary
