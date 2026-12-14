@@ -3209,7 +3209,8 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   (a deferred call copies the string when the `defer` runs), so a const
   string's `.data` may be passed too.
 - **C variadics** (`, ...`): require at least one fixed parameter. Extra
-  arguments must be scalars, pointers, buffers (excluding defined types over
+  arguments must be scalars, pointers, `extern func` types (§6.13, passed as
+  raw code pointers), buffers (excluding defined types over
   fixed buffers, which are compile errors when passed statically and panic at
   the call if encountered at run time inside an `any`, type-list union, or
   runtime-expanded spread), strings, C-compatible structs,
