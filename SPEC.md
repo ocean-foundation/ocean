@@ -1047,9 +1047,10 @@ of `i8` (§6.6) whose capacity always equals its length.
 - An uninitialized pointer (or `zero(*T)`) is the **zero address** (`0x0`),
   which is a valid machine address (e.g. on microprocessors and flat-memory
   targets) and corresponds to C `NULL` when passed to `extern` functions.
-- `*T` and unsized buffer pointers convert implicitly to `*void` in assignment,
-  arguments, returns, comparisons, and ternaries; the reverse requires a cast.
-  This does not apply through more levels of indirection (`**T` ↛ `**void`).
+- Mutable `*T`, mutable unsized `buffer<T>`, and `extern func` types (§6.13)
+  convert implicitly to `*void` in assignment, arguments, returns, comparisons,
+  and ternaries; the reverse requires a cast. This does not apply through more
+  levels of indirection (`**T` ↛ `**void`).
 - Pointers or buffers whose pointee/element type (ignoring `const`, and
   following defined types to their underlying type) is `string` (`*string`,
   `*const string`, `buffer<string>`, `buffer<const string>`,
