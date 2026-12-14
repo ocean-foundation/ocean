@@ -1314,13 +1314,16 @@ elements. It can grow.
     `==`/`!=` (with `[]T`, fixed/runtime-sized arrays of `T`, or itself),
     `+`/`+=` when the parameter-dependent array is the target `A` (§9.3.3,
     accepting any operand assignable to its element type `T` or to its
-    parameter-dependent dynamic-array type under the rule below; in `h + xs`
-    where `h` is any homogeneous dynamic array `[]E` and `xs` is a
-    parameter-dependent dynamic array, trying `A = h` first does not fall back
-    to treating `xs` as `A` and does not fall back from concatenation to
-    one-element append when §9.3.3 rule 3 prefers concatenation, so `[]T + xs`,
-    `[]U + xs`, and `[]any + xs` are compile-time errors whereas
-    `[](mixed []any) + xs` appends one element), and spreading (`xs...`) into any
+    parameter-dependent dynamic-array type under the rule below; whenever
+    `A = h` is a homogeneous dynamic array `[]E` and the other operand is a
+    parameter-dependent dynamic array `xs`—across `h + xs`, `xs + h` when
+    `A = h` is tried after `A = xs` fails, and `h += xs`—choosing `A = h`
+    never falls back from concatenation to one-element append/prepend when
+    §9.3.3 rule 3 prefers concatenation, and `h + xs` does not fall back to
+    `A = xs`, so `[]T + xs`, `[]U + xs`, `[]any + xs`, `xs + []any`, and
+    `[]any += xs` are compile-time errors whereas `[](mixed []any) + xs`,
+    `xs + [](mixed []any)`, and `[](mixed []any) += xs` add one element), and
+    spreading (`xs...`) into any
     variadic parameter or `append`/`prepend`/`add` receiver whose
     dynamic-array type (a `mixed []I` or parameter-dependent dynamic array,
     never a homogeneous `[]D`) `xs` is assignable to under the rule below.
