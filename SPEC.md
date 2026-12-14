@@ -2414,7 +2414,21 @@ A constraint is a union of terms `T1 | T2 | ~T3`.
   a `varuint(4)` operand gives a `varuint(16)`, a `varint(8)` operand a
   `varint(17)`). A pair
   result that cannot be written as a type-list term (for example a defined
-  type or an array) makes the result `any`. A narrower typed numeric argument
+  type or an array) makes the result `any`. When at least one operand is a
+  boxed type-list value and either operand's static type is or contains a
+  type parameter, check validity across all admitted substitutions (binding
+  every occurrence of the same type parameter to one identical concrete
+  type) and choose the non-comparison static result type in this order:
+  (1) one identical parameter-free concrete type if every admitted
+  substitution produces that concrete type; (2) the non-boxed operand's
+  declared static type if only one operand is a boxed type-list value and,
+  for every admitted substitution of the type parameters, every runtime
+  member of the boxed operand produces that same substituted type (yielding
+  unboxed `*T` for `p + n` with `p: *T`, `n: i32 | int`, and `T` for
+  `x + u` with `T i16 | i32`, `x: T`, `u: i8 | i16`); (3) otherwise, a
+  boxed type list of the distinct pair results across all admitted
+  substitutions, or `any` if that set is unbounded or includes a type that
+  cannot be written as a type-list term. A narrower typed numeric argument
   is widened to the first exact listed term it fits (e.g. an `i8` value to
   `int`; `f32` to `float`). For untyped numeric and character literals see
   §7.4.
