@@ -3110,9 +3110,10 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   active deprecated declaration in lexicographic file and source order).
   Declarations binding one C symbol under different Ocean names (whether in the
   same package or across packages) or in different packages must agree at the C
-  level: raw data pointer-like types (`*T`, `*void`, unsized buffers, and sized
-  `buffer<T, N>` function parameters) are compatible with each other; an
-  `extern func` type is compatible with `*void`,
+  level: raw data pointer-like types (`*T`, `*const T`, `*void`, `*const void`,
+  unsized buffers `buffer<T>` / `buffer<const T>`, and sized `buffer<T, N>`
+  function parameters) are compatible with each other; an `extern func` type is
+  compatible with `*void` and `*const void`,
   and any pair of `extern func` types must agree on normalized calling
   convention and C-level compatibility of their parameter and result types;
   `@thread_local` must agree on variables; and other types must be identical or
