@@ -351,16 +351,27 @@ arguments only if the tokens parse as a comma-separated list of types closed by
 **Array types in expressions.** An operand that starts with `[` is a type. With
 a literal body it is a typed composite literal (`[]int{1, 2}`, `[3]int{1}`,
 `[...]int{1, 2}`, `[]*Node{&n}`). Without a body, `[n]T` allocates a new dynamic
-array of `n` zero-valued elements (`n` evaluated once); `[]T` and `[...]T`
-without a body are errors except as a `sizeof` operand. Likewise `buffer<T, n>`
+array of `n` zero-valued elements (`n` evaluated once). Neither `[]T` nor
+`[...]T` alone is an allocation expression. `[]T` is a complete type.
+`[...]T` needs a literal body to supply its length (§6.5). Likewise `buffer<T, n>`
 without a body allocates a raw buffer of `n` elements, and `buffer<T>{…}` /
 `buffer<T, N>{…}` are buffer literals. In `buffer<…>` only a buffer whose size
 argument is present or that has a literal body is treated as a type in
 expression position; a variable named `buffer` remains an ordinary value
 (`buffer[1]`).
 
-**`sizeof`.** `sizeof(T)` takes a type and `sizeof(expr)` takes a value
-expression.
+**`sizeof`.** Prefer the type form when the entire operand matches
+`Type` (§3.3) and its type names resolve to types. Otherwise use the
+expression form, as in `sizeof(x)` for a variable `x`. For this choice,
+ignore parentheses enclosing the whole operand. Once a type is selected,
+a type error does not trigger a retry as an expression.
+
+In particular, `sizeof([2]int)` and `sizeof(([2]int))` both measure the
+fixed array type. The same priority applies to `buffer<T, n>`. Thus
+`sizeof([try n]int)` is invalid because this type position does not
+allow `try` (§9.12). In `sizeof(flag ? [try n]int : []int{})` the operand
+is an expression of type `[]int`. Check the allocation and `try` statically
+but evaluate neither (§9.1).
 
 **`zero`, `new`, `make`.** `zero(T)` is always builtin syntax. `new(T)` is
 builtin when the parenthesized content is a type. `make(T)` is builtin when `T`
