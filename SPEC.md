@@ -2539,15 +2539,24 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
   another literal, `.data` sources, function, method, and variant arguments
   (`draw({1, 2})`, `ps.append({x: 1})`, `E.V({1, 2})`), `return` values,
   `switch` cases (`case {1, 2}:` against a struct), map keys (`m[{1, 2}]`,
-  `delete(m, {1, 2})`), and an operand whose other operand is typed
+  `delete(m, {1, 2})`), match arms with an assignment destination (§10.9.3),
+  ternary branches with a destination (§9.11), and an operand whose other
+  operand is typed
   (`p == {1, 2}`, `cond ? p : {0, 0}`). Beside an array, `+` adds the literal as
   an element when the elements are structs, arrays, or maps (as `+=` does), and
   a literal beside a fixed array is a fixed array sized by its own entries
-  (`a + {3}`, `a == {1}`). The destination must be a struct,
-  union, fixed array, sized buffer, dynamic array, or map; with an interface or
-  generic destination, and in inferred declarations (`x := {…}`), it is typed
-  **standalone** as a fixed array `[n]E` (n = entry count, `E` = type of the
-  first entry) and then checked against the destination.
+  (`a + {3}`, `a == {1}`).
+- For an `Optional<T>` assignment destination, type an untyped composite
+  literal as the argument of `Optional<T>.value` (§7.2.1). Use `T` as the
+  literal destination once, without peeling a second optional. Thus
+  `xs: Optional<[]int> = {1, 2};` holds a present dynamic array.
+  Comparing `xs == {1, 2}` does not provide this conversion.
+- The effective destination for `{…}` must be a struct, union, fixed
+  array, buffer (subject to §6.8), dynamic array or map. With an interface
+  or type parameter as destination, or without a destination as in
+  `x := {…}`, type the literal **standalone** as a fixed array `[n]E`
+  (`n` is the entry count, `E` the inferred type of the first entry).
+  Then check it against the destination, if any.
 - `{}` cannot be typed standalone; `{null, …}` needs an explicit type unless
   a destination gives it one.
 - Keyed and positional entries cannot be mixed.
