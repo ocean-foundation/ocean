@@ -1089,15 +1089,15 @@ other paths may still change it, and reads see the current value.
   call-scoped temporary copy rule when passed to `buffer<U, N>` parameters) is
   read-only storage: it converts implicitly
   only to `buffer<const U>` (not to mutable `buffer<U>`), cannot be cast
-  directly with `->` to a mutable pointer or buffer view (unsized `buffer<V>`,
-  fixed `buffer<V, N>`, runtime-sized `buffer<V, n>`, `*V`, or `*void`;
-  read-only reinterpretation such as `buffer<const V>`, `*const V`,
-  `*const void`, integer address casts, and non-aliasing value/copy conversions
-  such as same-type identity casts (`-> buffer<U, N>`), defined-type buffer
-  copies, or `-> [N]V` / `-> [n]V` array copies are
-  permitted under §7.5, and dropping const to obtain a mutable pointer or
-  buffer view requires casting through a read-only pointer/buffer first per the
-  next bullet), and cannot be passed directly to any Ocean or C parameter of
+  directly with `->` to a mutable pointer, buffer view, or `extern func` type
+  (unsized `buffer<V>`, fixed `buffer<V, N>`, runtime-sized `buffer<V, n>`,
+  `*V`, `*void`, or `extern func(...) ...`; read-only reinterpretation such as
+  `buffer<const V>`, `*const V`, `*const void`, integer address casts, and
+  non-aliasing value/copy conversions such as same-type identity casts
+  (`-> buffer<U, N>`), defined-type buffer copies, or `-> [N]V` / `-> [n]V`
+  array copies are permitted under §7.5, and dropping const to obtain a mutable
+  pointer, buffer view, or `extern func` requires casting through a read-only
+  pointer/buffer first per the next bullet), and cannot be passed directly to any Ocean or C parameter of
   sized `buffer<U, N>` type or as a C variadic argument (§11.6), since either
   passes a mutable pointer to the caller's storage (§6.8); copy it to a mutable
   local first (or pass a read-only pointer/buffer such as `b -> buffer<const U>`
@@ -1107,8 +1107,9 @@ other paths may still change it, and reads see the current value.
   field or enum payload, §6.7, §6.10, or a runtime-sized `buffer<T, n>` /
   `buffer<T>{…}` literal) to
   `buffer<const T>`, and any pointer or unsized buffer to `*const void`; a
-  read-only pointer converts to `*void` or `*T` only with an explicit cast
-  (`p -> (*T)`), which drops const. As with `*void`, this applies to one level
+  read-only pointer or unsized buffer converts to `*void`, `*T`, a mutable
+  buffer, or an `extern func` type only with an explicit cast (`p -> (*T)`),
+  which drops const. As with `*void`, this applies to one level
   of indirection only (`**T` ↛ `**const T`). Pointers that differ only in const
   compare with `==`/`!=`.
 - `*const T` is a distinct type: boxed in `any`, it asserts as `*const T`, not
@@ -1232,8 +1233,8 @@ FieldName   = identifier | '_' .
   rvalue, map entry such as `c.m["k"]`, or unaddressable packed field), it
   obeys §6.16's read-only sized-buffer rules (converting implicitly only to
   `buffer<const T>`, permitting read-only casts and integer address casts, and
-  disallowing direct mutable pointer/buffer-view casts, borrowing
-  `buffer<T, N>` parameters, and C variadic arguments). Elements reachable through a pointer (`*T`) or
+  disallowing direct mutable pointer, buffer-view, or `extern func` casts,
+  borrowing `buffer<T, N>` parameters, and C variadic arguments). Elements reachable through a pointer (`*T`) or
   unsized `buffer<T>` held in such a field remain writable.
 - Every literal of a struct with value parameters must initialize all value
   parameters; a variable declaration naming such a struct directly requires an
@@ -1482,12 +1483,12 @@ struct Header {
     storage, below; packed fields of non-addressable rvalues and map entries
     such as `P{}.buf`, `makeP().buf`, or `mp["k"].buf` copy into an aligned
     call-scoped temporary per §6.8),
-    converting or casting it to any pointer,
-    aliasing buffer view, or integer address (`buffer<V>`, `buffer<const V>`,
+    converting or casting it to any pointer, aliasing buffer view,
+    `extern func` type, or integer address (`buffer<V>`, `buffer<const V>`,
     `buffer<V, N>`, `buffer<V, n>`, `*V`, `*const V`, `*void`, `*const void`,
-    or an integer type; non-aliasing value copies such as copying `s.buf` to a
-    local, same-type identity casts `-> buffer<U, N>`, or defined-type buffer
-    copies remain allowed),
+    `extern func(...) ...`, or an integer type; non-aliasing value copies such
+    as copying `s.buf` to a local, same-type identity casts `-> buffer<U, N>`,
+    or defined-type buffer copies remain allowed),
     or taking the `.data` view of a fixed array stored in it (direct indexing
     `s.arr.data[i]` and `.data = ...` copy assignment remain allowed).
 
@@ -1775,8 +1776,9 @@ Field      = identifier { ',' identifier } Type .
   `r := e.(E.V)`, as opposed to an inline rvalue `e.(E.V).buf`, a map entry
   such as `r.m["k"]`, or an unaddressable packed field), it obeys §6.16's
   read-only sized-buffer rules (converting implicitly only to `buffer<const T>`, permitting read-only casts
-  and integer address casts, and disallowing direct mutable pointer/buffer-view
-  casts, borrowing `buffer<T, N>` parameters, and C variadic arguments). Elements reachable through a
+  and integer address casts, and disallowing direct mutable pointer,
+  buffer-view, or `extern func` casts, borrowing `buffer<T, N>` parameters, and
+  C variadic arguments). Elements reachable through a
   pointer (`*T`) or unsized `buffer<T>` held in a payload field remain
   writable.
 - **Methods** may be declared on enums (value or pointer receivers), including
@@ -1997,14 +1999,15 @@ Pointers to immutable storage are read-only (§6.4): its address (`&Limit`,
 except that a const string's `.data` passed directly as an argument of an
 extern call is a `buffer<i8>`, since the call receives an isolated copy
 (§11.6). A const sized buffer converts implicitly only to `buffer<const T>`, and cannot
-be cast directly with `->` to a mutable pointer or buffer view (unsized
-`buffer<U>`, fixed `buffer<U, N>`, runtime-sized `buffer<U, n>`, `*U`, or
-`*void`; read-only casts such as `buffer<const U>`, `*const U`, `*const void`,
-integer address casts, and non-aliasing value/copy conversions such as
-same-type identity casts (`-> buffer<T, N>`), defined-type buffer copies, or
-`-> [N]U` / `-> [n]U` array copies follow §6.4
-and §7.5, and dropping const to obtain a mutable pointer or buffer view
-requires casting through a read-only pointer/buffer first, §6.4); nor may an
+be cast directly with `->` to a mutable pointer, buffer view, or `extern func`
+type (unsized `buffer<U>`, fixed `buffer<U, N>`, runtime-sized `buffer<U, n>`,
+`*U`, `*void`, or `extern func(...) ...`; read-only casts such as
+`buffer<const U>`, `*const U`, `*const void`, integer address casts, and
+non-aliasing value/copy conversions such as same-type identity casts
+(`-> buffer<T, N>`), defined-type buffer copies, or `-> [N]U` / `-> [n]U` array
+copies follow §6.4 and §7.5, and dropping const to obtain a mutable pointer,
+buffer view, or `extern func` requires casting through a read-only
+pointer/buffer first, §6.4); nor may an
 addressable const sized buffer be passed to any Ocean or C parameter of sized
 `buffer<T, N>` type or as a C variadic argument (§11.6) (which borrows the
 caller's storage and may write through it, §6.8; copy it to a mutable local
