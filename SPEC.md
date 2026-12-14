@@ -2065,8 +2065,8 @@ TypeParam     = identifier [ Constraint ] [ '=' Type ] .
 - Generic bodies are checked once, universally: every operation must be valid
   for every type the constraint admits (§9.2). `==`/`!=` are always available.
   Resolve names, complete omitted arguments, choose implicit conversions
-  (including optional wrapping), and select `try` rules **in the generic
-  body** using the declared static types. Specialization substitutes types
+  and explicit casts to optionals (§7.5), and select `try` rules **in the
+  generic body** using the declared static types. Specialization substitutes types
   into those decisions. It cannot introduce or remove a conversion or
   change which return rule applies because two types now coincide.
 
@@ -2335,14 +2335,29 @@ String literals are `string`.
 - `p->buffer<T, n>` restores a length on a buffer view; `p->[n]T` views a buffer as
   an array of length `n`.
 
-**Casts to an optional.** For an explicit cast from a type defined over
-the destination optional, convert the representation, preserving the tag
-and payload. This takes precedence over wrapping. Otherwise, if §7.2.1
-permits wrapping, the cast performs that conversion. For example, given
-`type N Optional<any>; x: N;`, assignment `o: Optional<any> = x;` wraps
-the boxed `N` as a present value. The cast `x->(Optional<any>)`
-preserves the absent tag of the zero value. Wrapping an interface value
-as a payload does not assert or unbox its dynamic type.
+**Casts to an optional.** For a destination `Optional<U>`, select the
+first applicable case after resolving aliases.
+
+1. Identity preserves the tag and payload.
+2. If the source has the destination as its underlying type (following
+   all intervening definitions), convert the representation and preserve
+   the tag and payload. This case includes identity when checking a
+   constraint covering both the optional and types defined over it.
+3. Otherwise use the assignment conversion of §7.2.1 if available.
+   Wrapping an interface payload does not unbox it.
+4. Any remaining cast must independently qualify under the rules above.
+
+For example, given `type N Optional<any>; x: N;`, assignment
+`o: Optional<any> = x;` wraps the boxed `N` as a present value.
+The cast `x->(Optional<any>)` preserves the absent tag of the zero value.
+
+For generic code, select the first case guaranteed for **all** admitted
+substitutions at the point of the cast (§6.15). Rechecking the selected
+conversion at instantiation does not repeat the choice. For example, in
+`func f<T>(x T) Optional<any> { return x->(Optional<any>); }` the cast
+wraps even when `T` is instantiated with `N` or `Optional<any>`. With
+`T ~Optional<any>` the constraint instead guarantees tag-preserving
+representation conversion, including identity for the optional itself.
 
 For interfaces and unions:
 - Unboxing an `any`/interface value to a concrete type (`int`, `float`, `bool`,
