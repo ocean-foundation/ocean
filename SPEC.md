@@ -2807,8 +2807,31 @@ value, and prefix forms yield the new value.
 every type the operands' constraints admit: `int | float` allows arithmetic and
 ordering; integer-only operators need integer-only lists; `any` allows only
 equality. Operands typed by the same type parameter share one concrete type;
-operands typed by an interface/type-list parameter may differ, so the operation
-must be valid for all pairs.
+operands typed by distinct type parameters or by an interface/type-list
+parameter may differ, so the operation must be valid for all admitted pairs
+(and distinct operands involving a `~T` constraint cannot mix, because
+distinct defined types are incompatible).
+
+For a **non-comparison binary operation involving a type parameter**, all
+admitted pairs must also determine one static result type in the generic body,
+chosen in this order:
+
+1. the shared type parameter when both operands have the same type parameter
+   and every admitted type produces that same type;
+2. one identical concrete type when every admitted pair produces that same
+   concrete type;
+3. the left operand's type parameter when every admitted pair produces the
+   left operand's type;
+4. the right operand's type parameter when every admitted pair produces the
+   right operand's type.
+
+Otherwise the operation is a compile-time error. For example, with
+`T i8 | i16` and `x: T`, `x + 128` produces `int` (rule 2), and with
+`T i16 | i32` and `y: i8`, `x + y` produces `T` (rule 3). With `T u8 | f32`,
+`x + -1` is an error because `u8 + int` yields `int` while `f32 + int` yields
+`f32`; with `T i8 | varint(128)`, `x + 128` is an error because `i8 + int`
+yields `int` while `varint(128) + int` yields `varint(128)`. (Boxed
+type-list parameters follow §7.3 instead.)
 
 ### 9.3 Comparison operators
 
