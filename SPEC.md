@@ -2372,7 +2372,8 @@ parameters:
   (capacity and address ignored). Fixed, runtime-sized, and dynamic arrays with
   matching element types are comparable; different lengths compare unequal.
 - unsized buffer views and pointers: address equality (pointees are not compared).
-- enums: tag and payload; against a selector `E.V`: tag only.
+- enums: tag and payload for values, tag only against a bare variant
+  selector (§6.10). In `if`, classify binding tests first (§10.5.1).
 - maps: same set of entries.
 - functions: closure identity.
 - `any`/interface values: compare by dynamic type; different dynamic types are
@@ -2588,9 +2589,69 @@ without changing length:
 IfStmt = 'if' '(' [ SimpleStmtOrDecl ';' ] Expr ')' Statement [ 'else' Statement ] .
 ```
 
-Parentheses are required. The condition must be `bool`. The optional
+Parentheses are required. The condition must be `bool`, including
+any binding tests (§10.5.1). The optional
 initializer's declarations are scoped to the whole `if`/`else`. `else` binds to
 the nearest `if`.
+
+#### 10.5.1 Binding enum payloads with `==`
+
+In an `if` condition, a positive equality test can introduce bindings
+using the same payload patterns as `match` (§10.9.1).
+
+```ocean
+enum WebEvent {
+    ClickEvent { x, y int },
+    Resize(int, int, int),
+    Key(int),
+    Close,
+}
+
+func horizontal(event WebEvent) int {
+    if (event == WebEvent.ClickEvent{cx = x, y}) {
+        return cx + y;
+    }
+    if (event == .Resize(width, height, scale) && height > 0) {
+        return width * scale;
+    }
+    if (event == .Key(code)) return code;
+    return 0;
+}
+```
+
+- Start at the condition root, stripping parentheses around whole tests
+  and recursively splitting top-level `&&` operands. In each resulting
+  term of the form `subject == rhs`, recognize a binding test when the
+  **entire unparenthesized right operand** is a `VariantRef` followed by
+  a `PayloadPattern`. The reference must be a leading-dot variant, a
+  selector on an enum type (including a package-qualified type), or a
+  `use` binding for a variant. Ordinary function and method calls remain
+  expressions. `.ClickEvent{cx = x, y}` and the qualified pattern above
+  are equivalent.
+- Recognize this syntax before checking payload names as expressions.
+  All names in binding positions declare locals, even if an outer name
+  already exists. `cx = x` selects field `x` without reading a variable
+  or performing an assignment. A malformed pattern (wrong arity, repeated
+  name, unknown field, wrong enum, etc.) is an error once recognized.
+  Never retry it as a constructor.
+- Evaluate the subject once, with no type inferred from the pattern. On
+  a matching tag, initialize the bindings and yield `true`. A different
+  tag yields `false` without extracting anything or trapping. The new
+  locals share a scope nested inside the initializer's scope. Each is
+  visible in subsequent `&&` terms and the true branch, never in its own
+  subject, the `else` branch or after the `if`. Duplicate names across
+  terms are errors. Normal short-circuit and block cleanup rules apply.
+- All other comparisons have their ordinary meaning (§9.3). In particular,
+  `!=`, negation of a test, tests under `||`, reversed operands, and
+  comparisons outside an `if` condition introduce no bindings. A bare
+  selector (`event == .Key`) still tests only the tag.
+- To compare a constructed value containing an existing variable, put
+  parentheses **around the constructor**. In `if (event == (.Key(k)))`
+  the payload must equal the existing `k`. In `if ((event == .Key(k)))`
+  the test binds a new `k`. This distinction also applies to qualified
+  constructors in older programs. A literal argument (`.Key(13)`) or a
+  keyed initializer (`.ClickEvent{x: a, y: b}`) does not fit the pattern
+  grammar and remains a value comparison.
 
 ### 10.6 `for`
 
@@ -2618,8 +2679,8 @@ ForHeader = [ Init ] ';' [ 'defer' ] [ Expr ] ';' [ Expr ]     (* three-clause *
 - Variables declared in the loop body and range bindings are fresh per
   iteration (closures capture per-iteration storage); a variable declared in
   `Init` is shared across iterations.
-- `break` / `continue` apply to the innermost loop, or to the labeled loop
-  (`break L;`, `continue L;`).
+- `continue` applies to the innermost loop or the labeled loop.
+  A `break` may instead target a nested switch or match statement (§10.11).
 
 ### 10.7 `switch` (value and condition)
 
