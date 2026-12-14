@@ -2147,8 +2147,9 @@ interface use its own defaults.
 
 A value of type `A` is assignable to destination `D` (in declarations,
 assignments, arguments, returns, composite elements, map keys, switch
-cases, match arm results and the element or collection selected for
-array `+=` in §9.3.3) under any of the rules below.
+cases, contextually typed ternary branches (§9.11), match arm results
+and the element or collection selected in §9.3.3) under any of the rules
+below.
 Resolve aliases first. In numeric and collection rules a distinct definition
 does not stand for its underlying type (§6.14).
 
@@ -2764,16 +2765,28 @@ only the selected branch. Each must supply one value.
   The expression has the destination type. For example, both literals
   in `xs: []int = c ? {1, 2} : {3};` denote dynamic arrays. In
   `n: Optional<int> = c ? 3 : .none;`, only the first branch wraps a value.
-- Otherwise, first resolve contextual variants (§6.10.1). An enum supplied
-  only for lookup does not impose an assignment destination. An untyped
-  composite literal takes its type from an independently typed opposite
-  branch when available (§9.6). Use the usual default types for literals
-  still without a context (§7.4, §9.6).
-- In this latter case, the result has the type of `a` and `b` must be
-  assignable to it, with two exceptions. If `a` is `null`, `b` must supply
-  a type that accepts `null` and the result has that type. If either branch
-  is a void pointer, both must be convertible to a common void pointer
-  under §6.4. The result is read-only if either branch requires it.
+Without an outer assignment destination, resolve contextual variants
+(§6.10.1) and use the first applicable rule below. A lookup type alone
+does not count as a destination. Type inference does not evaluate either
+branch.
+
+1. If `a` is the literal `null`, infer `b` independently. Its type must
+   accept `null` and is the result type. Two literal nulls are invalid.
+2. If one branch independently has void pointer type, both branches
+   must convert implicitly to a common void pointer under §6.4. The
+   result is read-only if either branch requires it.
+3. If `a` is an untyped composite literal and `b` has an independently
+   determined type, use that type as the assignment destination of
+   `a` and as the result type. This includes optional wrapping (§7.2.1).
+4. Otherwise infer `a` as for a variable initializer (§5.3), with any
+   available variant lookup context. Its type is the result type and
+   supplies an assignment destination to `b` **before** defaulting
+   literals in `b`. Reject a branch that cannot be typed or converted.
+
+For example, given `f: f32`, `c ? f : 1.5` has type `f32`. Given
+`o: Optional<[]int>`, both `c ? o : {1, 2}` and `c ? {1, 2} : o`
+have type `Optional<[]int>`. Evaluating the literal branch constructs
+a present dynamic array.
 
 ### 9.12 `try`
 
