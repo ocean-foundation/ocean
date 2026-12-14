@@ -663,6 +663,10 @@ Otherwise resolution fails. **Import cycles are errors.**
 
 ### 4.4 Import bindings
 
+- All active imports bind throughout the file, regardless of position
+  and subject to ordinary shadowing. In particular, `use math.Sqrt;`
+  may precede `import "math";`. A `use` binding itself begins only after
+  its declaration (§4.4.1).
 - The import name defaults to the imported package's declared name; when the
   imported directory is itself a module root, the default is the last segment of
   the import path.
