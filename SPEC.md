@@ -2291,8 +2291,9 @@ For **assignment to a type parameter** `D`, apply these optional rules
 only if every admitted `D` is a built-in optional after alias resolution.
 Check the same choice (identity, absence or one wrapper) against every
 admitted source and destination pair, respecting shared parameters.
-For wrapping, check the payload conversion against each corresponding
-payload type. For example, returning `Optional<int>` as
+For wrapping, determine numeric literal typing once over the full
+set of possible payload types (§7.4), then check the conversion against
+each corresponding payload type. For example, returning `Optional<int>` as
 `D Optional<int> | Optional<Optional<int>>` is invalid. Identity alone
 cannot handle the second destination and wrapping cannot handle the
 first. If `D` also admits non-optionals, only ordinary rules that work
@@ -2365,6 +2366,23 @@ by context when the value fits (§7.2), and otherwise default to `int` (or the
 outside the `int` range). In a binary operation with a typed integer operand, the
 literal takes the other operand's type if it fits. For example,
 `y: i8 = -2;` and `z: u32 = 531;` use the stated integer types.
+
+When assigning or casting a direct numeric literal to a type parameter
+guaranteed to be a built-in optional (§7.2.1, §7.5), use the set of all
+admitted payload types as the possible destinations. Apply the same
+rule to a type parameter used as the payload of `Optional<T>`.
+
+- An integer or character literal takes the selected payload type when
+  every possible payload is a built-in integer or floating type accepting
+  that literal (§7.2). Otherwise determine its default type once.
+- A floating literal takes the selected payload type when every possible
+  payload is a built-in floating type. Check range for all of them.
+  Otherwise default the literal to `float` once.
+- In either default case check the resulting typed value for ordinary
+  assignment to every payload type. For `D Optional<f32> | Optional<f128>`,
+  `0.1` uses the selected precision. For `D Optional<f128> | Optional<any>`,
+  it defaults to `float` and is widened or boxed. Replacing `f128` in
+  the latter constraint with `f32` makes the conversion invalid.
 
 For a floating-point literal, including an optionally negated literal
 inside parentheses, select the type before rounding or checking range.
@@ -2477,8 +2495,9 @@ the first applicable case.
    the tag and payload. This case includes identity when checking a
    constraint covering both the optional and types defined over it.
 3. A direct `null` gives `none`. Otherwise wrap the source as one
-   argument to `Optional<U>.value` (§7.2.1). Use `U` for any remaining
-   literal typing before defaulting or rounding. Require an implicit
+   argument to `Optional<U>.value` (§7.2.1). For remaining literals use
+   §7.4 with the full set of possible payload types before defaulting
+   or rounding. Require an implicit
    conversion to `U` valid for every admitted substitution, with no
    further implicit wrapping. Keep an already typed operand's type
    when determining that conversion.
