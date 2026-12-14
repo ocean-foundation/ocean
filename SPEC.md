@@ -2375,7 +2375,9 @@ A constraint is a union of terms `T1 | T2 | ~T3`.
 - Type arguments do not undergo numeric conversion: `Box<i8>` does not satisfy `Box<int>`.
 - A type list may be used directly as a parameter or result type
   (`func f(x, y int | float) int | float`). Such a value is boxed; operations
-  dispatch on its runtime type. Comparisons have type `bool`. The static type
+  dispatch on its runtime type. These rules also govern binary operations
+  where one operand is a boxed type-list value and the other is a type
+  parameter (§9.2). Comparisons have type `bool`. The static type
   of any other operation is the §9.2 result when that result is identical for
   every admitted pair of members (so
   for `a varuint(4) | varuint(8)` and `b varuint(16)`, `a + b` is `varuint(16)`);
@@ -2825,9 +2827,10 @@ parameter may differ, so the operation must be valid for all admitted pairs
 (and distinct operands involving a `~T` constraint cannot mix, because
 distinct defined types are incompatible).
 
-For a **non-comparison binary operation involving a type parameter**, all
-admitted pairs must also determine one static result type in the generic body,
-chosen in this order:
+For a **non-comparison binary operation involving a type parameter** where
+neither operand is a boxed type-list value (§7.3), all admitted pairs must
+also determine one static result type in the generic body, chosen in this
+order:
 
 1. the shared type parameter when both operands have the same type parameter
    and every admitted type produces that same type;
@@ -2843,8 +2846,9 @@ Otherwise the operation is a compile-time error. For example, with
 `T i16 | i32` and `y: i8`, `x + y` produces `T` (rule 3). With `T u8 | f32`,
 `x + -1` is an error because `u8 + int` yields `int` while `f32 + int` yields
 `f32`; with `T i8 | varint(128)`, `x + 128` is an error because `i8 + int`
-yields `int` while `varint(128) + int` yields `varint(128)`. (Boxed
-type-list parameters follow §7.3 instead.)
+yields `int` while `varint(128) + int` yields `varint(128)`. If either
+operand is a boxed type-list value—even when the other is a type
+parameter—§7.3 applies instead.
 
 ### 9.3 Comparison operators
 
