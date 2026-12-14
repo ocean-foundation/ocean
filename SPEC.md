@@ -1331,10 +1331,13 @@ elements. It can grow.
     interface instantiations, §6.15, §7.2 rule 10); it is assignable to a
     destination `D` iff every admitted substitution (`[]C` for concrete `C`,
     `mixed []I` for interface `I`) is assignable to `D` without introducing a
-    runtime homogeneity check (such as `any`, `Empty`, `mixed []any`, or
-    `mixed []I` when `T` statically satisfies `I` as a constraint). Explicit
-    casts `xs -> []T` follow §7.5 (identity for concrete `C`, homogeneity check
-    for interface `I`).
+    runtime homogeneity check—and, when `D` is `mixed []L` for a boxed
+    type-list interface `L`, element conversion from `T` to `L` follows §7.3's
+    generic-body rule (direct membership or one uniform widening target chosen
+    once in the generic body, as in §7.2)—for example `any`, `Empty`,
+    `mixed []any`, or `mixed []I` when `T` statically satisfies `I` as a
+    constraint. Explicit casts `xs -> []T` follow §7.5 (identity for concrete
+    `C`, homogeneity check for interface `I`).
   - If `T`'s constraint admits only concrete types, all of these forms have
     exact static type `[]T`.
 
@@ -2395,8 +2398,11 @@ admitted interface type) for occurrences of the
 same type parameter, and respecting `~T` so distinct defined types never
 satisfy an exact or mismatched underlying type — is assignable under rules
 1–11 (and §6.4 for adding `const` on pointers and buffers, with no optional
-conversion; for boxed type-list destinations, §7.3 selects direct
-membership or one uniform widening target in the generic body; ordinary
+conversion; for boxed type-list destinations—and for dynamic-array conversions
+under rule 10 into `[]I` or `mixed []I` where `I` is a boxed type-list
+interface—element conversion into the boxed type list uses §7.3's generic-body
+rule, selecting direct membership or one uniform widening target once in the
+generic body rather than choosing a different target per substitution; ordinary
 assignment to a method interface under rules 4 and 10 checks every
 admitted substitution, so `T E1 | E2` is assignable to `Error` when both
 `E1` and `E2` satisfy `Error`, even though `T` contributes no methods for
