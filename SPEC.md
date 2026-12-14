@@ -2474,7 +2474,12 @@ as a constant length.
   right, copying array arguments as they are evaluated. This order also
   applies at defer registration (§11.3). A failure in the callee or receiver
   skips every argument. For instance, `(try f)(i++);` leaves `i` unchanged
-  if `f` is an absent optional function.
+  if `f` is an absent optional function. An uninitialized function,
+  a null `extern func` value or a null interface receiver causes a panic
+  during callee evaluation (§13.4), before any arguments run. For an
+  allowed deferred call this check occurs at registration, and failure
+  registers nothing. A call through an `extern func` value cannot be
+  deferred (§6.13).
 - For an index, evaluate the base before the index or key. For a slice,
   evaluate the base, lower bound and upper bound in that order, skipping
   omitted bounds. Evaluate each once and retain the base value (§12)
