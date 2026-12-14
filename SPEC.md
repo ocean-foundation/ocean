@@ -1719,23 +1719,25 @@ local declarations or `use` bindings. No search across enums is performed.
   typed composite slot (including a map key or value) supplies its expected
   type. A constructor supplies the specialized types of its payload slots,
   so `return .error(.InvalidPath);` works for `Result<File, FileError>`
-  when `FileError` declares `InvalidPath`. Parentheses preserve context.
+  when `FileError` implements `Error` and declares a visible unit variant
+  `InvalidPath`. Parentheses preserve context.
 - In an equality or inequality test, an independently typed enum operand
   supplies the other operand's expected type. A value switch supplies it
   to its cases. A match subject, extraction operand or binding test subject
   supplies it to its variant references (§10.9, §10.5.1). For example,
   `e.(.V)` is the same trapping extraction as `e.(E.V)`.
 - A ternary passes its expected enum type to both result branches. Without
-  one, an independently typed enum branch can supply the other. The
-  ordinary result-type rule (§9.11) still applies. For match expressions
+  one, an independently typed enum branch can supply the other. Resolve
+  the result type by §9.11. For match expressions
   use §10.9. Context does not flow backwards through a call, field access,
   cast, or other operation to infer its operand's enum.
 - The enum and its arguments must be known statically after alias resolution
   and default expansion. Arguments may themselves be in-scope type
   parameters. An interface, an unspecialized family or a type parameter
   alone supplies no enum. `x := .Red;` and `.Red == .Blue` are errors.
-  In an optional destination, a leading dot first names a variant of
-  `Optional` itself. To wrap a color use `Color.Red` or `.value(.Red)`.
+  A leading dot in an optional destination selects only from `Optional`
+  itself. For `Optional<Color>`, use `Color.Red` or `.value(.Red)` to wrap
+  a color. Bare `.Red` is invalid there.
 - The same context can supply the entire omitted argument list of a
   matching named enum qualifier. An explicit list is completed by §6.15
   and must agree with the subject in a pattern, comparison or extraction.
@@ -2076,8 +2078,8 @@ assignments, arguments, returns, composite elements, `+=` operands) if:
    do not convert implicitly to each other), or
 4. `D` is `any`, or `D` is an interface `A` satisfies, or `A` is itself an
    interface/`any` and `D` is an interface, or
-5. `A` is `null` and `D` (or its underlying type) is an interface, `any`,
-   `Optional<T>`, or union, or
+5. `A` is `null` and either `D` is `Optional<T>` or its underlying type is
+   an interface (including `any`) or a union, or
 6. `D` is `*void` and `A` is a pointer or unsized buffer, or
 7. `D` is a type list / type-set interface `A` belongs to (§7.3), or
 8. `D` is a generic family (e.g. `Box` with a required parameter, `buffer`,
@@ -2122,8 +2124,10 @@ Where a value must be assignable to `Optional<T>`, including a function
 result, apply the following rules in order.
 
 1. A literal `null` denotes `none`. An expression already of the destination
-   type retains its tag and payload. An explicit variant of that optional
-   is checked as written.
+   type retains its tag and payload. Check contextual variant references
+   against that optional (§6.10.1) and contextually typed ternaries and
+   matches against the destination (§9.11, §10.9.3) before considering a
+   wrapper.
 2. Otherwise check the source as a single argument to
    `Optional<T>.value`, using `T` for literal typing and ordinary implicit
    conversions. Disable further implicit wrapping for that same argument.
@@ -2133,7 +2137,8 @@ result, apply the following rules in order.
 
 Apply these rules independently at each destination, including each
 parameter, field and explicit payload slot. No wrapping is inferred in
-the absence of a destination. This rule does not unwrap or map an optional,
+the absence of a destination. Only the selected branch or arm is converted
+at runtime. This rule does not unwrap or map an optional,
 change equality or constraint satisfaction, or insert a `Result` constructor.
 
 ```ocean
@@ -2502,7 +2507,8 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 - **Structs:** positional entries fill fields in full field order (value
   parameters first); keyed entries name fields; unmentioned fields are zero;
   duplicate fields, unknown fields, and too many entries are errors; all value
-  parameters must be provided. Generic structs need a concrete specialization after default expansion.
+  parameters must be provided. Generic structs need a concrete
+  specialization after default expansion.
 - **Maps:** every entry must be `key: value`.
 - Homogeneous interface arrays (`[]I`, not `mixed`) require every element to
   have the same concrete type.
@@ -2570,7 +2576,13 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 
 ### 9.11 Ternary
 
-`c ? a : b`: `c` must be `bool`. `b` must be assignable to `a`'s type (or, if
+In `c ? a : b`, `c` must be `bool`. With an `Optional<T>` destination,
+check both branches independently for assignment to that optional and
+give the expression that type. Thus `n: Optional<int> = c ? 3 : .none;`
+works in either branch order. Otherwise resolve contextual variants
+(§6.10.1), then apply the following rule.
+
+`b` must be assignable to `a`'s type (or, if
 either is `*void`, both are treated as `*void`; if `a` is `null`, `b` must have
 a nullable type — `Optional<T>`, interface, `any`, or union — and the result
 has `b`'s type).
@@ -3371,11 +3383,11 @@ library (`os`).
   copies it: passing it as an argument, returning it, storing it in a struct
   field, array, dynamic-array or map element, enum payload, global, or through
   a pointer (`*p = f`), boxing it in an interface, producing it from a
-  ternary or match expression, capturing it in an escaping closure, and assigning it from a nested
-  closure to a variable of an enclosing function. The copy owns a new
-  environment holding **deep copies** (§12) of the captured variables' current
-  values. Its writes affect only its own environment and persist across its
-  calls; the enclosing function does not see them, and the copy does not see
+  ternary or match expression, capturing it in an escaping closure, and
+  assigning it from a nested closure to a variable of an enclosing function.
+  The copy owns a new environment holding **deep copies** (§12) of the
+  captured variables' current values. Its writes affect only its own
+  environment and persist across its calls; the enclosing function does not see them, and the copy does not see
   the enclosing function's later writes. Copying an escaped closure copies its
   environment again.
 
