@@ -2208,7 +2208,8 @@ does not stand for its underlying type (§6.14).
     initializer for a runtime-sized array field in a struct literal
     accepts a fixed array of the same element type at any length (§8).
     An unsized-buffer destination accepts a sized buffer (by address).
-12. `D` is a built-in optional and the value can be wrapped as in §7.2.1.
+12. `D` is a built-in optional or a type parameter guaranteed to be one,
+    and the conversion is permitted by §7.2.1.
 
 Converting an already-typed `float` (`f64`) value to `f32` requires an
 explicit cast. A literal can take the destination type, as in
@@ -2273,10 +2274,26 @@ to the payload type be valid for every substitution. If neither rule
 works uniformly, reject the assignment. In particular, a parameter of
 type `T` with `T Optional<int> | int` cannot be returned as `Optional<int>`.
 
+For **assignment to a type parameter** `D`, apply these optional rules
+only if every admitted `D` is a built-in optional after alias resolution.
+Check the same choice (identity, absence or one wrapper) against every
+admitted source and destination pair, respecting shared parameters.
+For wrapping, check the payload conversion against each corresponding
+payload type. For example, returning `Optional<int>` as
+`D Optional<int> | Optional<Optional<int>>` is invalid. Identity alone
+cannot handle the second destination and wrapping cannot handle the
+first. If `D` also admits non-optionals, only ordinary rules that work
+uniformly without optional conversions apply, such as returning a value
+already of type `D`. These conversion rules supply neither variant lookup
+through a type parameter (§6.10.1) nor a different `try` result signature
+(§9.12).
+
 For `func wrap<T>(x T) Optional<any> { return x; }`, the constraint does
 not guarantee identity, but every `T` can be boxed in `any`. Thus
 `wrap<Optional<any>>(null)` returns a present value containing a boxed
-absent optional.
+absent optional. The same wrapping occurs in
+`func put<U, D Optional<any>>(x U) D { return x; }` even when `U` and
+`D` are both instantiated with `Optional<any>`.
 
 Initializing `Optional<Optional<int>>` directly with `3` would require
 two implicit wrappers and is invalid. A bare `return;` never supplies a
@@ -2346,8 +2363,10 @@ range (§2.6). Parentheses preserve these contexts.
   directly to binary128. Both `(-0.1) -> f128` and `-0.1 -> f128` give
   the same result (§3.4). With `type Narrow f32;`, `1e300 -> Narrow` is
   out of range.
-- A direct cast to a type parameter, as in `0.1 -> T`, first types the
-  literal as `float` and then performs the cast (§7.5), even if the
+- A direct cast to a type parameter, as in `0.1 -> T`, follows the
+  optional cast rules (§7.5) if the parameter guarantees a built-in
+  optional. Otherwise it first types the literal as `float` and then
+  performs the cast, even if the
   constraint admits only floating types. For `T f32 | f128`, the `f128`
   specialization therefore widens a binary64 value. A direct return of
   `0.1` to a result of type `T` uses the assignment rule above.
@@ -2364,9 +2383,19 @@ String literals are `string`.
 
 ### 7.5 Explicit conversions (`x->T`)
 
-For a built-in optional destination use the exhaustive rules below
-under **Casts to an optional**. For other destinations `x->T` is valid
-when any of the following hold:
+For a built-in optional destination, including a type parameter admitting
+only built-in optionals, use **Casts to an optional** below. Select one
+case for all possible destinations in the generic body (§6.15). For a
+parameter admitting both optional and non-optional types, require one
+ordinary rule valid uniformly without using optional wrapping or
+constructing `none`. Specialization cannot switch rules. For instance,
+given `type N Optional<any>;`, a cast from `N` to `D` with
+`D Optional<any>` preserves the tag by case 2. With
+`D Optional<any> | any` the cast is invalid. Representation conversion
+cannot handle every destination.
+
+For destinations outside **Casts to an optional**, the ordinary rules
+allow `x->T` when any of the following hold:
 
 - `x` is assignable to `T`, or their underlying representations are compatible
   (this covers conversion between a defined type and its underlying type, and
