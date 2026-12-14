@@ -144,12 +144,12 @@ exponent  = ( 'e' | 'E' ) [ '+' | '-' ] decimal_digits .   (* decimal only *)
   `1.` lexes as the integer `1` followed by `.`; `.5` lexes as `.` then `5`.
 - Exponents are permitted only on decimal literals. Hexadecimal `p` exponents
   are not supported.
-- Float literals default to `float` (binary64). When a context expects
-  `f32`, the literal is rounded directly to binary32 (§7.4); when it expects
-  `f16` or `bf16`, it is rounded to binary64 and then to the 16-bit format;
-  when it expects `f80` or `f128`, it is rounded once, from its exact decimal
-  (or binary) value, to that format, so `x: f128 = 0.1` is the binary128
-  nearest to 0.1, not binary64's 0.1 widened.
+- For a floating-point literal, select the type by §7.4 (default
+  `float`). Each rounding step uses round-to-nearest, ties-to-even.
+  For `f16` and `bf16`, first round the exact value to binary64, then
+  round that result to the chosen 16-bit format. For `f32`, `float`,
+  `f80` and `f128`, round the exact value once to the chosen format.
+  Thus `x: f128 = 0.1;` gives the binary128 number nearest to 0.1.
 - A non-finite result at the selected precision is an error.
 
 ### 2.7 Character literals
@@ -2359,8 +2359,10 @@ literal takes the other operand's type if it fits. For example,
 `y: i8 = -2;` and `z: u32 = 531;` use the stated integer types.
 
 For a floating-point literal, including an optionally negated literal
-inside parentheses, select the precision before rounding or checking
-range (§2.6). Parentheses preserve these contexts.
+inside parentheses, select the type before rounding or checking range.
+In every context below, including generic specialization, apply the
+selected type's rounding procedure (§2.6). Parentheses preserve these
+contexts.
 
 - In an assignment destination (§7.2), use the expected built-in floating
   type (`f16`, `bf16`, `f32`, `float`, `f80` or `f128`, subject to §6.2).
@@ -2368,7 +2370,10 @@ range (§2.6). Parentheses preserve these contexts.
   including the payload conversion in §7.5 case 3. Thus `m[0.1]` for
   `map[f128]int` rounds the key directly to binary128. If a destination
   type parameter admits only built-in floating types, check range for
-  all of them and round directly to the selected type at specialization.
+  all of them and use the selected type at specialization. For example,
+  returning `1.00048828125000000001` as `Optional<T>` with `T f16 | f32`
+  gives a present `1.0` for `f16`. The intermediate binary64 value is
+  exactly halfway between adjacent binary16 values.
   A defined floating type still requires explicit conversion (§6.14).
 - As the direct operand of a cast to a concrete floating type, use the
   precision of the target, following aliases and definitions to the
@@ -2380,8 +2385,8 @@ range (§2.6). Parentheses preserve these contexts.
   optional cast rules (§7.5) if the parameter guarantees a built-in
   optional. Otherwise it first types the literal as `float` and then
   performs the cast, even if the constraint admits only floating types.
-  For `T f32 | f128`, the `f128`
-  specialization therefore widens a binary64 value. A direct return of
+  For `T f32 | f128`, the `f128` specialization therefore widens a
+  binary64 value. A direct return of
   `0.1` to a result of type `T` uses the assignment rule above.
 - For a direct floating literal on the right of a compound assignment
   (§9.2), apply the same literal typing, range and rounding rules as for
@@ -2392,8 +2397,8 @@ range (§2.6). Parentheses preserve these contexts.
   a typed built-in floating operand supplies its type to a direct
   floating literal on the other side. A type parameter `T` supplies
   `T` if it admits only built-in floating types. Choose this rule in
-  the generic body, check range for every admitted type and round to
-  the selected precision at specialization (§6.15). Thus for `x: T`
+  the generic body, check range for every admitted type and apply
+  §2.6 at specialization (§6.15). Thus for `x: T`
   with `T f32 | f128`, `x == 0.1` compares at the precision of `T`,
   and `x + 1e400` fails the range check for `f32`. With `T f80 | f128`
   on an x86 target, `x + 1e400` is valid.
