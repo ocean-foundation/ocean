@@ -1768,7 +1768,8 @@ type list; mixing them is an error.
   satisfies a method interface if, for every required method, `S` declares a
   method with the same name, the same number of type parameters with equivalent
   constraints (defaults are ignored for satisfaction), the same number of
-  parameters and results, the same variadic flag, and identical parameter/result types (names ignored). A method with a
+  parameters and results, the same variadic flag, and identical
+  parameter/result types (names ignored). A method with a
   **pointer receiver** is satisfied only by a `*S` value; value-receiver methods
   are satisfied by both `S` and `*S`. A package-private method (by
   capitalization or `@private`, §4.5) satisfies an interface method only when
@@ -1779,6 +1780,12 @@ type list; mixing them is an error.
   invoke private methods (if an implicit interface-to-interface assignment such
   as `i: p.I = anyVal` or a narrowing `->` cast fails this visibility check at
   runtime on a non-null value, it traps, §7.5).
+- For static method satisfaction an interface supplies the methods its
+  signature guarantees, including inherited methods. A type parameter
+  supplies the methods guaranteed by its constraint. In particular
+  `Error` satisfies itself and `any` does not satisfy `Error`. Permissive
+  interface assignments requiring runtime checks (§7.2) do not establish
+  constraint satisfaction.
 - A type-list interface is satisfied by any type in its list (§7.3). A
   single-term type list naming another interface embeds it (methods are
   inherited); union terms contribute no methods.
@@ -1818,9 +1825,9 @@ func (o Optional<T>) unwrap() T
   error type and boxes normally for `Result<V, Error>` (§6.3). For any
   other `E`, apply the usual argument rules. There is no automatic conversion
   of arbitrary messages to user-defined errors or of errors to strings.
-- The zero value of `Result<V, E>` is `value` with a zero payload. `hasError()` tests the tag,
-  including when an error payload is a null interface. `error()` returns that
-  payload unchanged or, on success, executes
+- The zero value of `Result<V, E>` is `value` with a zero payload.
+  `hasError()` tests the tag, including when an error payload is a null
+  interface. `error()` returns that payload unchanged or, on success, executes
   `return panic "Result.error() called on a value result";`. This built-in
   method alone shares a variant name. `Result<V, E>.error(e)` constructs a
   variant and `r.error()` invokes the method.
@@ -1836,6 +1843,12 @@ func (o Optional<T>) unwrap() T
   `return panic` statements attribute the failure to the caller (§11.5).
 - `o == null` tests for `none`. Implicit wrapping and the distinction between
   absence and a present null payload are defined in §7.2.1.
+
+For example, `r := Result<int>.error("failed");` gives `r.error()` type
+`string` and `r.error().String()` yields `"failed"`. With
+`r := Result<int, Error>.error("failed");`, the method returns an
+`Error` containing the string and the same call yields `"failed"`.
+`Result<int, int>` violates the constraint even for a success variant.
 
 ### 6.13 Function types
 
@@ -1890,7 +1903,8 @@ and ignored for identity. A final `...T` marks a variadic parameter.
     from the closure type `func(P) R`.
 - A pointer to a function type, such as `new(func(int) string)`, is callable
   without an explicit dereference (§9.7, §11.8).
-- Generic functions must be specialized (`f<int>`) before use as values.
+- A generic function used as a value must have a complete specialization,
+  whether supplied explicitly (`f<int>`) or by defaults (§6.15).
 - Equality compares identity: a closure equals its copies (escaping copies
   included); separately created closures are not equal, even when one was
   released before the other was created, and a named function equals itself.
@@ -1931,14 +1945,16 @@ TypeDecl = 'type' identifier [ '=' ] Type ';'
 ### 6.15 Generics
 
 ```
-TypeParams    = '<' TypeParamList '>' .
-TypeParamList = TypeParam { ',' TypeParam } .
+TypeParams    = '<' TypeParamList '>' | '[' TypeParamList ']' .
+TypeParamList = TypeParam { ',' TypeParam } [ ',' ] .
 TypeParam     = identifier [ Constraint ] [ '=' Type ] .
 ```
 
 - Functions, methods (including interface methods), structs, enums, and
-  interfaces may declare type parameters. Square brackets are invalid for
-  enums. Where square-bracket declarations are accepted the same rules apply.
+  interfaces may declare type parameters. Use angle brackets for enums
+  (§6.10). The other declarations also accept square brackets. Arguments
+  at use sites always take angle brackets (§3.3). Names in a list must be
+  distinct. A trailing comma introduces no parameter.
 - Each constraint applies **only to the immediately preceding name**. An
   omitted constraint means `any`. In `<T, U G>` only `U` must satisfy `G`.
   To preserve the former grouped meaning write `<T G, U G>`. This change
@@ -1946,8 +1962,8 @@ TypeParam     = identifier [ Constraint ] [ '=' Type ] .
 - A default is a type argument. After the first default every remaining
   parameter must have one. Resolve defaults in the declaration's lexical
   environment, with enclosing type parameters and earlier parameters in
-  scope. References to the same or a later parameter are errors, even if an
-  outer name has the same spelling. Reject cyclic default expansion, including
+  scope. A default referring to its own or a later parameter is invalid,
+  even if an outer type has that name. Reject cyclic default expansion, including
   cycles through other declarations or aliases. Check defaults at declaration
   even when unused. Each must be a valid argument satisfying its constraint
   for every permitted substitution of earlier parameters (§7.3).
@@ -1969,12 +1985,26 @@ TypeParam     = identifier [ Constraint ] [ '=' Type ] .
 - **Receiver type parameters** declare fresh names for every position, even
   defaulted ones. In `func (b *Box<T>) m()`, `T` inherits the corresponding
   receiver constraint. Receiver arguments must be fresh identifiers, distinct
-  from method type parameters. Constraints, defaults, and partial lists are
-  invalid in the receiver itself.
+  from existing type names and from method type parameters. Constraints,
+  defaults, and partial lists are invalid in the receiver itself.
 - Each distinct list of concrete type arguments produces a separate
   specialization (monomorphization).
 - Generic bodies are checked once, universally: every operation must be valid
   for every type the constraint admits (§9.2). `==`/`!=` are always available.
+
+For example, `Pair<int>` below denotes `Pair<int, int>`. The call
+`identity(1)` uses the declared default even if its result is assigned to
+`any`. The call `identity("x")` fails because the parameter then has type
+`int`. Write `identity<string>("x")` to select another specialization.
+
+```ocean
+struct Pair<T, U = T> { Left T; Right U; }
+func identity<T = int>(x T) T { return x; }
+```
+
+Declarations with `<T = int, U>`, `<T = U, U = int>` or `<T Error = int>`
+are invalid, respectively for a missing trailing default, a forward
+reference and an unsatisfied constraint.
 
 ### 6.16 `const`
 
@@ -2045,7 +2075,7 @@ assignments, arguments, returns, composite elements, `+=` operands) if:
    `Optional<T>`, or union, or
 6. `D` is `*void` and `A` is a pointer or unsized buffer, or
 7. `D` is a type list / type-set interface `A` belongs to (§7.3), or
-8. `D` is a generic family (bare generic struct name `Box`, `buffer`,
+8. `D` is a generic family (e.g. `Box` with a required parameter, `buffer`,
    `buffer<T>`, `array<T>`) that `A` belongs to (§7.3), or
 9. `A` and `D` are `string` and `[]i8` (either direction; copies), or
 10. buffers and fixed arrays of the same kind with identical element types and
@@ -2125,8 +2155,10 @@ A constraint is a union of terms `T1 | T2 | ~T3`.
 - A term naming a type-list interface expands to its terms; a term naming a
   method interface requires satisfying that interface.
 - **Families** (directional; a family value does not satisfy a concrete type):
-  - A bare generic struct/enum name `Box` with required parameters admits every specialization; `Box<int>`
-    admits only that one; `Box<Box>` admits `Box<Box<int>>` etc.
+  - A bare generic struct or enum name with required parameters admits
+    every specialization. For `Box<T>`, `Box<int>` admits only that one
+    specialization and `Box<Box>` admits `Box<Box<int>>`, etc. For
+    `Box<T = int>`, bare `Box` denotes `Box<int>` even in a constraint.
   - `buffer` admits any buffer; `buffer<T>` admits buffers of element `T` of any length.
   - `array<T>` admits arrays of `T` of any length; `array<any>` any array. Not
     dynamic arrays or buffers.
