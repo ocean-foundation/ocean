@@ -2005,7 +2005,12 @@ parameter is fine), bare `buffer`, `array<T>`, bare generic families,
 runtime-sized arrays `[n]T`, and runtime-sized buffers. For `array<T>` as a
 function result type (§6.5), the implicit zero value used by named results
 (§11.1), fallthrough returns (§10.10), and returns after `recover()` (§11.4)
-is a length-`0` array of `T`.
+is a length-`0` array of `T`. Likewise, when an out-of-bounds two-value index
+read `v, ok := a[i]` (§9.4) produces an implicit zero value for an element
+type that is `array<E>` or has runtime dimensions, each length-erased or
+runtime dimension has length `0` without evaluating declared runtime length
+expressions, while each static dimension keeps its declared length `N` with
+zero-initialized elements.
 
 ---
 
@@ -2182,7 +2187,9 @@ unrelated struct is an error).
   runtime (`0 ≤ i < len(x)`), including for writes, compound assignments, and
   increments. An out-of-range index is a fatal runtime error (§13.4).
 - Two-value form `v, ok := x[i]` (or `v, ok = x[i]`) on arrays, dynamic arrays,
-  and maps: no trap; on failure `v` is `zero(T)` and `ok` is `false`.
+  and maps: no trap; on failure `v` is the zero value of the element/value type
+  (§7.6, including implicit length-`0` dimensions for `array<E>` or
+  runtime-sized element types) and `ok` is `false`.
 - Buffers: unchecked; `.data[i]` is unchecked.
 - Maps: §6.9.
 - Strings cannot be indexed for writing.
