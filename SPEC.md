@@ -2232,6 +2232,19 @@ does not stand for its underlying type (§6.14).
 12. `D` is a built-in optional or a type parameter guaranteed to be one,
     and the conversion is permitted by §7.2.1.
 
+**Type parameters.** When `A` or `D` contains a type parameter and rule 12
+does not apply, `A` is assignable to `D` iff every admitted substitution
+pair `(a, d)` — choosing one identical concrete type for occurrences of the
+same type parameter, and respecting `~T` so distinct defined types never
+satisfy an exact or mismatched underlying type — is assignable under rules
+1–11 (and §6.4 for adding `const` on pointers and buffers, with no optional
+conversion). For example, with `T i8 | i16`, `T` is assignable to `int`
+(rule 2); with `U f128 | any`, `float` is assignable to `U` (rules 3 and
+4); with `V i8`, `i8` is assignable to `V` (rule 1). With `T ~int`, neither
+`T → int` nor `int → T` holds because `~int` admits defined types. A type
+parameter `D` admitting both optional and non-optional types rejects `null`
+(§7.2.1).
+
 Converting an already-typed `float` (`f64`) value to `f32` requires an
 explicit cast. A literal can take the destination type, as in
 `small: f32 = 1.5;`.
