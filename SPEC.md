@@ -1782,12 +1782,13 @@ local declarations or `use` bindings. No search across enums is performed.
   extraction as `e.(E.V)`.
 - A ternary passes an expected enum to both result branches. Without an
   outer assignment destination or expected enum, an independently typed
-  enum branch can supply the other with a lookup type. Apply §9.11 for
-  branch conversions. A lookup type on a match expression can resolve
-  variants in its first arm (§10.9.3). Neither form turns lookup alone
-  into an assignment destination. Context does not flow backwards
-  through a call, field access, cast or other operation to infer its
-  operand's enum.
+  enum second branch can supply the first branch with a lookup type, while
+  the inferred type of the first branch supplies an assignment destination
+  to the second branch (§9.11). Apply §9.11 for branch conversions. A
+  lookup type on a match expression can resolve variants in its first arm
+  (§10.9.3). Neither form turns lookup alone into an assignment
+  destination. Context does not flow backwards through a call, field
+  access, cast or other operation to infer its operand's enum.
 - The enum and its arguments must be known statically after alias resolution
   and default expansion. Arguments may themselves be in-scope type
   parameters. An interface, an unspecialized family or a type parameter
@@ -3223,10 +3224,10 @@ only the selected branch. Each must supply one value.
   in `xs: []int = c ? {1, 2} : {3};` denote dynamic arrays. In
   `n: Optional<int> = c ? 3 : .none;`, only the first branch wraps a value.
 
-Without an outer assignment destination, resolve contextual variants
-(§6.10.1) and use the first applicable rule below. A lookup type alone
-does not count as a destination. Type inference does not evaluate either
-branch.
+Without an outer assignment destination, pass any outer expected enum
+(§6.10.1) as a lookup type to both branches, and use the first applicable
+rule below. A lookup type alone does not count as a destination. Type
+inference does not evaluate either branch.
 
 1. If `a` is the literal `null`, infer `b` independently. Its type must
    accept `null` and is the result type. Two literal nulls are invalid.
@@ -3250,17 +3251,22 @@ branch.
    independently has a built-in integer, floating or `complex<U>` type (or
    a type parameter admitting only such types), use `b`'s type as the
    assignment destination of `a` (§7.4) and as the result type.
-6. Otherwise infer `a` as for a variable initializer (§5.3), with any
-   available variant lookup context. Its type is the result type and
-   supplies an assignment destination to `b` **before** defaulting
-   literals in `b`. Reject a branch that cannot be typed or converted.
+6. Otherwise infer `a` as for a variable initializer (§5.3), using any outer
+   lookup type or, when there is none, sibling enum lookup from `b`
+   (§6.10.1). Its type is the result type and supplies an assignment
+   destination to `b` **before** defaulting bare generic enum qualifiers
+   (including bare `use`-bound variants, §4.4.1) or literals in `b`
+   (including §7.2.1 optional wrapping). Reject a branch that cannot be
+   typed or converted.
 
 For example, given `f: f32` and `z: complex128`, both `c ? f : 1.5` and
 `c ? 1.5 : f` have type `f32`, `c ? 1.0 : z` has type `complex128`, and
 `c ? 1 : 2.5` has type `float`. Given `o: Optional<[]int>`, both
 `c ? o : {1, 2}` and `c ? {1, 2} : o` have type `Optional<[]int>`.
-Evaluating the literal branch constructs a present dynamic array. With no
-destination, `c ? {1, 2} : {3}` infers `[2]int` and pads the second branch
+Evaluating the literal branch constructs a present dynamic array. Given
+`r: Optional<Result<int>>`, `c ? r : Result.value(1)` checks
+`Result.value(1)` against destination `Optional<Result<int, string>>` and
+wraps it (§7.2.1). With no destination, `c ? {1, 2} : {3}` infers `[2]int` and pads the second branch
 with a zero. Reversing these branches is an error because two entries
 cannot fit in the inferred `[1]int`.
 
