@@ -3237,10 +3237,14 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   pointer to its elements under the same borrowing, temporary-copy,
   defer-registration, and read-only/packed restriction rules as a
   `buffer<T, N>` `extern` parameter (§6.4, §6.7, §6.7.4, §6.8, §6.10, §6.16,
-  §11.3): addressable non-`const` storage (or an aliasing `p->buffer<T, N>`
-  cast view) is borrowed, non-addressable fixed-buffer rvalues and map entries
+  §11.3): in an immediate call, addressable non-`const` storage (or an aliasing
+  `p->buffer<T, N>` cast view) is borrowed—while in a `defer` call it is
+  borrowed only when in stable storage and otherwise (including elements of
+  dynamic, runtime-sized, or length-erased arrays and aliasing `p->buffer<T, N>`
+  views inheriting instability) copied into an aligned registration-time
+  temporary (§11.3); non-addressable fixed-buffer rvalues and map entries
   copy into an aligned call-scoped temporary (or registration-time temporary
-  for `defer`), unaddressable packed fields of addressable records and
+  for `defer`); unaddressable packed fields of addressable records and
   addressable read-only fixed buffers (`const`, `*const`, value-parameter,
   enum-payload) are compile errors (copy to a mutable local or pass a read-only
   pointer/buffer such as `b -> buffer<const T>` or `&b`), and inside a generic
