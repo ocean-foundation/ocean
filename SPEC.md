@@ -1502,7 +1502,9 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
 - `buffer<T, N>` — fixed-size inline storage of `N > 0` elements (constant `N`).
 - `x: buffer<T, n>` — runtime-sized **block-scoped** stack storage, evaluated
   once and live until the end of the enclosing block (repeated evaluations inside
-  a block or loop do not invalidate earlier live buffers in that block); an
+  a block or loop do not invalidate earlier live buffers in that block); elements
+  are zero-initialized (§7.6, and any owned elements are released with the
+  backing storage at block exit, §12); an
   explicit initializer (`x: buffer<T, n> = …`) is not allowed; not allowed for
   globals or in type declarations. A runtime-sized buffer value (from
   `x: buffer<T, n>;`, a `buffer<T, n>` allocation expression, or a nonconstant
@@ -3446,9 +3448,12 @@ Ocean has no garbage collector and no reference counting; ownership is static.
 - Accessing a released allocation or releasing the same allocation twice is
   undefined behavior. The programmer is responsible for avoiding both.
 - Runtime `buffer<T, n>` allocations and `buffer<T>{…}` literals are
-  **block-scoped** stack views (released on block exit, or at function exit in
-  a function containing `defer`; repeated evaluations in
-  a loop do not invalidate earlier live views in the same block). Returning a
+  **block-scoped** stack views: elements of `buffer<T, n>` are zero-initialized
+  (§6.8, §7.6), and the backing storage together with any owned elements it
+  holds is released on block exit (or at function exit in a function containing
+  `defer`; repeated evaluations in a loop do not invalidate earlier live views
+  in the same block, and reassigning a runtime-sized buffer variable rebinds
+  its view without releasing earlier block-scoped storage until block exit). Returning a
   stack buffer (`buffer<T, N>`, `buffer<T, n>`, or `buffer<T>{…}`) or assigning
   its view to an outer-scope local warns; returning a heap buffer, casting to
   `*T`, or returning `&buf` (`*buffer<T>`) does not warn.
