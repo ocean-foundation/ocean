@@ -1083,8 +1083,11 @@ other paths may still change it, and reads see the current value.
   or `b[i].arr.data`) has read-only type `buffer<const E>` (except that a
   string's `.data` passed directly as an argument of an `extern` call is
   `buffer<i8>`, since the call receives an isolated copy, §11.6).
-  A sized buffer accessed through a `*const T` or `buffer<const T>` (such as
-  `p.buf` for `p: *const Holder`) is read-only storage: it converts implicitly
+  An addressable sized buffer accessed through a `*const T` or `buffer<const T>`
+  (such as `p.buf` for `p: *const Holder`; non-addressable map entries such as
+  `p.m["k"]` cannot decay or form address casts per §6.8/§7.5 and follow §6.8's
+  call-scoped temporary copy rule when passed to `buffer<U, N>` parameters) is
+  read-only storage: it converts implicitly
   only to `buffer<const U>` (not to mutable `buffer<U>`), cannot be cast
   directly with `->` to a mutable pointer or buffer view (unsized `buffer<V>`,
   fixed `buffer<V, N>`, runtime-sized `buffer<V, n>`, `*V`, or `*void`;
@@ -1222,10 +1225,10 @@ FieldName   = identifier | '_' .
   array/dynamic-array/fixed-buffer elements, `.data = ...`, mutation methods,
   `delete`, `free`, or pointer-receiver methods) may be modified; `.data` of an
   array, dynamic array, or string held in such a field has read-only type
-  `buffer<const T>` (with §11.6's extern-string copy exception); and when the
-  enclosing struct is addressable (not an rvalue, map entry, or unaddressable
-  packed field), a fixed `buffer<T, N>` held in such a field obeys §6.16's
-  read-only sized-buffer rules (converting implicitly only to
+  `buffer<const T>` (with §11.6's extern-string copy exception); and when a
+  fixed `buffer<T, N>` expression in such a field is itself addressable (not an
+  rvalue, map entry such as `c.m["k"]`, or unaddressable packed field), it
+  obeys §6.16's read-only sized-buffer rules (converting implicitly only to
   `buffer<const T>`, permitting read-only casts and integer address casts, and
   disallowing direct mutable pointer/buffer-view casts and borrowing
   `buffer<T, N>` parameters). Elements reachable through a pointer (`*T`) or
@@ -1731,10 +1734,11 @@ Field      = identifier { ',' identifier } Type .
   (`&r.f`, `&r.f.nested`, `&r.buf[0]`) is a compile-time error (§9.9): neither
   the field nor any part held inline by value (nested fields,
   array/dynamic-array/fixed-buffer elements, `.data` which yields
-  `buffer<const T>`) may be modified; when the payload record is held in
-  addressable storage (such as a local `r := e.(E.V)`), a fixed
-  `buffer<T, N>` payload field obeys §6.16's read-only sized-buffer rules
-  (converting implicitly only to `buffer<const T>`, permitting read-only casts
+  `buffer<const T>`) may be modified; when a fixed `buffer<T, N>` expression in
+  such a field is itself addressable (for example `r.buf` on a local
+  `r := e.(E.V)`, as opposed to an inline rvalue `e.(E.V).buf`, a map entry
+  such as `r.m["k"]`, or an unaddressable packed field), it obeys §6.16's
+  read-only sized-buffer rules (converting implicitly only to `buffer<const T>`, permitting read-only casts
   and integer address casts, and disallowing direct mutable pointer/buffer-view
   casts and borrowing `buffer<T, N>` parameters). Elements reachable through a
   pointer (`*T`) or unsized `buffer<T>` held in a payload field remain
