@@ -1,16 +1,9 @@
 # The Ocean Programming Language — Specification
 
-This document specifies the Ocean language as implemented by `ocean`, the
-self-hosted compiler in `ocean-foundation/ocean`. It is written so that an
-independent implementation can reproduce the same accepted programs, the same
-rejected programs (in kind, not necessarily in diagnostic wording), and the same
-observable runtime behavior.
-
-**Authority.** Where this document and other prose (README, the
-website, the editor skill) disagree, this document has final
-authority of the official intended behavior of the Ocean language.
-Ideally, this document should reflect the actualy behavior of the
-`ocean` compiler.
+This document defines the intended behavior of Ocean. It is authoritative
+where the compiler, README, website, or editor guidance differs. Independent
+implementations must agree on accepted and rejected programs and observable
+behavior. Diagnostic wording may differ unless specified.
 
 **Pipeline.** Ocean processes a program in stages: *scan* (§2) → *parse* (§3)
 → *package resolution and name qualification* (§4) → *semantic check* (§5–§12)
@@ -277,7 +270,7 @@ Notes:
   (`buffer<T>[N]`), is rejected as a syntax error; use prefix syntax instead
   (`[]int`, `[N]T`, `*T`, `[]*T`, `buffer<T, N>`). `ocean fix` (§15) rewrites
   legacy postfix types to prefix syntax.
-- **Angle-bracket closing.** When closing type arguments, `>>` splits into two
+- **Angle-bracket closing.** When closing type parameters or arguments, `>>` splits into two
   `>`, `>=` into `>` and `=`, and `>>=` into `>`, `>`, and `=`.
 - **Casts** (`->`) accept, without parentheses, a single-token type (`int`,
   `MyType`, `any`), `varint(n)`/`varuint(n)`, `buffer<…>`, or a
@@ -1609,9 +1602,8 @@ Field      = identifier { ',' identifier } Type .
   - tuple: `E.V(a, b)` (argument count must match; spread not allowed)
   - record: `E.V{x: 1, y: 2}` (or positional; all fields must be initialized)
   - fixed: `E.V` (the variant's fixed payload is evaluated on construction)
-  - Generic enums infer type arguments from context when a matching enum type is
-    expected (e.g., `return Result.value(42);`); otherwise explicit type
-    arguments are required (`Result<int>.value(42)`).
+  - A bare generic enum qualifier uses the matching expected specialization
+    when available (e.g. `return Result.value(42);`). Otherwise apply §6.15.
   - A tuple or record variant used without construction is an error, except as a
     comparison selector or pattern.
 - **Selector comparison:** `e == E.V` / `e != E.V` tests only the tag. Comparing
@@ -1654,7 +1646,7 @@ type list; mixing them is an error.
 - **Method satisfaction:** a type `S` (struct, enum, or defined type) or `*S`
   satisfies a method interface if, for every required method, `S` declares a
   method with the same name, the same number of type parameters with equivalent
-  constraints, the same number of parameters and results, the same variadic
+  constraints (defaults are ignored for satisfaction), the same number of parameters and results, the same variadic
   flag, and identical parameter/result types (names ignored). A method with a
   **pointer receiver** is satisfied only by a `*S` value; value-receiver methods
   are satisfied by both `S` and `*S`. A package-private method (by
@@ -1673,6 +1665,8 @@ type list; mixing them is an error.
   and its dynamic type. Their zero value is `null`. Calling a method on a null
   interface panics ("method call on null interface").
 - Method calls on interface values dispatch to the concrete receiver.
+  Complete method arguments using the static interface signature before
+  dispatch, even if the implementation declares different defaults.
 - Uninstantiated generic interfaces cannot be satisfied as value types
   (instantiated generic interfaces such as `Reader<int>` can).
 
@@ -1795,23 +1789,45 @@ TypeDecl = 'type' identifier [ '=' ] Type ';'
 
 ```
 TypeParams    = '<' TypeParamList '>' .
-TypeParamList = TypeParamGroup { ',' TypeParamGroup } .
-TypeParamGroup = identifier { ',' identifier } [ Constraint ] .
+TypeParamList = TypeParam { ',' TypeParam } .
+TypeParam     = identifier [ Constraint ] [ '=' Type ] .
 ```
 
-- Functions, methods, structs, enums, and interfaces may declare type parameters.
-  Square brackets are not accepted for enums; for functions/structs/interfaces
-  the parser accepts `[` as a start token but the canonical form is `<…>`.
-- An omitted constraint means `any`; in a group like `<T, U any>` the constraint
-  applies to all names in the group; `<T, U>` gives both `any`.
-- **Explicit type arguments are required** for generic function calls
-  (`f<int>(x)`), generic method calls (`b.pair<bool>(true)`), struct literals
-  (`Box<int>{…}`), and enum construction. There is no type-argument inference.
-- **Receiver type parameters**: in `func (b *Box<T>) m()`, `T` is a fresh name
-  bound positionally to the receiver's type arguments, inheriting the struct's
-  constraint. Receiver arguments must be fresh identifiers (not existing type
-  names); their count must equal the struct's type-parameter count; method type
-  parameters must use different names.
+- Functions, methods (including interface methods), structs, enums, and
+  interfaces may declare type parameters. Square brackets are invalid for
+  enums. Where square-bracket declarations are accepted the same rules apply.
+- Each constraint applies **only to the immediately preceding name**. An
+  omitted constraint means `any`. In `<T, U G>` only `U` must satisfy `G`.
+  To preserve the former grouped meaning write `<T G, U G>`. This change
+  affects neither value parameter groups nor field or result groups.
+- A default is a type argument. After the first default every remaining
+  parameter must have one. Resolve defaults in the declaration's lexical
+  environment, with enclosing type parameters and earlier parameters in
+  scope. References to the same or a later parameter are errors, even if an
+  outer name has the same spelling. Reject cyclic default expansion, including
+  cycles through other declarations or aliases. Check defaults at declaration
+  even when unused. Each must be a valid argument satisfying its constraint
+  for every permitted substitution of earlier parameters (§7.3).
+- **Application.** Supply a positional prefix, then substitute trailing
+  defaults left to right, including into subsequent defaults and constraints.
+  For `<T, U = T, V = []U>`, supplying `int` yields `int, int, []int`.
+  Check the completed list at the use site, including method visibility.
+  Missing required arguments, extra arguments, holes, and empty `<>` are
+  errors. A trailing comma supplies no argument. Completion precedes
+  identity, method lookup, satisfaction, and specialization. Omission has
+  exactly the meaning of writing the completed arguments.
+- These rules cover type references, literals, function values, calls and
+  method calls. Omitting the entire list applies all defaults when all
+  parameters have them. Otherwise a bare name retains its family meaning
+  where allowed (§7.3), and is invalid where a specialization is required.
+  Bare enum qualifiers with a known specialization take that specialization
+  first (§6.10). An explicit list always uses defaults for omitted slots.
+  There is no inference from call arguments, payloads, or function signatures.
+- **Receiver type parameters** declare fresh names for every position, even
+  defaulted ones. In `func (b *Box<T>) m()`, `T` inherits the corresponding
+  receiver constraint. Receiver arguments must be fresh identifiers, distinct
+  from method type parameters. Constraints, defaults, and partial lists are
+  invalid in the receiver itself.
 - Each distinct list of concrete type arguments produces a separate
   specialization (monomorphization).
 - Generic bodies are checked once, universally: every operation must be valid
@@ -1932,7 +1948,7 @@ A constraint is a union of terms `T1 | T2 | ~T3`.
 - A term naming a type-list interface expands to its terms; a term naming a
   method interface requires satisfying that interface.
 - **Families** (directional; a family value does not satisfy a concrete type):
-  - A bare generic struct/enum name `Box` admits every specialization; `Box<int>`
+  - A bare generic struct/enum name `Box` with required parameters admits every specialization; `Box<int>`
     admits only that one; `Box<Box>` admits `Box<Box<int>>` etc.
   - `buffer` admits any buffer; `buffer<T>` admits buffers of element `T` of any length.
   - `array<T>` admits arrays of `T` of any length; `array<any>` any array. Not
@@ -2269,7 +2285,7 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 - **Structs:** positional entries fill fields in full field order (value
   parameters first); keyed entries name fields; unmentioned fields are zero;
   duplicate fields, unknown fields, and too many entries are errors; all value
-  parameters must be provided. Generic structs need concrete type arguments.
+  parameters must be provided. Generic structs need a concrete specialization after default expansion.
 - **Maps:** every entry must be `key: value`.
 - Homogeneous interface arrays (`[]I`, not `mixed`) require every element to
   have the same concrete type.
@@ -2292,8 +2308,7 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 - **Method calls** `x.m(args)`: `x` may be a value or a pointer. For a pointer
   receiver, a non-pointer `x` must be addressable (variable, field, element,
   dereference) and mutable; its address is taken. For a value receiver, the
-  receiver is copied (also through a pointer). Generic methods need explicit
-  arguments: `x.m<int>(…)`.
+  receiver is copied (also through a pointer). Generic method arguments follow §6.15.
 - Bound method values (`f := x.m`) are unsupported.
 - Specialized generic functions (`f<int>`) may be used as function values
   (§6.13); generic methods can only be called directly.
