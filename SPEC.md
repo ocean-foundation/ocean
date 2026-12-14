@@ -1312,9 +1312,15 @@ elements. It can grow.
   - It supports all dynamic-array fields, methods, indexing, slicing (which
     preserves this parameter-dependent type), `len`, `free`, `for range`,
     `==`/`!=` (with `[]T`, fixed/runtime-sized arrays of `T`, or itself),
-    `+`/`+=` with element `T`, `[]T`, or itself when the parameter-dependent
-    array is the target `A` (§9.3.3; `[]T + xs` does not fall back to treating
-    `xs` as `A` and is a compile-time error), and spreading (`xs...`) into any
+    `+`/`+=` when the parameter-dependent array is the target `A` (§9.3.3,
+    accepting any operand assignable to its element type `T` or to its
+    parameter-dependent dynamic-array type under the rule below; in `h + xs`
+    where `h` is any homogeneous dynamic array `[]E` and `xs` is a
+    parameter-dependent dynamic array, trying `A = h` first does not fall back
+    to treating `xs` as `A` and does not fall back from concatenation to
+    one-element append when §9.3.3 rule 3 prefers concatenation, so `[]T + xs`,
+    `[]U + xs`, and `[]any + xs` are compile-time errors whereas
+    `[](mixed []any) + xs` appends one element), and spreading (`xs...`) into any
     variadic parameter or `append`/`prepend`/`add` receiver whose
     dynamic-array type (a `mixed []I` or parameter-dependent dynamic array,
     never a homogeneous `[]D`) `xs` is assignable to under the rule below.
