@@ -1670,7 +1670,10 @@ Field      = identifier { ',' identifier } Type .
 - **Selector comparison:** `e == E.V` / `e != E.V` tests only the tag. Comparing
   two enum *values* compares tag and payload. Comparing different enum types, or
   different specializations, is an error.
-- **Extraction** `e.(E.V)`:
+- **Extraction** `e.(E.V)` produces a non-addressable extracted value copy
+  (so payload fields of an inline extraction `e.(E.V).f` are non-addressable
+  rvalues; store the extracted record in an addressable local `r := e.(E.V)`
+  when addressable storage is required):
   - tuple with one field → that field; with several → a multi-value, unpacked
     as `a, b := e.(E.V)` (use `_` to discard);
   - record → the whole payload record (immutable fields, accessible by name);
@@ -1682,11 +1685,16 @@ Field      = identifier { ',' identifier } Type .
   - `E.V` without type arguments infers the specialization from `e`; explicit
     type arguments must match.
 - Payload fields are immutable under the same shallow immutability rules as
-  §6.16: neither the field nor any part held inline by value (nested fields,
+  §6.16, except that taking `&` of a payload field or any inline part of it
+  (`&r.f`, `&r.f.nested`, `&r.buf[0]`) is a compile-time error (§9.9): neither
+  the field nor any part held inline by value (nested fields,
   array/dynamic-array/fixed-buffer elements, `.data` which yields
-  `buffer<const T>`, or fixed buffers which convert implicitly only to
-  `buffer<const T>` and cannot be cast to mutable views or passed to borrowing
-  `buffer<T, N>` parameters) may be modified; elements reachable through a
+  `buffer<const T>`) may be modified; when the payload record is held in
+  addressable storage (such as a local `r := e.(E.V)`), a fixed
+  `buffer<T, N>` payload field obeys §6.16's read-only sized-buffer rules
+  (converting implicitly only to `buffer<const T>`, permitting read-only casts
+  and integer address casts, and disallowing direct mutable pointer/buffer-view
+  casts and borrowing `buffer<T, N>` parameters). Elements reachable through a
   pointer (`*T`) or unsized `buffer<T>` held in a payload field remain
   writable.
 - **Methods** may be declared on enums (value or pointer receivers), including
@@ -2535,9 +2543,10 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 ### 9.9 Address-of and dereference
 
 - `&x` for addressable `x` gives `*T`. Not allowed: map entries, `arr.data`,
-  immutable value-parameter fields and inline parts of them (§6.7; read-only
-  `buffer<const T>` decay and read-only/integer casts of a fixed buffer inside
-  an addressable struct's value-parameter field remain governed by §6.7/§6.16),
+  immutable value-parameter fields and enum payload fields (and inline parts of
+  them, §6.7, §6.10; read-only `buffer<const T>` decay and read-only/integer
+  casts of a fixed buffer inside an addressable struct's value-parameter field
+  or an addressable enum payload record remain governed by §6.7/§6.10/§6.16),
   bitfields (§6.7.1), string elements.
 - `*p` requires a typed pointer; `*void` must be cast first.
 
