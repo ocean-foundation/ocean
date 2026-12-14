@@ -1001,8 +1001,9 @@ _, y := f();
   nullable type (`Optional<T>` or interface, including `any` and boxed
   type-list interfaces).
 - Declaring an uninitialized `array<T>`, an unsized `buffer<T>`, or a struct
-  with value parameters (§6.7) without an initializer is an error. A
-  runtime-sized buffer cannot have an initializer.
+  with value parameters (§6.7) without an initializer is an error when written
+  directly; a type parameter `T` is permitted and initializes to `zero(T)`
+  (§7.6). A runtime-sized buffer cannot have an initializer.
 - `void` is never a variable type.
 
 ---
@@ -2177,6 +2178,13 @@ TypeParam     = identifier [ Constraint ] [ '=' Type ] .
   satisfying its substituted constraint for every admissible supplied
   prefix. In particular, a later parameter mentioned in that constraint
   will also have its default when this argument is omitted.
+- **Valid type arguments.** Every type argument instantiating a generic
+  declaration (or written as a default) must be a complete value type—not
+  `void`, `const T` (§6.16), `[...]T`, a runtime-sized array `[n]T`, a
+  runtime-sized buffer `buffer<T, n>`, or a family (`array<T>`, bare `buffer`,
+  or a bare generic struct/enum/interface with required parameters; families
+  appear as type arguments only inside family constraints such as `Box<Box>`,
+  §7.3).
 - **Application.** Supply a positional prefix, then substitute trailing
   defaults left to right into subsequent defaults. Substitute the completed
   list into all constraints before checking them.
@@ -3376,7 +3384,9 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 - Homogeneous interface arrays (`[]I`, not `mixed`) require every element to
   have the same concrete type.
 - Allocating a non-empty interface array by count (`[n]I`, where `I` is not
-  `any`) is an error; use a literal.
+  `any`) is an error when `I` is written directly as an interface type; use a
+  literal. For a type parameter `T`, `[n]T` is permitted and allocates `n`
+  elements initialized to `zero(T)` (§7.6).
 
 ### 9.7 Calls
 
@@ -3445,7 +3455,7 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 | `len(x)` | element count of array, dynamic array, string, map, or sized buffer (except buffer parameters); `int` |
 | `sizeof(T)` / `sizeof(expr)` | storage size in bytes (`int`), target layout with padding (bounded by `isize::MAX`). Use §3.4 for type selection and reference sizes. The operand is unevaluated. `void` is an error. |
 | `zero(T)` | zero value (§7.6) |
-| `new(T)` | allocate zeroed heap storage, initialize to `zero(T)`, return `*T`; each call returns a distinct allocation; `void`, `array<T>`, unsized/runtime-sized/bare buffers, `[...]T`, and bare generic families rejected; allocation failure traps |
+| `new(T)` | allocate zeroed heap storage, initialize to `zero(T)`, return `*T`; each call returns a distinct allocation; `void`, `array<T>`, unsized/runtime-sized/bare buffers, `[...]T`, and bare generic families are rejected when written directly (a type parameter `T` is permitted and initializes to `zero(T)`, §7.6); allocation failure traps |
 | `make([]T)`, `make(map[K]V)` | empty dynamic array / map; other types rejected |
 | `free(x)` | release a dynamic array/string's storage, or a pointer's allocation (after releasing the pointee's owned contents, including a heap closure's environment, without following nested pointers); rejects `free(&local)` and `free(&global)`; exactly one argument |
 | `delete(m, k)` | remove map entry |
