@@ -784,8 +784,8 @@ back to the default capitalization (or `extern`) rule:
   `@export extern func` definition is accessible from other packages as
   `pkg.name` or a `use` binding for it (§4.4.1), whatever its capitalization.
   A dot import excludes both kinds of extern.
-  Otherwise it is called/accessed only as `extern.name` within its own package
-  (and through its C symbol from C or other `extern` declarations).
+  The declaring package always uses `extern.name`. Ocean visibility does
+  not affect access through the C symbol from C or other `extern` declarations.
   **Migration note:** legacy `export extern` and `export extern func` continue
   to be accepted as `@export` with a compile-time deprecation warning in v0.6.0
   until removed in v0.6.1 (`ocean migrate v0.6.0` migrates them to `@export`); combining
@@ -2561,7 +2561,8 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 - Bound method values (`f := x.m`) are unsupported.
 - Specialized generic functions (`f<int>`) may be used as function values
   (§6.13); generic methods can only be called directly.
-- **Extern calls** use `extern.name(args)` (§11.6).
+- **Extern calls** use `extern.name(args)` in the declaring package and
+  `pkg.name(args)` or a `use` binding in an importing package (§11.6).
 
 ### 9.8 Type assertions
 
@@ -3259,8 +3260,10 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   mirror matching).
 - **`@export extern`.** `@export` before `extern` makes the declaration a member
   of the package under its declared name, whatever its case: other packages call,
-  read, assign and address it as `pkg.name` exactly as the declaring package
-  uses `extern.name` (`clib.abs(-1)`, `clib.opterr = 0`, `&clib.qsort`).
+  read, assign and address it as `pkg.name` or via `use` (§4.4.1) exactly
+  as the declaring package uses `extern.name`. For example, after
+  `use clib.{abs, opterr, qsort as sort};`, `abs(-1)`, `opterr = 0` and
+  `&sort` denote `clib.abs(-1)`, `clib.opterr = 0` and `&clib.qsort`.
   An exported extern's name must not collide with another package-level
   declaration (§4.1). Inside its own package it is still only `extern.name`:
   it does not shadow anything, so `@export extern void free(*void p);` leaves
@@ -3274,8 +3277,9 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   (`ocean migrate v0.6.0` migrates them to `@...`). Combining any legacy modifier with its
   equivalent or conflicting `@...` attribute on the same declaration is a
   compile error.
-- They must be called as `extern.name(args)`; a bare `name(...)` is an error.
-  The same applies to `extern func` definitions (§11.9).
+- The declaring package must call an extern as `extern.name(args)`.
+  A bare identifier there cannot refer to that extern. The same rule
+  applies to `extern func` definitions (§11.9).
 - Types must match the C ABI by hand (C `int` is `i32`; Ocean `int` is 64-bit).
   Use `buffer<i8>` for `char *`, `*void` for `void *`, and their read-only
   forms (`buffer<const i8>`, `*const void`, `*const T`) for `const char *`,
@@ -3533,12 +3537,11 @@ through a foreign ABI.
 
 - Only at file scope. It cannot be a method, generic, variadic, or marked
   `@test` (§14).
-- Because it uses a foreign calling convention, it is **called only as
-  `extern.name(args)`** (including in `defer`), like a declared extern
-  (§11.6), so every foreign-convention call is explicit. In its own package
-  `extern.name` resolves to it without an `extern` declaration. A bare
-  `name(...)` call or using `name` as a function value is an error; wrap it
-  in a function literal if an Ocean function value is needed.
+- In its own package call it as `extern.name(args)`, including in `defer`.
+  This requires no separate `extern` declaration. A bare call to that
+  definition in its own package is an error. In any package a reference
+  to the definition cannot serve directly as an Ocean function value.
+  Use a function literal to wrap the call or take a C function pointer.
 - **C function pointers.** `&extern.name` is the address of the C symbol, of
   the extern func type with its signature and calling convention (§6.13), for
   passing to C as a callback (for example a `qsort` comparator or a
@@ -3552,8 +3555,9 @@ through a foreign ABI.
   panic there.
 - It is a package-level declaration (§4.1) and shares the package namespace.
   It is **not exported to other packages** (§4.5), even when capitalized,
-  unless declared `@export extern func`; other packages then call it (and take
-  its function pointer) as `pkg.name`, with its calling convention. (Legacy
+  unless declared `@export extern func`. Other packages may then use
+  `pkg.name(args)` and `&pkg.name`, or equivalently `f(args)` and `&f`
+  after `use pkg.name as f;`. The calling convention is unchanged. (Legacy
   `export extern func` continues to be accepted with a compile-time deprecation
   warning in v0.6.0 until removed in v0.6.1; §4.5.)
 - At most one result. Each parameter and the result must be a C ABI scalar:
