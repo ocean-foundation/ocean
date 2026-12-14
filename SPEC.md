@@ -2381,9 +2381,20 @@ A constraint is a union of terms `T1 | T2 | ~T3`.
 Integer literals and character literals are untyped: they take the type demanded
 by context when the value fits (§7.2), and otherwise default to `int` (or the
 `uint`, `varuint(k)`, or `varint(k)` type given in §2.5 when the value is
-outside the `int` range). In a binary operation with a typed integer operand, the
-literal takes the other operand's type if it fits. For example,
-`y: i8 = -2;` and `z: u32 = 531;` use the stated integer types.
+outside the `int` range). For example, `y: i8 = -2;` and `z: u32 = 531;` use
+the stated integer types. In a non-assigning binary operation with a typed
+built-in integer or floating operand (or a built-in `complex<U>` operand in
+`+`, `-`, `*` or `/`, §6.2.2), a direct integer or character literal takes
+the other operand's type if it fits (§7.2), and otherwise takes its default
+type (§2.5). When the other operand is a type parameter `T`, choose this
+rule once in the generic body (§6.15): `T` supplies `T` if every type
+admitted by `T` is a built-in integer or floating type (or also a built-in
+`complex<U>` type in `+`, `-`, `*` or `/`) accepting that literal (§6.2.2,
+§7.2); otherwise determine the literal's default type once before checking
+the binary operation for every admitted type of `T` (§9.2). Thus with
+`T i8 | i16` and `x: T`, `x + 10` types `10` as `T` (producing `T`),
+whereas `x + 128` defaults `128` to `int` once (producing `int` even when
+`T` is `i16`). With `T u8 | f32`, `x + 1` types `1` as `T`.
 
 When assigning a direct numeric literal to a type parameter `T` (including
 a compound assignment target, §9.2), use the set of all types admitted by
