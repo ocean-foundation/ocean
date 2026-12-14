@@ -1800,15 +1800,25 @@ type list; mixing them is an error.
   parameters and results, the same variadic flag, and identical
   parameter/result types (names ignored). A method with a
   **pointer receiver** is satisfied only by a `*S` value; value-receiver methods
-  are satisfied by both `S` and `*S`. A package-private method (by
-  capitalization or `@private`, §4.5) satisfies an interface method only when
-  the satisfaction check (implicit conversion, `->` cast, generic constraint
-  satisfaction checked against the instantiating package §7.3, runtime `x.(I)`
-  assertion, or type switch) occurs inside the method's declaring package;
-  runtime method tables carry method visibility so cross-package checks cannot
-  invoke private methods (if an implicit interface-to-interface assignment such
-  as `i: p.I = anyVal` or a narrowing `->` cast fails this visibility check at
-  runtime on a non-null value, it traps, §7.5).
+  are satisfied by both `S` and `*S`.
+- **Visibility at satisfaction.** A private concrete method (§4.5) can
+  establish satisfaction only in its declaring package. Check this when
+  boxing a concrete value, checking a concrete type argument in the
+  instantiating package, or inspecting the dynamic type (assertions,
+  type switches and conversions requiring a runtime check). Runtime
+  method tables retain visibility. On a non-null value an implicit
+  interface assignment or narrowing cast that fails its dynamic
+  conformance check traps (§7.5).
+- **Static interface widening.** When the source interface already
+  guarantees all methods of the destination, assignment or a cast between
+  these method interfaces preserves the established implementations,
+  including across package boundaries. No new check of the concrete
+  methods occurs. Dispatch through the resulting interface is permitted.
+  For instance, a package may supply an interface with `String() string`
+  and `Code() int` backed by a private concrete `String`. A caller can
+  widen that interface to `Error`, including in `try` (§9.12.2). This gives
+  the caller no direct access to the concrete method. Conversion from
+  `any` to `Error` still requires a fresh dynamic check.
 - For static method satisfaction an interface supplies the methods its
   signature guarantees, including inherited methods. A type parameter
   supplies the methods guaranteed by its constraint. In particular
@@ -2737,7 +2747,8 @@ For `error(e)`, the enclosing function must have **exactly one** result,
 named or unnamed, of built-in type `Result<W, F>`. Require a statically
 safe implicit conversion from `E` to `F` (§7.2). Identity, boxing a
 satisfying concrete error into an interface, and widening an interface
-whose static method set guarantees satisfaction are valid. Apply §6.11
+whose static method set guarantees satisfaction are valid. Widening
+retains the source interface's established methods (§6.11). Apply §6.11
 to the source and destination, including the rules for union bounds.
 No conversion that needs a runtime conformance check, assertion or explicit
 cast qualifies. A destination type parameter must be valid for every
