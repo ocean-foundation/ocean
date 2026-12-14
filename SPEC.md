@@ -2249,21 +2249,28 @@ does not stand for its underlying type (§6.14).
    `bf16` to `f32`, `float`, `f80` and `f128`, `f32` to `float`, `f80` and
    `f128`, `float` to `f80` and `f128`, and `f80` to `f128` (`f16` and `bf16`
    do not convert implicitly to each other), or
-4. `D` is `any`, or `D` is an interface `A` satisfies, or `A` is itself an
-   interface/`any` and `D` is an interface, or
+4. `D` is `any`, or `D` is a method-only interface `A` satisfies (where a
+   boxed type-list source `A` satisfies `D` iff every expanded term of `A`
+   is an exact non-`~` term satisfying `D`), or `A` is itself a method-only
+   interface/`any` and `D` is a method-only interface (checked at runtime
+   if `A` does not statically widen to `D`, §6.11), or
 5. `A` is `null` and the underlying type of `D` is an interface
    (including `any`) or a union, or
 6. `D` is `*void` and `A` is a pointer or unsized buffer, or
-7. `D` is a type list / type-set interface `A` belongs to (§7.3), or
+7. `D` is a type list / type-set interface `A` belongs to (§7.3; and if
+   `D` also declares methods, `A` satisfies those methods), or
 8. `D` is a generic family (e.g. `Box` with a required parameter, `buffer`,
    `buffer<T>`, `array<T>`) that `A` belongs to (§7.3), or
 9. `A` and `D` are `string` and `[]i8` (either direction; copies), or
 10. buffers and fixed arrays of the same kind with identical element types and
     equal static lengths (or length erasure such as `[2][2]int` →
     `array<array<int>>` and `array<any>`); or dynamic arrays where either the
-    element types are identical, `[]C` → `[]I` / `mixed []I` (when `C` satisfies
-    `I`), `[]I1` → `[]I2` (interface element types), or `[]I` → `mixed []I`.
-    (`[]i8` is **not** assignable to `[]i32`.)
+    element types are identical, `[]C` → `[]I` / `mixed []I` (when `I` is a
+    method-only interface, including `any`, and `C` satisfies `I` under
+    rule 4), `[]I1` → `[]I2` (method-only interface element types), or
+    `[]I` → `mixed []I` (method-only interface `I`).
+    (`[]i8` is **not** assignable to `[]i32`, and dynamic arrays of boxed
+    type-list interfaces do not convert to another type-list element type.)
 11. A fixed array `[N]T` is assignable to `array<T>`. An explicit
     initializer for an array field with runtime dimensions in a struct
     literal accepts the array shapes specified in §8.
