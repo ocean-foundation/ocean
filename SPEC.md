@@ -2447,8 +2447,9 @@ as a constant length.
   their right operand. For assignment, apply §10.2's target and value
   evaluation rules instead.
 - `&&` skips its right operand on false and `||` on true.
-- Evaluate and retain the callee (including the receiver of a method
-  call) once before evaluating any arguments. Evaluate arguments left to
+- Evaluate and retain the callee once before evaluating any arguments.
+  For a method, capture the receiver as specified in §9.7 at this point.
+  For a function value, retain its environment (§11.8). Evaluate arguments left to
   right, copying array arguments as they are evaluated. This order also
   applies at defer registration (§11.3). A failure in the callee or receiver
   skips every argument. For instance, `(try f)(i++);` leaves `i` unchanged
@@ -2723,10 +2724,20 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
   given, the callee receives an independent copy; with preceding extra items, a
   fresh array of those items followed by the spread elements is built. A `...any`
   (or `...I` with interface `I`) parameter has type `mixed []any` (`mixed []I`).
-- **Method calls** `x.m(args)`: `x` may be a value or a pointer. For a pointer
-  receiver, a non-pointer `x` must be addressable (variable, field, element,
-  dereference) and mutable; its address is taken. For a value receiver, the
-  receiver is copied (also through a pointer). Generic method arguments follow §6.15.
+- **Method calls** `x.m(args)` allow a value or pointer `x`. Generic method
+  arguments follow §6.15. Capture a value receiver by copying it before
+  evaluating the arguments, dereferencing a pointer if necessary. For a
+  pointer receiver with a pointer operand, capture the pointer value.
+  Explicit pointers remain non-owning (§12).
+- **Implicit receiver address.** For a pointer receiver with a non-pointer
+  operand, require mutable, addressable storage. Capture the location
+  as for an assignment target (§10.2), evaluating bases, pointer values
+  and indices once and checking bounds (§9.4) before the arguments.
+  At invocation, resolve the location in the current storage, rechecking
+  indexed bounds, and take its address. For example, in
+  `xs[i].bump(grow(&xs))`, if `grow` reallocates the array, `bump` receives
+  the element in the new storage at the original index. If that index is
+  now out of range, the bounds error occurs before the method body runs.
 - Bound method values (`f := x.m`) are unsupported.
 - Specialized generic functions (`f<int>`) may be used as function values
   (§6.13); generic methods can only be called directly.
@@ -3355,12 +3366,11 @@ ResultGroup = identifier { ',' identifier } Constraint             (* named *)
 
 ### 11.3 `defer`
 
-`defer f(args);` — the operand must be a call expression. The callee and
-arguments are evaluated immediately in §9.1 order (with ordinary copy
-semantics, except that
-a closure callee stays local and keeps sharing the function's variables,
-§11.8); the call
-runs when the enclosing **function** returns (not at block end), in reverse
+`defer f(args);` requires a call expression. Evaluate the callee and
+arguments immediately in §9.1 order. Retain a closure callee with its
+existing environment (§11.8). For an implicit receiver address, capture
+the location at registration and resolve it when the deferred call runs
+(§9.7). The call runs when the enclosing **function** returns, in reverse
 registration order (including defers registered in loops). Deferred calls run
 after return values are evaluated and can modify named results (directly via a
 closure or through pointers). A deferred call to a method on an interface
@@ -3405,7 +3415,7 @@ copied at registration.
   a `forward panic` block. Declarations inside a forwarded single statement
   remain visible in the enclosing scope.
 - The first non-forwarding caller runs its deferred calls and can `recover`.
-- The runtime releases owned arguments and receivers captured by skipped
+- The runtime releases callees, owned arguments and receivers retained by skipped
   deferred calls.
 
 ### 11.6 `extern` functions
@@ -3717,10 +3727,14 @@ library (`os`).
   released at the end of its block, as in a function without `defer`. Each
   execution of a declaration of a kept variable (for example, in each loop
   iteration) creates a new variable.
-- A call through a function value keeps its environment alive until the call
-  returns, even if the call overwrites the value it was called through
-  (`h.cb = func() { h.cb = other; use(captured); };`): the old environment is
-  released when that call finishes, or when a panic unwinds through it.
+- A call through a function value (including a call through `*F`) retains
+  the selected function and its environment from callee evaluation (§9.1)
+  until the call returns or unwinds. In `handler(reinstall())`, replacing
+  `handler` inside `reinstall` leaves the original callee alive for this
+  call. The same holds for replacement inside the call itself. If argument
+  evaluation abandons the call, including on a failed `try`, release the
+  retained callee. A registered defer retains it until the deferred call
+  finishes, unwinds or is skipped (§11.5).
 - When an escaping copy is made of a closure that captures itself (directly or
   through other captured closures), such as a recursive local closure
   `fib = func(n int) int { … fib(n - 1) … };`, the copy's self-references
@@ -3732,7 +3746,8 @@ library (`os`).
   (`*p = func() { … };`) copies the closure as an escape. A `*F` is callable
   without dereferencing: `p(args)` calls `*p`. Like any `new` allocation, the
   slot and the closure it holds are not released automatically: `free(p)`
-  releases the closure's environment and then the slot, and a heap closure
+  releases the slot's reference to the environment and then the slot. An
+  environment retained for a call survives this release. A heap closure
   that is never freed leaks. Copying `p` copies only the address.
 - A thread started with a closure (`threads.Spawn`) receives an escaping copy
   that is released when the thread finishes.
