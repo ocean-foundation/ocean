@@ -1094,8 +1094,11 @@ an immutable `int` header holding the **payload size in bytes**.
 
 - `[N]T` with `N` a constant length (§8) has a static length that is part of the
   type. `N` must be nonnegative.
-- `x: [n]T` with a runtime `n` allocates an array of that length (evaluated once)
-  with stack lifetime.
+- `x: [n]T` with a runtime `n` declares an array whose length is tracked at
+  runtime. Without an initializer, `n` is evaluated once and `x` is allocated
+  with `n` zero-valued elements; when initialized or reassigned, its runtime
+  dimension accepts any `[N]T`, `[m]T`, `array<T>`, or untyped composite
+  literal and adopts the supplied length (§7.2, §8, §9.6).
 - `[...]T{e1, …}` infers `N` from the number of entries (only valid with a literal body).
 - `array<T>` is an array of `T` whose length is not part of the static type. It
   is valid for parameters, results, and variables initialized from an existing
@@ -1861,8 +1864,11 @@ assignments, arguments, returns, composite elements, `+=` operands) if:
     element types are identical, `[]C` → `[]I` / `mixed []I` (when `C` satisfies
     `I`), `[]I1` → `[]I2` (interface element types), or `[]I` → `mixed []I`.
     (`[]i8` is **not** assignable to `[]i32`.)
-11. A fixed array `[N]T` is assignable to `array<T>`; an unsized-buffer
-    destination accepts a sized buffer (by address).
+11. A fixed or runtime-sized array (`[N]T` or `[n]T`) is assignable to
+    `array<T>`. An explicitly initialized or reassigned destination with
+    runtime array dimensions (a local variable or a struct field) accepts the
+    array shapes specified in §8, adopting the supplied length at each runtime
+    dimension. An unsized-buffer destination accepts a sized buffer (by address).
 
 Converting an already-typed `float` (`f64`) value to `f32` requires an
 explicit cast. A literal can take the destination type, as in
@@ -2037,15 +2043,37 @@ compile-time length (`[0]T` is allowed; `buffer<T, 0>` is an error). A type
 cannot contain its own size: `struct S { b buffer<u8, sizeof(S)>; }` is an
 error. A struct's value parameter is never constant, even when a `const`
 global has its name. Any other expression (including `sizeof` of a type
-parameter) is evaluated at runtime (once, in source order) and must have
-integer type; in declared storage types, only local variables and the fields of
-structs with value parameters may have runtime lengths. Globals, other struct
-fields, and type declarations require constant lengths. A runtime length can
-also occur in an allocation expression (§3.4, including `new([n]T)` and nested
-runtime-sized arrays such as `new([2][n]int)`, §9.10) or a cast that supplies a
-length (§7.5). Negative constant counts are compile-time errors for arrays and
-buffers. A negative runtime length stops the program with a runtime error naming
-the length.
+parameter) is evaluated at runtime (once, in source order, for an uninitialized
+local variable's type, an allocation including `new([n]T)`, or a cast after
+evaluating the source) and must have integer type; in declared storage types,
+only local variables and the fields of structs with value parameters may have
+runtime lengths. Globals, other struct fields, and type declarations require
+constant lengths. A runtime length can also occur in an allocation expression
+(§3.4, including `new([n]T)` and nested runtime-sized arrays such as
+`new([2][n]int)`, §9.10) or a cast that supplies a length (§7.5). Negative
+constant counts are compile-time errors for arrays and buffers. A negative
+runtime length stops the program with a runtime error naming the length.
+
+For an **explicitly initialized or reassigned array with runtime dimensions**
+(either a local variable or a struct field), skip the declared runtime length
+expressions (so any side effects in a skipped runtime length do not execute at
+runtime, though the expression is still type-checked). Check each dimension
+from the outside in, recursively through nested array elements.
+
+- A runtime dimension accepts a statically sized `[N]T`, runtime-sized
+  `[m]T` or length-erased `array<T>` source, preserving the supplied
+  length at that dimension (and replacing the variable's previous runtime
+  length on reassignment). A static dimension requires the same static
+  length. A dynamic array `[]T` cannot supply either dimension.
+- For an untyped literal, use its entry count at a runtime dimension and
+  the declared length at a static one (§9.6). Check each entry against
+  the corresponding element destination. If zero padding at a static
+  dimension leaves a runtime dimension unspecified, its length is zero.
+- The innermost element types of supplied arrays must be identical.
+  Individual literal entries use ordinary assignment conversions.
+  For example, a field or local `cells [r][c]int` accepts both `[1][2]int{{1, 2}}`
+  and `{{1, 2}}`. Both supply one row of length two, independently of
+  the values of `r` and `c`.
 
 `zero` is evaluated at compile time where applicable, but is not accepted
 as a constant length.
@@ -2247,9 +2275,9 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 - `{}` cannot be typed standalone; `{null, …}` needs an explicit type unless
   a destination gives it one.
 - Keyed and positional entries cannot be mixed.
-- **Arrays/dynamic arrays:** positional only; for `[]T` the length is the entry
-  count. For `[N]T` / `buffer<T, N>`, fewer entries pad with zero values; more
-  entries are an error.
+- **Arrays/dynamic arrays:** positional only; for `[]T` and runtime-sized
+  `[n]T` (§8) the length is the entry count. For `[N]T` / `buffer<T, N>`, fewer
+  entries pad with zero values; more entries are an error.
 - **Unsized buffer destination:** allocates block-scoped stack storage for the entries (§6.8).
 - **Structs:** positional entries fill fields in full field order (value
   parameters first); keyed entries name fields; unmentioned fields are zero;
