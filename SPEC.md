@@ -3170,7 +3170,8 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   copy, as that target's C ABI requires). A struct is C-compatible when it has
   at least one field and every field is
   - `bool`, a float, an 8, 16, 32, 64 or 128-bit integer (including `varint(n)` and
-    `varuint(n)` of those widths), a pointer, or an unsized `buffer<T>`;
+    `varuint(n)` of those widths), a pointer, an `extern func` type (§6.13), or
+    an unsized `buffer<T>`;
   - a sized buffer `buffer<T, N>` (or a defined type over one) of any
     C-compatible field type (a C array `T[N]`, including C-compatible structs,
     unions, and `@abi("vector")` structs); or
@@ -3189,8 +3190,8 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   `@align(n)` raises it; on Apple ARM64 neither uses an aligned pair; on
   Windows ARM64 and RISC-V variadics both do). Bitfields, fixed arrays
   `[N]T` (which are not laid out like C arrays; use `buffer<T, N>`), strings,
-  dynamic arrays, maps, interfaces, function values, enums, and empty structs
-  are rejected, naming the offending field. Structs with value parameters
+  dynamic arrays, maps, interfaces, Ocean function values, enums, and empty
+  structs are rejected, naming the offending field. Structs with value parameters
   (§6.7) are rejected too, at any depth: value parameters are immutable, and
   a C function could change them. A struct owns nothing, so it is
   copied bytewise into and out of the call. Generic struct instances qualify
