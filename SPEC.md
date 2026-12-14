@@ -1093,7 +1093,9 @@ an immutable `int` header holding the **payload size in bytes**.
 - `array<T>` is an array of `T` whose length is not part of the static type. It
   is valid for parameters, results, and variables initialized from an existing
   array. It cannot construct values: `array<T>{…}`, `zero(array<T>)`,
-  `new(array<T>)`, and an uninitialized `array<T>` variable are errors. Bare
+  `new(array<T>)`, and an uninitialized `array<T>` variable are errors
+  (implicit result zero values for named results, fallthrough returns, and
+  `recover()` produce a length-`0` array, §7.6). Bare
   `array` is not a type.
 - Operations: `len(a)` (element count = `a.size / sizeof(T)`), `a.size`
   (read-only, bytes), `a.data` (§6.8), checked indexing, two-value indexing
@@ -1991,10 +1993,12 @@ array field with runtime dimensions, each runtime dimension has length `0`
 without evaluating its declared runtime length expressions, while each static
 dimension keeps its declared length `N` with zero-initialized elements
 (matching §8's zero-padding rule and keeping §13.1 step 1 global
-zero-initialization side-effect-free and non-trapping). `zero(T)`
-is rejected for `void`, `any` (the literal type `any`; a type parameter is
-fine), bare `buffer`, `array<T>`, bare generic families, runtime-sized arrays
-`[n]T`, and runtime-sized buffers.
+zero-initialization side-effect-free and non-trapping). `zero(T)` is rejected for `void`, `any` (the literal type `any`; a type
+parameter is fine), bare `buffer`, `array<T>`, bare generic families,
+runtime-sized arrays `[n]T`, and runtime-sized buffers. For `array<T>` as a
+function result type (§6.5), the implicit zero value used by named results
+(§11.1), fallthrough returns (§10.10), and returns after `recover()` (§11.4)
+is a length-`0` array of `T`.
 
 ---
 
