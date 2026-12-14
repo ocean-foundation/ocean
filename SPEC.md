@@ -1519,8 +1519,10 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   sized cast views `p->buffer<T, n>`), except that calling `len(b)` directly
   on a buffer parameter `b` is rejected (even when `b` has type `buffer<T, N>`).
 - Passing a sized buffer to an unsized `buffer<T>` parameter passes its
-  address, erasing its length. A sized cast `p->buffer<T, n>` creates a sized
-  buffer view of length `n`.
+  address, erasing its length. A sized cast `p->buffer<T, N>` (with constant
+  `N`, §8) has fixed-buffer type `buffer<T, N>`, while `p->buffer<T, n>` (with
+  nonconstant `n`) produces a runtime-sized buffer view of type `buffer<T, n>`
+  with length `n`.
 - Passing a sized buffer to a sized `buffer<T, N>` parameter borrows its
   storage: the caller retains ownership and element writes through the
   parameter affect that storage. The parameter retains its static type
@@ -1842,7 +1844,11 @@ element types are identical to each other regardless of their runtime length
 expressions (so `[n]T` and `[m]T` are identical, and `*[n]T` and `*[m]T` are
 identical), while remaining distinct from fixed `[N]T` and length-erased
 `array<T>` (so `*[n]T` is not implicitly assignable to `*array<T>`; use an
-explicit pointer cast `p -> (*array<T>)`, §7.5). Defined types are identical only to themselves.
+explicit pointer cast `p -> (*array<T>)`, §7.5). Likewise, all runtime-sized
+buffer types with identical element types are identical to each other
+regardless of their runtime length expressions (so `buffer<T, n>` and
+`buffer<T, m>` are identical), while remaining distinct from fixed
+`buffer<T, N>` and unsized `buffer<T>`. Defined types are identical only to themselves.
 An empty `interface{}` is identical to `any`.
 
 ### 7.2 Assignability (implicit conversion)
@@ -1989,8 +1995,9 @@ are `string`.
   mismatched payload byte sizes and cross-element `array<T> → array<U>` casts
   involving owned element types are compile errors;
 - pointer/buffer/extern func ↔ integer (address conversion);
-- `p->buffer<T, n>` restores a length on a buffer view; `p->[n]T` views a buffer as
-  an array of length `n`.
+- `p->buffer<T, N>` (constant `N`, §8) produces a fixed `buffer<T, N>` view and
+  `p->buffer<T, n>` (nonconstant `n`) produces a runtime-sized `buffer<T, n>`
+  view of length `n`; `p->[n]T` views a buffer as an array of length `n`.
 
 For interfaces and unions:
 - Unboxing an `any`/interface value to a concrete type (`int`, `float`, `bool`,
@@ -2208,15 +2215,17 @@ parameters:
 - strings and `[]i8`: content equality.
 - structs: field-by-field recursive equality (padding ignored).
 - unions (§6.7.2): bytewise equality of their storage.
-- arrays / dynamic arrays / fixed buffers (`buffer<T, N>`): equal length and
+- arrays / dynamic arrays / fixed buffers (`buffer<T, N>`, including
+  constant-length casts `p->buffer<T, N>`): equal length and
   element-wise equal (capacity and address ignored). Fixed, runtime-sized, and
   dynamic arrays with matching element types are comparable; different lengths
   compare unequal. Fixed buffers with matching element types are comparable;
   different static lengths compare unequal.
-- unsized buffers (`buffer<T>`), runtime-sized buffers (`buffer<T, n>`), sized
-  cast views (`p->buffer<T, n>`), and pointers: address equality (pointees are
-  not compared). Comparing a fixed buffer `buffer<T, N>` with an unsized,
-  runtime-sized, or cast-view buffer of matching element type compares unequal.
+- unsized buffers (`buffer<T>`), runtime-sized buffers (`buffer<T, n>`,
+  including nonconstant-length casts `p->buffer<T, n>`), and pointers: address
+  equality (pointees are not compared). Comparing a fixed buffer `buffer<T, N>`
+  with an unsized or runtime-sized buffer of matching element type compares
+  unequal.
 - enums: tag and payload; against a selector `E.V`: tag only.
 - maps: same set of entries.
 - functions: closure identity.
