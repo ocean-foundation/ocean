@@ -1823,16 +1823,19 @@ local declarations or `use` bindings. No search across enums is performed.
   has a non-deferring enum branch `c` and does not yield to `o` in
   `(flag ? .none : c) == o` (whereas `flag ? .none : .value(c)` does, and
   `flag ? .none : c` still works under an `Optional<Color>` assignment
-  destination). Fall back to defaults
-  (§6.15) only when neither side supplies a non-deferring concrete enum
-  type; if one side defaults to a concrete enum type, that type can supply
-  lookup context to a leading-dot sibling. For example, given
-  `enum Box<T = int> { Empty, Full(T) }` and `b: Box<string>`,
-  `b == Box.Empty`, `Box.Empty == b`, `flag ? Box.Empty : b`,
-  `(flag ? Box.Empty : .Full("hi")) == b` and
+  destination). Fall back to defaults (§6.15) only when neither side
+  supplies a non-deferring concrete enum type; if one side defaults to a
+  concrete enum type, that type supplies an outer lookup type to a
+  default-deferring sibling that cannot infer a type on its own
+  (propagating into parentheses, ternaries and `match` first arms as
+  above). For example, given `enum Box<T = int> { Empty, Full(T) }` and
+  `b: Box<string>`, `b == Box.Empty`, `Box.Empty == b`,
+  `flag ? Box.Empty : b`, `(flag ? Box.Empty : .Full("hi")) == b` and
   `match (b) { _ => Box.Empty } == b` all specialize `Box.Empty` to
-  `Box<string>`, while `Box.Empty == Box.Full(1)` and
-  `Box.Empty == .Full(1)` both use the default `Box<int>`.
+  `Box<string>`, while `Box.Empty == Box.Full(1)`, `Box.Empty == .Full(1)`,
+  `Box.Empty == (flag ? .Empty : .Full(1))` and
+  `Box.Empty == match (Box.Empty) { _ => .Full(1) }` all use the default
+  `Box<int>`.
 - Visibility and deprecation rules apply to every spelling. A contextual
   reference must select an accessible variant, even when the type is
   obtained from another package's return value.
