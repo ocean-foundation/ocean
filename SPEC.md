@@ -704,10 +704,11 @@ func wave(x float) float {
 ```
 
 - Resolve the source once in the environment immediately before the
-  declaration. It must name a bound package import or an accessible enum
-  type, optionally package-qualified. A package supplies the declarations
-  accessible as `pkg.name`, including exported externs. An enum supplies
-  its accessible variants. For example, `use graphics.Color.{Red, Blue};`
+  declaration. It must name a bound package import (without type arguments)
+  or an accessible enum type, optionally package-qualified. A package
+  supplies the declarations accessible as `pkg.name`, including exported
+  externs. An enum supplies its accessible variants. For example,
+  `use graphics.Color.{Red, Blue};`
   makes `Red` denote `graphics.Color.Red`. Methods, fields and the package's
   own import and `use` bindings are never members of these sets.
 - A single item or group binds each selected member under its name or its
@@ -726,7 +727,9 @@ func wave(x float) float {
   bindings. Reject duplicate bound names in one scope even for the same
   declaration or unused names. At file scope also reject collisions with
   imports (including dot-imported names) or package declarations. In a
-  block the bindings can shadow outer names. Ordinary restrictions on
+  block the bindings can shadow outer names. For example, `use math.*;`
+  and `use math.Sin;` in the same block conflict, while `use math.Sin as s;`
+  can coexist with the star if `s` is free. Ordinary restrictions on
   declared names (§2.3) apply to the bound name for its kind.
 - A binding denotes the selected declaration, with its original identity,
   mutability, calling convention and visibility. Use sites have the semantics
