@@ -1571,14 +1571,15 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   `buffer<T>{…}` literal) to an unsized `buffer<T>` parameter passes its
   address, erasing its length (non-addressable fixed-buffer rvalues, map
   entries, and unaddressable packed fields are rejected, §6.7.4, §6.9, §9.9). A sized cast `p->buffer<T, N>` (with constant
-  `N`, §8, where `p` does not already have identical type `buffer<T, N>`) has
+  `N`, §8, where `p` is not statically identical to `buffer<T, N>` across all
+  admitted substitutions, §6.15, §7.5) has
   fixed-buffer type `buffer<T, N>` and aliases `p`'s storage (behaving like a
   borrowed `buffer<T, N>` parameter: element writes such as
   `(p->buffer<T, N>)[i] = v` and passing to a `buffer<T, N>` parameter mutate
   `p`'s storage, decaying to `buffer<T>` aliases `p`, and assigning to a
-  `buffer<T, N>` variable, return, or box copies `N` elements; if `p` already
-  has identical type `buffer<T, N>`, `p->buffer<T, N>` is a non-aliasing
-  identity value copy, §7.5), while `p->buffer<T, n>` (with nonconstant `n`)
+  `buffer<T, N>` variable, return, or box copies `N` elements; if every
+  admitted substitution has `p` identical to `buffer<T, N>`, `p->buffer<T, N>`
+  is a non-aliasing identity value copy, §7.5), while `p->buffer<T, n>` (with nonconstant `n`)
   produces a runtime-sized buffer view of type `buffer<T, n>` aliasing `p` with
   length `n`. When `p` is a pointer,
   unsized buffer, or runtime-sized buffer, either cast starts a new stable
@@ -1869,6 +1870,8 @@ TypeParamGroup = identifier { ',' identifier } [ Constraint ] .
   specialization (monomorphization).
 - Generic bodies are checked once, universally: every operation must be valid
   for every type the constraint admits (§9.2). `==`/`!=` are always available.
+  Explicit casts to fixed buffers (§7.5) are selected once in the generic body
+  using the declared static types.
 
 ### 6.16 `const`
 
@@ -2093,25 +2096,30 @@ are `string`.
   rejecting non-addressable rvalues, map entries, and unaddressable packed
   fields, §6.7.4, §6.9, §9.9, while addressable `const` and `*const` fixed
   buffers remain permitted, §6.4, §6.16);
-- When `p` already has the identical fixed-buffer type `buffer<T, N>`,
-  `p->buffer<T, N>` follows bullet 1 above as a non-aliasing identity value
-  copy (not an aliasing view, preserving universal generic checking for
-  `T = buffer<T, N>`). Otherwise, `p->buffer<T, N>` (constant `N`, §8) produces
-  a `buffer<T, N>` aliasing `p`'s storage (borrowing `p` like a `buffer<T, N>`
-  parameter, and copying `N` elements only when stored into a `buffer<T, N>`
-  value, §6.8, §11.3), and `p->buffer<T, n>` (nonconstant `n`) produces a
-  runtime-sized `buffer<T, n>` view aliasing `p` with length `n`. Valid sources
-  `p` for these aliasing buffer-view casts are raw pointers (`*U`, `*void`, or
-  read-only `*const U` / `*const void` dropping const per §6.4), unsized
-  buffers (`buffer<U>`, or `buffer<const U>` dropping const per §6.4),
-  runtime-sized buffers (`buffer<U, m>`), and addressable non-`const` fixed
-  buffers (`buffer<U, M>` with a different element type or length for
-  `->buffer<T, N>`, or any addressable non-`const` fixed buffer for
-  `->buffer<T, n>`; non-addressable fixed-buffer rvalues and map entries are
-  rejected, and `const`, `*const`, and unaddressable packed fixed buffers
-  follow §6.4, §6.7.4, and §6.16). Converting to or from a defined type whose
-  underlying type is a fixed buffer follows the underlying-type copy rule above
-  rather than forming an aliasing view;
+- For `p->buffer<T, N>` (constant `N`, §8), choose between a non-aliasing
+  identity value copy (bullet 1) and an aliasing buffer view (this bullet)
+  **once in the generic body** (§6.15): bullet 1 applies iff every admitted
+  substitution has `p`'s type identical to `buffer<T, N>` (for example `T -> T`
+  or `buffer<T, N> -> buffer<T, N>`), in which case the cast is a non-aliasing
+  identity value copy across all instantiations. Otherwise, `p->buffer<T, N>`
+  produces a `buffer<T, N>` aliasing `p`'s storage uniformly across all
+  instantiations—including when generic type parameters happen to coincide at
+  specialization (such as `T = U = u8` in `x -> buffer<U, 4>` or
+  `A = buffer<u8, 4>` in `x -> buffer<u8, 4>`)—borrowing `p` like a
+  `buffer<T, N>` parameter and copying `N` elements only when stored into a
+  `buffer<T, N>` value (§6.8, §11.3). Likewise, `p->buffer<T, n>` (nonconstant
+  `n`) produces a runtime-sized `buffer<T, n>` view aliasing `p` with length
+  `n`. Valid sources `p` for these aliasing buffer-view casts are raw pointers
+  (`*U`, `*void`, or read-only `*const U` / `*const void` dropping const per
+  §6.4), unsized buffers (`buffer<U>`, or `buffer<const U>` dropping const per
+  §6.4), runtime-sized buffers (`buffer<U, m>`), and addressable non-`const`
+  fixed buffers (`buffer<U, M>`; whenever a generic source's constraint admits
+  a fixed buffer, `p` must be addressable non-`const` storage in the generic
+  body; non-addressable fixed-buffer rvalues and map entries are rejected, and
+  `const`, `*const`, value-parameter, enum-payload, and unaddressable packed
+  fixed buffers follow §6.4, §6.7, §6.7.4, §6.10, and §6.16). Converting to or
+  from a defined type whose underlying type is a fixed buffer follows the
+  underlying-type copy rule above rather than forming an aliasing view;
 - `p->[N]T` (constant `N`) and `p->[n]T` (nonconstant `n`) accept any typed
   buffer `p` (unsized, read-only, or sized, including `const` sized buffers)
   and construct a new headered array value (`[N]T` or `[n]T`, §6.5) by copying
