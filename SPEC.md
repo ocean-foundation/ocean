@@ -2464,16 +2464,25 @@ whereas `x + 128` defaults `128` to `int` once (producing `int` even when
 
 For a **boxed type-list destination** (§7.3, including named type-list
 interfaces and `Optional<L>` payloads where `L` is a boxed type list,
-§7.2.1), inspect its expanded terms in source order:
+§7.2.1), inspect its expanded terms in source order (expanding named
+type-list interfaces without expanding a type parameter into its separate
+constraint terms):
 
 - An integer or character literal takes the first exact (non-`~`) listed
-  built-in integer or floating term accepting that literal (§7.2). If no
-  exact term accepts it, determine its default type once (§2.5) and check
-  §7.2/§7.3 assignability.
-- A floating literal takes the first exact (non-`~`) listed built-in
-  floating term, rounding and range-checking directly at that term's
-  precision (§2.6). If no exact floating term is listed, default the
-  literal to `float` once and check §7.2/§7.3 assignability.
+  term that is a built-in integer, floating or `complex<U>` type accepting
+  that literal (§6.2.2, §7.2), or a type parameter `T` (or parameterized
+  `complex<V>`) whose every admitted concrete type is a built-in integer,
+  floating or `complex<U>` type accepting that literal (using the selected
+  type at specialization). If no exact term matches, determine its default
+  type once (§2.5) and check §7.2/§7.3 assignability.
+- A floating literal takes the first exact (non-`~`) listed term that is a
+  built-in floating or `complex<U>` type (rounding and range-checking
+  directly at its precision, or `U` for `complex<U>`, §2.6, §6.2.2), or a
+  type parameter `T` (or parameterized `complex<V>`) whose every admitted
+  concrete type is a built-in floating or `complex<U>` type (checking
+  range across all admitted types in the generic body and rounding at
+  specialization). If no exact term matches, default the literal to
+  `float` once and check §7.2/§7.3 assignability.
 - In non-assigning binary operations, compound assignments (§9.2) and
   non-optional casts (§7.5), a boxed type-list target or operand does not
   supply its term types to a direct numeric or character literal: the
@@ -2486,8 +2495,10 @@ a compound assignment target, §9.2), use the set of all types admitted by
 numeric literal to `Optional<T>` (where `T` is a type parameter) or to a
 type parameter guaranteed to be a built-in optional (§7.2.1, §7.5), use
 the set of all admitted payload types as the possible destinations. (For
-a concrete `Optional<U>`, apply the ordinary assignment rules for `U`,
-without further implicit wrapping, §7.2.1.)
+any other `Optional<U>` where `U` is not a bare type parameter—including
+concrete types, parameterized `complex<V>` and boxed type lists—apply the
+assignment rules for `U` directly, without further implicit wrapping,
+§7.2.1.)
 
 - An integer or character literal takes the selected destination type when
   every possible destination is a built-in integer, floating or
@@ -2516,8 +2527,10 @@ contexts.
 - In an assignment destination (§7.2), use the expected built-in floating
   type (`f16`, `bf16`, `f32`, `float`, `f80` or `f128`, subject to §6.2),
   the real part type `U` of a built-in `complex<U>` destination
-  (promoting with a zero imaginary part, §6.2.2), or the first exact
-  listed built-in floating term of a boxed type-list destination (§7.3).
+  (promoting with a zero imaginary part, §6.2.2, including when `U` is a
+  type parameter), or the first matching exact listed floating,
+  `complex<U>` or floating/complex-constrained type-parameter term of a
+  boxed type-list destination (§7.3).
   This includes map keys, switch cases, match arms and optional payloads,
   including the payload conversion in §7.5 case 3. Thus `m[0.1]` for
   `map[f128]int` rounds the key directly to binary128, and `0.1` assigned
