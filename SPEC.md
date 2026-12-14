@@ -2450,25 +2450,29 @@ A constraint is a union of terms `T1 | T2 | ~T3`.
   each type parameter by its declared constraint terms in source order and
   skipping pairs with conflicting substitutions for the same type
   parameter), keeping each distinct pair result at its first occurrence.
-  When assigning a typed value `A` to a boxed type-list destination `D`
-  (expanding named type-list interfaces in source order without expanding
-  type parameters into separate terms): (1) direct membership takes
-  precedence over numeric widening—if `A` (or every admitted type of `A`)
-  is directly accepted by `D`'s terms without numeric widening across all
-  admitted substitutions (respecting shared type parameters and `~T`), box
-  `A` as its own concrete type (so assigning `i8` to `int | i8` boxes
-  `i8`); (2) otherwise, choose numeric widening once in the generic body
-  (§6.15) to the first exact (non-`~`) listed term `U` of `D` (either a
-  concrete built-in integer or floating type, or a type parameter admitting
-  only built-in integer or floating types) such that every admitted
-  substitution pair `(a, u)` is either identical or widens between built-in
-  integer types or between built-in floating types (rules 1, 2 or 3 of §7.2;
-  e.g. an `i8` value to `int`; `f32` to `float`; `f16 | f32` to `f32 | float`
-  selects `f32`, and `f32` to `T | f128` with `T f32 | float` selects `T`;
-  `i8` to `T | int` with `T u8 | i16` or `T i8 | string` widens to `int`
-  even when `T` is `i16` or `i8`, whereas `T i16 | i32` widens to `T`, and
+  When assigning a typed value `A` that is not itself a boxed type-list
+  value to a boxed type-list destination `D` (expanding named type-list
+  interfaces in source order without expanding type parameters into
+  separate terms): (1) direct membership takes precedence over numeric
+  widening—if `A` (or every admitted type of `A`) is directly accepted by
+  `D`'s terms without numeric widening across all admitted substitutions
+  (respecting shared type parameters and `~T`), box `A` as its own concrete
+  type (so assigning `i8` to `int | i8` boxes `i8`); (2) otherwise, choose
+  numeric widening once in the generic body (§6.15) to the first exact
+  (non-`~`) listed term `U` of `D` (either a concrete built-in integer or
+  floating type, or a type parameter admitting only built-in integer or
+  floating types) such that every admitted substitution pair `(a, u)` is
+  either identical or widens between built-in integer types or between
+  built-in floating types (rules 1, 2 or 3 of §7.2; e.g. an `i8` value to
+  `int`; `f32` to `float`; `T f16 | f32` to `f32 | float` selects `f32`,
+  and `f32` to `T | f128` with `T f32 | float` selects `T`; `i8` to
+  `T | int` with `T u8 | i16` or `T i8 | string` widens to `int` even when
+  `T` is `i16` or `i8`, whereas `T i16 | i32` widens to `T`, and
   `T i8 | f32` to `i16 | float` is rejected because no single term accepts
-  both). For untyped numeric and character literals see §7.4.
+  both). Assigning one boxed type-list value to another follows the
+  set-inclusion rule below without numeric widening, preserving its
+  runtime dynamic type (so `f16 | f32` is not implicitly assignable to
+  `f32 | float`). For untyped numeric and character literals see §7.4.
 - A set fits another set only if every term of the first is covered by the
   second. This applies to boxed type-list assignability (§7.2 rule 7),
   widening union conversions (§7.5) and one type parameter's constraint
