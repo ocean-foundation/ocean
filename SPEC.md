@@ -2596,16 +2596,17 @@ The ordinary rules allow `x->T` when any of the following hold:
   arrays, or sized buffers) contains a `@private` field inaccessible to the
   converting package (converting directly between a defined type `type D S;`
   and its identical underlying type `S` remains allowed);
-- both are numeric or `bool`:
+- both are real numeric (integer or floating) or `bool`:
   - int → int: truncate or sign/zero-extend according to the **source** signedness;
   - float → int: truncate toward zero, **saturating** on `NaN` (yields `0`),
     `±Inf`, and out-of-range values to the destination type's minimum/maximum;
   - int → float: nearest representable value;
   - float → float: round to nearest;
-  - real or complex → `complex<V>` (following definitions to the underlying
-    type, §6.2.2): part by part, or with a zero imaginary part;
-  - number → `bool`: `true` iff the value is nonzero;
-  - `bool` → number: 0 or 1;
+  - real → `bool`: `true` iff the value is nonzero;
+  - `bool` → real: 0 or 1;
+- real or complex → `complex<V>` (following definitions to the underlying
+  type, §6.2.2): part by part, or with a zero imaginary part (`complex<V>`
+  does not convert to real types or to/from `bool`);
 - both are raw pointers or buffers (`*T ↔ *U`, `buffer<T> ↔ buffer<U>`):
   reinterpretation of address (except between `*string` and mutable
   pointers/buffers such as `*[]i8` or `buffer<i8>`). Extern func types
