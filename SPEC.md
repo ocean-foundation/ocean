@@ -2393,18 +2393,21 @@ built-in optional (§7.2.1, §7.5), use the set of all admitted payload types
 as the possible destinations.
 
 - An integer or character literal takes the selected destination type when
-  every possible destination is a built-in integer or floating type
-  accepting that literal (§7.2). Otherwise determine its default type once.
+  every possible destination is a built-in integer, floating or
+  `complex<U>` type accepting that literal (§6.2.2, §7.2). Otherwise
+  determine its default type once.
 - A floating literal takes the selected destination type when every
-  possible destination is a built-in floating type. Check range for all of
-  them. Otherwise default the literal to `float` once.
+  possible destination is a built-in floating or `complex<U>` type. Check
+  range for all of them (against `U` for `complex<U>`). Otherwise default
+  the literal to `float` once.
 - In either default case check the resulting typed value for ordinary
   assignment to every possible destination (without further implicit
   optional wrapping when checking optional payloads, §7.2.1). For
   `T u8 | any`, assigning `100` to `T` or `Optional<T>` defaults `100` to
-  `int` and fails for `u8`. For `D Optional<f32> | Optional<f128>`, `0.1`
-  uses the selected precision. For `D Optional<f128> | Optional<any>`, it
-  defaults to `float` and is widened or boxed. Replacing `f128` in the
+  `int` and fails for `u8`. For `Optional<complex<f128>>`, `0.1` rounds
+  directly to `f128` as the real part. For `D Optional<f32> | Optional<f128>`,
+  `0.1` uses the selected precision. For `D Optional<f128> | Optional<any>`,
+  it defaults to `float` and is widened or boxed. Replacing `f128` in the
   latter constraint with `f32` makes the conversion invalid.
 
 For a floating-point literal, including an optionally negated literal
@@ -2414,22 +2417,24 @@ selected type's rounding procedure (§2.6). Parentheses preserve these
 contexts.
 
 - In an assignment destination (§7.2), use the expected built-in floating
-  type (`f16`, `bf16`, `f32`, `float`, `f80` or `f128`, subject to §6.2).
+  type (`f16`, `bf16`, `f32`, `float`, `f80` or `f128`, subject to §6.2),
+  or the real part type `U` of a built-in `complex<U>` destination
+  (promoting with a zero imaginary part, §6.2.2).
   This includes map keys, switch cases, match arms and optional payloads,
   including the payload conversion in §7.5 case 3. Thus `m[0.1]` for
   `map[f128]int` rounds the key directly to binary128. If a destination
-  type parameter admits only built-in floating types, check range for
-  all of them and use the selected type at specialization. For example,
-  returning `1.00048828125000000001` as `Optional<T>` with `T f16 | f32`
-  gives a present `1.0` for `f16`. The intermediate binary64 value is
-  exactly halfway between adjacent binary16 values.
-  A defined floating type still requires explicit conversion (§6.14).
-- As the direct operand of a cast to a concrete floating type, use the
-  precision of the target, following aliases and definitions to the
-  underlying floating type. For `type Wide f128;`, `0.1 -> Wide` rounds
-  directly to binary128. Both `(-0.1) -> f128` and `-0.1 -> f128` give
-  the same result (§3.4). With `type Narrow f32;`, `1e300 -> Narrow` is
-  out of range.
+  type parameter admits only built-in floating or `complex<U>` types,
+  check range for all of them and use the selected type at specialization.
+  For example, returning `1.00048828125000000001` as `Optional<T>` with
+  `T f16 | f32` gives a present `1.0` for `f16`. The intermediate binary64
+  value is exactly halfway between adjacent binary16 values.
+  A defined floating or complex type still requires explicit conversion (§6.14).
+- As the direct operand of a cast to a concrete floating or `complex<U>`
+  type, use the precision of the target (or its real part type `U`),
+  following aliases and definitions to the underlying type. For
+  `type Wide f128;`, `0.1 -> Wide` rounds directly to binary128. Both
+  `(-0.1) -> f128` and `-0.1 -> f128` give the same result (§3.4). With
+  `type Narrow f32;`, `1e300 -> Narrow` is out of range.
 - A direct cast to a type parameter, as in `0.1 -> T`, follows the
   optional cast rules (§7.5) if the parameter guarantees a built-in
   optional. Otherwise it first types the literal as `float` and then
@@ -2440,14 +2445,17 @@ contexts.
 - For a direct floating literal on the right of a compound assignment
   (§9.2), apply the same literal typing, range and rounding rules as for
   assignment to the target. This includes type parameters admitting only
-  built-in floating types. For instance, `x += 0.5;` is valid for `x: T`
-  with `T f32 | f128`.
+  built-in floating or `complex<U>` types. For instance, `x += 0.5;` is
+  valid for `x: T` with `T f32 | f128`.
 - In non-assigning numeric binary operations, including comparisons,
   a typed built-in floating operand supplies its type to a direct
-  floating literal on the other side. A type parameter `T` supplies
-  `T` if it admits only built-in floating types. Choose this rule in
-  the generic body, check range for every admitted type and apply
-  §2.6 at specialization (§6.15). Thus for `x: T`
+  floating literal on the other side. In `+`, `-`, `*` and `/`, a
+  built-in `complex<U>` operand likewise supplies its real part type `U`
+  and promotes the literal with a zero imaginary part (§6.2.2). A type
+  parameter `T` supplies `T` if it admits only built-in floating types,
+  or only built-in floating and `complex<U>` types in `+`, `-`, `*` and
+  `/`. Choose this rule in the generic body, check range for every
+  admitted type and apply §2.6 at specialization (§6.15). Thus for `x: T`
   with `T f32 | f128`, `x == 0.1` compares at the precision of `T`,
   and `x + 1e400` fails the range check for `f32`. With `T f80 | f128`
   on an x86 target, `x + 1e400` is valid.
