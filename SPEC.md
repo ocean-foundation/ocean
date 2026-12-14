@@ -1518,9 +1518,11 @@ struct Header {
     implementation detail).
   - **`@abi("transparent")`**: valid on `struct` only (rejected on `union`,
     incompatible with `@pack`, bitfields, blank fields, value parameters, field
-    `@align(n)`, sized `buffer<T, N>` fields—which borrow by address rather
-    than passing by value, §6.8—and any record `@align(n)` that differs from
-    the inner field's alignment). The struct must have **exactly one field**.
+    `@align(n)`, fields whose underlying type is a sized `buffer<T, N>`—since
+    `buffer<T, N>` borrows by address rather than passing by value (§6.8) and
+    defined types over `buffer<T, N>` have no C by-value array ABI (§11.6,
+    §11.9)—and any record `@align(n)` that differs from the inner field's
+    alignment). The struct must have **exactly one field**.
     It has the same size and alignment as that field and is passed and returned
     identically to that field's type across both Ocean-to-Ocean and foreign/C
     calls (applying recursively if that field is itself `@abi("transparent")`
@@ -1661,6 +1663,15 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   `MyBuf` pass by value copy (never borrowing caller storage, so `len(m)` is
   permitted on `MyBuf` parameters, `const`/packed borrowing restrictions do not
   apply, and value-receiver methods on `const MyBuf` follow §6.16 and §9.7).
+  Because C has no by-value array parameter or return ABI, a defined type over
+  a fixed buffer is rejected as an `extern` function parameter or result, as
+  an `extern func` parameter or result (including `extern func` types), as a C
+  variadic argument, and as the single field of an `@abi("transparent")` struct
+  (§6.7.4, §11.6, §11.9); it remains valid as a field of a non-transparent
+  C-compatible struct or union (C's `T field[N]`) and as an `extern` global
+  variable (C's `extern T name[N]`). To pass one across a C boundary, pass a
+  pointer (`*MyBuf` / `*const MyBuf`), wrap it in a non-transparent struct, or
+  convert it with `->` to `buffer<T, N>` or `buffer<T>`.
 - Assigning or passing an unsized or runtime-sized buffer copies the pointer
   (aliasing; a runtime-sized buffer also copies its runtime length).
 - Element types must have a fixed storage size.
@@ -3021,7 +3032,8 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   one Ocean cannot assign or take a mutable address of: `&extern.name` is a
   `*const T` (§6.4). `T` must be a C type: a C ABI
   scalar, pointer (including an unsized `buffer<T>`, C's `T *`), extern func
-  type, sized `buffer<T, N>` (C's `T name[N]`), or C-compatible struct.
+  type, sized `buffer<T, N>` (or a defined type over one, C's `T name[N]`), or
+  C-compatible struct.
   Since a variable shares C's storage rather than passing a copy, its struct
   (or array element) may also have bitfields. They keep Ocean's layout
   (§6.7.1), which sizes a storage unit by its bits rather than by the
@@ -3078,7 +3090,13 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
 - Types must match the C ABI by hand (C `int` is `i32`; Ocean `int` is 64-bit).
   Use `buffer<i8>` for `char *`, `*void` for `void *`, and their read-only
   forms (`buffer<const i8>`, `*const void`, `*const T`) for `const char *`,
-  `const void *` and `const T *` (§6.4).
+  `const void *` and `const T *` (§6.4). While a sized `buffer<T, N>` `extern`
+  parameter borrows caller storage as a C pointer `T *` (§6.8, §11.3), neither
+  `buffer<T, N>` nor a defined type over `buffer<T, N>` may be an `extern`
+  function result, and a defined type over `buffer<T, N>` (which passes by
+  value copy in Ocean, §6.8) is also rejected as an `extern` function parameter
+  and as a C variadic argument (pass `*MyBuf`/`*const MyBuf`, wrap it in a
+  non-transparent struct, or convert it to `buffer<T, N>` or `buffer<T>`).
 - An extern parameter or result may be `varint(n)` or `varuint(n)` (directly or
   through a defined type or alias) only when `n` is 8, 16, 32, 64, or 128; the
   first four are passed exactly like `i8`…`int` and `u8`…`uint`, including in
@@ -3131,9 +3149,9 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   at least one field and every field is
   - `bool`, a float, an 8, 16, 32, 64 or 128-bit integer (including `varint(n)` and
     `varuint(n)` of those widths), a pointer, or an unsized `buffer<T>`;
-  - a sized buffer `buffer<T, N>` of any C-compatible field type (a C array
-    `T[N]`, including C-compatible structs, unions, and `@abi("vector")`
-    structs); or
+  - a sized buffer `buffer<T, N>` (or a defined type over one) of any
+    C-compatible field type (a C array `T[N]`, including C-compatible structs,
+    unions, and `@abi("vector")` structs); or
   - a C-compatible struct or union (§6.7.2).
 
   Its Ocean layout is then exactly C's layout of the same fields: natural, or
@@ -3168,7 +3186,9 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   (a deferred call copies the string when the `defer` runs), so a const
   string's `.data` may be passed too.
 - **C variadics** (`, ...`): require at least one fixed parameter. Extra
-  arguments must be scalars, pointers, buffers, strings, C-compatible structs,
+  arguments must be scalars, pointers, buffers (excluding defined types over
+  fixed buffers, which are compile errors statically and panic if encountered
+  in a runtime-expanded spread), strings, C-compatible structs,
   interfaces (`any`), or type-list unions, and follow C's default argument
   promotions: `bool` and integers narrower than 32 bits become `i32`, with
   `varint(n)` sign-extended and `varuint(n)` zero-extended; other parameterized
@@ -3355,12 +3375,13 @@ through a foreign ABI.
   its function pointer) as `pkg.name`, with its calling convention.
 - At most one result. Each parameter and the result must be a C ABI scalar:
   `bool`, a float, an integer of 8, 16, 32, 64, or 128 bits (including `varint(n)`
-  and `varuint(n)` of those widths), a pointer (including `*void`), or an
-  unsized buffer (`buffer<T>`, received as a C pointer); or a C-compatible
-  struct (§11.6), received and returned as C passes it. Strings, arrays,
-  maps, other structs, enums, interfaces, and function values are rejected; pass
-  `.data` buffers or pointers instead. `bool` and integers narrower than 32 bits
-  are extended as C requires.
+  and `varuint(n)` of those widths), a pointer (including `*void`), an
+  `extern func` type, or an unsized buffer (`buffer<T>`, received as a C
+  pointer); or a C-compatible struct (§11.6), received and returned as C passes
+  it. Strings, arrays, sized buffers (and defined types over them), maps, other
+  structs, enums, interfaces, and function values are rejected; pass `.data`
+  buffers, non-transparent structs, or pointers instead. `bool` and integers
+  narrower than 32 bits are extended as C requires.
 - Each `extern func` defines a global assembler-level symbol (the declared name
   with the target's C prefix, or `@symbol("...")` verbatim). Duplicate
   `extern func` definitions and `extern`↔`extern func` signature agreement
@@ -3800,9 +3821,9 @@ executable. File paths are relative to the compiler's working directory.
   `const void *` for `*const` / `buffer<const ...>` or `void *` otherwise; if
   an intervening tagged record is present, emitting its tagged C record type
   already breaks the cycle with its exact by-value C ABI, except that a pointer
-  to a sized `buffer<E, N>` whose element type `E` is still incomplete inside
-  that record definition falls back to `const void *` / `void *` because C
-  forbids pointers to arrays of incomplete element types). Blank fields are
+  to a sized `buffer<E, N>` (or a defined type over one) whose element type `E`
+  is still incomplete inside that record definition falls back to `const void *`
+  / `void *` because C forbids pointers to arrays of incomplete element types). Blank fields are
   padding to the calling convention (§11.6), but C has no unnamed members, so
   the header writes none for bytes C pads by itself (the next field's
   alignment, or tail padding to the struct's), and otherwise padding members
