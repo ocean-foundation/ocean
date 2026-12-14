@@ -2300,9 +2300,14 @@ uniformly without optional conversions apply, such as returning a value
 already of type `D`. In particular, converting `null` to `none` belongs
 only to rule 12 of §7.2. A parameter admitting both optional and
 non-optional types cannot accept `null` by combining rules 5 and 12.
-These conversion rules supply neither variant lookup
-through a type parameter (§6.10.1) nor a different `try` result signature
-(§9.12).
+
+A type parameter supplies no enum lookup context (§6.10.1) or composite
+literal type (§9.6), even with a single exact optional constraint.
+Type `{…}` standalone before checking its conversion to `D`.
+For example, in `func makeOpt<D Optional<[]int>>() D`, returning
+`{1, 2}` fails because the inferred `[2]int` cannot supply `[]int`.
+Returning `[]int{1, 2}` succeeds. These assignment rules do not change
+the declared result signature used for `try` (§9.12).
 
 For `func wrap<T>(x T) Optional<any> { return x; }`, the constraint does
 not guarantee identity, but every `T` can be boxed in `any`. Thus
@@ -2906,8 +2911,10 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
   choose the destination by §9.3.3. In an equality comparison with a
   fixed array of `T`, the literal has element type `T` and is sized
   by its own entries (`a == {1}`).
-- For an `Optional<T>` assignment destination, type an untyped composite
-  literal as the argument of `Optional<T>.value` (§7.2.1). Use `T` as the
+- When the declared destination is `Optional<T>` after alias resolution,
+  type an untyped composite literal as the argument of
+  `Optional<T>.value` (§7.2.1). This does not apply when the destination
+  itself is a type parameter constrained to optionals. Use `T` as the
   literal destination once, without peeling a second optional. Thus
   `xs: Optional<[]int> = {1, 2};` holds a present dynamic array.
   Comparing `xs == {1, 2}` does not provide this conversion.
