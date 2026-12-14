@@ -333,7 +333,7 @@ Postfix     = '.' identifier
             | '[' Expr ']' | '[' [ Expr ] ':' [ Expr ] ']'
             | TypeArgs                                (* see disambiguation *)
             | '(' [ Arg { ',' Arg } [ ',' ] ] ')'
-            | CompositeBody                           (* after a name, a.b, .V, or x<…> *)
+            | CompositeBody                           (* after a NamedType or VariantRef *)
             | '->' CastTarget | '++' | '--' .
 Arg         = AssignExpr [ '...' ] .                  (* only the last argument may be spread *)
 CompositeBody = '{' [ Entry { ',' Entry } [ ',' ] ] '}' .
@@ -2830,9 +2830,18 @@ func horizontal(event WebEvent) int {
   selector on an enum type (including a package-qualified type), or a
   `use` binding for a variant. Ordinary function and method calls remain
   expressions. `.ClickEvent{cx = x, y}` and the qualified pattern above
-  are equivalent.
+  are equivalent. A record pattern can follow a fully qualified generic
+  selector, as in `if (b == lib.Box<int>.Full{val})`.
+- **Boolean operands.** If any positional entry in parentheses or braces
+  is the bare spelling `true` or `false`, classify the entire right operand
+  as an expression. This syntactic exception applies even if the name is
+  shadowed. Resolve it as an ordinary expression under §5.2. Thus
+  `if (o == .value(true))` compares the payload to `true` and does not
+  match `.value(false)` when the built-ins are in scope. To bind a record
+  field named `true` use `{flag = true}`. This exception applies only to
+  `if`, where the same syntax can also denote construction.
 - Recognize this syntax before checking payload names as expressions.
-  All names in binding positions declare locals, even if an outer name
+  In a binding test, binding names declare locals even if an outer name
   already exists. `cx = x` selects field `x` without reading a variable
   or performing an assignment. A malformed pattern (wrong arity, repeated
   name, unknown field or mismatched enum) is an error once recognized.
