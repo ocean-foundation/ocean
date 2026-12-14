@@ -2103,12 +2103,16 @@ are `string`.
   mismatched payload byte sizes and cross-element `array<T> → array<U>` casts
   (other than assignable conversions such as `array<T> → array<any>`) are
   compile errors;
-- pointer/buffer/extern func ↔ integer (address conversion; converting a fixed
+- pointer/buffer/extern func → integer (address conversion; converting a fixed
   buffer `buffer<U, M>` to an integer requires an addressable fixed buffer,
   rejecting non-addressable rvalues, map entries, and unaddressable packed
   fields, §6.7.4, §6.9, §9.9, while addressable `const`, `*const`,
   value-parameter, and enum-payload fixed buffers remain permitted, §6.4,
-  §6.7, §6.10, §6.16);
+  §6.7, §6.10, §6.16); and integer → raw pointer (`*T`, `*const T`, `*void`,
+  `*const void`), unsized buffer (`buffer<T>`, `buffer<const T>`), or
+  `extern func` (sized buffer targets `buffer<T, N>` and `buffer<T, n>` are not
+  directly reachable from an integer—cast through a pointer or unsized buffer
+  first);
 - For any cast whose target is (or admits) a fixed buffer `buffer<T, N>`
   (constant `N`, §8), examine the admitted substitutions where the target is a
   fixed buffer `buffer<T, N>`, choosing between bullet 1 (non-aliasing
