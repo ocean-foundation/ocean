@@ -2284,14 +2284,14 @@ does not stand for its underlying type (§6.14).
    `bf16` to `f32`, `float`, `f80` and `f128`, `f32` to `float`, `f80` and
    `f128`, `float` to `f80` and `f128`, and `f80` to `f128` (`f16` and `bf16`
    do not convert implicitly to each other), or
-4. `D` is `any`, or `D` is a method-only interface `A` satisfies (where a
-   boxed type-list source `A` satisfies `D` iff every expanded term of `A`
-   is an exact non-`~` term statically satisfying `D` in the converting
-   package; this preserves already-established implementations from `A`'s
-   method-only interface terms without a fresh runtime visibility check,
-   §6.11), or `A` is itself a method-only interface/`any` and `D` is a
-   method-only interface (checked at runtime if `A` does not statically
-   widen to `D`, §6.11), or
+4. `D` is an empty method-only interface (including `any`), or `D` is a
+   non-empty method-only interface `A` satisfies (where a boxed type-list
+   source `A` satisfies `D` iff every expanded term of `A` is an exact non-`~`
+   term statically satisfying `D` in the converting package; this preserves
+   already-established implementations from `A`'s method-only interface terms
+   without a fresh runtime visibility check, §6.11), or `A` is itself a
+   method-only interface/`any` and `D` is a method-only interface (checked at
+   runtime if `A` does not statically widen to `D`, §6.11), or
 5. `A` is `null` and the underlying type of `D` is an interface
    (including `any` and boxed type-list interfaces), or
 6. `D` is `*void` and `A` is a pointer or unsized buffer, or
@@ -2308,7 +2308,7 @@ does not stand for its underlying type (§6.14).
     assignable to `I` under rule 4 or §7.3); or `[]I1` / `mixed []I1` →
     `[]I2` / `mixed []I2` when either (a) `I2` is a method-only interface
     and `I1` is a method-only interface or a boxed type-list interface
-    satisfying `I2` under rule 4 (performing a per-element runtime
+    assignable to `I2` under rule 4 (performing a per-element runtime
     conformance check whenever `I1` is a method-only interface that does
     not statically widen to `I2`, §6.11), or (b) `I2` is a boxed type-list
     interface and `I1` (method-only or boxed type-list) belongs to `I2`
