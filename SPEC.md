@@ -3243,9 +3243,9 @@ inference does not evaluate either branch.
 
 1. If `a` is the literal `null`, infer `b` independently. Its type must
    accept `null` and is the result type. Two literal nulls are invalid.
-2. If one branch independently has void pointer type, both branches
-   must convert implicitly to a common void pointer under §6.4. The
-   result is read-only if either branch requires it.
+2. If one branch independently has void pointer type and both branches
+   independently convert implicitly to a common void pointer under §6.4,
+   the result is that void pointer (read-only if either branch requires it).
 3. If only `a` is an untyped composite literal and `b` has an independently
    determined type, use that type as the assignment destination of
    `a` and as the result type. This includes optional wrapping (§7.2.1).
