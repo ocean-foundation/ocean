@@ -1088,7 +1088,8 @@ other paths may still change it, and reads see the current value.
   next bullet), and cannot be passed directly to any Ocean or C parameter of
   sized `buffer<U, N>` type, since sized buffer parameters borrow the caller's
   storage (§6.8); copy it to a mutable local first.
-- `*T` converts implicitly to `*const T`, `buffer<T>` (or a sized buffer) to
+- `*T` converts implicitly to `*const T`, `buffer<T>` (or an addressable sized
+  buffer, or a runtime-sized `buffer<T, n>` / `buffer<T>{…}` literal) to
   `buffer<const T>`, and any pointer or unsized buffer to `*const void`; a
   read-only pointer converts to `*void` or `*T` only with an explicit cast
   (`p -> (*T)`), which drops const. As with `*void`, this applies to one level
@@ -1449,11 +1450,12 @@ struct Header {
   - `&s.field`, or `&` of anything stored in such a field;
   - calling a pointer-receiver method on such a field;
   - passing a sized buffer stored in it to a sized buffer parameter (which
-    borrows its storage, below), converting or casting it to any pointer or
-    aliasing buffer view (`buffer<V>`, `buffer<const V>`, `buffer<V, N>`,
-    `buffer<V, n>`, `*V`, `*const V`, `*void`, or `*const void`; non-aliasing
-    value copies such as copying `s.buf` to a local, same-type identity casts
-    `-> buffer<U, N>`, or defined-type buffer copies remain allowed),
+    borrows its storage, below), converting or casting it to any pointer,
+    aliasing buffer view, or integer address (`buffer<V>`, `buffer<const V>`,
+    `buffer<V, N>`, `buffer<V, n>`, `*V`, `*const V`, `*void`, `*const void`,
+    or an integer type; non-aliasing value copies such as copying `s.buf` to a
+    local, same-type identity casts `-> buffer<U, N>`, or defined-type buffer
+    copies remain allowed),
     or taking the `.data` view of a fixed array stored in it (direct indexing
     `s.arr.data[i]` and `.data = ...` copy assignment remain allowed).
 
@@ -1556,8 +1558,10 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   (`buffer<T, N>`, runtime-sized `buffer<T, n>` locals or allocations, and
   sized cast views `p->buffer<T, n>`), except that calling `len(b)` directly
   on a buffer parameter `b` is rejected (even when `b` has type `buffer<T, N>`).
-- Passing a sized buffer to an unsized `buffer<T>` parameter passes its
-  address, erasing its length. A sized cast `p->buffer<T, N>` (with constant
+- Passing an addressable sized buffer (or a runtime-sized `buffer<T, n>` /
+  `buffer<T>{…}` literal) to an unsized `buffer<T>` parameter passes its
+  address, erasing its length (non-addressable fixed-buffer rvalues, map
+  entries, and unaddressable packed fields are rejected, §6.7.4, §6.9, §9.9). A sized cast `p->buffer<T, N>` (with constant
   `N`, §8, where `p` does not already have identical type `buffer<T, N>`) has
   fixed-buffer type `buffer<T, N>` and aliases `p`'s storage (behaving like a
   borrowed `buffer<T, N>` parameter: element writes such as
@@ -1571,9 +1575,15 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   unsized buffer, or runtime-sized buffer, either cast starts a new stable
   storage location; when `p` is an inline fixed buffer `buffer<U, M>`, the
   view inherits `p`'s stability classification (§9.1, §11.3).
-- Passing a sized buffer to a sized `buffer<T, N>` parameter borrows its
-  storage: the caller retains ownership and element writes through the
-  parameter affect that storage. The parameter retains its static type
+- Passing an addressable non-`const` sized buffer (or a runtime-sized
+  `buffer<T, n>` / `buffer<T>{…}` literal) to a sized `buffer<T, N>` parameter
+  borrows its storage: the caller retains ownership and element writes through
+  the parameter affect that storage. Passing a non-addressable fixed-buffer
+  rvalue or map entry (such as `makeBuf()` or `m["k"]`) copies the `N` elements
+  into a call-scoped temporary (so callee writes do not affect `m["k"]`, §6.9,
+  §9.9, matching §11.3's defer copy rule; unaddressable packed fields remain
+  rejected, §6.7.4, and `const`, `*const`, value-parameter, and enum-payload
+  fixed buffers remain rejected, §6.4, §6.7, §6.10, §6.16). The parameter retains its static type
   `buffer<T, N>` for type checking, `sizeof`, equality (§9.3), slicing (§9.5),
   `for range` (§10.6), and copying to locals (only direct `len(b)` on the
   parameter is rejected above).
@@ -1943,8 +1953,11 @@ assignments, arguments, returns, composite elements, `+=` operands) if:
     variables, struct fields, pointer dereferences `*p`, indexed array
     elements `cells[i]`, and expression destinations such as ternary
     branches) accepts the array shapes specified in §8, adopting the supplied
-    length at each runtime dimension. An unsized-buffer destination accepts a
-    sized buffer (by address).
+    length at each runtime dimension. An unsized-buffer destination accepts an
+    addressable sized buffer (by address; non-addressable fixed-buffer rvalues,
+    map entries, and unaddressable packed fields are rejected, §6.7.4, §6.8,
+    §6.9, §9.9, while runtime-sized `buffer<T, n>` and `buffer<T>{…}` literals
+    carry their own block-scoped address, §6.8).
 
 Converting an already-typed `float` (`f64`) value to `f32` requires an
 explicit cast. A literal can take the destination type, as in
@@ -2043,7 +2056,11 @@ are `string`.
   reinterpretation of address (except between `*string` and mutable
   pointers/buffers such as `*[]i8` or `buffer<i8>`). Extern func types
   (§6.13) count as raw pointers, so `f -> (*T)` and `p -> (extern func(P) R)`
-  convert directly, without going through `*void`;
+  convert directly, without going through `*void`. Casting a fixed buffer
+  `buffer<U, M>` to a pointer, unsized buffer, or `extern func` requires an
+  addressable fixed buffer (rejecting non-addressable rvalues, map entries, and
+  unaddressable packed fields, §6.7.4, §6.9, §9.9; `const` and `*const` fixed
+  buffers follow §6.4 and §6.16);
 - both are fixed arrays (`[M]T → [N]U`, e.g. `[8]i32 → [4]i64`): permitted only
   when both element types are **plain data** (§6.7.2, excluding owned types,
   interfaces, and enums), neither element type (at any nesting
@@ -2052,7 +2069,11 @@ are `string`.
   mismatched payload byte sizes and cross-element `array<T> → array<U>` casts
   (other than assignable conversions such as `array<T> → array<any>`) are
   compile errors;
-- pointer/buffer/extern func ↔ integer (address conversion);
+- pointer/buffer/extern func ↔ integer (address conversion; converting a fixed
+  buffer `buffer<U, M>` to an integer requires an addressable fixed buffer,
+  rejecting non-addressable rvalues, map entries, and unaddressable packed
+  fields, §6.7.4, §6.9, §9.9, while addressable `const` and `*const` fixed
+  buffers remain permitted, §6.4, §6.16);
 - When `p` already has the identical fixed-buffer type `buffer<T, N>`,
   `p->buffer<T, N>` follows bullet 1 above as a non-aliasing identity value
   copy (not an aliasing view, preserving universal generic checking for
