@@ -2384,22 +2384,27 @@ outside the `int` range). In a binary operation with a typed integer operand, th
 literal takes the other operand's type if it fits. For example,
 `y: i8 = -2;` and `z: u32 = 531;` use the stated integer types.
 
-When assigning or casting a direct numeric literal to a type parameter
-guaranteed to be a built-in optional (§7.2.1, §7.5), use the set of all
-admitted payload types as the possible destinations. Apply the same
-rule to a type parameter used as the payload of `Optional<T>`.
+When assigning a direct numeric literal to a type parameter `T` (including
+a compound assignment target, §9.2), use the set of all types admitted by
+`T` as the possible destinations. When assigning or casting a direct
+numeric literal to `Optional<T>` or to a type parameter guaranteed to be a
+built-in optional (§7.2.1, §7.5), use the set of all admitted payload types
+as the possible destinations.
 
-- An integer or character literal takes the selected payload type when
-  every possible payload is a built-in integer or floating type accepting
-  that literal (§7.2). Otherwise determine its default type once.
-- A floating literal takes the selected payload type when every possible
-  payload is a built-in floating type. Check range for all of them.
-  Otherwise default the literal to `float` once.
+- An integer or character literal takes the selected destination type when
+  every possible destination is a built-in integer or floating type
+  accepting that literal (§7.2). Otherwise determine its default type once.
+- A floating literal takes the selected destination type when every
+  possible destination is a built-in floating type. Check range for all of
+  them. Otherwise default the literal to `float` once.
 - In either default case check the resulting typed value for ordinary
-  assignment to every payload type. For `D Optional<f32> | Optional<f128>`,
-  `0.1` uses the selected precision. For `D Optional<f128> | Optional<any>`,
-  it defaults to `float` and is widened or boxed. Replacing `f128` in
-  the latter constraint with `f32` makes the conversion invalid.
+  assignment to every possible destination (without further implicit
+  optional wrapping when checking optional payloads, §7.2.1). For
+  `T u8 | any`, assigning `100` to `T` or `Optional<T>` defaults `100` to
+  `int` and fails for `u8`. For `D Optional<f32> | Optional<f128>`, `0.1`
+  uses the selected precision. For `D Optional<f128> | Optional<any>`, it
+  defaults to `float` and is widened or boxed. Replacing `f128` in the
+  latter constraint with `f32` makes the conversion invalid.
 
 For a floating-point literal, including an optionally negated literal
 inside parentheses, select the type before rounding or checking range.
