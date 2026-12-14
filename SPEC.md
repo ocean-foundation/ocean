@@ -1800,6 +1800,18 @@ local declarations or `use` bindings. No search across enums is performed.
   and must agree with the subject in a pattern, comparison or extraction.
   Thus for `r: Result<int, FileError>`, `r == Result.error` is valid while
   `r == Result<int>.error` compares incompatible specializations.
+- For **sibling lookup** (`==`, `!=` and ternaries without an outer
+  assignment destination or expected enum), a bare generic enum qualifier
+  (or a bare `use`-bound variant, §4.4.1) defers its type-parameter
+  defaults whenever the other operand or branch independently has a
+  concrete (non-bare) enum type, regardless of operand order. Fall back to
+  defaults (§6.15) only when neither side supplies a non-bare enum type;
+  if one side defaults to a concrete enum type, that type can supply
+  lookup context to a leading-dot sibling. For example, given
+  `enum Box<T = int> { Empty, Full(T) }` and `b: Box<string>`, both
+  `b == Box.Empty` and `Box.Empty == b` (and `flag ? Box.Empty : b`)
+  specialize `Box.Empty` to `Box<string>`, while `Box.Empty == Box.Full(1)`
+  and `Box.Empty == .Full(1)` both use the default `Box<int>`.
 - Visibility and deprecation rules apply to every spelling. A contextual
   reference must select an accessible variant, even when the type is
   obtained from another package's return value.
