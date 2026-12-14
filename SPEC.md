@@ -2157,10 +2157,11 @@ TypeParam     = identifier [ Constraint ] [ '=' Type ] .
   specialization (monomorphization). A boxed type-list interface value
   type cannot instantiate a type parameter constrained by a type list,
   concrete type, `~T` term or family (§7.3); however, substituting a boxed
-  type-list interface `L` for an unconstrained type-parameter constraint
-  term `A` (as in `struct Pair<T, U T = T>` or `func g<A, U A>`) matches
-  `L` identically (in addition to `L`'s members), preserving reflexivity
-  (`T` satisfies `T`).
+  type-list interface `L` for any type-parameter constraint term `A`
+  (where `A` itself was validly instantiated with `L`, as in
+  `struct Pair<T Empty, U T = T>` or `struct Triple<T, U T = T, V U = U>`)
+  matches `L` identically (in addition to `L`'s members), preserving
+  reflexivity (`T` satisfies `T`).
 - Generic bodies are checked once, universally: every operation must be valid
   for every type the constraint admits (§9.2). `==`/`!=` are always available.
   Resolve names, complete omitted arguments, choose implicit conversions,
@@ -2522,8 +2523,8 @@ A constraint is a union of terms `T1 | T2 | ~T3`.
   constrained by a type list, concrete type, `~T` term or family—it can
   instantiate only an unconstrained type parameter (or empty method-only
   interface constraint such as `any`, §6.11), or a constraint term naming
-  an unconstrained type parameter `A` whose substituted type is that same
-  boxed type-list interface (§6.15).
+  a type parameter `A` whose substituted type is that same boxed type-list
+  interface (§6.15).
 
 ### 7.4 Untyped literals and default types
 
