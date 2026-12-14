@@ -2630,9 +2630,10 @@ unrelated struct is an error).
   all elements of `A` followed by `B`.
 - When `e` is selected as an element by the rules below, `A + e` appends
   one element and `e + A` prepends one.
-  For `[][]int + []int` the right side is one element. A compatible
-  individual element can likewise be added to either end of a fixed array.
-- Fixed arrays: `[N]T + [M]T` is `[N+M]T` (or `array<T>` if a length is not static).
+  For `[][]int + []int` the right side is one element.
+- For fixed arrays, `[N]T + [M]T` produces `[N+M]T`. Adding one element
+  to either end of `[N]T` produces `[N+1]T`. If a length is not static
+  the result is `array<T>` (§6.5).
 - For a writable dynamic array, `A += B` / `A += e` replaces `A` with the
   concatenation. `+=` cannot widen the element type to `any`. When `+` is used
   on fixed arrays, it constructs a bigger fixed array. Using `+=` on `[N]T`
@@ -2640,25 +2641,38 @@ unrelated struct is an error).
 - Binary `+` leaves both operands unchanged. Elements are copied by value.
   Two raw buffers cannot be added.
 
-**Choosing an array or an element.** Given a dynamic array `A` with
-element type `T`, use these rules for the other operand of `A += e`,
-`A + e` and `e + A`. For binary `+`, consider only arrays whose types
-can be determined independently of the other operand. If both operands
-qualify, try the left as `A` first and use the right only if no choice
-works. For `+=` the target is always `A`.
+**Choosing an array or an element.** Given a fixed or dynamic array
+`A` with element type `T`, select an interpretation for the other operand
+`e` in `A + e` or `e + A`. For `+=` only the dynamic array target can be
+`A`. For binary `+`, consider arrays that can be typed without the other
+operand. If both operands qualify, try as `A` the one that is not an
+untyped composite literal when exactly one is such a literal. In all
+other ties, try the left first. Try the other candidate only if the
+first permits no interpretation.
 
-1. If the other operand already has the same array type as `A` without
-   contextual typing, concatenate. In particular, an explicit array of
-   that type concatenates even if it could be boxed as a single element.
-2. Otherwise the possible assignment destinations are `T` (one element)
-   and the type of `A` (concatenation). Prefer the element when `T` is
-   a struct, union, array, buffer or map, or one optional layer around
-   such a type. Otherwise prefer the array. Use the first destination
-   for which the whole operand is well-typed and assignable. If no
-   interpretation works, the operation is an error.
-3. Decide once at compile time for the whole operand, including all
-   ternary branches or match arms. Only the selected interpretation
-   contributes diagnostics or runtime evaluation.
+1. Concatenate if `e` independently has the same dynamic array type as
+   `A`, or both are fixed arrays with identical element types, regardless
+   of their lengths. This rule excludes an untyped composite literal
+   `e`, even if it could be typed standalone.
+2. Otherwise try these assignment destinations for `e`:
+   - **One element.** Use `T`, including for contextual variants,
+     implicit optional wrapping and numeric literals.
+   - **Concatenation.** For dynamic `A`, use the type of `A`. For fixed
+     `A`, this second rule permits concatenation only when `e` is an
+     untyped composite literal. Use `[M]T` where `M` is the literal's
+     own entry count, independent of the length of `A`.
+3. Prefer one element when `T` is a struct, union, array, buffer or map,
+   or one optional layer around such a type. Otherwise prefer concatenation.
+   Use the first applicable destination for which the whole operand is
+   well-typed and assignable, including every ternary branch or match arm.
+   Make the choice at compile time. Only the chosen interpretation
+   contributes diagnostics or runtime evaluation. Reject the operation if
+   no interpretation works for either permitted choice of `A`.
+
+For `colors: [2]Color`, `colors + .Red` appends one color. With
+`a: [2]Optional<int>`, both `a + 3` and `a + {3}` produce a
+`[3]Optional<int>` ending in a present `3`. Given a struct `P` with two
+`int` fields, `[1]Optional<P>{.none} + {1, 2}` appends one present `P`.
 
 For example, with `xs: []Optional<[]int>`, `xs += flag ? {} : {};`
 appends one present empty array. To concatenate zero elements write
@@ -2709,11 +2723,10 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
   `delete(m, {1, 2})`), match arms with an assignment destination (§10.9.3),
   ternary branches with an assignment destination (§9.11), and, absent
   such a destination, an operand whose other operand is typed
-  (`p == {1, 2}`, `cond ? p : {0, 0}`). For dynamic array `+` and `+=`,
-  first choose the destination by §9.3.3. Beside a fixed array, `+` takes
-  the literal as an element when the element is a struct, array or map and
-  the literal fits that type. Otherwise a literal beside a fixed array is
-  a fixed array sized by its own entries (`a + {3}`, `a == {1}`).
+  (`p == {1, 2}`, `cond ? p : {0, 0}`). For array `+` and `+=`, first
+  choose the destination by §9.3.3. In an equality comparison with a
+  fixed array of `T`, the literal has element type `T` and is sized
+  by its own entries (`a == {1}`).
 - For an `Optional<T>` assignment destination, type an untyped composite
   literal as the argument of `Optional<T>.value` (§7.2.1). Use `T` as the
   literal destination once, without peeling a second optional. Thus
