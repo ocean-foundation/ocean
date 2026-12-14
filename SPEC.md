@@ -2254,7 +2254,9 @@ pair `(a, d)` — choosing one identical concrete type for occurrences of the
 same type parameter, and respecting `~T` so distinct defined types never
 satisfy an exact or mismatched underlying type — is assignable under rules
 1–11 (and §6.4 for adding `const` on pointers and buffers, with no optional
-conversion). For example, with `T i8 | i16`, `T` is assignable to `int`
+conversion; for boxed type-list destinations, §7.3 selects direct
+membership or one uniform widening target in the generic body). For
+example, with `T i8 | i16`, `T` is assignable to `int`
 (rule 2); with `U float | f128`, `float` is assignable to `U` (rules 1 and
 3); with `V i8`, `i8` is assignable to `V` (rule 1). A method-interface
 constraint term such as `any` or `Error` admits arbitrary implementing
@@ -2435,10 +2437,23 @@ A constraint is a union of terms `T1 | T2 | ~T3`.
   each type parameter by its declared constraint terms in source order and
   skipping pairs with conflicting substitutions for the same type
   parameter), keeping each distinct pair result at its first occurrence.
-  A narrower typed numeric argument
-  is widened to the first exact listed term it fits (e.g. an `i8` value to
-  `int`; `f32` to `float`). For untyped numeric and character literals see
-  §7.4.
+  When assigning a typed value `A` to a boxed type-list destination `D`
+  (expanding named type-list interfaces in source order without expanding
+  type parameters into separate terms): (1) direct membership takes
+  precedence over numeric widening—if `A` (or every admitted type of `A`)
+  is directly accepted by `D`'s terms without numeric widening across all
+  admitted substitutions (respecting shared type parameters and `~T`), box
+  `A` as its own concrete type (so assigning `i8` to `int | i8` boxes
+  `i8`); (2) otherwise, choose numeric widening once in the generic body
+  (§6.15) to the first exact (non-`~`) listed term `U` of `D` (either a
+  concrete built-in integer/floating type or a type parameter whose every
+  admitted concrete type accepts `A` by rule 2 or 3 of §7.2) to which `A`
+  converts uniformly across all admitted substitutions (e.g. an `i8` value
+  to `int`; `f32` to `float`; `i8` to `T | int` with `T u8 | i16` or
+  `T i8 | string` widens to `int` even when `T` is `i16` or `i8`, whereas
+  `T i16 | i32` widens to `T`, and `T i8 | f32` to `i16 | float` is
+  rejected because no single term accepts both). For untyped numeric and
+  character literals see §7.4.
 - A set fits another set only if every term of the first is covered by the
   second. This applies to boxed type-list assignability (§7.2 rule 7),
   widening union conversions (§7.5) and one type parameter's constraint
