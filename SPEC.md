@@ -2033,7 +2033,8 @@ are `string`.
   (§6.13) count as raw pointers, so `f -> (*T)` and `p -> (extern func(P) R)`
   convert directly, without going through `*void`;
 - both are fixed arrays (`[M]T → [N]U`, e.g. `[8]i32 → [4]i64`): permitted only
-  when both element types are **unowned**, neither element type (at any nesting
+  when both element types are **plain data** (§6.7.2, excluding owned types,
+  interfaces, and enums), neither element type (at any nesting
   depth) contains a `@private` field inaccessible to the converting package, and
   total payload byte sizes are equal (`M * sizeof(T) == N * sizeof(U)`);
   mismatched payload byte sizes and cross-element `array<T> → array<U>` casts
@@ -3457,7 +3458,8 @@ refuses to write `-o` over a named header (as a path or found in an `-I` or
 
 Ocean has no garbage collector and no reference counting; ownership is static.
 
-- **Owned values**: arrays, dynamic arrays, strings, maps, function values
+- **Owned values**: arrays, dynamic arrays, strings, maps, interfaces (`any`,
+  method-only interfaces, and boxed type-list interfaces), function values
   (their environments, §11.8), and any struct, enum payload, or collection
   containing them. Assignment, initialization, argument passing, return,
   collection insertion, and boxing copy owned values **deeply**; the copy is
