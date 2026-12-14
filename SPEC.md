@@ -2051,9 +2051,15 @@ are `string`.
 - `p->[N]T` (constant `N`) and `p->[n]T` (nonconstant `n`) accept any typed
   buffer `p` (unsized, read-only, or sized, including `const` sized buffers)
   and construct a new headered array value (`[N]T` or `[n]T`, §6.5) by copying
-  `N` or `n` elements from `p`'s storage (reinterpreting `p`'s base address as
-  elements of type `T`, unchecked as with raw buffer casts; `T` must not
-  contain runtime lengths, §8).
+  `N` or `n` elements from `p`'s storage (`T` must not contain runtime lengths,
+  §8): when `p`'s element type (ignoring `const`) is identical to `T`, owned
+  elements are copied **deeply** (§12, matching `arr.data = p` in §10.3 and
+  slicing in §9.5); when `p`'s element type differs from `T` (cross-element
+  reinterpretation), both element types must be **plain data** (§6.7.2,
+  excluding owned types, interfaces, and enums) with no inaccessible `@private`
+  fields (compile-time error otherwise), and the cast copies `N` or `n`
+  elements reinterpreted from `p`'s base address as `T` (unchecked as with raw
+  buffer casts).
 
 For interfaces and unions:
 - Unboxing an `any`/interface value to a concrete type (`int`, `float`, `bool`,
