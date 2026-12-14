@@ -1780,15 +1780,17 @@ local declarations or `use` bindings. No search across enums is performed.
   operand or binding test subject supplies the lookup type for its variant
   references (§10.9, §10.5.1). For example, `e.(.V)` is the same trapping
   extraction as `e.(E.V)`.
-- A ternary passes an expected enum to both result branches. Without an
-  outer assignment destination or expected enum, an independently typed
-  enum second branch can supply the first branch with a lookup type, while
-  the inferred type of the first branch supplies an assignment destination
-  to the second branch (§9.11). Apply §9.11 for branch conversions. A
-  lookup type on a match expression can resolve variants in its first arm
-  (§10.9.3). Neither form turns lookup alone into an assignment
-  destination. Context does not flow backwards through a call, field
-  access, cast or other operation to infer its operand's enum.
+- A ternary with an enum assignment destination passes it to both result
+  branches; with an outer lookup type alone, it supplies that lookup type
+  to its type-determining branch (§9.11). Without an outer assignment
+  destination or expected enum, an independently typed enum second branch
+  can supply the first branch with a lookup type, while the inferred type
+  of the first branch supplies an assignment destination to the second
+  branch (§9.11). Apply §9.11 for branch conversions. A lookup type on a
+  match expression can resolve variants in its first arm (§10.9.3).
+  Neither form turns lookup alone into an assignment destination. Context
+  does not flow backwards through a call, field access, cast or other
+  operation to infer its operand's enum.
 - The enum and its arguments must be known statically after alias resolution
   and default expansion. Arguments may themselves be in-scope type
   parameters. An interface, an unspecialized family or a type parameter
@@ -1805,9 +1807,12 @@ local declarations or `use` bindings. No search across enums is performed.
   assignment destination or expected enum), an expression **defers
   type-parameter defaults** when it is a leading-dot variant, a bare
   generic enum qualifier (or bare `use`-bound variant, §4.4.1), a
-  parenthesized default-deferring expression, a ternary whose branches
-  include no non-deferring concrete enum expression, or a `match`
-  expression whose first arm's result expression is default-deferring.
+  parenthesized default-deferring expression, a ternary `c ? a : b` that
+  has no non-deferring concrete enum branch and whose type-determining
+  branch is default-deferring (either `a` is default-deferring, or `a` is
+  `null` or an untyped composite literal `{…}` and `b` is
+  default-deferring), or a `match` expression whose first arm's result
+  expression is default-deferring.
   A default-deferring operand or branch yields to a sibling that
   independently has a non-deferring concrete enum type, regardless of
   operand order (passing that enum as an outer lookup type into
@@ -3310,21 +3315,23 @@ only the selected branch. Each must supply one value.
   in `xs: []int = c ? {1, 2} : {3};` denote dynamic arrays. In
   `n: Optional<int> = c ? 3 : .none;`, only the first branch wraps a value.
 
-Without an outer assignment destination, pass any outer expected enum
-(§6.10.1) as a lookup type to both branches, and use the first applicable
-rule below. A lookup type alone does not count as a destination. Type
+Without an outer assignment destination, use the first applicable rule
+below, applying any outer expected enum (§6.10.1) as a lookup type only
+where stated. A lookup type alone does not count as a destination. Type
 inference does not evaluate either branch.
 
-1. If `a` is the literal `null`, infer `b` independently. Its type must
-   accept `null` and is the result type. Two literal nulls are invalid.
+1. If `a` is the literal `null`, infer `b` independently of `a` (using any
+   outer lookup type). Its type must accept `null` and is the result type.
+   Two literal nulls are invalid.
 2. If one branch independently has void pointer type and both branches
    independently convert implicitly to a common void pointer under §6.4,
    the result is that void pointer (read-only if either branch requires it).
-3. If only `a` is an untyped composite literal and `b` has an independently
-   determined type, use that type as the assignment destination of
-   `a` and as the result type. This includes optional wrapping (§7.2.1).
-   Two untyped composite literals always proceed to rule 6, even when
-   one or both could be typed standalone (§9.6).
+3. If only `a` is an untyped composite literal and `b` has a type
+   determined independently of `a` (using any outer lookup type), use that
+   type as the assignment destination of `a` and as the result type. This
+   includes optional wrapping (§7.2.1). Two untyped composite literals
+   always proceed to rule 6, even when one or both could be typed
+   standalone (§9.6).
 4. If both `a` and `b` are direct untyped numeric or character literals
    (preserving parentheses and unary `-` on numbers, §7.4), type both as
    `float` if either is a floating literal; otherwise default each per §2.5
@@ -3339,11 +3346,11 @@ inference does not evaluate either branch.
    assignment destination of `a` (§7.4) and as the result type.
 6. Otherwise infer `a` as for a variable initializer (§5.3), using any outer
    lookup type or, when there is none, sibling enum lookup from `b`
-   (§6.10.1). Its type is the result type and supplies an assignment
-   destination to `b` **before** defaulting bare generic enum qualifiers
-   (including bare `use`-bound variants, §4.4.1) or literals in `b`
-   (including §7.2.1 optional wrapping). Reject a branch that cannot be
-   typed or converted.
+   (§6.10.1). Its type is the result type and becomes the assignment
+   destination of `b`—replacing any outer lookup type—**before** defaulting
+   bare generic enum qualifiers (including bare `use`-bound variants,
+   §4.4.1) or literals in `b` (including §7.2.1 optional wrapping). Reject
+   a branch that cannot be typed or converted.
 
 For example, given `f: f32` and `z: complex128`, both `c ? f : 1.5` and
 `c ? 1.5 : f` have type `f32`, `c ? 1.0 : z` has type `complex128`, and
