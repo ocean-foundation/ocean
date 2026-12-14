@@ -68,7 +68,7 @@ any       as        asm       break     case      const     continue
 default   defer     else      enum      extern    fallthrough         for
 func      goto      if        import    interface match     mixed
 null      package   panic     range     return    struct    switch
-type      union     varint    varuint
+try       type      union     varint    varuint
 ```
 
 `varint` and `varuint` begin the parameterized integer types `varint(n)` and
@@ -281,12 +281,12 @@ Notes:
 ### 3.4 Expressions
 
 Operator precedence, highest first. All binary operators are left-associative;
-ternary and assignment are right-associative.
+prefix operators, ternary and assignment are right-associative.
 
 | Level | Operators | Notes |
 |---|---|---|
 | Postfix | `x.f` `x.(T)` `x[i]` `x[a:b]` `f(args)` `f<T>` `T{…}` `x->T` `x++` `x--` | applied left to right |
-| Unary (prefix) | `-x` `!x` `~x` `*x` `&x` `++x` `--x` | |
+| Unary (prefix) | `-x` `!x` `~x` `*x` `&x` `++x` `--x` `try x` | §9.12 |
 | 10 | `*` `/` `%` | |
 | 9 | `+` `-` | |
 | 8 | `<<` `>>` | |
@@ -310,6 +310,7 @@ Consequences:
 - `x = y = 4` assigns 4 to both.
 
 ```
+UnaryExpr   = Primary | ( '-' | '!' | '~' | '*' | '&' | '++' | '--' | 'try' ) UnaryExpr .
 Primary     = Operand { Postfix } .
 Operand     = literal | identifier | '_' | 'any' | 'null'
             | '(' Expr ')'
@@ -2537,6 +2538,103 @@ either is `*void`, both are treated as `*void`; if `a` is `null`, `b` must have
 a nullable type — `Optional<T>`, interface, `any`, or union — and the result
 has `b`'s type).
 
+### 9.12 `try`
+
+`try` is a prefix expression. Postfix operations bind more tightly:
+`try f().g()` applies to the result of `g`, while `(try f()).g()` calls
+`g` on the successful payload. `try f();` discards that payload on success.
+
+Check each `try` in the **innermost function body**, including a method or
+function literal. It is invalid outside such a body or as part of a type,
+attribute or enum declaration. Its operand must independently yield one
+value of the built-in `Optional<T>` or `Result<V, E>` after alias resolution.
+A lookalike enum, a family, an interface containing a boxed result, and a
+multiple-result call are invalid. Never infer a wrapper from the expected
+payload type or insert one around the operand.
+
+Evaluate the operand once. On `value`, yield the payload by value (§12),
+of type `T` or `V` respectively. On failure, the following rules determine
+an ordinary early return from that function. Validate them statically even
+for a constant success, an unevaluated operand of `sizeof` or an unreachable
+branch. In generic code the rules must hold for every admitted substitution.
+
+#### 9.12.1 Optional absence
+
+For `none`, apply the first matching row. The optional's element type in
+the signature need not be the operand's element type.
+
+| Enclosing results | Effect |
+|---|---|
+| Exactly one `Optional<U>`, named or unnamed | `return .none;`, replacing any current named value |
+| No results | `return;` |
+| All results named, any other signature | `return;`, preserving their current values |
+| Any remaining signature | Compile-time error |
+
+```ocean
+func positive(n Optional<int>) Optional<bool> {
+    return (try n) > 0;
+}
+
+func lookup(n Optional<int>) (value int, found bool) {
+    value = -1;
+    value = try n;
+    return value, true;
+}
+```
+
+On absence, `positive` returns `none` and `lookup` returns `-1, false`.
+Changing the latter signature to unnamed `(int, bool)` precludes `try n`.
+A single unnamed `int` or `Result` result also precludes it.
+
+#### 9.12.2 Result errors
+
+For `error(e)`, the enclosing function must have **exactly one** result,
+named or unnamed, of built-in type `Result<W, F>`. Require a statically
+safe implicit conversion from `E` to `F` (§7.2). Identity, boxing a
+satisfying concrete error into an interface, and widening an interface
+whose method set guarantees satisfaction are valid. For interface type
+sets the source set must be contained in the destination set (§7.3).
+No conversion that needs a runtime conformance check, assertion or explicit
+cast qualifies. A destination type parameter must be valid for every
+substitution, even when both parameters have the same constraint.
+
+Return the equivalent of `return .error(e);` with that conversion. Preserve
+the dynamic error type on interface conversion. Do not call `String()`,
+manufacture a new message, convert a success payload to `W`, or propagate
+into a different wrapper. Named results confer no additional permission
+for `Result` propagation.
+
+```ocean
+enum ParseError { Invalid }
+func (e ParseError) String() string { return "invalid input"; }
+
+func checked(r Result<int, ParseError>) Result<bool, Error> {
+    n := try r;
+    return .value(n > 0);
+}
+```
+
+Here `ParseError` implements `Error`. Changing the return type to
+`Result<bool>` would require an implicit conversion to `string` and is
+invalid. The reverse direction from `Error` to `ParseError` would require
+an assertion and is also invalid.
+
+#### 9.12.3 Control flow
+
+Only an evaluated `try` can return (§9.1). Failure abandons the surrounding
+expression and statement. Earlier side effects remain, later operands are
+skipped, and no pending store, call or defer registration waiting on that
+value takes place. In particular, a failed right-hand side in simultaneous
+assignment commits none of the target writes. Return expressions and
+initializer lists evaluate left to right. Evaluate all explicit result
+expressions before assigning any named result slots.
+
+Apply normal return-value copying, registered defers (including changes
+to named results), and scope cleanup (§10.10, §11.3, §12). The return is
+neither a panic nor a trap. It does not initiate unwinding via `panic` or
+activate `forward panic`. Reachability analysis retains a success path
+past `try` itself.
+
 ---
 
 ## 10. Statements
@@ -2828,6 +2926,7 @@ func isDown(event Input) bool {
 - `return e1, …, en;` with exactly one value per result (or one multi-result
   call).
 - Return expressions are evaluated (and copied) before deferred calls run.
+  A failure of `try` supplies its own return as specified in §9.12.
 - If a value-returning function can reach the end of its body, the compiler
   issues a **warning** and the function returns zero values (named results:
   their current values) on that path. Reachability analysis treats `return`,
