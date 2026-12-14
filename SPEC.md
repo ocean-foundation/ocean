@@ -1301,11 +1301,14 @@ elements. It can grow.
   compile time for literals and at runtime otherwise). `mixed` is only valid
   before a dynamic array type `[]I` whose element is an interface.
 - **Parameter-dependent dynamic arrays.** When `map[K]V.keys()` / `.values()`
-  (§6.9) or a variadic parameter `...T` (§9.7) has an element type `T` that is
-  a type parameter whose constraint admits interface types, the dynamic array
-  specializes to `mixed []I` when `T` is instantiated with an interface `I` and
-  to `[]C` when `T` is instantiated with a concrete type `C`. In the generic
-  body, this type is **distinct from** (not identical to) homogeneous `[]T`:
+  (§6.9), a variadic parameter `...T` (§9.7), or slicing a
+  fixed/runtime-sized/length-erased array or typed buffer (`[N]T`, `[n]T`,
+  `array<T>`, `buffer<T, N>`, `buffer<T, n>`, `buffer<T>`, `buffer<const T>`,
+  §9.5) has an element type `T` that is a type parameter whose constraint
+  admits interface types, the dynamic array specializes to `mixed []I` when `T`
+  is instantiated with an interface `I` and to `[]C` when `T` is instantiated
+  with a concrete type `C`. In the generic body, this type is **distinct from**
+  (not identical to) homogeneous `[]T`:
   - It supports all dynamic-array fields, methods, indexing, slicing (which
     preserves this parameter-dependent type), `len`, `free`, `for range`,
     `==`/`!=` (with `[]T`, fixed/runtime-sized arrays of `T`, or itself),
@@ -1329,8 +1332,8 @@ elements. It can grow.
     `mixed []I` when `T` statically satisfies `I` as a constraint). Explicit
     casts `xs -> []T` follow §7.5 (identity for concrete `C`, homogeneity check
     for interface `I`).
-  - If `T`'s constraint admits only concrete types, `m.keys()`, `m.values()`,
-    and `...T` have exact static type `[]T`.
+  - If `T`'s constraint admits only concrete types, all of these forms have
+    exact static type `[]T`.
 
 ### 6.7 Structs
 
@@ -3323,8 +3326,18 @@ concatenates two integers.
 buffers. Omitted `a` is 0; omitted `b` is the length. Bounds must satisfy
 `0 ≤ a ≤ b ≤ len` (runtime bounds error otherwise). The result is a **new**
 dynamic array (or a new string for strings, sliced by byte) owning copies of the
-selected elements; it never aliases the source. Slicing an unsized buffer
-requires an explicit end bound and is unchecked. Slicing maps is invalid.
+selected elements; it never aliases the source:
+- Slicing a dynamic array preserves its dynamic-array type (homogeneous `[]T`
+  yields `[]T`, `mixed []I` yields `mixed []I`, and a parameter-dependent
+  dynamic array yields the same parameter-dependent dynamic array, §6.6).
+- Slicing a fixed array `[N]E`, runtime-sized array `[n]E`, length-erased
+  `array<E>`, or typed buffer (`buffer<E, N>`, `buffer<E, n>`, `buffer<E>`,
+  `buffer<const E>`) yields `mixed []I` when `E` is an interface type `I`, a
+  parameter-dependent dynamic array (§6.6) when `E` is a type parameter whose
+  constraint admits interface types, and `[]E` otherwise.
+
+Slicing an unsized buffer requires an explicit end bound and is unchecked.
+Slicing maps is invalid.
 
 ### 9.6 Composite literals
 
