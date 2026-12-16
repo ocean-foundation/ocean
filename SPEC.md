@@ -1586,8 +1586,9 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   constraint or type-switch case it also matches buffers of element `T` of any
   size. A variable declared directly with an unsized buffer type requires
   an initializer (an existing buffer, an extern result, or a `buffer<T>{…}`
-  literal, which allocates block-scoped stack storage; a type-parameter
-  variable `x: T;` initializes to `zero(T)`, §5.3, §7.6). Unsized `buffer<T>` is **non-nullable** (`null` is neither
+  literal, which allocates block-scoped stack storage inside a function or
+  process-lifetime storage in a package-level global initializer, §12, §13.2; a
+  type-parameter variable `x: T;` initializes to `zero(T)`, §5.3, §7.6). Unsized `buffer<T>` is **non-nullable** (`null` is neither
   assignable to nor comparable with `buffer<T>`; use `Optional<buffer<T>>`, and
   `zero(buffer<T>)` is address `0x0`).
 - Buffers behave as indexable `*T` (for example, `*buffer<T>` is an indexable
@@ -2835,13 +2836,21 @@ discard the results.
 `arr.data = src` (arrays and dynamic arrays) copies into the existing elements
 without changing length:
 
-- If `src` is a literal (typed or untyped, including typed buffer literals such
-  as `buffer<T>{…}` / `buffer<T, N>{…}`), its entries are all evaluated first,
-  then copied; fewer entries pad with zero values; more entries than `len(arr)`
-  is a runtime bounds error.
-- Otherwise, if `src` is a non-literal buffer expression with the same element
-  type (ignoring `const`), exactly `len(arr)` elements are read from it (`src`
-  must not be `0x0`/invalid).
+- If `src` is a literal, it must be an untyped positional `{…}` literal (entries
+  checked against `arr`'s element type via assignment conversion, §7.2) or a
+  typed positional array, dynamic-array, or buffer literal (`[]T{…}`, `[N]T{…}`,
+  `[...]T{…}`, `buffer<T>{…}`, `buffer<T, N>{…}`) whose element type is
+  identical to `arr`'s element type (ignoring `const`). All explicit entries are
+  evaluated first, then copied (only explicit entries count toward `len(arr)`,
+  not a typed literal's declared `N`); fewer entries pad with zero values; more
+  entries than `len(arr)` is a runtime bounds error.
+- Otherwise, `src` must be a non-literal buffer expression assignable to
+  `buffer<const T>` (where `T` is `arr`'s element type, §7.2 rule 11—accepting
+  unsized buffers, runtime-sized buffers, aliasing `p->buffer<T, N>` cast views,
+  and addressable fixed buffers including read-only ones, while rejecting
+  non-addressable fixed-buffer rvalues, map entries, and unaddressable packed
+  fields, §6.7.4, §6.8, §6.9, §9.9); exactly `len(arr)` elements are read from
+  it (`src` must not be `0x0`/invalid).
 - For owned element types, overwritten elements of `arr` are destroyed and
   copied elements are deep-copied (§12).
 - It must stand alone (not part of a simultaneous assignment); compound forms
@@ -3885,13 +3894,16 @@ Ocean has no garbage collector and no reference counting; ownership is static.
   to that allocation. The compiler does not track freed raw pointers.
 - Accessing a released allocation or releasing the same allocation twice is
   undefined behavior. The programmer is responsible for avoiding both.
-- Runtime `buffer<T, n>` allocations and `buffer<T>{…}` literals are
-  **block-scoped** stack views: elements of `buffer<T, n>` are zero-initialized
-  (§6.8, §7.6), and the backing storage together with any owned elements it
-  holds is released on block exit (or at function exit in a function containing
-  `defer`; repeated evaluations in a loop do not invalidate earlier live views
-  in the same block, and reassigning a runtime-sized buffer variable rebinds
-  its view without releasing earlier block-scoped storage until block exit). Returning a
+- Runtime `buffer<T, n>` allocations and `buffer<T>{…}` literals inside a
+  function are **block-scoped** stack views: elements of `buffer<T, n>` are
+  zero-initialized (§6.8, §7.6), and the backing storage together with any owned
+  elements it holds is released on block exit (or at function exit in a function
+  containing `defer`; repeated evaluations in a loop do not invalidate earlier
+  live views in the same block, and reassigning a runtime-sized buffer variable
+  rebinds its view without releasing earlier block-scoped storage until block
+  exit). A `buffer<T>{…}` literal in a package-level global initializer
+  allocates process-lifetime storage, and any owned elements it holds live for
+  the whole process (§13.2). Returning a
   stack buffer (`buffer<T, N>`, `buffer<T, n>`, or `buffer<T>{…}`) as an
   unsized buffer view (not returning a fixed `buffer<T, N>` by value copy) or
   assigning its view to an outer-scope local warns; returning a heap buffer,
@@ -3926,7 +3938,9 @@ Ocean has no garbage collector and no reference counting; ownership is static.
 
 A global referenced before its initializer runs observes its zero value (e.g.
 `a := b * 2; b: int = 21;` leaves `a == 0`). Prefer explicit types for
-forward-referenced globals. Runtime-sized buffer globals are rejected.
+forward-referenced globals. Runtime-sized buffer globals are rejected; a
+`buffer<T>{…}` literal in a package-level global initializer allocates
+process-lifetime storage (§6.8, §12).
 
 ### 13.3 Termination
 
