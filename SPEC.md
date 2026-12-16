@@ -1632,8 +1632,8 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   length `n`. A runtime-sized cast view `p->buffer<T, n>` (from any valid
   source), or a fixed-buffer cast view `p->buffer<T, N>` formed from a pointer,
   `extern func`, unsized buffer, or runtime-sized buffer, starts a new stable
-  storage location; a fixed-buffer cast view `p->buffer<T, N>` formed from an
-  inline fixed buffer `buffer<U, M>` inherits `p`'s stability classification
+  storage location; a fixed-buffer cast view `p->buffer<T, N>` formed from a
+  fixed buffer `buffer<U, M>` inherits `p`'s stability classification
   (§9.1, §11.3).
 - Passing an addressable non-`const` `buffer<T, N>` (or an aliasing
   `p->buffer<T, N>` cast view, §7.5) to a sized `buffer<T, N>` parameter
@@ -2488,12 +2488,16 @@ as a constant length.
   are copied as they are evaluated.
 - For an indexed read (including two-value reads, §9.4), the base is evaluated
   before the index or key: for arrays, dynamic arrays, strings, and maps, the
-  base value is retained before evaluating the index/key (bounds checks and
-  lookups operate on that retained value); for unsized buffers, runtime-sized
-  buffers, and fixed buffers in stable storage (§11.3), the base address is
-  retained (so the read sees element writes made while evaluating the index),
-  while for unstable fixed buffers the contents are retained before evaluating
-  the index.
+  base value is retained as a snapshot (as `for range` does, §10.6), so
+  mutating, reallocating, reassigning, or freeing the base while evaluating the
+  index/key cannot affect the read (bounds checks and lookups operate on that
+  snapshot); for unsized buffers, runtime-sized buffers, and fixed buffers in
+  stable storage (§11.3), the base address is retained (computing the storage
+  address of a stable fixed-buffer base directly—evaluating subexpressions left
+  to right and bounds-checking any statically sized fixed-array indices—without
+  snapshotting intermediate fixed arrays, so the read sees element writes made
+  while evaluating the index), while for unstable fixed buffers the contents are
+  retained before evaluating the index.
 - `sizeof(expr)` does not evaluate `expr`.
 - The ternary evaluates the condition, then exactly one branch.
 
@@ -3090,8 +3094,8 @@ statically by the expression used to reach it. Ignore parentheses.
   for member access (§6.4) and indexing through an unsized or runtime-sized
   buffer view (§6.8).
 - An inline field, an element of a statically sized fixed array, an element of
-  an inline fixed `buffer<T, N>`, or a fixed-buffer cast view `p->buffer<T, N>`
-  formed from an inline fixed buffer `buffer<U, M>` inherits the base
+  a fixed buffer `buffer<T, N>`, or a fixed-buffer cast view `p->buffer<T, N>`
+  formed from a fixed buffer `buffer<U, M>` inherits the base
   location's classification.
 - Indexing a dynamic array, a runtime-sized or length-erased array,
   or a map gives an unstable location even when the collection is
