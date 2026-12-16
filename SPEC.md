@@ -1020,9 +1020,12 @@ of `i8` (§6.6) whose capacity always equals its length.
 - `s[i]` reads the byte at `i` as an `i8` (signed), with bounds checking.
 - Strings cannot be mutated: element assignment, `&s[i]`, `s.data = …`,
   `&s.data`, `append`, `prepend`, `add`, `remove`, `pop`, and compound
-  assignments other than `=` and `+=` are errors. `s.data` has unchecked raw
-  type `buffer<i8>` (or `buffer<const i8>` on immutable storage, §6.4, §6.16;
-  writing through `s.data` is unchecked).
+  assignments other than `=` and `+=` are errors. `s.data` has raw type
+  `buffer<i8>`, or `buffer<const i8>` when the string is immutable storage or
+  reached through a read-only path (`*const T`, `buffer<const T>`,
+  value-parameter field, enum payload; §6.4, §6.7, §6.10, §6.16), except that
+  `.data` passed directly as an `extern` argument is `buffer<i8>` (an isolated
+  copy, §11.6). Writing through `s.data` is undefined behavior (§13.4).
 - Reassignment and `+=` produce a new independent string.
 - `string` and `[]i8` are mutually assignable and convertible; conversion copies
   bytes (a mutable copy never aliases the string).
@@ -1101,9 +1104,11 @@ other paths may still change it, and reads see the current value.
   `buffer<const V>`, `*const V`, `*const void`, integer address casts, and
   non-aliasing value/copy conversions such as same-type identity casts
   (`-> buffer<U, N>`), defined-type buffer copies, or `-> [N]V` / `-> [n]V`
-  array copies are permitted under §7.5, and dropping const to obtain a mutable
-  pointer, buffer view, or `extern func` requires casting through a read-only
-  pointer/buffer first per the next bullet), and cannot be passed directly to any Ocean or C parameter of
+  array copies are permitted under §7.5; dropping const via pointer/buffer
+  reinterpretation to obtain a mutable pointer, buffer view, or `extern func`
+  requires casting through a read-only pointer/buffer first per the next
+  bullet, though unchecked integer address round trips remain permitted under
+  §7.5), and cannot be passed directly to any Ocean or C parameter of
   sized `buffer<U, N>` type or as a C variadic argument (§11.6), since either
   passes a mutable pointer to the caller's storage (§6.8); copy it to a mutable
   local first (or pass a read-only pointer/buffer such as `b -> buffer<const U>`
@@ -1126,7 +1131,8 @@ other paths may still change it, and reads see the current value.
   `buffer<T, N>`, §6.16; for read-only access use `buffer<const T>`;
   `p->buffer<T, N>` / `p->buffer<T, n>` from a read-only pointer or unsized
   buffer (`*const U`, `*const void`, `buffer<const U>`) drops `const` (§7.5),
-  and a read-only fixed buffer must be cast to one of these first), and
+  and pointer/buffer reinterpretation from a read-only fixed buffer requires
+  casting to one of these first), and
   `const` appears only right after `*` or as `buffer<const T>`'s element
   (`[]const T` and `const const T` are errors).
 - The address of immutable storage (§6.16) is read-only: `&Limit` is a
@@ -2040,9 +2046,10 @@ type (unsized `buffer<U>`, fixed `buffer<U, N>`, runtime-sized `buffer<U, n>`,
 `buffer<const U>`, `*const U`, `*const void`, integer address casts, and
 non-aliasing value/copy conversions such as same-type identity casts
 (`-> buffer<T, N>`), defined-type buffer copies, or `-> [N]U` / `-> [n]U` array
-copies follow §6.4 and §7.5, and dropping const to obtain a mutable pointer,
-buffer view, or `extern func` requires casting through a read-only
-pointer/buffer first, §6.4); nor may an
+copies follow §6.4 and §7.5; dropping const via pointer/buffer
+reinterpretation to obtain a mutable pointer, buffer view, or `extern func`
+requires casting through a read-only pointer/buffer first, §6.4, though
+unchecked integer address round trips remain permitted under §7.5); nor may an
 addressable const sized buffer be passed to any Ocean or C parameter of sized
 `buffer<T, N>` type or as a C variadic argument (§11.6) (which borrows the
 caller's storage and may write through it, §6.8; copy it to a mutable local
@@ -2828,7 +2835,7 @@ discard the results.
   checked index, a mutable buffer index or writable `arr.data[i]`, a map entry,
   a dereference, or `arr.data`. Immutable targets:
   value-parameter fields (also via `&`), enum payload fields, `.size`,
-  `.length`, `.capacity`, string bytes.
+  `.length`, `.capacity`, string elements (`s[i]`).
 - **Simultaneous assignment** `a, b = e1, e2` evaluates all right-hand values
   first, then assigns: `x, y = y, x` swaps. `_` discards. A single multi-result
   call may supply all values. Counts must match.
@@ -3981,7 +3988,7 @@ process-lifetime storage (§6.8, §12).
 | Integer division or remainder by zero | `Panic: ...`; recoverable |
 | Negative shift count | `Panic: ...`; recoverable |
 | Failed single-value type assertion; enum extraction of the wrong variant; narrowing interface cast failure | **trap** (abnormal termination) |
-| Unchecked buffer access out of bounds, invalid pointer dereference, C FFI misuse | undefined behavior |
+| Unchecked buffer access out of bounds, invalid pointer dereference, writing through `string.data`, C FFI misuse | undefined behavior |
 | Runtime violation of homogeneous-array or interface conformance | trap/abort |
 
 Diagnostic format (stderr): a header line, `  --> file:line:col`, the source line
