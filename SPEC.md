@@ -2283,7 +2283,8 @@ are `string`.
   `type MyBuf buffer<U, M>;` are ordinary value types, §6.8, and do not convert
   directly under this rule—take `&m` first or convert to `buffer<U, M>` via
   bullet 1);
-- both are fixed arrays (`[M]T → [N]U`, e.g. `[8]i32 → [4]i64`): permitted only
+- both are fixed arrays (`[M]T → [N]U`, e.g. `[8]i32 → [4]i64`) that are not
+  already assignable under bullet 1: permitted only
   when both element types are **plain data** (§6.7.2, excluding owned types,
   interfaces, and enums), neither element type (at any nesting
   depth) contains a `@private` field inaccessible to the converting package, and
@@ -2356,7 +2357,10 @@ are `string`.
   or assign to a `[n]T` variable instead)
   and construct a new headered array value (`[N]T` or `[n]T`, §6.5) by copying
   `N` or `n` elements from `p`'s storage (`T` must not contain runtime lengths,
-  §8): when `p`'s element type (ignoring `const`) is identical to `T`, owned
+  §8; when the count is `0`, no reads are performed and `0x0` is permitted; when
+  the count is positive and `p` is `0x0`, the cast **traps**, §13.4): when `p`'s
+  element type (ignoring only the outer `buffer<const T>` view qualifier) is
+  identical to `T`, owned
   elements are copied **deeply** (§12, matching `arr.data = p` in §10.3 and
   slicing in §9.5); when `p`'s element type differs from `T` (cross-element
   reinterpretation), both element types must be **plain data** (§6.7.2,
@@ -2894,7 +2898,8 @@ before `src`; its current storage and `len(arr)` are obtained after evaluating
   typed positional array, dynamic-array, or buffer literal (`[]T{…}`, `[N]T{…}`,
   `[n]T{…}`, `[...]T{…}`, `buffer<T>{…}`, `buffer<const T>{…}`,
   `buffer<T, N>{…}`) whose element type is identical to `arr`'s element type
-  (ignoring `const`). All explicit entries are evaluated first, then copied
+  (ignoring only the outer `buffer<const T>` view qualifier; qualifiers inside
+  `T` are preserved). All explicit entries are evaluated first, then copied
   (only explicit entries count toward `len(arr)`, not a typed literal's declared
   length, and any runtime length expressions in the source typed literal's own
   type are type-checked but not evaluated for padding); fewer entries than `len(arr)` pad remaining
@@ -2911,11 +2916,12 @@ before `src`; its current storage and `len(arr)` are obtained after evaluating
   and unaddressable packed fields are rejected, §6.7.4, §6.8, §6.9, §9.9). If
   `src` is a sized buffer (`buffer<T, N>` or `buffer<T, n>`) whose length is
   less than `len(arr)`, the assignment **traps** before copying (§13.4); if
-  `len(arr) == 0`, no reads are performed (`0x0` is permitted); otherwise
-  exactly `len(arr)` elements are read from `src` (`src` must be a valid nonzero
-  address).
-- For owned element types, overwritten elements of `arr` are destroyed and
-  copied elements are deep-copied (§12).
+  `len(arr) == 0`, no reads are performed (`0x0` is permitted); if `len(arr) > 0`
+  and `src` is `0x0`, the assignment **traps** before copying (§13.4); otherwise
+  exactly `len(arr)` elements are read from `src` (other invalid non-null
+  addresses are undefined behavior, §13.4).
+- Copy assignment is overlap-safe: for owned element types, source elements are
+  deep-copied (§12) before overwritten elements of `arr` are destroyed.
 - It must stand alone (not part of a simultaneous assignment); compound forms
   are errors.
 
@@ -4044,7 +4050,7 @@ package-level global initialization allocates process-lifetime storage (§6.8,
 | Method call on null interface | `Panic: method call on null interface`; recoverable |
 | Integer division or remainder by zero | `Panic: ...`; recoverable |
 | Negative shift count | `Panic: ...`; recoverable |
-| Failed single-value type assertion; enum extraction of the wrong variant; narrowing interface cast failure; `.data` copy from an undersized non-literal sized buffer (§10.3) | **trap** (abnormal termination) |
+| Failed single-value type assertion; enum extraction of the wrong variant; narrowing interface cast failure; `.data` copy from an undersized non-literal sized buffer (§10.3); positive-length buffer-to-array cast (§7.5) or `.data` copy (§10.3) from address `0x0` | **trap** (abnormal termination) |
 | Unchecked buffer access out of bounds, invalid pointer dereference, writing into a string's storage through `string.data` (not the isolated `extern`-argument copy, §11.6), C FFI misuse | undefined behavior |
 | Runtime violation of homogeneous-array or interface conformance | trap/abort |
 
