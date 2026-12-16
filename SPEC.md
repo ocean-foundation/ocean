@@ -1106,8 +1106,8 @@ other paths may still change it, and reads see the current value.
   or `&b` to a C variadic).
 - `*T` converts implicitly to `*const T`, `buffer<T>` (or an addressable sized
   buffer, including a fixed buffer in an addressable struct's value-parameter
-  field or enum payload, §6.7, §6.10, or a runtime-sized `buffer<T, n>` /
-  `buffer<T>{…}` literal) to
+  field or enum payload, §6.7, §6.10, an aliasing `p->buffer<T, N>` cast view,
+  or a runtime-sized `buffer<T, n>` / `buffer<T>{…}` literal, §6.8) to
   `buffer<const T>`, and any pointer, unsized buffer, or `extern func` type to
   `*const void`; a read-only pointer or unsized buffer converts to `*void`, `*T`, a mutable
   buffer, or an `extern func` type only with an explicit cast (`p -> (*T)`),
@@ -1117,11 +1117,12 @@ other paths may still change it, and reads see the current value.
 - `*const T` is a distinct type: boxed in `any`, it asserts as `*const T`, not
   `*T`. It has only `T`'s value methods, so it implements an interface only
   through those.
-- A fixed buffer `buffer<T, N>` is inline storage, not a view: `buffer<const T, N>`
-  (and `buffer<const T, n>`) is an error (declare the variable `const` instead,
-  or cast through a read-only pointer/buffer to form a runtime-sized view,
-  §6.8, §7.5), and `const` appears only right after `*` or as `buffer<const T>`'s
-  element (`[]const T` and `const const T` are errors).
+- A sized buffer cannot have a `const` element: `buffer<const T, N>` and
+  `buffer<const T, n>` are errors (for immutable storage use a `const` global
+  `buffer<T, N>`, §6.16; for read-only access use `buffer<const T>`;
+  `p->buffer<T, n>` from a read-only source drops `const`, §6.4, §7.5), and
+  `const` appears only right after `*` or as `buffer<const T>`'s element
+  (`[]const T` and `const const T` are errors).
 - The address of immutable storage (§6.16) is read-only: `&Limit` is a
   `*const T`, and `Limit.data` of a const array, dynamic array, or string is a
   `buffer<const T>`.
@@ -1605,17 +1606,20 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   on a buffer parameter `b` is rejected (even when `b` has type `buffer<T, N>`,
   or is a parameter declared with a type parameter `T` whose constraint admits
   a buffer type).
-- Passing an addressable sized buffer (or a runtime-sized `buffer<T, n>` /
-  `buffer<T>{…}` literal) to an unsized `buffer<T>` parameter passes its
-  address, erasing its length (non-addressable fixed-buffer rvalues, map
-  entries, and unaddressable packed fields are rejected, §6.7.4, §6.9, §9.9). A sized cast `p->buffer<T, N>` (with constant
+- Passing an addressable sized buffer, an aliasing `p->buffer<T, N>` cast view,
+  or a runtime-sized `buffer<T, n>` / `buffer<T>{…}` literal to an unsized
+  `buffer<T>` parameter passes its address, erasing its length (non-addressable
+  fixed-buffer rvalues, map entries, and unaddressable packed fields are
+  rejected, §6.7.4, §6.9, §9.9). A sized cast `p->buffer<T, N>` (with constant
   `N`, §8, where not every admitted substitution targeting `buffer<T, N>` has
   `p`'s underlying type identical to `buffer<T, N>`, §6.15, §7.5) has
   fixed-buffer type `buffer<T, N>` and aliases `p`'s storage (behaving like a
   borrowed `buffer<T, N>` parameter: element writes such as
   `(p->buffer<T, N>)[i] = v` and passing to a `buffer<T, N>` parameter mutate
   `p`'s storage, decaying to `buffer<T>` aliases `p`, and assigning to a
-  `buffer<T, N>` variable, return, or box copies `N` elements; if every
+  `buffer<T, N>` variable, return, or box copies `N` elements; such an aliasing
+  view counts as addressable non-`const` fixed-buffer storage for §7.2 rule 11
+  and §7.5 bullets 3, 5, 6, and 7 because it designates `p`'s storage; if every
   admitted substitution targeting `buffer<T, N>` has `p`'s underlying type
   identical to `buffer<T, N>`, the cast is a non-aliasing value copy under
   §7.5 bullet 1), while `p->buffer<T, n>` (with nonconstant `n`)
@@ -1697,8 +1701,9 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   copy it to a `buffer<T, N>` (`m -> buffer<T, N>`, passing a call-scoped copy
   to a `buffer<T, N>` parameter or storing into an addressable local
   `buffer<T, N>`).
-- Assigning or passing an unsized or runtime-sized buffer copies the pointer
-  (aliasing; a runtime-sized buffer also copies its runtime length).
+- Assigning or `:=`-binding an unsized or runtime-sized buffer copies the
+  pointer (aliasing; a runtime-sized destination also adopts the runtime
+  length); passing either as an argument passes only its address (§6.8, §11.6).
 - Element types must have a fixed storage size.
 - An array's `.data` has type `buffer<T>`.
 
@@ -2105,10 +2110,10 @@ assignments, arguments, returns, composite elements, `+=` operands) if:
     branches) accepts the array shapes specified in §8, adopting the supplied
     length at each runtime dimension. An unsized-buffer destination (`buffer<T>`
     or `buffer<const T>`) accepts a sized buffer with identical element type `T`
-    by address: an addressable mutable fixed buffer `buffer<T, N>`, a
-    runtime-sized `buffer<T, n>`, or a `buffer<T>{…}` literal converts to
-    `buffer<T>` or `buffer<const T>`, while an addressable read-only fixed
-    buffer (`const`, reached through `*const`/`buffer<const T>`, value-parameter
+    by address: an addressable mutable fixed buffer `buffer<T, N>`, an aliasing
+    `p->buffer<T, N>` cast view (§6.8), a runtime-sized `buffer<T, n>`, or a
+    `buffer<T>{…}` literal converts to `buffer<T>` or `buffer<const T>`, while
+    an addressable read-only fixed buffer (`const`, reached through `*const`/`buffer<const T>`, value-parameter
     field, or enum payload, §6.4, §6.7, §6.10, §6.16) converts only to
     `buffer<const T>`; non-addressable fixed-buffer rvalues, map entries, and
     unaddressable packed fields are rejected (§6.7.4, §6.8, §6.9, §9.9).
@@ -2196,8 +2201,9 @@ are `string`.
   representations are compatible
   (this covers conversion between a defined type and its underlying type, and
   between layout-equivalent definitions; casts targeting a fixed buffer
-  `buffer<U, N>` or runtime-sized `buffer<U, n>` / `[n]U` are governed
-  exclusively by bullets 6 and 7 below), **except** that layout-equivalent
+  `buffer<U, N>`—except where bullet 6 selects bullet 1's identical-underlying-type
+  copy—or a runtime-sized `buffer<U, n>` / `[n]U` are governed exclusively by
+  bullets 6 and 7 below), **except** that layout-equivalent
   struct/union conversions between distinct types are rejected whenever either
   source or destination (at any nesting depth through value records, fixed
   arrays, or sized buffers) contains a `@private` field inaccessible to the
