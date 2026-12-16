@@ -366,7 +366,9 @@ expression position; a variable named `buffer` remains an ordinary value
 (`buffer[1]`).
 
 **`sizeof`.** `sizeof(T)` takes a type and `sizeof(expr)` takes a value
-expression.
+expression. When an operand is syntactically valid as a type (such as
+`sizeof(buffer<int, 4>)` or `sizeof(buffer<int, 0>)`), `sizeof` resolves it as
+a type rather than as a bodyless allocation expression.
 
 **`zero`, `new`, `make`.** `zero(T)` is always builtin syntax. `new(T)` is
 builtin when the parenthesized content is a type. `make(T)` is builtin when `T`
@@ -1627,11 +1629,12 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   on a buffer parameter `b` is rejected (even when `b` has type `buffer<T, N>`,
   or is a parameter declared with a type parameter `T` whose constraint admits
   a buffer type).
-- Passing an addressable sized buffer, an aliasing `p->buffer<T, N>` cast view,
-  or a runtime-sized `buffer<T, n>` / `buffer<T>{…}` literal to an unsized
-  `buffer<T>` parameter passes its address, erasing its length (non-addressable
-  fixed-buffer rvalues, map entries, and unaddressable packed fields are
-  rejected, §6.7.4, §6.9, §9.9). A sized cast `p->buffer<T, N>` (with constant
+- Passing an addressable mutable fixed buffer, an aliasing `p->buffer<T, N>` cast
+  view, a runtime-sized `buffer<T, n>`, or a `buffer<T>{…}` literal to an
+  unsized `buffer<T>` parameter passes its address, erasing its length
+  (addressable read-only fixed buffers convert only to `buffer<const T>`, §7.2
+  rule 11; non-addressable fixed-buffer rvalues, map entries, and unaddressable
+  packed fields are rejected, §6.7.4, §6.9, §9.9). A sized cast `p->buffer<T, N>` (with constant
   `N`, §8, where not every admitted substitution targeting `buffer<T, N>` has
   `p`'s underlying type identical to `buffer<T, N>`, §6.15, §7.5) has
   fixed-buffer type `buffer<T, N>` and aliases `p`'s storage (behaving like a
@@ -3132,9 +3135,12 @@ in scope of the enclosing generic body, or as a C variadic argument, is copied
 into an aligned temporary at defer registration at `buffer<E, N>`
 specializations, whereas a parameter whose substituted type is `buffer<E, N>`
 enforces the ordinary fixed-buffer restrictions directly, §6.8). The call reads
-and writes that storage when it runs. Copy any other fixed-buffer argument at
-registration. A runtime-sized buffer (`buffer<T, n>`) passed as a C variadic
-argument captures its element pointer at defer registration (§11.6).
+and writes that storage when it runs. Copy any other fixed-buffer argument
+passed to a sized-buffer parameter or directly as a C variadic argument at
+registration. A fixed buffer passed to an unsized buffer parameter (`buffer<T>`
+or `buffer<const T>`, §6.8, §7.2 rule 11), or a runtime-sized buffer
+(`buffer<T, n>`) passed to an unsized buffer parameter or as a C variadic
+argument (§11.6), captures its element pointer at defer registration.
 
 For this rule and indexed reads (§9.1), classify **stable storage**
 statically by the expression used to reach it. Ignore parentheses.
