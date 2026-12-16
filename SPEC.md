@@ -1997,8 +1997,9 @@ the variable immutable. It is only allowed there and in `extern` variables
 type argument, or cast type cannot be `const T` (ordinary parameters and locals
 are copies, so const would protect nothing the caller can see; for borrowed
 `buffer<T, N>` parameters see §6.8); as a pointee it
-makes a read-only pointer, `*const T` or `buffer<const T>` (§6.4). A
-const variable requires an initializer. `p: const *T` is an immutable pointer
+makes a read-only pointer, `*const T` or `buffer<const T>` (§6.4). An
+Ocean-defined `const` global requires an initializer (`extern const T name;`
+does not, §11.6). `p: const *T` is an immutable pointer
 variable; what it points to is not const (that is `*const T`, §6.4).
 
 Immutable storage is a const variable and any part of it held by
@@ -2596,8 +2597,8 @@ unrelated struct is an error).
 - Fixed arrays: `[N]T + [M]T` is `[N+M]T` (or `array<T>` if a length is not static).
 - For a writable dynamic array, `A += B` / `A += e` replaces `A` with the
   concatenation. `+=` cannot widen the element type to `any`. When `+` is used
-  on fixed arrays, it constructs a bigger fixed array. Using `+=` on `[N]T`
-  or `array<T>` is a compile error.
+  on fixed arrays, it constructs a bigger fixed array. Using `+=` on `[N]T`,
+  `[n]T`, or `array<T>` is a compile error.
 - Operands are unchanged; elements are copied by value. Two raw buffers cannot be added.
 
 ### 9.4 Indexing
@@ -3133,7 +3134,8 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   one Ocean cannot assign or take a mutable address of: `&extern.name` is a
   `*const T` (§6.4). `T` must be a C type: a C ABI
   scalar, pointer (including an unsized `buffer<T>`, C's `T *`), extern func
-  type, sized `buffer<T, N>` (or a defined type over one, C's `T name[N]`), or
+  type, sized `buffer<E, N>` (or a defined type over one, C's `E name[N]`,
+  where `E` is recursively a valid C extern-variable type), or
   C-compatible struct.
   Since a variable shares C's storage rather than passing a copy, its struct
   (or array element) may also have bitfields. They keep Ocean's layout
