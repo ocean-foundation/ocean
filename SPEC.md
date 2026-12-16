@@ -1117,10 +1117,11 @@ other paths may still change it, and reads see the current value.
 - `*const T` is a distinct type: boxed in `any`, it asserts as `*const T`, not
   `*T`. It has only `T`'s value methods, so it implements an interface only
   through those.
-- A sized buffer is storage, not a view: `buffer<const T, N>` is an error
-  (declare the variable const instead), and `const` appears only right after
-  `*` or as `buffer<const T>`'s element (`[]const T` and `const const T` are
-  errors).
+- A fixed buffer `buffer<T, N>` is inline storage, not a view: `buffer<const T, N>`
+  (and `buffer<const T, n>`) is an error (declare the variable `const` instead,
+  or cast through a read-only pointer/buffer to form a runtime-sized view,
+  §6.8, §7.5), and `const` appears only right after `*` or as `buffer<const T>`'s
+  element (`[]const T` and `const const T` are errors).
 - The address of immutable storage (§6.16) is read-only: `&Limit` is a
   `*const T`, and `Limit.data` of a const array, dynamic array, or string is a
   `buffer<const T>`.
@@ -1549,12 +1550,14 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
 
 - `buffer<T, N>` — fixed-size inline storage of `N > 0` elements (constant `N`).
 - `x: buffer<T, n>` — runtime-sized **block-scoped** stack storage, evaluated
-  once and live until the end of the enclosing block (repeated evaluations inside
+  once and live until the end of the enclosing block (or until function exit in
+  a function containing `defer`, §12; repeated evaluations inside
   a block or loop do not invalidate earlier live buffers in that block); elements
   are zero-initialized (§7.6, and any owned elements are released with the
-  backing storage at block exit, §12); an
+  backing storage at block/function exit, §12); an
   explicit initializer (`x: buffer<T, n> = …`) is not allowed; not allowed for
-  globals or in type declarations. A runtime-sized buffer value (from
+  globals or in type declarations, cannot have its address taken with `&` (§9.9),
+  and cannot be captured by a closure (§11.8; capture an unsized view instead). A runtime-sized buffer value (from
   `x: buffer<T, n>;`, a bodyless `buffer<T, n>` allocation expression—which
   always produces a runtime-sized buffer view of `n` zero-initialized elements
   even when `n` is a constant `N` (write `buffer<T, N>{}` for a fixed-size
@@ -1590,7 +1593,9 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   fixed `buffer<T, N>` by value copies its `N` elements and does not warn);
   assigning a stack buffer view to an outer-scope local also warns. Returning a
   heap-allocated buffer, a stack buffer cast to `*T` (`return buf -> (*T);`), or
-  its address (`return &buf;` of type `*buffer<T>`) does **not** warn.
+  its address (`return &buf;` of type `*buffer<T, N>` for a fixed buffer or
+  `*buffer<T>` for an unsized buffer; `&` on a runtime-sized buffer is rejected,
+  §9.9) does **not** warn.
 - `buffer` — the family of all buffers; only usable as a constraint or
   parameter type; must be narrowed (type switch) before indexing.
 - Indexing a buffer is **not** bounds-checked. Buffers have no members.
@@ -1659,8 +1664,9 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   arguments):
   - When that substituted parameter type is a type parameter in scope of the
     enclosing generic body (`T` itself or another type parameter `U` in scope,
-    as in `mutate<T>(*p)`, `sT.Put(*p)`, `<T U, U>` calls, indirect `func(U)`
-    calls, and `defer` calls), any `buffer<E, N>` specialization copies the `N`
+    as in `mutate<T>(*p)`, `sT.Put(*p)`, `<T buffer<i32, 4>, U buffer<i32, 4>>`
+    calls passing `T` to `func(U)`, indirect `func(U)` calls, and `defer`
+    calls), any `buffer<E, N>` specialization copies the `N`
     elements into an aligned call-scoped temporary (or into an aligned
     temporary at defer registration for `defer` calls, §11.3) rather than
     borrowing the caller's storage (preserving §6.15 universal generic checking
@@ -2714,6 +2720,8 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 ### 9.9 Address-of and dereference
 
 - `&x` for addressable `x` gives `*T`. Not allowed: map entries, `arr.data`,
+  runtime-sized buffer (`buffer<T, n>`) variables (cast or decay to an unsized
+  buffer to access elements, §6.8),
   immutable value-parameter fields and enum payload fields (and inline parts of
   them, §6.7, §6.10; read-only `buffer<const T>` decay and read-only/integer
   casts of a fixed buffer inside an addressable struct's value-parameter field
@@ -3340,7 +3348,9 @@ library (`os`).
   enclosing type parameters.
 - A function value is a code pointer plus an **environment** that holds the
   enclosing local variables (including parameters and named results) its body
-  refers to. A literal that captures nothing has no environment. Function
+  refers to. A literal that captures nothing has no environment. Capturing a
+  runtime-sized buffer (`buffer<T, n>`) variable is a compile-time error
+  (capture an unsized buffer view instead, §6.8). Function
   values are owned values (§12): like dynamic arrays and strings, each one owns
   its environment's heap storage, and that storage is released with it.
 - **Local closures share the enclosing function's variables.** While a closure
@@ -3795,15 +3805,22 @@ refuses to write `-o` over a named header (as a path or found in an `-I` or
 Ocean has no garbage collector and no reference counting; ownership is static.
 
 - **Owned values**: arrays, dynamic arrays, strings, maps, interfaces (`any`,
-  method-only interfaces, and boxed type-list interfaces), function values
-  (their environments, §11.8), and any struct, enum payload, or collection
-  containing them. Assignment, initialization, argument passing, return,
-  collection insertion, and boxing copy owned values **deeply**; the copy is
-  independent of the source. The one exception is a function value kept local
-  to its creating function, which shares that function's variables (§11.8).
+  method interfaces, and type-list interfaces/unions, whose values are boxed,
+  §6.11, §7.3), function values
+  (their environments, §11.8), and any struct, enum payload, fixed buffer, or
+  collection containing them. Assignment, initialization, argument passing,
+  return, collection insertion, and boxing copy owned values **deeply**; the
+  copy is independent of the source. Exceptions: a function value kept local to
+  its creating function shares that function's variables (§11.8), and a fixed
+  buffer (`buffer<T, N>`) borrowed by a sized-buffer parameter (§6.8) is passed
+  by address without copying or callee cleanup (call-scoped and
+  defer-registration temporaries for non-addressable or copied fixed-buffer
+  arguments are independent deep copies released when the call or deferred call
+  finishes, §6.8, §11.3).
 - **Scope exit** (including early `return`, `break`, `continue`, and panic)
-  releases owned values held by locals, parameters, named results, and
-  temporaries. Returned values are copied before the callee's cleanup. (Locals
+  releases owned values held by locals, parameters (excluding borrowed
+  `buffer<T, N>` parameters, which remain owned by the caller), named results,
+  and temporaries. Returned values are copied before the callee's cleanup. (Locals
   in blocks exited via `goto` are released at function exit or when
   overwritten. In a function containing `defer`, the locals deferred calls may
   still reach are released at function exit, §11.8.)
@@ -3824,7 +3841,9 @@ Ocean has no garbage collector and no reference counting; ownership is static.
   stack buffer (`buffer<T, N>`, `buffer<T, n>`, or `buffer<T>{…}`) as an
   unsized buffer view (not returning a fixed `buffer<T, N>` by value copy) or
   assigning its view to an outer-scope local warns; returning a heap buffer,
-  casting to `*T`, or returning `&buf` (`*buffer<T>`) does not warn.
+  casting to `*T`, or returning `&buf` (`*buffer<T, N>` for a fixed buffer or
+  `*buffer<T>` for an unsized buffer; `&` on a runtime-sized buffer is rejected,
+  §9.9) does not warn.
 - Variables captured by closures are released at the end of their block, or
   when their function returns if it contains `defer` (§11.8). An escaping closure's environment is released with the value that
   holds it: at scope exit, on reassignment, with its containing struct,
