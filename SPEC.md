@@ -2429,7 +2429,8 @@ local variable's type, an omitted array field whose type has runtime dimensions
 at any depth in a struct literal after evaluating explicit entries including
 value parameters, the literal's own omitted elements at the outermost static
 dimension of an explicitly typed array literal with inner runtime dimensions
-after evaluating its explicit entries (§9.6), an allocation including
+after evaluating its explicit entries (§9.6; except as the top-level source
+literal of `.data` copy assignment, §10.3), an allocation including
 `new([n]T)`, or a cast after evaluating the source) and must have
 integer type; in declared storage types,
 runtime lengths are permitted only as dimensions of an array type (possibly
@@ -2484,7 +2485,8 @@ from the outside in, recursively through nested array elements.
   outermost dimension is static and has fewer entries than its declared length,
   allocating zero-initialized elements for each of the literal's own padded
   slots; padding inside nested untyped `{…}` entries follows the untyped rule
-  above, giving unspecified runtime dimensions length `0`, §9.6.)
+  above, giving unspecified runtime dimensions length `0`, §9.6; as the
+  top-level source literal of `.data` copy assignment, padding follows §10.3.)
 - The innermost element types of supplied arrays must be identical.
   Individual literal entries use ordinary assignment conversions.
   For example, a field or local `cells [r][c]int` accepts both `[1][2]int{{1, 2}}`
@@ -2735,7 +2737,8 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
   at its outermost static dimension use the declared inner runtime length(s),
   evaluated once per literal in source order after the explicit entries and only
   when such padding occurs, whereas padding inside nested untyped `{…}` entries
-  leaves unspecified runtime dimensions with length `0`, §8); more entries are
+  leaves unspecified runtime dimensions with length `0`, §8; for a top-level
+  `.data` copy-assignment source literal see §10.3); more entries are
   an error.
 - **Unsized buffer destination:** allocates block-scoped stack storage when
   evaluated inside a function body (including function literals), or
@@ -2863,7 +2866,9 @@ discard the results.
 ### 10.3 `.data` copy assignment
 
 `arr.data = src` (arrays and dynamic arrays) copies into the existing elements
-without changing length:
+without changing length. The destination location (`arr`) is evaluated once
+before `src`; its current storage and `len(arr)` are obtained after evaluating
+`src` and before checking bounds or copying:
 
 - If `src` is a literal, it must be an untyped positional `{…}` literal (entries
   checked against `arr`'s element type via assignment conversion, §7.2) or a
@@ -2872,8 +2877,8 @@ without changing length:
   `buffer<T, N>{…}`) whose element type is identical to `arr`'s element type
   (ignoring `const`). All explicit entries are evaluated first, then copied
   (only explicit entries count toward `len(arr)`, not a typed literal's declared
-  length, and any runtime length expressions in a typed literal are type-checked
-  but not evaluated for padding); fewer entries than `len(arr)` pad remaining
+  length, and any runtime length expressions in the source typed literal's own
+  type are type-checked but not evaluated for padding); fewer entries than `len(arr)` pad remaining
   slots with §7.6 zero values; more entries than `M` for a statically sized
   `[M]T` destination (or than `N` for a typed `[N]T{…}` / `buffer<T, N>{…}`
   literal, §9.6) is a compile-time error, while more entries than `len(arr)` for
@@ -2886,9 +2891,10 @@ without changing length:
   fixed-buffer sources requiring decay, non-addressable rvalues, map entries,
   and unaddressable packed fields are rejected, §6.7.4, §6.8, §6.9, §9.9). If
   `src` is a sized buffer (`buffer<T, N>` or `buffer<T, n>`) whose length is
-  less than `len(arr)`, the assignment **traps** before copying (§13.4);
-  otherwise exactly `len(arr)` elements are read from it (`src` must not be
-  `0x0`/invalid).
+  less than `len(arr)`, the assignment **traps** before copying (§13.4); if
+  `len(arr) == 0`, no reads are performed (`0x0` is permitted); otherwise
+  exactly `len(arr)` elements are read from `src` (`src` must be a valid nonzero
+  address).
 - For owned element types, overwritten elements of `arr` are destroyed and
   copied elements are deep-copied (§12).
 - It must stand alone (not part of a simultaneous assignment); compound forms
@@ -4012,7 +4018,7 @@ package-level global initialization allocates process-lifetime storage (§6.8,
 | Method call on null interface | `Panic: method call on null interface`; recoverable |
 | Integer division or remainder by zero | `Panic: ...`; recoverable |
 | Negative shift count | `Panic: ...`; recoverable |
-| Failed single-value type assertion; enum extraction of the wrong variant; narrowing interface cast failure; `.data` copy from an undersized sized buffer (§10.3) | **trap** (abnormal termination) |
+| Failed single-value type assertion; enum extraction of the wrong variant; narrowing interface cast failure; `.data` copy from an undersized non-literal sized buffer (§10.3) | **trap** (abnormal termination) |
 | Unchecked buffer access out of bounds, invalid pointer dereference, writing into a string's storage through `string.data` (not the isolated `extern`-argument copy, §11.6), C FFI misuse | undefined behavior |
 | Runtime violation of homogeneous-array or interface conformance | trap/abort |
 
