@@ -703,8 +703,10 @@ back to the default capitalization (or `extern`) rule:
     positional composite literal (whether typed or untyped `{...}`, including
     inside `case`, `==`, map keys, or nested literals). Empty literals `S{}`
     (subject to value-parameter rules, §6.7) and keyed literals that omit
-    private fields are permitted; omitted private fields are zero-initialized
-    (note that `t == S{Public: 1}` compares `t`'s private fields against zero).
+    private fields are permitted; omitted private fields follow §9.6
+    (ordinary fields are zero-initialized, and omitted private runtime-sized
+    array fields evaluate their declared runtime dimensions; note that
+    `t == S{Public: 1}` compares `t`'s private fields against those values).
   - Value conversions `x -> T` cannot bypass `@private` (§7.5), and a `union`
     cannot declare a field whose type (at any nesting depth) contains a
     `@private` field inaccessible to the union's declaring package (§6.7.2);
@@ -1143,9 +1145,9 @@ an immutable `int` header holding the **payload size in bytes**.
 - `array<T>` is an array of `T` whose length is not part of the static type. It
   is valid for parameters, results, and variables initialized from an existing
   array. It cannot construct values: `array<T>{…}`, `zero(array<T>)`,
-  `new(array<T>)`, and an uninitialized `array<T>` variable are errors
-  (implicit result zero values for named results, fallthrough returns, and
-  `recover()` produce a length-`0` array, §7.6). Bare
+  `new(array<T>)`, and a variable declared directly with type `array<T>`
+  without an initializer (§5.3) are errors (implicit zero values of `array<T>`
+  produce a length-`0` array, §7.6). Bare
   `array` is not a type.
 - Operations: `len(a)` (element count = `a.size / sizeof(T)`), `a.size`
   (read-only, bytes), `a.data` (§6.8), checked indexing, two-value indexing
@@ -1715,8 +1717,8 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   `zero(map[K]V)`, or an uninitialized declaration (empty map). Map literals
   require `key: value` entries.
 - `m[k]` reads; if `k` is absent this **panics** ("map key does not exist").
-- `v, ok := m[k]` returns the value and `true`, or `zero(V)` and `false`. Reads
-  never insert.
+- `v, ok := m[k]` returns the value and `true`, or the zero value of `V` (§7.6)
+  and `false`. Reads never insert.
 - `m[k] = v` inserts or replaces; compound assignment `m[k] += 1` is allowed.
 - `len(m)` is the number of entries. `delete(m, k)` removes `k` if present
   (absent keys are ignored); `m` must be writable.
@@ -2358,14 +2360,20 @@ without evaluating its declared runtime length expressions, while each static
 dimension keeps its declared length `N` with zero-initialized elements
 (matching §8's zero-padding rule and keeping §13.1 step 1 global
 zero-initialization side-effect-free and non-trapping). `zero(T)` is rejected for `void`, `any` (the literal type `any`; a type
-parameter is fine), bare `buffer`, `array<T>`, bare generic families,
+parameter is fine), bare `buffer`, `array<T>` (the literal type `array<T>`; a
+type parameter instantiated with `array<E>` yields the length-`0` zero value
+below), bare generic families,
 runtime-sized arrays `[n]T`, and runtime-sized buffers. Whenever the language
 requires an implicit zero value for `array<E>` or a type containing length-erased
-or runtime array dimensions—including named function results (§11.1),
+or runtime array dimensions—including uninitialized type-parameter variables
+`x: T;` (§5.3), named function results (§11.1),
 fallthrough returns (§10.10), returns after `recover()` (§11.4), failed
 two-value index or map reads `v, ok := x[i]` (§9.4), failed two-value type
 assertions `v, ok := x.(T)` (§9.8), omitted struct fields of `array<E>` type,
-nested collection elements, and global zero-initialization—each length-erased or
+nested collection elements, and global zero-initialization (excluding
+uninitialized `[n]T` locals, `new([n]T)`, omitted runtime-sized struct fields,
+and padded typed array literals that allocate from evaluated runtime length
+expressions under §6.5, §8, §9.6, and §9.10)—each length-erased or
 runtime dimension has length `0` without evaluating declared runtime length
 expressions, while each static dimension keeps its declared length `N` with
 zero-initialized elements.
@@ -2726,7 +2734,8 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 - Single-value form yields `x`'s dynamic value as `T`; if the dynamic type does
   not match, the program **traps** (abnormal termination; no diagnostic message).
 - Two-value form `v, ok := x.(T)` (also in `=` assignments and `if`/`switch`
-  initializers): never traps; on failure `v = zero(T)`, `ok = false`.
+  initializers): never traps; on failure `v` is the zero value of `T` (§7.6,
+  including implicit length-`0` dimensions for `array<E>`), `ok = false`.
 - `T` may be a concrete type, an interface (checks satisfaction), `[]any`
   (matches homogeneous arrays), `mixed []any` (matches any array), or `mixed []I`
   (checks each element).
