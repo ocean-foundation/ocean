@@ -2373,8 +2373,10 @@ cannot contain its own size: `struct S { b buffer<u8, sizeof(S)>; }` is an
 error. A struct's value parameter is never constant, even when a `const`
 global has its name. Any other expression (including `sizeof` of a type
 parameter) is evaluated at runtime (once, in source order, for an uninitialized
-local variable's type, an allocation including `new([n]T)`, or a cast after
-evaluating the source) and must have integer type; in declared storage types,
+local variable's type, an omitted runtime-sized array field of a struct literal
+after evaluating explicit entries including value parameters, an allocation
+including `new([n]T)`, or a cast after evaluating the source) and must have
+integer type; in declared storage types,
 runtime lengths are permitted only as dimensions of an array type (possibly
 nested, such as `[n]T`, `[2][n]T`, or `[r][c]T`) or a local `buffer<T, n>`, and
 only for local variables and for array fields of structs with value parameters
@@ -2383,11 +2385,17 @@ lengths. A runtime length can also occur as the outermost count of a dynamic-arr
 allocation `[n]T` (§3.4, where `T` itself must not contain runtime lengths—use
 `new([n][m]T)` or a local `x: [n][m]T;` instead), as the size of
 `buffer<T, n>`, as an array dimension in `new([n]T)` / `new([2][n]int)`
-(§9.10), or as the outermost length of a buffer/pointer cast that supplies a
-length (`p->[n]T` or `p->buffer<T, n>`, where `p` must be a valid buffer or
-pointer source per §7.5 and `T` itself must not contain runtime lengths). Runtime lengths nested
+(§9.10), as a dimension of an explicitly typed array literal (such as
+`[2][n]int{row}`, §9.6), or as the outermost length of a buffer/pointer cast
+that supplies a length (`p->[n]T` or `p->buffer<T, n>`, where `p` must be a
+valid buffer or pointer source per §7.5 and `T` itself must not contain runtime
+lengths). In written type syntax (declarations, fields, parameters, results,
+type arguments, and element/key/value/pointee positions), runtime lengths nested
 inside other compound types (such as `*[n]T`, `[][n]T`, `map[K][n]T`, or
-`func([n]T)`) are rejected (use `*array<T>`, `[]array<T>`, etc. instead).
+`func([n]T)`) are rejected (use `*array<T>`, `[]array<T>`, etc. instead);
+expressions such as `&x` (for `x: [n]T`) and `new([n]T)` still produce values of
+type `*[n]T` that may be bound with `:=`, dereferenced, passed to `free`, or
+cast to `*array<T>` (§7.1, §7.5, §9.10).
 Negative constant counts are compile-time errors for arrays and buffers (as is
 constant `buffer<T, 0>` in a type or literal; a bodyless `buffer<T, 0>`
 expression is runtime-sized and allowed). A negative runtime length stops the
@@ -2411,6 +2419,11 @@ from the outside in, recursively through nested array elements.
   the declared length at a static one (§9.6). Check each entry against
   the corresponding element destination. If zero padding at a static
   dimension leaves a runtime dimension unspecified, its length is zero.
+  (By contrast, in an **explicitly typed** array literal with runtime
+  dimensions such as `[2][n]int{row}`, an explicit outer runtime dimension takes
+  the entry count while any omitted/padded elements at a static dimension
+  evaluate the declared inner runtime length(s) and allocate zero-initialized
+  elements, §9.6.)
 - The innermost element types of supplied arrays must be identical.
   Individual literal entries use ordinary assignment conversions.
   For example, a field or local `cells [r][c]int` accepts both `[1][2]int{{1, 2}}`
@@ -2638,10 +2651,18 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 - Keyed and positional entries cannot be mixed.
 - **Arrays/dynamic arrays:** positional only; for `[]T` and runtime-sized
   `[n]T` (§8) the length is the entry count. For `[N]T` / `buffer<T, N>`, fewer
-  entries pad with zero values; more entries are an error.
+  entries pad with zero values (for an explicitly typed array literal with inner
+  runtime dimensions such as `[2][n]int{row}`, omitted entries evaluate the
+  declared inner runtime length(s) and allocate zero-initialized elements,
+  whereas untyped `{…}` padding leaves unspecified runtime dimensions with
+  length `0`, §8); more entries are an error.
 - **Unsized buffer destination:** allocates block-scoped stack storage for the entries (§6.8).
 - **Structs:** positional entries fill fields in full field order (value
-  parameters first); keyed entries name fields; unmentioned fields are zero;
+  parameters first); keyed entries name fields; unmentioned ordinary fields are
+  zero, and unmentioned runtime-sized array fields evaluate their declared
+  runtime length expressions once in source order using the initialized value
+  parameters and allocate zero-initialized elements (§8; unlike `zero(S)`,
+  which gives length `0` without evaluating runtime lengths, §7.6);
   duplicate fields, unknown fields, and too many entries are errors; all value
   parameters must be provided. Generic structs need concrete type arguments.
 - **Maps:** every entry must be `key: value`.
