@@ -1611,7 +1611,8 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   literal—typed `buffer<T>{…}` / `buffer<const T>{…}` or untyped `{…}`—which
   allocates block-scoped stack storage when evaluated inside a function body
   including function literals, or process-lifetime storage when evaluated
-  directly during package-level global initialization, §12, §13.2; a
+  directly during package-level global initialization, and is rejected when
+  evaluated directly in an enum fixed-variant payload, §6.10, §12, §13.2; a
   type-parameter variable `x: T;` initializes to `zero(T)`, §5.3, §7.6). Unsized `buffer<T>` is **non-nullable** (`null` is neither
   assignable to nor comparable with `buffer<T>`; use `Optional<buffer<T>>`, and
   `zero(buffer<T>)` is address `0x0`).
@@ -1795,8 +1796,10 @@ Field      = identifier { ',' identifier } Type .
   - tuple: `E.V(a, b)` (argument count must match; spread not allowed)
   - record: `E.V{x: 1, y: 2}` (or positional; all fields must be initialized)
   - fixed: `E.V` (the variant's fixed payload is evaluated on construction;
-    unsized buffer literals and bodyless `buffer<T, n>` allocations are
-    rejected in fixed-payload expressions, §6.8, §13.2)
+    unsized buffer literals and bodyless `buffer<T, n>` allocations evaluated
+    directly in a fixed-payload expression—including for enums declared inside a
+    function body, but not inside a function literal nested in the payload—are
+    rejected, §6.8, §9.6, §12, §13.2)
   - Generic enums infer type arguments from context when a matching enum type is
     expected (e.g., `return Result.value(42);`); otherwise explicit type
     arguments are required (`Result<int>.value(42)`).
@@ -2733,9 +2736,10 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
   an element when the elements are structs, arrays, or maps (as `+=` does), and
   a literal beside a fixed array is a fixed array sized by its own entries
   (`a + {3}`, `a == {1}`). The destination must be a struct,
-  union, fixed array, buffer (fixed `buffer<T, N>` or unsized `buffer<T>` /
-  `buffer<const T>`, subject to §6.8; runtime-sized `buffer<T, n>` destinations
-  are rejected),
+  union, fixed or runtime-sized array (§8; length-erased `array<T>` cannot
+  construct values directly, §6.5), buffer (fixed `buffer<T, N>` or unsized
+  `buffer<T>` / `buffer<const T>`, subject to §6.8 and §6.10; runtime-sized
+  `buffer<T, n>` destinations are rejected),
   dynamic array, or map; with an interface or
   generic destination, and in inferred declarations (`x := {…}`), it is typed
   **standalone** as a fixed array `[n]E` (n = entry count, `E` = type of the
@@ -2757,7 +2761,8 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 - **Unsized buffer destination:** allocates block-scoped stack storage when
   evaluated inside a function body (including function literals), or
   process-lifetime storage when evaluated directly during package-level global
-  initialization (§6.8, §12, §13.2).
+  initialization; rejected when evaluated directly in an enum fixed-variant
+  payload (§6.8, §6.10, §12, §13.2).
 - **Structs:** positional entries fill fields in full field order (value
   parameters first); keyed entries name fields; unmentioned ordinary fields are
   zero, and unmentioned array fields whose type has runtime dimensions at any
@@ -3967,8 +3972,10 @@ Ocean has no garbage collector and no reference counting; ownership is static.
   exit). An unsized buffer literal (typed `buffer<T>{…}` / `buffer<const T>{…}`
   or untyped `{…}` with an unsized-buffer destination) evaluated directly during
   package-level global initialization allocates process-lifetime storage, and
-  any owned elements it holds live for the whole process (§13.2; bodyless
-  `buffer<T, n>` allocations are rejected outside a function body). Returning a
+  any owned elements it holds live for the whole process (§13.2; unsized buffer
+  literals evaluated directly in enum fixed-variant payloads—even for enums
+  declared inside a function body—and bodyless `buffer<T, n>` allocations
+  outside a function body are rejected, §6.10). Returning a
   stack buffer (`buffer<T, N>`, `buffer<T, n>`, or an unsized buffer
   literal—typed `buffer<T>{…}` / `buffer<const T>{…}` or untyped `{…}` with an
   unsized-buffer destination—evaluated inside a function body) as an
@@ -4007,12 +4014,14 @@ Ocean has no garbage collector and no reference counting; ownership is static.
 A global referenced before its initializer runs observes its zero value (e.g.
 `a := b * 2; b: int = 21;` leaves `a == 0`). Prefer explicit types for
 forward-referenced globals. Runtime-sized buffer globals and bodyless
-`buffer<T, n>` allocations outside a function body (including package-level
-global initializers and enum fixed-variant payloads, §3.4, §6.10) are rejected;
+`buffer<T, n>` allocations evaluated directly outside a function body
+(including package-level global initializers and enum fixed-variant payloads,
+even for enums declared inside a function body, §3.4, §6.10) are rejected;
 an unsized buffer literal (typed `buffer<T>{…}` / `buffer<const T>{…}` or
 untyped `{…}` with an unsized-buffer destination) evaluated directly during
 package-level global initialization allocates process-lifetime storage (§6.8,
-§12).
+§12), while one evaluated directly in an enum fixed-variant payload is rejected
+(§6.10).
 
 ### 13.3 Termination
 
