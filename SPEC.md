@@ -87,7 +87,7 @@ in certain positions): `true`, `false`, `sizeof`, `zero`, `make`, `new`, `len`,
 `void`, and all built-in type names (`int`, `string`, …). See §5.1 and §9.10.
 During the v0.6.0 deprecation window, `export`, `pack`, `align`, `target`, and
 `thread_local` also retain their legacy contextual meanings with compile-time
-deprecation warnings until removed in v0.6.1 (§3.6).
+deprecation warnings until removed in v0.7.0 (§3.6).
 
 Reserved spellings with restrictions:
 
@@ -507,13 +507,13 @@ fields, enum variants, grouping blocks, and specific type forms.
   declaration, or in a method's own receiver type for a deprecated receiver
   type do not emit a warning. `@deprecated` does not affect type identity or
   compilation success.
-- **Two-step legacy syntax deprecation (v0.6.0 → v0.6.1).** To support
-  bootstrapping `v0.5.0 → v0.6.0 → v0.6.1` without a flag-day break across the
+- **Two-step legacy syntax deprecation (v0.6.0 → v0.7.0).** To support
+  bootstrapping `v0.5.0 → v0.6.0 → v0.7.0` without a flag-day break across the
   compiler and standard library, all legacy pre-attribute forms continue to be
   accepted in **v0.6.0** with a compile-time deprecation warning (and are
-  rewritten in place by `ocean migrate v0.6.0`, §15), and are **removed in v0.6.1**:
+  rewritten in place by `ocean migrate v0.6.0`, §15), and are **removed in v0.7.0**:
 
-  | Legacy syntax (deprecated in v0.6.0, removed in v0.6.1) | Replacement | Section |
+  | Legacy syntax (deprecated in v0.6.0, removed in v0.7.0) | Replacement | Section |
   |---|---|---|
   | `pack struct` / `pack union` (named or anonymous), `pack field T;` | `@pack` | §6.7.4 |
   | `align(N) field T;` | `@align(N)` | §6.7.4 |
@@ -558,7 +558,7 @@ fields, enum variants, grouping blocks, and specific type forms.
   - **Migration note:** legacy files whose base name (before `.oc` or
     `_test.oc`) ends in `_native` or `_wasm` without `@target(...)` on
     `package` continue to be filtered as `@target(native)` / `@target(wasm)`
-    with a compile-time deprecation warning in v0.6.0 until removed in v0.6.1
+    with a compile-time deprecation warning in v0.6.0 until removed in v0.7.0
     (`ocean migrate v0.6.0` migrates them to `@target(...) package`).
   - If a package has at least one non-test file and all of them are excluded on
     the current build target, building or importing that package on that target
@@ -728,7 +728,7 @@ back to the default capitalization (or `extern`) rule:
   (and through its C symbol from C or other `extern` declarations).
   **Migration note:** legacy `export extern` and `export extern func` continue
   to be accepted as `@export` with a compile-time deprecation warning in v0.6.0
-  until removed in v0.6.1 (`ocean migrate v0.6.0` migrates them to `@export`); combining
+  until removed in v0.7.0 (`ocean migrate v0.6.0` migrates them to `@export`); combining
   legacy `export` with `@export` or `@private` on the same declaration is a
   compile error.
 - **Private struct fields.** A field marked `@private` on a named struct is
@@ -849,7 +849,7 @@ Unknown selectors are errors.
   scope and inside function bodies, where `target` is contextual and begins a
   target block only when followed by an identifier or `!`) continue to be
   accepted as `@target(TargetSelectors) { ... }` with a compile-time
-  deprecation warning in v0.6.0 until removed in v0.6.1 (`ocean migrate v0.6.0` migrates
+  deprecation warning in v0.6.0 until removed in v0.7.0 (`ocean migrate v0.6.0` migrates
   them to `@target(...) { ... }`).
 
 ---
@@ -1433,7 +1433,7 @@ struct Header {
   anonymous `struct`/`union`, or a record field) and `align(n)` (before a
   record field; `pack` and `align` remain contextual so fields may still be
   named `pack` or `align`) continue to be accepted as `@pack` and `@align(n)`
-  with a compile-time deprecation warning in v0.6.0 until removed in v0.6.1
+  with a compile-time deprecation warning in v0.6.0 until removed in v0.7.0
   (`ocean migrate v0.6.0` migrates them to `@pack` / `@align(n)`). Combining legacy `pack`
   with `@pack` or legacy `align(n)` with `@align(n)` on the same record or
   field is a duplicate-attribute error.
@@ -2747,7 +2747,7 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   `extern thread_local T name;` (when followed by a type and name), and
   trailing `asm("...")` labels after an `extern` declaration continue to be
   accepted as `@export`, `@thread_local`, and `@symbol("...")` with a
-  compile-time deprecation warning in v0.6.0 until removed in v0.6.1
+  compile-time deprecation warning in v0.6.0 until removed in v0.7.0
   (`ocean migrate v0.6.0` migrates them to `@...`). Combining any legacy modifier with its
   equivalent or conflicting `@...` attribute on the same declaration is a
   compile error.
@@ -3032,7 +3032,7 @@ through a foreign ABI.
   unless declared `@export extern func`; other packages then call it (and take
   its function pointer) as `pkg.name`, with its calling convention. (Legacy
   `export extern func` continues to be accepted with a compile-time deprecation
-  warning in v0.6.0 until removed in v0.6.1; §4.5.)
+  warning in v0.6.0 until removed in v0.7.0; §4.5.)
 - At most one result. Each parameter and the result must be a C ABI scalar:
   `bool`, a float, an integer of 8, 16, 32, 64, or 128 bits (including `varint(n)`
   and `varuint(n)` of those widths), a pointer (including `*void`), or an
@@ -3433,7 +3433,7 @@ executable. File paths are relative to the compiler's working directory.
 - **Migration note:** legacy top-level non-`extern`, non-`@private` functions in
   `_test.oc` files whose name starts with `Test` and whose signature is
   `func Name(t *testing.T)` (with no `@test`) continue to be discovered and run
-  with a compile-time deprecation warning in v0.6.0 until removed in v0.6.1
+  with a compile-time deprecation warning in v0.6.0 until removed in v0.7.0
   (`ocean migrate v0.6.0` adds `@test` to them).
 
 ---
@@ -3543,7 +3543,7 @@ executable. File paths are relative to the compiler's working directory.
   migrates legacy modifier/target/test syntax (`pack`, `align(n)`, `export
   extern`, `thread_local`, `asm("...")` labels, `target` blocks, `_native`/`_wasm`
   file suffixes, and `TestXxx` functions — all accepted with deprecation
-  warnings in v0.6.0 and removed in v0.6.1, §3.6) to `@...` attributes in place
+  warnings in v0.6.0 and removed in v0.7.0, §3.6) to `@...` attributes in place
   (previously `ocean cgen`-generated files with first-field `align(n)` should
   be regenerated with `ocean cgen` so record-level `@align(n)` is preserved on
   AArch64 Linux).
