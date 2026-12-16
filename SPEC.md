@@ -353,9 +353,10 @@ arguments only if the tokens parse as a comma-separated list of types closed by
 **Array types in expressions.** An operand that starts with `[` is a type. With
 a literal body it is a typed composite literal (`[]int{1, 2}`, `[3]int{1}`,
 `[...]int{1, 2}`, `[]*Node{&n}`). Without a body, `[n]T` allocates a new dynamic
-array of `n` zero-valued elements (`n` evaluated once); `[]T` and `[...]T`
-without a body are errors except as a `sizeof` operand. Likewise a bodyless
-`buffer<T, n>` expression inside a function allocates a block-scoped
+array of `n` zero-valued elements (`n` evaluated once); `[]T` without a body is
+an error except as a `sizeof` operand, and `[...]T` without a body is always an
+error. Likewise a bodyless
+`buffer<T, n>` expression inside a function body (§13.2) allocates a block-scoped
 runtime-sized buffer view of `n` zero-initialized elements—always yielding
 runtime-sized buffer type even when `n` is a constant `N` (write
 `buffer<T, N>{…}` for a fixed-size `buffer<T, N>` value, §6.8; bodyless
@@ -366,9 +367,14 @@ expression position; a variable named `buffer` remains an ordinary value
 (`buffer[1]`).
 
 **`sizeof`.** `sizeof(T)` takes a type and `sizeof(expr)` takes a value
-expression. When an operand is syntactically valid as a type (such as
-`sizeof(buffer<int, 4>)` or `sizeof(buffer<int, 0>)`), `sizeof` resolves it as
-a type rather than as a bodyless allocation expression.
+expression. A bodyless operand that would otherwise be an allocation expression
+(a bracket-prefixed array type such as `[n]T`, or `buffer<T, n>`) resolves as a
+type (so `sizeof(buffer<int, 4>)` is `4*sizeof(int)`, and
+`sizeof(buffer<int, 0>)` is the compile-time error for a constant
+`buffer<T, 0>`, §8). An identifier, qualified identifier, instantiation, or
+`*X` operand is a type only when it names a type; otherwise it is a value
+expression (`sizeof(x)`, `sizeof(*p)`). Length expressions inside a `sizeof`
+operand are never evaluated.
 
 **`zero`, `new`, `make`.** `zero(T)` is always builtin syntax. `new(T)` is
 builtin when the parenthesized content is a type. `make(T)` is builtin when `T`
@@ -1168,6 +1174,10 @@ an immutable `int` header holding the **payload size in bytes**.
   (read-only, bytes), `a.data` (§6.8), checked indexing, two-value indexing
   (§9.4), slicing, `range`, `==`/`!=`, and `+` (§9.3).
 - `sizeof([N]T) = 8 + N*sizeof(T)` plus alignment; the header is included.
+  A runtime-sized array `[n]T` (and a runtime-sized `buffer<T, n>`, §6.8) has
+  pointer-sized reference storage (so `sizeof([n]T)` and `sizeof(buffer<T, n>)`
+  equal `sizeof(*void)`, and `sizeof([N][n]T)` is the 8-byte header plus `N`
+  pointer-sized references; length expressions in `sizeof` are not evaluated).
   Static type layout sizes must not overflow signed pointer width (`isize::MAX`:
   `INT64_MAX` / `2^63 - 1` on 64-bit targets, `INT32_MAX` / `2^31 - 1` (2 GiB)
   on 32-bit/`wasm32`); larger static types are compile errors.
@@ -2443,7 +2453,7 @@ only for local variables and for array fields of structs with value parameters
 lengths. A runtime length can also occur as the outermost count of a dynamic-array
 allocation `[n]T` (§3.4, where `T` itself must not contain runtime lengths—use
 `new([n][m]T)` or a local `x: [n][m]T;` instead), as the size of
-`buffer<T, n>` inside a function (§3.4, §13.2), as an array dimension in
+`buffer<T, n>` inside a function body (§3.4, §13.2), as an array dimension in
 `new([n]T)` / `new([2][n]int)`
 (§9.10), as a dimension of an explicitly typed array literal (such as
 `[2][n]int{row}`, §9.6), or as the outermost length of a buffer/pointer cast
@@ -2457,9 +2467,10 @@ expressions such as `&x` (for `x: [n]T`) and `new([n]T)` still produce values of
 type `*[n]T` that may be bound with `:=`, dereferenced, or cast to `*array<T>`
 (§7.1, §7.5); `new([n]T)` results may also be passed to `free` (`free(&x)`
 remains a compile error, §9.10, §12).
-Negative constant counts are compile-time errors for arrays and buffers (as is
-constant `buffer<T, 0>` in a type or literal; a bodyless `buffer<T, 0>`
-expression inside a function is runtime-sized and allowed, §3.4, §13.2). A negative runtime length stops the
+Negative constant counts are compile-time errors for arrays and buffers (including
+a bodyless `buffer<T, N>` with negative constant `N`, and constant `buffer<T, 0>`
+in a type or literal; a bodyless `buffer<T, 0>` expression inside a function
+body is runtime-sized and allowed, §3.4, §13.2). A negative runtime length stops the
 program with a runtime error naming the length; a runtime length of `0`
 produces a valid length-`0` array or buffer view (§6.8).
 
@@ -2818,7 +2829,7 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 | Form | Meaning |
 |---|---|
 | `len(x)` | element count of array, dynamic array, string, map, or sized buffer expression (except calling `len` directly on a buffer parameter, §6.8); `int` |
-| `sizeof(T)` / `sizeof(expr)` | storage size in bytes (`int`), target layout with padding (bounded by `isize::MAX`); expr not evaluated; `void` is an error |
+| `sizeof(T)` / `sizeof(expr)` | storage size in bytes (`int`), target layout with padding (bounded by `isize::MAX`; `[n]T` and `buffer<T, n>` have pointer-sized reference storage, §6.5); operand and any length expressions are not evaluated; `void` is an error |
 | `zero(T)` | zero value (§7.6) |
 | `new(T)` | allocate zeroed heap storage, initialize to the zero value of `T` (§7.6; for arrays with runtime dimensions at any depth such as `[n]T` or `[2][n]int`, evaluate runtime lengths once in source order per §8 and allocate/zero the elements; runtime lengths inside non-array compound types such as `new([][n]int)` are rejected per §8), return `*T` (released with `free(p)`); each call returns a distinct allocation; `void`, the literal types `array<T>` and unsized `buffer<T>` (a type parameter instantiated with `array<E>` or unsized `buffer<E>` allocates the §7.6 zero value: a length-`0` array or a `0x0` buffer), runtime-sized/bare buffers, `[...]T`, and bare generic families are rejected; allocation failure traps |
 | `make([]T)`, `make(map[K]V)` | empty dynamic array / map; other types rejected |
@@ -2827,7 +2838,7 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 | `recover()` | §11.4; returns `any`; no arguments |
 | `complex(re, im)`, `real(z)`, `imag(z)` | build a `complex<T>` from two float parts; its real or imaginary part (§6.2.2) |
 | `[n]T` (expression) | new dynamic array of `n` zero elements (`n ≥ 0`, evaluated once) |
-| `buffer<T, n>` (expression) | inside a function, new block-scoped runtime-sized buffer view of `n` zero-initialized elements (always runtime-sized even for constant `n`, §6.8; rejected outside a function body, §13.2) |
+| `buffer<T, n>` (expression) | inside a function body (§13.2), new block-scoped runtime-sized buffer view of `n` zero-initialized elements (always runtime-sized even for constant `n`, §6.8; rejected outside a function body, §13.2) |
 
 ### 9.11 Ternary
 
