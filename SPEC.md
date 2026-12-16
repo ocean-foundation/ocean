@@ -705,8 +705,9 @@ back to the default capitalization (or `extern`) rule:
     inside `case`, `==`, map keys, or nested literals). Empty literals `S{}`
     (subject to value-parameter rules, §6.7) and keyed literals that omit
     private fields are permitted; omitted private fields follow §9.6
-    (ordinary fields are zero-initialized, and omitted private runtime-sized
-    array fields evaluate their declared runtime dimensions; note that
+    (ordinary fields are zero-initialized, and omitted private array fields
+    whose type has runtime dimensions at any depth—such as `[n]int` or
+    `[2][n]int`—evaluate their declared runtime dimensions; note that
     `t == S{Public: 1}` compares `t`'s private fields against those values).
   - Value conversions `x -> T` cannot bypass `@private` (§7.5), and a `union`
     cannot declare a field whose type (at any nesting depth) contains a
@@ -2381,7 +2382,8 @@ zero-initialization side-effect-free and non-trapping). `zero(T)` is rejected fo
 parameter is fine), bare `buffer`, `array<T>` (the literal type `array<T>`; a
 type parameter instantiated with `array<E>` yields the length-`0` zero value
 below), bare generic families,
-runtime-sized arrays `[n]T`, and runtime-sized buffers. Whenever the language
+arrays with runtime dimensions at any depth (such as `[n]T` or `[2][n]int`),
+and runtime-sized buffers. Whenever the language
 requires an implicit zero value for `array<E>` or a type containing length-erased
 or runtime array dimensions—including uninitialized type-parameter variables
 `x: T;` (§5.3), named function results (§11.1),
@@ -2391,8 +2393,9 @@ assertions `v, ok := x.(T)` (§9.8), omitted struct fields of `array<E>` type,
 nested collection elements, and global zero-initialization (excluding
 uninitialized locals and `new(...)` allocations whose array type has runtime
 dimensions at any depth—such as `x: [2][n]int;` or `new([2][n]int)`—omitted
-runtime-sized struct fields, and padded typed array literals that allocate from
-evaluated runtime length expressions under §6.5, §8, §9.6, and §9.10)—each length-erased or
+array fields with runtime dimensions at any depth in struct literals, and padded
+typed array literals that allocate from evaluated runtime length expressions
+under §6.5, §8, §9.6, and §9.10)—each length-erased or
 runtime dimension has length `0` without evaluating declared runtime length
 expressions, while each static dimension keeps its declared length `N` with
 zero-initialized elements.
@@ -2415,11 +2418,12 @@ cannot contain its own size: `struct S { b buffer<u8, sizeof(S)>; }` is an
 error. A struct's value parameter is never constant, even when a `const`
 global has its name. Any other expression (including `sizeof` of a type
 parameter) is evaluated at runtime (once, in source order, for an uninitialized
-local variable's type, an omitted runtime-sized array field of a struct literal
-after evaluating explicit entries including value parameters, the omitted/padded
-elements of an explicitly typed array literal with inner runtime dimensions
-after evaluating its explicit entries, an allocation including `new([n]T)`, or a
-cast after evaluating the source) and must have
+local variable's type, an omitted array field whose type has runtime dimensions
+at any depth in a struct literal after evaluating explicit entries including
+value parameters, the literal's own omitted elements at the outermost static
+dimension of an explicitly typed array literal with inner runtime dimensions
+after evaluating its explicit entries (§9.6), an allocation including
+`new([n]T)`, or a cast after evaluating the source) and must have
 integer type; in declared storage types,
 runtime lengths are permitted only as dimensions of an array type (possibly
 nested, such as `[n]T`, `[2][n]T`, or `[r][c]T`) or a local `buffer<T, n>`, and
@@ -2731,7 +2735,8 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
   initialization (§6.8, §12, §13.2).
 - **Structs:** positional entries fill fields in full field order (value
   parameters first); keyed entries name fields; unmentioned ordinary fields are
-  zero, and unmentioned runtime-sized array fields evaluate their declared
+  zero, and unmentioned array fields whose type has runtime dimensions at any
+  depth (such as `[n]int` or `[2][n]int`) evaluate their declared
   runtime length expressions once in source order using the initialized value
   parameters and allocate zero-initialized elements (§8; unlike `zero(S)`,
   which gives length `0` without evaluating runtime lengths, §7.6);
