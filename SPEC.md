@@ -2444,7 +2444,10 @@ Array dimensions in types are `TernaryExpr` expressions and buffer sizes are
 literal (excluding character literals), a `const` global of integer type
 whose initializer is a constant length (`N`, or `pkg.N` from another
 package), `sizeof(T)` or `sizeof(expr)` of a type with a fixed layout and no
-type parameters (`buffer<u8, sizeof(Header)>`), a cast of a constant length
+type parameters (`buffer<u8, sizeof(Header)>`; including `sizeof([n]T)`,
+`sizeof([N][n]T)`, and `sizeof(buffer<T, n>)`, which have fixed pointer-based
+storage size and do not evaluate `n`, §6.5, §9.10, usable wherever `n` is in
+scope), a cast of a constant length
 to an integer type, which wraps to that type (`[2 -> I]T`; `(300 -> u8)` is
 44), or unary `-`/`~` and binary `+ - * / % << >> & | ^` on constant
 lengths (`[N * 2 + 1]T`); it is a
@@ -2452,15 +2455,16 @@ compile-time length (`[0]T` is allowed; `buffer<T, 0>` is an error). A type
 cannot contain its own size: `struct S { b buffer<u8, sizeof(S)>; }` is an
 error. A struct's value parameter is never constant, even when a `const`
 global has its name. Any other expression (including `sizeof` of a type
-parameter) is evaluated at runtime (once, in source order, for an uninitialized
+parameter) must have integer type and (except when skipped in destination
+dimensions below or inside an unevaluated `sizeof` operand, §3.4, §9.10) is
+evaluated at runtime (once, in source order, for an uninitialized
 local variable's type, an omitted array field whose type has runtime dimensions
 at any depth in a struct literal after evaluating explicit entries including
 value parameters, the literal's own omitted elements at the outermost static
 dimension of an explicitly typed array literal with inner runtime dimensions
 after evaluating its explicit entries (§9.6; except as the top-level source
 literal of `.data` copy assignment, §10.3), an allocation including
-`new([n]T)`, or a cast after evaluating the source) and must have
-integer type; in declared storage types,
+`new([n]T)`, or a cast after evaluating the source); in declared storage types,
 runtime lengths are permitted only as dimensions of an array type (possibly
 nested, such as `[n]T`, `[2][n]T`, or `[r][c]T`) or a local `buffer<T, n>`, and
 only for local variables and for array fields of structs with value parameters
@@ -2471,11 +2475,14 @@ allocation `[n]T` (§3.4, where `T` itself must not contain runtime lengths—us
 `buffer<T, n>` inside a function body (§3.4, §13.2), as an array dimension in
 `new([n]T)` / `new([2][n]int)`
 (§9.10), as a dimension of an explicitly typed array literal (such as
-`[2][n]int{row}`, §9.6), or as the outermost length of a buffer/pointer cast
+`[2][n]int{row}`, §9.6), as the outermost length of a buffer/pointer cast
 that supplies a length (`p->[n]T` or `p->buffer<T, n>`, where `p` must be a
 valid buffer or pointer source per §7.5 and `T` itself must not contain runtime
-lengths). In written type syntax (declarations, fields, parameters, results,
-type arguments, and element/key/value/pointee positions), runtime lengths nested
+lengths), or in a `sizeof` type operand (`sizeof([n]T)`, `sizeof([N][n]T)`, or
+`sizeof(buffer<T, n>)`, where length expressions are type-checked as integer
+expressions but never evaluated, §3.4, §6.5, §9.10). In written type syntax
+(declarations, fields, parameters, results, type arguments, `sizeof` type
+operands, and element/key/value/pointee positions), runtime lengths nested
 inside other compound types (such as `*[n]T`, `[][n]T`, `map[K][n]T`, or
 `func([n]T)`) are rejected (use `*array<T>`, `[]array<T>`, etc. instead);
 expressions such as `&x` (for `x: [n]T`) and `new([n]T)` still produce values of
