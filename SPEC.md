@@ -1026,7 +1026,9 @@ of `i8` (§6.6) whose capacity always equals its length.
   reached through a read-only path (`*const T`, `buffer<const T>`,
   value-parameter field, enum payload; §6.4, §6.7, §6.10, §6.16), except that
   `.data` passed directly as an `extern` argument is `buffer<i8>` (an isolated
-  copy, §11.6). Writing through `s.data` is undefined behavior (§13.4).
+  copy, §11.6). Writing through `s.data` into the string's own storage is
+  undefined behavior (§13.4); a C callee may write into the isolated copy it
+  receives when `.data` is passed directly as an `extern` argument (§11.6).
 - Reassignment and `+=` produce a new independent string.
 - `string` and `[]i8` are mutually assignable and convertible; conversion copies
   bytes (a mutable copy never aliases the string).
@@ -1603,8 +1605,10 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   `zero(buffer<T>)` is address `0x0`).
 - Buffers behave as indexable `*T` (for example, `*buffer<T>` is an indexable
   `**T`).
-- Returning a stack-allocated buffer (`buffer<T, N>`, `buffer<T, n>`, or
-  `buffer<T>{…}` literal) as an unsized buffer view (`buffer<T>` or
+- Returning a stack-allocated buffer (`buffer<T, N>`, `buffer<T, n>`, or an
+  unsized buffer literal—typed `buffer<T>{…}` / `buffer<const T>{…}` or untyped
+  `{…}` with an unsized-buffer destination—evaluated inside a function body) as
+  an unsized buffer view (`buffer<T>` or
   `buffer<const T>`, including via a buffer-to-buffer cast, ternary, or
   bare `return;` with a named result) emits a compiler **warning** (returning a
   fixed `buffer<T, N>` by value copies its `N` elements and does not warn);
@@ -1777,7 +1781,9 @@ Field      = identifier { ',' identifier } Type .
   - unit: `E.V` (also `E<T>.V`)
   - tuple: `E.V(a, b)` (argument count must match; spread not allowed)
   - record: `E.V{x: 1, y: 2}` (or positional; all fields must be initialized)
-  - fixed: `E.V` (the variant's fixed payload is evaluated on construction)
+  - fixed: `E.V` (the variant's fixed payload is evaluated on construction;
+    unsized buffer literals and bodyless `buffer<T, n>` allocations are
+    rejected in fixed-payload expressions, §6.8, §13.2)
   - Generic enums infer type arguments from context when a matching enum type is
     expected (e.g., `return Result.value(42);`); otherwise explicit type
     arguments are required (`Result<int>.value(42)`).
@@ -1805,7 +1811,8 @@ Field      = identifier { ',' identifier } Type .
   (`&r.f`, `&r.f.nested`, `&r.buf[0]`) is a compile-time error (§9.9): neither
   the field nor any part held inline by value (nested fields,
   array/dynamic-array/fixed-buffer elements, `.data` which yields
-  `buffer<const T>`) may be modified; when a fixed `buffer<T, N>` expression in
+  `buffer<const T>`, with §11.6's extern-string copy exception, §6.3) may be
+  modified; when a fixed `buffer<T, N>` expression in
   such a field is itself addressable (for example `r.buf` on a local
   `r := e.(E.V)`, as opposed to an inline rvalue `e.(E.V).buf`, a map entry
   such as `r.m["k"]`, or an unaddressable packed field), it obeys §6.16's
@@ -2432,7 +2439,8 @@ only for local variables and for array fields of structs with value parameters
 lengths. A runtime length can also occur as the outermost count of a dynamic-array
 allocation `[n]T` (§3.4, where `T` itself must not contain runtime lengths—use
 `new([n][m]T)` or a local `x: [n][m]T;` instead), as the size of
-`buffer<T, n>`, as an array dimension in `new([n]T)` / `new([2][n]int)`
+`buffer<T, n>` inside a function (§3.4, §13.2), as an array dimension in
+`new([n]T)` / `new([2][n]int)`
 (§9.10), as a dimension of an explicitly typed array literal (such as
 `[2][n]int{row}`, §9.6), or as the outermost length of a buffer/pointer cast
 that supplies a length (`p->[n]T` or `p->buffer<T, n>`, where `p` must be a
@@ -2447,7 +2455,7 @@ type `*[n]T` that may be bound with `:=`, dereferenced, or cast to `*array<T>`
 remains a compile error, §9.10, §12).
 Negative constant counts are compile-time errors for arrays and buffers (as is
 constant `buffer<T, 0>` in a type or literal; a bodyless `buffer<T, 0>`
-expression is runtime-sized and allowed). A negative runtime length stops the
+expression inside a function is runtime-sized and allowed, §3.4, §13.2). A negative runtime length stops the
 program with a runtime error naming the length; a runtime length of `0`
 produces a valid length-`0` array or buffer view (§6.8).
 
@@ -3381,8 +3389,8 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   before C default argument promotions).
 - `string.data` / `array.data` may be passed as a buffer argument. For strings,
   the callee receives an isolated temporary copy, valid only during the call
-  (a deferred call copies the string when the `defer` runs), so a const
-  string's `.data` may be passed too.
+  (a deferred call copies the string when the `defer` runs), so a const or
+  read-only string's `.data` may be passed too.
 - **C variadics** (`, ...`): require at least one fixed parameter. Extra
   arguments must be scalars, pointers, `extern func` types (§6.13, passed as
   raw code pointers), buffers (excluding defined types over
@@ -3938,7 +3946,9 @@ Ocean has no garbage collector and no reference counting; ownership is static.
   package-level global initialization allocates process-lifetime storage, and
   any owned elements it holds live for the whole process (§13.2; bodyless
   `buffer<T, n>` allocations are rejected outside a function body). Returning a
-  stack buffer (`buffer<T, N>`, `buffer<T, n>`, or `buffer<T>{…}`) as an
+  stack buffer (`buffer<T, N>`, `buffer<T, n>`, or an unsized buffer
+  literal—typed `buffer<T>{…}` / `buffer<const T>{…}` or untyped `{…}` with an
+  unsized-buffer destination—evaluated inside a function body) as an
   unsized buffer view (not returning a fixed `buffer<T, N>` by value copy) or
   assigning its view to an outer-scope local or a package-level global warns;
   returning a heap buffer,
@@ -3974,11 +3984,12 @@ Ocean has no garbage collector and no reference counting; ownership is static.
 A global referenced before its initializer runs observes its zero value (e.g.
 `a := b * 2; b: int = 21;` leaves `a == 0`). Prefer explicit types for
 forward-referenced globals. Runtime-sized buffer globals and bodyless
-`buffer<T, n>` allocations evaluated directly in package-level global
-initializers are rejected; an unsized buffer literal (typed `buffer<T>{…}` /
-`buffer<const T>{…}` or untyped `{…}` with an unsized-buffer destination)
-evaluated directly during package-level global initialization allocates
-process-lifetime storage (§6.8, §12).
+`buffer<T, n>` allocations outside a function body (including package-level
+global initializers and enum fixed-variant payloads, §3.4, §6.10) are rejected;
+an unsized buffer literal (typed `buffer<T>{…}` / `buffer<const T>{…}` or
+untyped `{…}` with an unsized-buffer destination) evaluated directly during
+package-level global initialization allocates process-lifetime storage (§6.8,
+§12).
 
 ### 13.3 Termination
 
@@ -4002,7 +4013,7 @@ process-lifetime storage (§6.8, §12).
 | Integer division or remainder by zero | `Panic: ...`; recoverable |
 | Negative shift count | `Panic: ...`; recoverable |
 | Failed single-value type assertion; enum extraction of the wrong variant; narrowing interface cast failure; `.data` copy from an undersized sized buffer (§10.3) | **trap** (abnormal termination) |
-| Unchecked buffer access out of bounds, invalid pointer dereference, writing through `string.data`, C FFI misuse | undefined behavior |
+| Unchecked buffer access out of bounds, invalid pointer dereference, writing into a string's storage through `string.data` (not the isolated `extern`-argument copy, §11.6), C FFI misuse | undefined behavior |
 | Runtime violation of homogeneous-array or interface conformance | trap/abort |
 
 Diagnostic format (stderr): a header line, `  --> file:line:col`, the source line
