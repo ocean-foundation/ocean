@@ -1485,11 +1485,12 @@ struct Header {
     such as `P{}.buf`, `makeP().buf`, or `mp["k"].buf` copy into an aligned
     call-scoped temporary per §6.8),
     converting or casting it to any pointer, aliasing buffer view,
-    `extern func` type, or integer address (`buffer<V>`, `buffer<const V>`,
-    `buffer<V, N>`, `buffer<V, n>`, `*V`, `*const V`, `*void`, `*const void`,
-    `extern func(...) ...`, or an integer type; non-aliasing value copies such
-    as copying `s.buf` to a local, same-type identity casts `-> buffer<U, N>`,
-    or defined-type buffer copies remain allowed),
+    `extern func` type, integer address, or buffer-to-array copy (`buffer<V>`,
+    `buffer<const V>`, `buffer<V, N>`, `buffer<V, n>`, `*V`, `*const V`,
+    `*void`, `*const void`, `extern func(...) ...`, an integer type, or
+    `[N]V` / `[n]V`, §7.5; non-aliasing value copies such as copying `s.buf`
+    to a local, same-type identity casts `-> buffer<U, N>`, or defined-type
+    buffer copies remain allowed),
     or taking the `.data` view of a fixed array stored in it (direct indexing
     `s.arr.data[i]` and `.data = ...` copy assignment remain allowed).
 
@@ -2177,11 +2178,13 @@ are `string`.
 `x->T` is valid when any of the following hold:
 
 - `x` is assignable to `T` (excluding casts whose target has a runtime array
-  length `[n]U` or runtime buffer length `buffer<U, n>`, which are governed
-  exclusively by the length-supplying casts below), or their underlying
+  length `[n]U` or runtime buffer length `buffer<U, n>`, and fixed-buffer
+  targets governed by bullet 6 below), or their underlying
   representations are compatible
   (this covers conversion between a defined type and its underlying type, and
-  between layout-equivalent definitions), **except** that layout-equivalent
+  between layout-equivalent definitions; casts targeting a fixed buffer
+  `buffer<U, N>` or runtime-sized `buffer<U, n>` / `[n]U` are governed
+  exclusively by bullets 6 and 7 below), **except** that layout-equivalent
   struct/union conversions between distinct types are rejected whenever either
   source or destination (at any nesting depth through value records, fixed
   arrays, or sized buffers) contains a `@private` field inaccessible to the
@@ -2195,7 +2198,10 @@ are `string`.
   - float → float: round to nearest;
   - number → `bool`: `true` iff the value is nonzero;
   - `bool` → number: 0 or 1;
-- both are raw pointers or buffers (`*T ↔ *U`, `buffer<T> ↔ buffer<U>`):
+- both are raw pointers or buffers, where the destination is a raw pointer,
+  unsized buffer (`buffer<U>` / `buffer<const U>`), or `extern func` type
+  (sized buffer targets `buffer<U, N>` and `buffer<U, n>` are governed
+  exclusively by bullet 6 below):
   reinterpretation of address (except between any pointer or buffer whose
   pointee/element type, ignoring `const` and following defined types to their
   underlying type, is `string`—`*string`, `*const string`, `buffer<string>`,
@@ -2243,7 +2249,7 @@ are `string`.
   that target `buffer<T, N>` (uniformly covering `T -> T`,
   `buffer<T, N> -> buffer<T, N>`, `MyBuf -> buffer<u8, 4>`,
   `T ~buffer<u8, 4> -> buffer<u8, 4>`, and mixed targets such as `C -> D` for
-  `D buffer<u8, 4> | *const u8` where bullet 4 handles `*const u8`), in which
+  `D buffer<u8, 4> | *const u8` where bullet 3 handles `*const u8`), in which
   case those substitutions perform non-aliasing value/underlying-type copies.
   Otherwise, this bullet applies iff every such substitution has a valid
   aliasing-view source (rejecting mixed constraints such as `T MyBuf | *u8`),
@@ -2264,7 +2270,7 @@ are `string`.
   in the generic body; non-addressable fixed-buffer rvalues and map entries are
   rejected, and `const`, `*const`, value-parameter, enum-payload, and
   unaddressable packed fixed buffers follow §6.4, §6.7, §6.7.4, §6.10, and
-  §6.16). As in §6.4 and bullet 4, aliasing buffer-view casts cannot
+  §6.16). As in §6.4 and bullet 3, aliasing buffer-view casts cannot
   inter-convert in either direction between any pointer or buffer whose
   pointee/element type (ignoring `const`, and following defined types to their
   underlying type) is `string` (`*string`, `*const string`, `buffer<string>`,
@@ -2277,8 +2283,12 @@ are `string`.
   follows bullet 1's underlying-type copy rule rather than forming an aliasing
   view;
 - `p->[N]T` (constant `N`) and `p->[n]T` (nonconstant `n`) accept any typed
-  buffer `p` (unsized, read-only, or sized, including `const` sized buffers;
-  non-buffer sources such as arrays cannot be cast to a runtime-sized `[n]T`
+  buffer `p` (unsized, read-only, runtime-sized, or an addressable fixed
+  buffer—including addressable `const`, `*const`, value-parameter, and
+  enum-payload fixed buffers, §6.4, §6.7, §6.10, §6.16; non-addressable
+  fixed-buffer rvalues, map entries, and unaddressable packed fields are
+  rejected as in bullets 3 and 6, §6.7.4, §6.9, §9.9, and non-buffer sources
+  such as arrays cannot be cast to a runtime-sized `[n]T`
   target despite being assignable to `[n]T` destinations—use `a -> (array<T>)`
   or assign to a `[n]T` variable instead)
   and construct a new headered array value (`[N]T` or `[n]T`, §6.5) by copying
