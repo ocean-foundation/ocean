@@ -856,12 +856,13 @@ _, y := f();
   `float`; a string literal `string`; an untyped composite literal infers a
   fixed array (§9.6); `null` cannot be inferred and requires an explicit
   nullable type (`Optional<T>`, interface, `any`, or union).
-- Declaring an uninitialized `array<T>`, an unsized `buffer<T>`, or a struct
-  with value parameters (§6.7) without an initializer is an error. A variable
-  declared explicitly with a runtime-sized buffer type (`x: buffer<T, n>;`)
-  cannot have an initializer (inferred declarations from runtime-sized buffer
-  expressions such as `v := p->buffer<T, n>;` or `w := buffer<T, n>;` are
-  permitted, §6.8).
+- Declaring a variable directly with type `array<T>`, unsized `buffer<T>`, or a
+  struct with value parameters (§6.7) without an initializer is an error (a
+  type-parameter variable `x: T;` is permitted and initializes to `zero(T)`,
+  §7.6). A variable declared explicitly with a runtime-sized buffer type
+  (`x: buffer<T, n>;`) cannot have an initializer (inferred declarations from
+  runtime-sized buffer expressions such as `v := p->buffer<T, n>;` or
+  `w := buffer<T, n>;` are permitted, §6.8).
 - `void` is never a variable type.
 
 ---
@@ -2345,12 +2346,13 @@ dimension keeps its declared length `N` with zero-initialized elements
 (matching §8's zero-padding rule and keeping §13.1 step 1 global
 zero-initialization side-effect-free and non-trapping). `zero(T)` is rejected for `void`, `any` (the literal type `any`; a type
 parameter is fine), bare `buffer`, `array<T>`, bare generic families,
-runtime-sized arrays `[n]T`, and runtime-sized buffers. For `array<T>` as a
-function result type (§6.5), the implicit zero value used by named results
-(§11.1), fallthrough returns (§10.10), and returns after `recover()` (§11.4)
-is a length-`0` array of `T`. Likewise, when an out-of-bounds two-value index
-read `v, ok := a[i]` (§9.4) produces an implicit zero value for an element
-type that is `array<E>` or has runtime dimensions, each length-erased or
+runtime-sized arrays `[n]T`, and runtime-sized buffers. Whenever the language
+requires an implicit zero value for `array<E>` or a type containing length-erased
+or runtime array dimensions—including named function results (§11.1),
+fallthrough returns (§10.10), returns after `recover()` (§11.4), failed
+two-value index or map reads `v, ok := x[i]` (§9.4), failed two-value type
+assertions `v, ok := x.(T)` (§9.8), omitted struct fields of `array<E>` type,
+nested collection elements, and global zero-initialization—each length-erased or
 runtime dimension has length `0` without evaluating declared runtime length
 expressions, while each static dimension keeps its declared length `N` with
 zero-initialized elements.
