@@ -1019,8 +1019,9 @@ of `i8` (§6.6) whose capacity always equals its length.
 - `s[i]` reads the byte at `i` as an `i8` (signed), with bounds checking.
 - Strings cannot be mutated: element assignment, `&s[i]`, `s.data = …`,
   `&s.data`, `append`, `prepend`, `add`, `remove`, `pop`, and compound
-  assignments other than `=` and `+=` are errors. `s.data` has type
-  `buffer<i8>`.
+  assignments other than `=` and `+=` are errors. `s.data` has unchecked raw
+  type `buffer<i8>` (or `buffer<const i8>` on immutable storage, §6.4, §6.16;
+  writing through `s.data` is unchecked).
 - Reassignment and `+=` produce a new independent string.
 - `string` and `[]i8` are mutually assignable and convertible; conversion copies
   bytes (a mutable copy never aliases the string).
@@ -1122,7 +1123,9 @@ other paths may still change it, and reads see the current value.
 - A sized buffer cannot have a `const` element: `buffer<const T, N>` and
   `buffer<const T, n>` are errors (for immutable storage use a `const` global
   `buffer<T, N>`, §6.16; for read-only access use `buffer<const T>`;
-  `p->buffer<T, n>` from a read-only source drops `const`, §6.4, §7.5), and
+  `p->buffer<T, N>` / `p->buffer<T, n>` from a read-only pointer or unsized
+  buffer (`*const U`, `*const void`, `buffer<const U>`) drops `const` (§7.5),
+  and a read-only fixed buffer must be cast to one of these first), and
   `const` appears only right after `*` or as `buffer<const T>`'s element
   (`[]const T` and `const const T` are errors).
 - The address of immutable storage (§6.16) is read-only: `&Limit` is a
@@ -1707,7 +1710,8 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   `buffer<T, N>`).
 - Assigning or `:=`-binding an unsized or runtime-sized buffer copies the
   pointer (aliasing; a runtime-sized destination also adopts the runtime
-  length); passing either as an argument passes only its address (§6.8, §11.6).
+  length); passing either to an unsized buffer parameter or as a C variadic
+  argument passes only its address (§7.2, §11.6).
 - Element types must have a fixed storage size.
 - An array's `.data` has type `buffer<T>`.
 
