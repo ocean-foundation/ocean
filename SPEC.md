@@ -2860,18 +2860,27 @@ without changing length:
 - If `src` is a literal, it must be an untyped positional `{…}` literal (entries
   checked against `arr`'s element type via assignment conversion, §7.2) or a
   typed positional array, dynamic-array, or buffer literal (`[]T{…}`, `[N]T{…}`,
-  `[...]T{…}`, `buffer<T>{…}`, `buffer<T, N>{…}`) whose element type is
-  identical to `arr`'s element type (ignoring `const`). All explicit entries are
-  evaluated first, then copied (only explicit entries count toward `len(arr)`,
-  not a typed literal's declared `N`); fewer entries pad with zero values; more
-  entries than `len(arr)` is a runtime bounds error.
+  `[n]T{…}`, `[...]T{…}`, `buffer<T>{…}`, `buffer<const T>{…}`,
+  `buffer<T, N>{…}`) whose element type is identical to `arr`'s element type
+  (ignoring `const`). All explicit entries are evaluated first, then copied
+  (only explicit entries count toward `len(arr)`, not a typed literal's declared
+  length, and any runtime length expressions in a typed literal are type-checked
+  but not evaluated for padding); fewer entries than `len(arr)` pad remaining
+  slots with §7.6 zero values; more entries than `M` for a statically sized
+  `[M]T` destination (or than `N` for a typed `[N]T{…}` / `buffer<T, N>{…}`
+  literal, §9.6) is a compile-time error, while more entries than `len(arr)` for
+  a runtime-sized `[m]T`, `array<T>`, or `[]T` destination is a fatal runtime
+  error (§13.4).
 - Otherwise, `src` must be a non-literal buffer expression assignable to
-  `buffer<const T>` (where `T` is `arr`'s element type, §7.2 rule 11—accepting
-  unsized buffers, runtime-sized buffers, aliasing `p->buffer<T, N>` cast views,
-  and addressable fixed buffers including read-only ones, while rejecting
-  non-addressable fixed-buffer rvalues, map entries, and unaddressable packed
-  fields, §6.7.4, §6.8, §6.9, §9.9); exactly `len(arr)` elements are read from
-  it (`src` must not be `0x0`/invalid).
+  `buffer<const T>` (where `T` is `arr`'s element type, §7.2 rules 1, 6, and
+  11—accepting unsized buffers, runtime-sized buffers, aliasing `p->buffer<T, N>`
+  cast views, and addressable fixed buffers including read-only ones; for
+  fixed-buffer sources requiring decay, non-addressable rvalues, map entries,
+  and unaddressable packed fields are rejected, §6.7.4, §6.8, §6.9, §9.9). If
+  `src` is a sized buffer (`buffer<T, N>` or `buffer<T, n>`) whose length is
+  less than `len(arr)`, the assignment **traps** before copying (§13.4);
+  otherwise exactly `len(arr)` elements are read from it (`src` must not be
+  `0x0`/invalid).
 - For owned element types, overwritten elements of `arr` are destroyed and
   copied elements are deep-copied (§12).
 - It must stand alone (not part of a simultaneous assignment); compound forms
@@ -3984,7 +3993,7 @@ process-lifetime storage (§6.8, §12).
 | Condition | Behavior |
 |---|---|
 | Array/dynamic array/string index out of range; invalid slice bounds; `remove`/`pop` on invalid index/empty | fatal error, e.g. `Array index out of bounds: index I, length N`, with source location and call trace; exit 1 (not recoverable) |
-| `.data` literal longer than the array | fatal error `Array data literal too large: literal length L exceeds array length N` + location + trace; exit 1 |
+| `.data` literal longer than a runtime-sized, `array<T>`, or `[]T` destination | fatal error `Array data literal too large: literal length L exceeds array length N` + location + trace; exit 1 |
 | Calling an uninitialized function value or a zero-valued (`0x0`) `extern func` | `Panic: call of an uninitialized function`; recoverable |
 | `panic`, `return panic`, `unwrap` failure | `Panic: <message>` + location + call trace; recoverable |
 | Missing map key on single-value read | `Panic: map key does not exist`; recoverable |
@@ -3992,7 +4001,7 @@ process-lifetime storage (§6.8, §12).
 | Method call on null interface | `Panic: method call on null interface`; recoverable |
 | Integer division or remainder by zero | `Panic: ...`; recoverable |
 | Negative shift count | `Panic: ...`; recoverable |
-| Failed single-value type assertion; enum extraction of the wrong variant; narrowing interface cast failure | **trap** (abnormal termination) |
+| Failed single-value type assertion; enum extraction of the wrong variant; narrowing interface cast failure; `.data` copy from an undersized sized buffer (§10.3) | **trap** (abnormal termination) |
 | Unchecked buffer access out of bounds, invalid pointer dereference, writing through `string.data`, C FFI misuse | undefined behavior |
 | Runtime violation of homogeneous-array or interface conformance | trap/abort |
 
