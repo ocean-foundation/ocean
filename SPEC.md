@@ -2803,7 +2803,8 @@ discard the results.
 ### 10.2 Assignment
 
 - `x = e` requires `x` writable: a variable, a field of a writable struct, a
-  checked index, a map entry, a dereference, or `arr.data`. Immutable targets:
+  checked index, a mutable buffer index or writable `arr.data[i]`, a map entry,
+  a dereference, or `arr.data`. Immutable targets:
   value-parameter fields (also via `&`), enum payload fields, `.size`,
   `.length`, `.capacity`, string bytes.
 - **Simultaneous assignment** `a, b = e1, e2` evaluates all right-hand values
@@ -2822,13 +2823,15 @@ discard the results.
 `arr.data = src` (arrays and dynamic arrays) copies into the existing elements
 without changing length:
 
-- If `src` is a buffer, exactly `len(arr)` elements are read from it (`src` must
-  not be `0x0`/invalid).
-- For owned element types, overwritten elements of `arr` are destroyed and
-  copied elements are deep-copied (§12).
-- If `src` is a literal (typed or untyped), its entries are all evaluated first,
+- If `src` is a literal (typed or untyped, including typed buffer literals such
+  as `buffer<T>{…}` / `buffer<T, N>{…}`), its entries are all evaluated first,
   then copied; fewer entries pad with zero values; more entries than `len(arr)`
   is a runtime bounds error.
+- Otherwise, if `src` is a non-literal buffer expression with the same element
+  type (ignoring `const`), exactly `len(arr)` elements are read from it (`src`
+  must not be `0x0`/invalid).
+- For owned element types, overwritten elements of `arr` are destroyed and
+  copied elements are deep-copied (§12).
 - It must stand alone (not part of a simultaneous assignment); compound forms
   are errors.
 
@@ -3851,11 +3854,11 @@ Ocean has no garbage collector and no reference counting; ownership is static.
   return, collection insertion, and boxing copy owned values **deeply**; the
   copy is independent of the source. Exceptions: a function value kept local to
   its creating function shares that function's variables (§11.8), and a fixed
-  buffer (`buffer<T, N>`) borrowed by a sized-buffer parameter (§6.8) is passed
-  by address without copying or callee cleanup (call-scoped and
-  defer-registration temporaries for non-addressable or copied fixed-buffer
-  arguments are independent deep copies released when the call or deferred call
-  finishes, §6.8, §11.3).
+  buffer (`buffer<T, N>`) borrowed by a sized-buffer parameter (§6.8) or passed
+  directly as a C variadic argument (§11.6) is passed by address without copying
+  or callee cleanup (boxed, spread, call-scoped, and defer-registration
+  temporaries for fixed-buffer arguments are independent deep copies released
+  when the call or deferred call finishes, §6.8, §11.3, §11.6).
 - **Scope exit** (including early `return`, `break`, `continue`, and panic)
   releases owned values held by locals, parameters (excluding borrowed
   `buffer<T, N>` parameters, which remain owned by the caller), named results,
