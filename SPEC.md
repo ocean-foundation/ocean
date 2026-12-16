@@ -3580,10 +3580,13 @@ library (`os`).
   still reach a block's variables, so these are kept until the function
   returns instead of being released at the end of their block: captured
   variables (deferred closures share them), variables whose address is taken
-  (`&x`, a pointer-receiver method called on `x`, or an `x.data` view of its
-  storage), variables that root the
-  receiver or an argument of a `defer` statement (such as `defer free(s);` or
-  `defer xs.append(v);`), and runtime-sized buffers. Every other variable is
+  (`&x`, a pointer-receiver method called on `x`, an `x.data` view of its
+  storage, or a fixed-buffer decay to `buffer<T>` / `buffer<const T>`,
+  pointer/aliasing-buffer-view/integer cast per §7.5, or borrow by a
+  `buffer<T, N>` parameter or C variadic argument per §6.8/§11.6), variables
+  that root the receiver or an argument of a `defer` statement (such as
+  `defer free(s);` or `defer xs.append(v);`), runtime-sized buffers, and
+  block-scoped unsized buffer literals (§12). Every other variable is
   released at the end of its block, as in a function without `defer`. Each
   execution of a declaration of a kept variable (for example, in each loop
   iteration) creates a new variable.
