@@ -2389,8 +2389,10 @@ error. A struct's value parameter is never constant, even when a `const`
 global has its name. Any other expression (including `sizeof` of a type
 parameter) is evaluated at runtime (once, in source order, for an uninitialized
 local variable's type, an omitted runtime-sized array field of a struct literal
-after evaluating explicit entries including value parameters, an allocation
-including `new([n]T)`, or a cast after evaluating the source) and must have
+after evaluating explicit entries including value parameters, the omitted/padded
+elements of an explicitly typed array literal with inner runtime dimensions
+after evaluating its explicit entries, an allocation including `new([n]T)`, or a
+cast after evaluating the source) and must have
 integer type; in declared storage types,
 runtime lengths are permitted only as dimensions of an array type (possibly
 nested, such as `[n]T`, `[2][n]T`, or `[r][c]T`) or a local `buffer<T, n>`, and
@@ -2409,8 +2411,9 @@ type arguments, and element/key/value/pointee positions), runtime lengths nested
 inside other compound types (such as `*[n]T`, `[][n]T`, `map[K][n]T`, or
 `func([n]T)`) are rejected (use `*array<T>`, `[]array<T>`, etc. instead);
 expressions such as `&x` (for `x: [n]T`) and `new([n]T)` still produce values of
-type `*[n]T` that may be bound with `:=`, dereferenced, passed to `free`, or
-cast to `*array<T>` (§7.1, §7.5, §9.10).
+type `*[n]T` that may be bound with `:=`, dereferenced, or cast to `*array<T>`
+(§7.1, §7.5); `new([n]T)` results may also be passed to `free` (`free(&x)`
+remains a compile error, §9.10, §12).
 Negative constant counts are compile-time errors for arrays and buffers (as is
 constant `buffer<T, 0>` in a type or literal; a bodyless `buffer<T, 0>`
 expression is runtime-sized and allowed). A negative runtime length stops the
@@ -2435,10 +2438,12 @@ from the outside in, recursively through nested array elements.
   the corresponding element destination. If zero padding at a static
   dimension leaves a runtime dimension unspecified, its length is zero.
   (By contrast, in an **explicitly typed** array literal with runtime
-  dimensions such as `[2][n]int{row}`, an explicit outer runtime dimension takes
-  the entry count while any omitted/padded elements at a static dimension
-  evaluate the declared inner runtime length(s) and allocate zero-initialized
-  elements, §9.6.)
+  dimensions such as `[n]int{1, 2}` or `[2][n]int{row}`, an outer runtime
+  dimension takes the entry count and its length expression is skipped—still
+  type-checked—while any declared inner runtime length(s) are evaluated once per
+  literal in source order after the explicit entries, and only if at least one
+  element at a static dimension is omitted/padded, allocating zero-initialized
+  elements for each padded slot, §9.6.)
 - The innermost element types of supplied arrays must be identical.
   Individual literal entries use ordinary assignment conversions.
   For example, a field or local `cells [r][c]int` accepts both `[1][2]int{{1, 2}}`
@@ -2641,9 +2646,12 @@ buffer<T>{…}, buffer<T, N>{…}
 mixed []I{…}, []interface{…}{…}, map[K]V{…}
 ```
 
-- A literal prefix must name an array, buffer, dynamic array, `string`, map, or
-  struct type (`[]int{…}`, `[3]int{…}`, `buffer<int, 4>{…}`, `buffer<int>{…}`,
-  `Box<int>{…}`, `pkg.T{…}`). Enum record construction uses `E.V{…}`.
+- A literal prefix must name an array, buffer (fixed `buffer<T, N>` or unsized
+  `buffer<T>`; buffer literals with nonconstant sizes such as `buffer<T, n>{…}`
+  are rejected—use a bodyless `buffer<T, n>` allocation expression, §3.4, §6.8),
+  dynamic array, `string`, map, or struct type (`[]int{…}`, `[3]int{…}`,
+  `buffer<int, 4>{…}`, `buffer<int>{…}`, `Box<int>{…}`, `pkg.T{…}`). Enum record
+  construction uses `E.V{…}`.
 - **Untyped `{…}`** takes its type from the destination wherever one is known:
   variable declarations with an explicit type and assignments (`x: T = {…}`,
   `x = {…}`), fixed enum variants with an explicit type, elements and fields of
@@ -2665,12 +2673,14 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
   a destination gives it one.
 - Keyed and positional entries cannot be mixed.
 - **Arrays/dynamic arrays:** positional only; for `[]T` and runtime-sized
-  `[n]T` (§8) the length is the entry count. For `[N]T` / `buffer<T, N>`, fewer
+  `[n]T` (§8) the length is the entry count (for `[n]T{…}`, the outer runtime
+  length expression is skipped). For `[N]T` / `buffer<T, N>`, fewer
   entries pad with zero values (for an explicitly typed array literal with inner
-  runtime dimensions such as `[2][n]int{row}`, omitted entries evaluate the
-  declared inner runtime length(s) and allocate zero-initialized elements,
-  whereas untyped `{…}` padding leaves unspecified runtime dimensions with
-  length `0`, §8); more entries are an error.
+  runtime dimensions such as `[2][n]int{row}`, omitted entries use the declared
+  inner runtime length(s), evaluated once per literal in source order after the
+  explicit entries and only when padding occurs, whereas untyped `{…}` padding
+  leaves unspecified runtime dimensions with length `0`, §8); more entries are
+  an error.
 - **Unsized buffer destination:** allocates block-scoped stack storage for the entries (§6.8).
 - **Structs:** positional entries fill fields in full field order (value
   parameters first); keyed entries name fields; unmentioned ordinary fields are
