@@ -355,11 +355,12 @@ a literal body it is a typed composite literal (`[]int{1, 2}`, `[3]int{1}`,
 `[...]int{1, 2}`, `[]*Node{&n}`). Without a body, `[n]T` allocates a new dynamic
 array of `n` zero-valued elements (`n` evaluated once); `[]T` and `[...]T`
 without a body are errors except as a `sizeof` operand. Likewise a bodyless
-`buffer<T, n>` expression allocates a block-scoped runtime-sized buffer view
-of `n` zero-initialized elements—always yielding runtime-sized buffer type
-even when `n` is a constant `N` (write `buffer<T, N>{…}` for a fixed-size
-`buffer<T, N>` value, §6.8)—and `buffer<T>{…}` / `buffer<T, N>{…}` are buffer
-literals. In `buffer<…>` only a buffer whose size
+`buffer<T, n>` expression inside a function allocates a block-scoped
+runtime-sized buffer view of `n` zero-initialized elements—always yielding
+runtime-sized buffer type even when `n` is a constant `N` (write
+`buffer<T, N>{…}` for a fixed-size `buffer<T, N>` value, §6.8; bodyless
+`buffer<T, n>` allocations are rejected outside a function body, §13.2)—and
+`buffer<T>{…}` / `buffer<const T>{…}` / `buffer<T, N>{…}` are buffer literals. In `buffer<…>` only a buffer whose size
 argument is present or that has a literal body is treated as a type in
 expression position; a variable named `buffer` remains an ordinary value
 (`buffer[1]`).
@@ -1585,9 +1586,11 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
 - `buffer<T>` — an unsized raw pointer to elements, with no length. As a
   constraint or type-switch case it also matches buffers of element `T` of any
   size. A variable declared directly with an unsized buffer type requires
-  an initializer (an existing buffer, an extern result, or a `buffer<T>{…}`
-  literal, which allocates block-scoped stack storage inside a function or
-  process-lifetime storage in a package-level global initializer, §12, §13.2; a
+  an initializer (an existing buffer, an extern result, or an unsized buffer
+  literal—typed `buffer<T>{…}` / `buffer<const T>{…}` or untyped `{…}`—which
+  allocates block-scoped stack storage when evaluated inside a function body
+  including function literals, or process-lifetime storage when evaluated
+  directly during package-level global initialization, §12, §13.2; a
   type-parameter variable `x: T;` initializes to `zero(T)`, §5.3, §7.6). Unsized `buffer<T>` is **non-nullable** (`null` is neither
   assignable to nor comparable with `buffer<T>`; use `Optional<buffer<T>>`, and
   `zero(buffer<T>)` is address `0x0`).
@@ -1598,7 +1601,8 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   `buffer<const T>`, including via a buffer-to-buffer cast, ternary, or
   bare `return;` with a named result) emits a compiler **warning** (returning a
   fixed `buffer<T, N>` by value copies its `N` elements and does not warn);
-  assigning a stack buffer view to an outer-scope local also warns. Returning a
+  assigning a stack buffer view to an outer-scope local or a package-level
+  global also warns. Returning a
   heap-allocated buffer, a stack buffer cast to `*T` (`return buf -> (*T);`), or
   its address (`return &buf;` of type `*buffer<T, N>` for a fixed buffer or
   `*buffer<T>` for an unsized buffer; `&` on a runtime-sized buffer is rejected,
@@ -2677,8 +2681,9 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 ```
 
 - A literal prefix must name an array, buffer (fixed `buffer<T, N>` or unsized
-  `buffer<T>`; buffer literals with nonconstant sizes such as `buffer<T, n>{…}`
-  are rejected—use a bodyless `buffer<T, n>` allocation expression, §3.4, §6.8),
+  `buffer<T>` / `buffer<const T>`; buffer literals with nonconstant sizes such
+  as `buffer<T, n>{…}` are rejected—use a bodyless `buffer<T, n>` allocation
+  expression inside a function, §3.4, §6.8),
   dynamic array, `string`, map, or struct type (`[]int{…}`, `[3]int{…}`,
   `buffer<int, 4>{…}`, `buffer<int>{…}`, `Box<int>{…}`, `pkg.T{…}`). Enum record
   construction uses `E.V{…}`.
@@ -2693,8 +2698,9 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
   an element when the elements are structs, arrays, or maps (as `+=` does), and
   a literal beside a fixed array is a fixed array sized by its own entries
   (`a + {3}`, `a == {1}`). The destination must be a struct,
-  union, fixed array, buffer (fixed `buffer<T, N>` or unsized `buffer<T>`,
-  subject to §6.8; runtime-sized `buffer<T, n>` destinations are rejected),
+  union, fixed array, buffer (fixed `buffer<T, N>` or unsized `buffer<T>` /
+  `buffer<const T>`, subject to §6.8; runtime-sized `buffer<T, n>` destinations
+  are rejected),
   dynamic array, or map; with an interface or
   generic destination, and in inferred declarations (`x := {…}`), it is typed
   **standalone** as a fixed array `[n]E` (n = entry count, `E` = type of the
@@ -2712,7 +2718,10 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
   when such padding occurs, whereas padding inside nested untyped `{…}` entries
   leaves unspecified runtime dimensions with length `0`, §8); more entries are
   an error.
-- **Unsized buffer destination:** allocates block-scoped stack storage for the entries (§6.8).
+- **Unsized buffer destination:** allocates block-scoped stack storage when
+  evaluated inside a function body (including function literals), or
+  process-lifetime storage when evaluated directly during package-level global
+  initialization (§6.8, §12, §13.2).
 - **Structs:** positional entries fill fields in full field order (value
   parameters first); keyed entries name fields; unmentioned ordinary fields are
   zero, and unmentioned runtime-sized array fields evaluate their declared
@@ -2792,7 +2801,7 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 | `recover()` | §11.4; returns `any`; no arguments |
 | `complex(re, im)`, `real(z)`, `imag(z)` | build a `complex<T>` from two float parts; its real or imaginary part (§6.2.2) |
 | `[n]T` (expression) | new dynamic array of `n` zero elements (`n ≥ 0`, evaluated once) |
-| `buffer<T, n>` (expression) | new block-scoped runtime-sized buffer view of `n` zero-initialized elements (always runtime-sized even for constant `n`, §6.8) |
+| `buffer<T, n>` (expression) | inside a function, new block-scoped runtime-sized buffer view of `n` zero-initialized elements (always runtime-sized even for constant `n`, §6.8; rejected outside a function body, §13.2) |
 
 ### 9.11 Ternary
 
@@ -3894,19 +3903,24 @@ Ocean has no garbage collector and no reference counting; ownership is static.
   to that allocation. The compiler does not track freed raw pointers.
 - Accessing a released allocation or releasing the same allocation twice is
   undefined behavior. The programmer is responsible for avoiding both.
-- Runtime `buffer<T, n>` allocations and `buffer<T>{…}` literals inside a
-  function are **block-scoped** stack views: elements of `buffer<T, n>` are
+- Runtime `buffer<T, n>` allocations and unsized buffer literals (typed
+  `buffer<T>{…}` / `buffer<const T>{…}` or untyped `{…}` with an unsized-buffer
+  destination) evaluated inside a function body (including function literals)
+  are **block-scoped** stack views: elements of `buffer<T, n>` are
   zero-initialized (§6.8, §7.6), and the backing storage together with any owned
   elements it holds is released on block exit (or at function exit in a function
   containing `defer`; repeated evaluations in a loop do not invalidate earlier
   live views in the same block, and reassigning a runtime-sized buffer variable
   rebinds its view without releasing earlier block-scoped storage until block
-  exit). A `buffer<T>{…}` literal in a package-level global initializer
-  allocates process-lifetime storage, and any owned elements it holds live for
-  the whole process (§13.2). Returning a
+  exit). An unsized buffer literal (typed `buffer<T>{…}` / `buffer<const T>{…}`
+  or untyped `{…}` with an unsized-buffer destination) evaluated directly during
+  package-level global initialization allocates process-lifetime storage, and
+  any owned elements it holds live for the whole process (§13.2; bodyless
+  `buffer<T, n>` allocations are rejected outside a function body). Returning a
   stack buffer (`buffer<T, N>`, `buffer<T, n>`, or `buffer<T>{…}`) as an
   unsized buffer view (not returning a fixed `buffer<T, N>` by value copy) or
-  assigning its view to an outer-scope local warns; returning a heap buffer,
+  assigning its view to an outer-scope local or a package-level global warns;
+  returning a heap buffer,
   casting to `*T`, or returning `&buf` (`*buffer<T, N>` for a fixed buffer or
   `*buffer<T>` for an unsized buffer; `&` on a runtime-sized buffer is rejected,
   §9.9) does not warn.
@@ -3938,8 +3952,11 @@ Ocean has no garbage collector and no reference counting; ownership is static.
 
 A global referenced before its initializer runs observes its zero value (e.g.
 `a := b * 2; b: int = 21;` leaves `a == 0`). Prefer explicit types for
-forward-referenced globals. Runtime-sized buffer globals are rejected; a
-`buffer<T>{…}` literal in a package-level global initializer allocates
+forward-referenced globals. Runtime-sized buffer globals and bodyless
+`buffer<T, n>` allocations evaluated directly in package-level global
+initializers are rejected; an unsized buffer literal (typed `buffer<T>{…}` /
+`buffer<const T>{…}` or untyped `{…}` with an unsized-buffer destination)
+evaluated directly during package-level global initialization allocates
 process-lifetime storage (§6.8, §12).
 
 ### 13.3 Termination
