@@ -2071,13 +2071,16 @@ assignments, arguments, returns, composite elements, `+=` operands) if:
    interface/`any` and `D` is an interface, or
 5. `A` is `null` and `D` (or its underlying type) is an interface, `any`,
    `Optional<T>`, or union, or
-6. `D` is `*void` and `A` is a mutable pointer, unsized buffer, or
+6. `D` is `*void` and `A` is a mutable pointer, mutable unsized buffer, or
    `extern func` type (§6.13); or `D` is `*const void` and `A` is any pointer
    (mutable or `const`), unsized buffer (mutable or `const`), or `extern func`
-   type (§6.4), or
+   type; or `A` is `*T` and `D` is `*const T`, or `A` is `buffer<T>` and `D` is
+   `buffer<const T>` (§6.4), or
 7. `D` is a type list / type-set interface `A` belongs to (§7.3), or
 8. `D` is a generic family (bare generic struct name `Box`, `buffer`,
-   `buffer<T>`, `array<T>`) that `A` belongs to (§7.3), or
+   `buffer<T>`, `array<T>`) that `A` belongs to (§7.3; sized-to-unsized
+   `buffer<T, N>` / `buffer<T, n>` conversions remain subject to rule 11's
+   addressability and read-only restrictions), or
 9. `A` and `D` are `string` and `[]i8` (either direction; copies), or
 10. buffers and fixed arrays of the same kind with identical element types and
     equal static lengths (or recursive length erasure to `array<…>` from fixed
@@ -2092,13 +2095,15 @@ assignments, arguments, returns, composite elements, `+=` operands) if:
     variables, struct fields, pointer dereferences `*p`, indexed array
     elements `cells[i]`, and expression destinations such as ternary
     branches) accepts the array shapes specified in §8, adopting the supplied
-    length at each runtime dimension. An unsized-buffer destination accepts an
-    addressable sized buffer (by address; non-addressable fixed-buffer rvalues,
-    map entries, and unaddressable packed fields are rejected, §6.7.4, §6.8,
-    §6.9, §9.9, while a fixed buffer in an addressable struct's value-parameter
-    field or enum payload converts only to `buffer<const T>`, §6.7, §6.10, and
-    runtime-sized `buffer<T, n>` and `buffer<T>{…}` literals carry their own
-    block-scoped address, §6.8).
+    length at each runtime dimension. An unsized-buffer destination (`buffer<T>`
+    or `buffer<const T>`) accepts a sized buffer with identical element type `T`
+    by address: an addressable mutable fixed buffer `buffer<T, N>`, a
+    runtime-sized `buffer<T, n>`, or a `buffer<T>{…}` literal converts to
+    `buffer<T>` or `buffer<const T>`, while an addressable read-only fixed
+    buffer (`const`, reached through `*const`/`buffer<const T>`, value-parameter
+    field, or enum payload, §6.4, §6.7, §6.10, §6.16) converts only to
+    `buffer<const T>`; non-addressable fixed-buffer rvalues, map entries, and
+    unaddressable packed fields are rejected (§6.7.4, §6.8, §6.9, §9.9).
 
 Converting an already-typed `float` (`f64`) value to `f32` requires an
 explicit cast. A literal can take the destination type, as in
@@ -2707,7 +2712,10 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 ### 9.11 Ternary
 
 `c ? a : b`: `c` must be `bool`. `b` must be assignable to `a`'s type (or, if
-either is `*void`, both are treated as `*void`; if `a` is `null`, `b` must have
+one operand is `*void` and the other converts implicitly to `*void` per §6.4 /
+§7.2 rule 6, the result is `*void`; otherwise, if one operand is `*const void`
+(or `*void`) and both operands convert implicitly to `*const void` per §6.4 /
+§7.2 rule 6, the result is `*const void`; if `a` is `null`, `b` must have
 a nullable type — `Optional<T>`, interface, `any`, or union — and the result
 has `b`'s type).
 
