@@ -1617,7 +1617,7 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   length `n`. When `p` is a pointer, `extern func`, unsized buffer, or
   runtime-sized buffer, either cast starts a new stable storage location; when
   `p` is an inline fixed buffer `buffer<U, M>`, the view inherits `p`'s
-  stability classification (§9.1, §11.3).
+  stability classification (§11.3).
 - Passing an addressable non-`const` `buffer<T, N>` (or an aliasing
   `p->buffer<T, N>` cast view, §7.5) to a sized `buffer<T, N>` parameter
   borrows its storage: the caller retains ownership and element writes through
@@ -2429,8 +2429,13 @@ as a constant length.
 - Operands of binary operators are evaluated left to right, each exactly once;
   the left value is captured before evaluating the right.
 - `&&` and `||` short-circuit.
-- Call arguments are evaluated left to right; array arguments are copied as
-  they are evaluated.
+- The callee (and method receiver, if any) is evaluated before any arguments;
+  calling an uninitialized function value (`func`), a zero-valued (`0x0`)
+  `extern func` value, or a `null` interface receiver panics during callee
+  evaluation (§13.4) before arguments run (for allowed deferred calls, this
+  check happens at defer registration, §11.3; `extern func` values cannot be
+  deferred, §6.13). Call arguments are evaluated left to right; array arguments
+  are copied as they are evaluated.
 - `sizeof(expr)` does not evaluate `expr`.
 - The ternary evaluates the condition, then exactly one branch.
 
@@ -2983,39 +2988,41 @@ runs when the enclosing **function** returns (not at block end), in reverse
 registration order (including defers registered in loops). Deferred calls run
 after return values are evaluated and can modify named results (directly via a
 closure or through pointers). A deferred call to a method on an interface
-dispatches dynamically. A sized buffer passed to a sized buffer parameter (of
-an Ocean or a C function) or as a C variadic argument (§11.6) is borrowed as in
-an immediate call when it is in stable storage (except that inside a generic
-body, passing read-only or packed storage of type-parameter type to a parameter
-whose substituted type at the call site is a type parameter in scope of the
-enclosing generic body, or as a C variadic argument, is copied into an aligned
-temporary at defer registration at `buffer<E, N>` specializations, whereas a
-parameter whose substituted type is `buffer<E, N>` enforces the ordinary
-fixed-buffer restrictions directly, §6.8). The call reads and writes that
-storage when it runs. Copy any other sized buffer argument at registration.
+dispatches dynamically. A fixed buffer (`buffer<T, N>`) passed to a sized buffer
+parameter (of an Ocean or a C function) or as a C variadic argument (§11.6) is
+borrowed as in an immediate call when it is in stable storage (except that
+inside a generic body, passing read-only or packed storage of type-parameter
+type to a parameter whose substituted type at the call site is a type parameter
+in scope of the enclosing generic body, or as a C variadic argument, is copied
+into an aligned temporary at defer registration at `buffer<E, N>`
+specializations, whereas a parameter whose substituted type is `buffer<E, N>`
+enforces the ordinary fixed-buffer restrictions directly, §6.8). The call reads
+and writes that storage when it runs. Copy any other fixed-buffer argument at
+registration. A runtime-sized buffer (`buffer<T, n>`) passed as a C variadic
+argument captures its element pointer at defer registration (§11.6).
 
-For this rule and indexed reads (§9.1), classify **stable storage**
+For this rule, classify **stable storage**
 statically by the expression used to reach it. Ignore parentheses.
 
 - A variable is stable. Dereferencing a pointer, or forming a sized buffer cast
   view (`p->buffer<T, N>` or `p->buffer<T, n>`, §6.8) from a pointer,
   `extern func`, unsized buffer, or runtime-sized buffer, starts a new stable
-  location regardless of how the pointer or buffer was obtained. This includes implicit pointer
-  dereferences for member access (§6.4) and indexing through an unsized buffer
-  (§6.8).
+  location regardless of how the pointer or buffer was obtained. This includes
+  implicit pointer dereferences for member access (§6.4) and indexing through an
+  unsized or runtime-sized buffer view (§6.8).
 - An inline field, an element of a statically sized fixed array, an element of
-  a sized buffer, or a sized buffer cast view formed from an inline fixed
-  buffer `buffer<U, M>` inherits the base location's classification.
+  an inline fixed `buffer<T, N>`, or a sized buffer cast view formed from an
+  inline fixed buffer `buffer<U, M>` inherits the base location's classification.
 - Indexing a dynamic array, a runtime-sized or length-erased array,
   or a map gives an unstable location even when the collection is
   reached through a pointer. Other expressions, including temporaries,
   are unstable unless a subsequent dereference starts a stable location.
 
-For a dynamic array of sized buffers and `p := &xs[0];`, the expression
-`xs[0]` is unstable and `*p` is stable. Thus `(*p)[poke()]` sees an
-element write made by `poke()` through `xs[0]`. The pointer must remain
-valid throughout the access (§12). This classification does not extend
-the lifetime of the pointee.
+For a dynamic array `xs` of fixed buffers and `p := &xs[0];`, the expression
+`xs[0]` is unstable and `*p` is stable: `defer takeBuf(*p);` borrows `*p` and
+sees later writes through `xs[0]`, whereas `defer takeBuf(xs[0]);` copies at
+registration. The pointer must remain valid until the deferred call runs (§12).
+This classification does not extend the lifetime of the pointee.
 
 ### 11.4 `panic` and `recover`
 
