@@ -2377,9 +2377,10 @@ fallthrough returns (§10.10), returns after `recover()` (§11.4), failed
 two-value index or map reads `v, ok := x[i]` (§9.4), failed two-value type
 assertions `v, ok := x.(T)` (§9.8), omitted struct fields of `array<E>` type,
 nested collection elements, and global zero-initialization (excluding
-uninitialized `[n]T` locals, `new([n]T)`, omitted runtime-sized struct fields,
-and padded typed array literals that allocate from evaluated runtime length
-expressions under §6.5, §8, §9.6, and §9.10)—each length-erased or
+uninitialized locals and `new(...)` allocations whose array type has runtime
+dimensions at any depth—such as `x: [2][n]int;` or `new([2][n]int)`—omitted
+runtime-sized struct fields, and padded typed array literals that allocate from
+evaluated runtime length expressions under §6.5, §8, §9.6, and §9.10)—each length-erased or
 runtime dimension has length `0` without evaluating declared runtime length
 expressions, while each static dimension keeps its declared length `N` with
 zero-initialized elements.
@@ -2455,9 +2456,11 @@ from the outside in, recursively through nested array elements.
   dimensions such as `[n]int{1, 2}` or `[2][n]int{row}`, an outer runtime
   dimension takes the entry count and its length expression is skipped—still
   type-checked—while any declared inner runtime length(s) are evaluated once per
-  literal in source order after the explicit entries, and only if at least one
-  element at a static dimension is omitted/padded, allocating zero-initialized
-  elements for each padded slot, §9.6.)
+  literal in source order after the explicit entries only if the literal's own
+  outermost dimension is static and has fewer entries than its declared length,
+  allocating zero-initialized elements for each of the literal's own padded
+  slots; padding inside nested untyped `{…}` entries follows the untyped rule
+  above, giving unspecified runtime dimensions length `0`, §9.6.)
 - The innermost element types of supplied arrays must be identical.
   Individual literal entries use ordinary assignment conversions.
   For example, a field or local `cells [r][c]int` accepts both `[1][2]int{{1, 2}}`
@@ -2698,9 +2701,10 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
   `[n]T` (§8) the length is the entry count (for `[n]T{…}`, the outer runtime
   length expression is skipped). For `[N]T` / `buffer<T, N>`, fewer
   entries pad with zero values (for an explicitly typed array literal with inner
-  runtime dimensions such as `[2][n]int{row}`, omitted entries use the declared
-  inner runtime length(s), evaluated once per literal in source order after the
-  explicit entries and only when padding occurs, whereas untyped `{…}` padding
+  runtime dimensions such as `[2][n]int{row}`, the literal's own omitted entries
+  at its outermost static dimension use the declared inner runtime length(s),
+  evaluated once per literal in source order after the explicit entries and only
+  when such padding occurs, whereas padding inside nested untyped `{…}` entries
   leaves unspecified runtime dimensions with length `0`, §8); more entries are
   an error.
 - **Unsized buffer destination:** allocates block-scoped stack storage for the entries (§6.8).
@@ -2776,7 +2780,7 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 | `len(x)` | element count of array, dynamic array, string, map, or sized buffer expression (except calling `len` directly on a buffer parameter, §6.8); `int` |
 | `sizeof(T)` / `sizeof(expr)` | storage size in bytes (`int`), target layout with padding (bounded by `isize::MAX`); expr not evaluated; `void` is an error |
 | `zero(T)` | zero value (§7.6) |
-| `new(T)` | allocate zeroed heap storage, initialize to `zero(T)` (for runtime-sized arrays `[n]T` or nested runtime-sized arrays such as `[2][n]int`, evaluate runtime lengths once in source order per §8 and allocate/zero the elements; runtime lengths inside non-array compound types such as `new([][n]int)` are rejected per §8), return `*T` (released with `free(p)`); each call returns a distinct allocation; `void`, `array<T>`, unsized/runtime-sized/bare buffers, `[...]T`, and bare generic families rejected; allocation failure traps |
+| `new(T)` | allocate zeroed heap storage, initialize to the zero value of `T` (§7.6; for arrays with runtime dimensions at any depth such as `[n]T` or `[2][n]int`, evaluate runtime lengths once in source order per §8 and allocate/zero the elements; runtime lengths inside non-array compound types such as `new([][n]int)` are rejected per §8), return `*T` (released with `free(p)`); each call returns a distinct allocation; `void`, the literal types `array<T>` and unsized `buffer<T>` (a type parameter instantiated with `array<E>` or unsized `buffer<E>` allocates the §7.6 zero value: a length-`0` array or a `0x0` buffer), runtime-sized/bare buffers, `[...]T`, and bare generic families are rejected; allocation failure traps |
 | `make([]T)`, `make(map[K]V)` | empty dynamic array / map; other types rejected |
 | `free(x)` | release a dynamic array/string's storage, or a pointer's allocation (after releasing the pointee's owned contents, including a heap closure's environment, without following nested pointers); rejects `free(&local)` and `free(&global)`; exactly one argument |
 | `delete(m, k)` | remove map entry |
