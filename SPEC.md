@@ -170,7 +170,9 @@ source character) or the escape's value. `''` and an unterminated literal are er
   newlines; no escapes and no UTF-8 validation.
 
 The literal's value is the sequence of decoded bytes. **No terminating NUL is
-added**; write `"\0"` explicitly when a C API needs one. Both forms have type `string`.
+added**; write `"\0"` explicitly when a C API needs one without using the
+isolated NUL-terminated copy provided for `string.data` passed directly to an
+`extern` call (§11.6). Both forms have type `string`.
 
 ### 2.9 Escape sequences (strings and character literals)
 
@@ -1143,12 +1145,14 @@ other paths may still change it, and reads see the current value.
   `p->buffer<T, N>` / `p->buffer<T, n>` from a read-only pointer or unsized
   buffer (`*const U`, `*const void`, `buffer<const U>`) drops `const` (§7.5),
   and pointer/buffer reinterpretation from a read-only fixed buffer requires
-  casting to one of these first), and
+  casting to one of these first), and in pointer/buffer types
   `const` appears only right after `*` or as `buffer<const T>`'s element
-  (`[]const T` and `const const T` are errors).
+  (`[]const T` and `const const T` are errors; for `const` globals and
+  `extern const` variables see §6.16 and §11.6).
 - The address of immutable storage (§6.16) is read-only: `&Limit` is a
   `*const T`, and `Limit.data` of a const array, dynamic array, or string is a
-  `buffer<const T>`.
+  `buffer<const T>` (except that a string's `.data` passed directly as an
+  `extern` argument is `buffer<i8>`, §11.6).
 
 ### 6.5 Fixed arrays: `[N]T`, `[n]T`, `array<T>`
 
@@ -1200,7 +1204,8 @@ elements. It can grow.
   slicing, or the expression `[count]T` (a dynamic array of `count`
   zero-valued elements).
 - Fields: `.length`, `.capacity` (read-only `int`), `.size` (payload bytes),
-  `.data` (a `buffer<T>` view of the elements).
+  `.data` (a `buffer<T>` view of the elements, or `buffer<const T>` on immutable
+  or read-only storage, §6.4, §6.16).
 - Methods (not available on strings):
 
   | Method | Effect |
@@ -1743,7 +1748,8 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   length); passing either to an unsized buffer parameter or as a C variadic
   argument passes only its address (§7.2, §11.6).
 - Element types must have a fixed storage size.
-- An array's `.data` has type `buffer<T>`.
+- An array's `.data` has type `buffer<T>` (or `buffer<const T>` on immutable or
+  read-only storage, §6.4, §6.16).
 
 ### 6.9 Maps
 
@@ -2024,7 +2030,9 @@ TypeParamGroup = identifier { ',' identifier } [ Constraint ] .
   applies to all names in the group; `<T, U>` gives both `any`.
 - **Explicit type arguments are required** for generic function calls
   (`f<int>(x)`), generic method calls (`b.pair<bool>(true)`), struct literals
-  (`Box<int>{…}`), and enum construction. There is no type-argument inference.
+  (`Box<int>{…}`), and enum construction (except that generic enum construction
+  infers type arguments from a matching expected enum type, §6.10). There is no
+  other type-argument inference.
 - **Receiver type parameters**: in `func (b *Box<T>) m()`, `T` is a fresh name
   bound positionally to the receiver's type arguments, inheriting the struct's
   constraint. Receiver arguments must be fresh identifiers (not existing type
@@ -3422,9 +3430,10 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   ARM64; `@abi("transparent")` structs unwrap to their inner field's type
   before C default argument promotions).
 - `string.data` / `array.data` may be passed as a buffer argument. For strings,
-  the callee receives an isolated temporary copy, valid only during the call
-  (a deferred call copies the string when the `defer` runs), so a const or
-  read-only string's `.data` may be passed too.
+  the callee receives an isolated NUL-terminated temporary copy, valid only
+  during the call (a deferred call snapshots the string at registration and
+  passes the isolated copy when the `defer` runs), so a const or read-only
+  string's `.data` may be passed too.
 - **C variadics** (`, ...`): require at least one fixed parameter. Extra
   arguments must be scalars, pointers, `extern func` types (§6.13, passed as
   raw code pointers), buffers (excluding defined types over
