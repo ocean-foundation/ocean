@@ -3984,8 +3984,9 @@ Ocean has no garbage collector and no reference counting; ownership is static.
   undefined behavior. The programmer is responsible for avoiding both.
 - Runtime `buffer<T, n>` allocations and unsized buffer literals (typed
   `buffer<T>{…}` / `buffer<const T>{…}` or untyped `{…}` with an unsized-buffer
-  destination) evaluated inside a function body (including function literals)
-  are **block-scoped** stack views: elements of `buffer<T, n>` are
+  destination) evaluated inside a function body (including function literals,
+  but excluding expressions evaluated directly in enum fixed-variant payloads,
+  §6.10) are **block-scoped** stack views: elements of `buffer<T, n>` are
   zero-initialized (§6.8, §7.6), and the backing storage together with any owned
   elements it holds is released on block exit (or at function exit in a function
   containing `defer`; repeated evaluations in a loop do not invalidate earlier
@@ -3995,9 +3996,10 @@ Ocean has no garbage collector and no reference counting; ownership is static.
   or untyped `{…}` with an unsized-buffer destination) evaluated directly during
   package-level global initialization allocates process-lifetime storage, and
   any owned elements it holds live for the whole process (§13.2; unsized buffer
-  literals evaluated directly in enum fixed-variant payloads—even for enums
-  declared inside a function body—and bodyless `buffer<T, n>` allocations
-  outside a function body are rejected, §6.10). Returning a
+  literals and bodyless `buffer<T, n>` allocations evaluated directly in enum
+  fixed-variant payloads—even for enums declared inside a function body—as well
+  as bodyless `buffer<T, n>` allocations evaluated directly outside a function
+  body, are rejected, §6.10). Returning a
   stack buffer (`buffer<T, N>`, `buffer<T, n>`, or an unsized buffer
   literal—typed `buffer<T>{…}` / `buffer<const T>{…}` or untyped `{…}` with an
   unsized-buffer destination—evaluated inside a function body) as an
