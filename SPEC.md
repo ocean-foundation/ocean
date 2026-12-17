@@ -4338,10 +4338,15 @@ ForHeader = [ Init ] ';' [ 'defer' ] [ Expr ] ';' [ Expr ]     (* three-clause *
   cast views and `buffer<T, N>` parameters, §6.8): `for (i, v := range x)` binds
   the index (`int`) and a copy of the element (`i8` for strings); one binding
   receives only the index. Over maps: key, value (or key only). The range
-  expression is evaluated once and iterates over a snapshot of the collection,
+  expression is evaluated once. Arrays, dynamic arrays, strings, maps, and
+  fixed-size buffers (`buffer<T, N>`) iterate over a snapshot of the collection,
   so mutating, resizing, or freeing the original collection during the loop does
-  not invalidate traversal. The bindings are reset each iteration (assigning to
-  the index does not affect traversal).
+  not invalidate traversal. Runtime-sized buffers (`buffer<T, n>`, including
+  `p->buffer<T, n>` cast views) are live views over their backing storage: their
+  base address and length are captured once at loop entry, and element mutations
+  through the backing storage are visible to later iterations (freeing the
+  backing storage during the loop is invalid). The bindings are reset each
+  iteration (assigning to the index does not affect traversal).
 - Variables declared in the loop body and range bindings are fresh per
   iteration (closures capture per-iteration storage); a variable declared in
   `Init` is shared across iterations.
