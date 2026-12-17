@@ -38,6 +38,7 @@ func compositeExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     }
     if (t.kind == ast.TK.Array && t.len == -2) { err(c, n, "array<T> cannot instantiate an array; use T[n]"); return tInvalid; }
     if (t.kind == ast.TK.Family) { err(c, n, "struct literals require concrete type arguments"); return tInvalid; }
+    checkNestedRuntimeLen(c, n, t);
     return literalOf(c, n, t);
 }
 
@@ -48,7 +49,8 @@ func literalType(t *ast.Type) bool {
     u := Underlying(t);
     switch (u.kind) {
     case ast.TK.Struct, ast.TK.Dyn, ast.TK.Map: return true;
-    case ast.TK.Array, ast.TK.Buffer: return u.len >= 0 && !nilT(u.elem);
+    case ast.TK.Array: return (u.len >= 0 || u.len == -1) && !nilT(u.elem);
+    case ast.TK.Buffer: return (u.len > 0 || u.len == -2) && !nilT(u.elem);
     }
     return false;
 }
@@ -74,6 +76,7 @@ func literalOf(c *Checker, n *ast.Node, t *ast.Type) *ast.Type {
     case ast.TK.Array, ast.TK.Dyn, ast.TK.Buffer:
         if (u.kind == ast.TK.Buffer && nilT(u.elem)) { err(c, n, "zero requires a concrete buffer element type"); return tInvalid; }
         if (u.kind == ast.TK.Buffer && u.len == -1) { err(c, n, "runtime-sized buffers cannot have initializers"); return tInvalid; }
+        if (u.kind == ast.TK.Buffer && u.len == -2 && c.inFixedVariantPayload) { err(c, n, "unsized buffer literals cannot be used directly in enum fixed-variant payloads"); return tInvalid; }
 
         if (u.kind == ast.TK.Array && u.len == -2) { err(c, n, "array<T> cannot instantiate an array; use T[n]"); return tInvalid; }
         for (_, e := range n.list) {
@@ -355,7 +358,9 @@ func zeroExpr(c *Checker, n *ast.Node) *ast.Type {
     if (IsAny(t) && n.a.kind == ast.NK.Ident && n.a.name == "any") { err(c, n, "zero requires a storage type or a type parameter, not any"); return tInvalid; }
     if (t.kind == ast.TK.Buffer && nilT(t.elem)) { err(c, n, "zero requires a concrete buffer element type"); return tInvalid; }
     if (t.kind == ast.TK.Buffer && t.len == -1) { err(c, n, "zero requires a fixed-size buffer type; use buffer<T, N> or buffer<T>"); return tInvalid; }
-    if (t.kind == ast.TK.Array && (t.len == -2 || t.len == -1)) { err(c, n, "array<T> cannot instantiate an array; use T[n]"); return tInvalid; }
+    u := Underlying(t);
+    if (t.kind != ast.TK.Param && u.kind == ast.TK.Array && u.len == -2) { err(c, n, "array<T> cannot instantiate an array; use T[n]"); return tInvalid; }
+    if (hasRuntimeLength(t)) { err(c, n, "zero requires a fixed-size array or buffer type without runtime dimensions"); return tInvalid; }
     if (t.kind == ast.TK.Family) { err(c, n, "struct literals require concrete type arguments"); return tInvalid; }
     c.CheckLayoutSize(n, t);
     checkInstanceBitfields(c, n, t);
@@ -371,6 +376,7 @@ func newExpr(c *Checker, n *ast.Node) *ast.Type {
     if (t.kind == ast.TK.Void || (t.kind == ast.TK.Array && t.len < 0 && !runtimeSized) || t.kind == ast.TK.Family || (t.kind == ast.TK.Buffer && t.len <= 0)) {
         err(c, n, "new requires a storage type"); return tInvalid;
     }
+    checkNestedRuntimeLen(c, n, t);
     checkLenNodes(c, t);
     c.CheckLayoutSize(n, t);
     checkInstanceBitfields(c, n, t);
@@ -392,7 +398,10 @@ func sizeofType(c *Checker, n *ast.Node) (*ast.Type, bool) {
     if (n.kind == ast.NK.TPtr) {
         if (constTop(n.a)) return resolveTypeOrFamily(c, n), true;
         elem, ok := sizeofType(c, n.a);
-        if (ok) return PtrTo(elem), true;
+        if (ok) {
+            if (hasRuntimeLength(elem)) { err(c, n, "pointer pointee type cannot contain runtime lengths; use *array<T>"); return tInvalid, true; }
+            return PtrTo(elem), true;
+        }
         n.kind = ast.NK.Unary;
         n.op = scanner.Kind.Star;
         return tInvalid, false;
@@ -412,6 +421,8 @@ func sizeofExpr(c *Checker, n *ast.Node) *ast.Type {
     t, isType := sizeofType(c, n.a);
     if (!isType) {
         t = valueExpr(c, n.a);
+    } else {
+        checkNestedRuntimeLen(c, n, t);
     }
     if (t.kind == ast.TK.Void) err(c, n, "void has no storage size");
     if (hasInferredArray(t)) { err(c, n, "Inferred array length requires a literal body"); t = tInvalid; }
@@ -427,6 +438,7 @@ func arrayAllocExpr(c *Checker, n *ast.Node) *ast.Type {
     e := resolveTypeOrUnion(c, n.a);
     if (e.kind == ast.TK.Void) { err(c, n, "void is not an array element storage type"); return tInvalid; }
     if (hasInferredArray(e)) { err(c, n, "Inferred array length requires a literal body"); return tInvalid; }
+    if (hasRuntimeLength(e)) { err(c, n, "dynamic array allocation element type cannot contain runtime lengths; use new([n][m]T) or a local [n][m]T"); return tInvalid; }
     checkLenNodes(c, e);
     lt := expr(c, n.b, tInt);
     if (isUntyped(lt)) defaultType(c, n.b, lt);
@@ -440,13 +452,21 @@ func arrayAllocExpr(c *Checker, n *ast.Node) *ast.Type {
 
 func bufferAllocExpr(c *Checker, n *ast.Node) *ast.Type {
     if (nilN(n.a) || nilN(n.b)) { err(c, n, "Array type expression requires a literal body"); return tInvalid; }
+    if (nilF(c.fn) || c.inFixedVariantPayload) { err(c, n, "runtime-sized buffer allocations are only allowed inside a function body"); return tInvalid; }
     e := resolveTypeOrUnion(c, n.a);
     if (e.kind == ast.TK.Void) { err(c, n, "void is not a buffer element storage type"); return tInvalid; }
     if (hasInferredArray(e)) { err(c, n, "Inferred array length requires a literal body"); return tInvalid; }
+    if (hasRuntimeLength(e)) { err(c, n, "buffer element type cannot contain runtime lengths"); return tInvalid; }
     checkLenNodes(c, e);
     lt := expr(c, n.b, tInt);
     if (isUntyped(lt)) defaultType(c, n.b, lt);
     if (!IsInteger(n.b.ty) && n.b.ty.kind != ast.TK.Invalid) err(c, n.b, "invalid runtime buffer size");
+    cv, cok := constLength(c, n.b, 0);
+    if (cok && cv < 0) err(c, n, "buffer size must not be negative");
+    else {
+        l := intLiteral(c, n.b);
+        if (l.ok && l.neg) err(c, n, "buffer size must not be negative");
+    }
     n.tyAlt = e;
     t := BufferOf(e, -1);
     t.lenNode = n.b;
@@ -465,7 +485,9 @@ func funcLit(c *Checker, n *ast.Node) *ast.Type {
     f.level = nilF(c.fn) ? 1 : c.fn.level + 1;
     f.results = ft.results;
     saved := c.fn;
+    savedFixed := c.inFixedVariantPayload;
     c.fn = f;
+    c.inFixedVariantPayload = false;
     push(c);
     c.scope.isFunc = true;
     declareParams(c, n.list, n.list2, f);
@@ -473,6 +495,7 @@ func funcLit(c *Checker, n *ast.Node) *ast.Type {
     funcBody(c, n.b, f);
     pop(c);
     c.fn = saved;
+    c.inFixedVariantPayload = savedFixed;
     n.ty = ft;
     return ft;
 }
