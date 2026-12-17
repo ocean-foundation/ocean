@@ -60,34 +60,50 @@ func funcBody(c *Checker, body *ast.Node, f *FuncCtx) {
 }
 
 // predeclare makes block-level type declarations visible throughout the block.
-// Local types appearing after a block-scoped `use` are resolved in source order
-// when stmt() reaches them so they can see the `use` bindings (§4.4.1).
+// Block-scoped `use` statements appearing before any local type are resolved
+// with their statement index as `useOrder` so each local type sees only `use`
+// bindings declared before it, even across mutually referencing local types (§4.4.1).
 func predeclare(c *Checker, stmts []*ast.Node) {
-    localSyms := make([]*ast.Symbol);
-    seenUse := false;
-    for (_, st := range stmts) {
-        if (st.kind == ast.NK.Use) { seenUse = true; continue; }
+    lastLocalType := -1;
+    for (i, st := range stmts) {
         if (st.kind == ast.NK.Struct || st.kind == ast.NK.Enum || st.kind == ast.NK.Interface || st.kind == ast.NK.TypeDecl) {
-            s := newSym(c, declKind(c, st), st.name, st);
-            s.local = true; s.scope = c.scope;
-            st.sym = s;
-            declare(c, s, st);
-            if (!seenUse) localSyms.append(s);
-            else st.flag3 = true; // defer resolution until stmt() reaches this decl
+            lastLocalType = i;
         }
     }
+    if (lastLocalType < 0) return;
+    localSyms := make([]*ast.Symbol);
+    for (i, st := range stmts) {
+        if (st.kind == ast.NK.Struct || st.kind == ast.NK.Enum || st.kind == ast.NK.Interface || st.kind == ast.NK.TypeDecl) {
+            s := newSym(c, declKind(c, st), st.name, st);
+            s.local = true; s.scope = c.scope; s.useOrder = i + 1;
+            st.sym = s;
+            declare(c, s, st);
+            localSyms.append(s);
+        }
+    }
+    prevOrder := c.curDeclOrder;
+    prevScope := c.curDeclScope;
+    for (i, st := range stmts) {
+        if (i >= lastLocalType) break;
+        if (st.kind == ast.NK.Use) {
+            c.curDeclOrder = i + 1;
+            c.curDeclScope = c.scope;
+            resolveUseDecl(c, st, false, i + 1);
+            st.flag3 = true;
+        }
+    }
+    c.curDeclOrder = prevOrder;
+    c.curDeclScope = prevScope;
     prevResolving := c.resolvingDecls;
     c.resolvingDecls = true;
     for (_, s := range localSyms) resolveSymType(c, s);
-    if (!seenUse) checkValueCycles(c, localSyms);
+    checkValueCycles(c, localSyms);
     c.resolvingDecls = prevResolving;
-    if (!prevResolving && !seenUse) { flushPendingDeclChecks(c); flushPendingConstraints(c); }
-    if (!seenUse) {
-        for (_, s := range localSyms) {
-            if (!nilT(s.ty) && s.ty.kind != ast.TK.Family) {
-                c.CheckLayoutSize(s.node, s.ty);
-                checkInstanceBitfields(c, s.node, s.ty);
-            }
+    if (!prevResolving) { flushPendingDeclChecks(c); flushPendingConstraints(c); }
+    for (_, s := range localSyms) {
+        if (!nilT(s.ty) && s.ty.kind != ast.TK.Family) {
+            c.CheckLayoutSize(s.node, s.ty);
+            checkInstanceBitfields(c, s.node, s.ty);
         }
     }
 }
@@ -127,20 +143,21 @@ func stmt(c *Checker, n *ast.Node) {
     switch (n.kind) {
     case ast.NK.Block: block(c, n);
     case ast.NK.Empty:
-    case ast.NK.Use: resolveUseDecl(c, n, false, 0);
-    case ast.NK.Struct, ast.NK.Enum, ast.NK.Interface, ast.NK.TypeDecl:
-        if (nilS(n.sym)) {
-            predeclare(c, []*ast.Node{n});
-        } else if (n.flag3) {
-            s := n.sym;
-            resolveSymType(c, s);
-            checkValueCycles(c, []*ast.Symbol{s});
-            flushPendingDeclChecks(c); flushPendingConstraints(c);
-            if (!nilT(s.ty) && s.ty.kind != ast.TK.Family) {
-                c.CheckLayoutSize(s.node, s.ty);
-                checkInstanceBitfields(c, s.node, s.ty);
+    case ast.NK.Use:
+        if (n.flag3) {
+            if (len(c.indexStack) > 0) {
+                order := c.indexStack[len(c.indexStack) - 1] + 1;
+                for (_, sym := range c.scope.order) {
+                    if ((sym.kind == ast.SK.UseAlias || sym.kind == ast.SK.UseVariant) && sym.useOrder == order) {
+                        sym.useOrder = 0;
+                    }
+                }
             }
+        } else {
+            resolveUseDecl(c, n, false, 0);
         }
+    case ast.NK.Struct, ast.NK.Enum, ast.NK.Interface, ast.NK.TypeDecl:
+        if (nilS(n.sym)) predeclare(c, []*ast.Node{n});
     case ast.NK.VarDecl: localVar(c, n);
     case ast.NK.ExprStmt:
         t := expr(c, n.a, zero(*ast.Type));
