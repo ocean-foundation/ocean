@@ -92,7 +92,7 @@ func assignableNoOptWrap(c *Checker, a *ast.Type, d *ast.Type) bool {
         if (IsAny(d)) return a.kind != ast.TK.Void && a.kind != ast.TK.Tuple;
         if (IsAny(a) && !isTypeList(d)) return true;
         if (a.kind == ast.TK.Interface && !isTypeList(a) && !isTypeList(d)) return true;
-        if (a.kind == ast.TK.Interface && isTypeList(a) && !isTypeList(d)) {
+        if (isTypeList(a) && !isTypeList(d)) {
             for (i, term := range a.terms) {
                 if (i < len(a.tilde) && a.tilde[i]) return false;
                 if (!c.Implements(term, d)) return false;
@@ -145,7 +145,7 @@ func assignableNoOptWrap(c *Checker, a *ast.Type, d *ast.Type) bool {
     if (d.kind == ast.TK.Dyn && a.kind == ast.TK.Dyn) {
         // interface elements convert with a runtime conformance check (§7.2 rules 4, 10)
         if (IsInterface(a.elem) && IsInterface(d.elem)) {
-            if (isTypeList(d.elem)) return assignableNoOptWrap(c, a.elem, d.elem);
+            if (isTypeList(d.elem) || isTypeList(a.elem)) return assignableNoOptWrap(c, a.elem, d.elem);
             return true;
         }
         if (d.autoMixed && !a.autoMixed && !a.isMixed) return Identical(a.elem, d.elem);
@@ -188,35 +188,55 @@ func typeListOwnTerms(c *Checker, d *ast.Type) []TermInfo {
     return out;
 }
 
-// TypeListWidenTarget finds the first exact numeric term a value widens to (§7.3).
+func numericWidensPair(a *ast.Type, t *ast.Type) bool {
+    if (Identical(a, t)) return true;
+    if (a.kind == ast.TK.Int && t.kind == ast.TK.Int) return intFits(a, t);
+    if (a.kind == ast.TK.Float && t.kind == ast.TK.Float) return FloatWidens(a, t);
+    return false;
+}
+
+// TypeListWidenTarget finds the first exact numeric (or numeric type-param) term a value widens to (§7.3).
 func (c *Checker) TypeListWidenTarget(a *ast.Type, d *ast.Type) *ast.Type {
     dTerms := typeListOwnTerms(c, d);
+    aTerms: []*ast.Type;
     if (a.kind == ast.TK.Param) {
-        aTerms := constraintTermInfos(c, a);
-        if (len(aTerms) == 0) return zero(*ast.Type);
-        for (_, ai := range aTerms) {
+        infos := constraintTermInfos(c, a);
+        if (len(infos) == 0) return zero(*ast.Type);
+        for (_, ai := range infos) {
             if (ai.tilde || (ai.ty.kind != ast.TK.Int && ai.ty.kind != ast.TK.Float)) return zero(*ast.Type);
+            aTerms.append(ai.ty);
         }
-        for (_, entry := range dTerms) {
-            if (entry.tilde) continue;
-            t := entry.ty;
-            if (t.kind != ast.TK.Int && t.kind != ast.TK.Float) continue;
-            ok := true;
-            for (_, ai := range aTerms) {
-                if (Identical(ai.ty, t)) continue;
-                if (ai.ty.kind == ast.TK.Int && t.kind == ast.TK.Int && intFits(ai.ty, t)) continue;
-                if (ai.ty.kind == ast.TK.Float && t.kind == ast.TK.Float && FloatWidens(ai.ty, t)) continue;
-                ok = false; break;
-            }
-            if (ok) return t;
-        }
+    } else if (a.kind == ast.TK.Int || a.kind == ast.TK.Float) {
+        aTerms.append(a);
+    } else {
         return zero(*ast.Type);
     }
     for (_, entry := range dTerms) {
         if (entry.tilde) continue;
         t := entry.ty;
-        if (a.kind == ast.TK.Int && t.kind == ast.TK.Int && intFits(a, t)) return t;
-        if (a.kind == ast.TK.Float && t.kind == ast.TK.Float && FloatWidens(a, t)) return t;
+        tTerms: []*ast.Type;
+        if (t.kind == ast.TK.Param) {
+            infos := constraintTermInfos(c, t);
+            if (len(infos) == 0) continue;
+            valid := true;
+            for (_, ti := range infos) {
+                if (ti.tilde || (ti.ty.kind != ast.TK.Int && ti.ty.kind != ast.TK.Float)) { valid = false; break; }
+                tTerms.append(ti.ty);
+            }
+            if (!valid) continue;
+        } else if (t.kind == ast.TK.Int || t.kind == ast.TK.Float) {
+            tTerms.append(t);
+        } else {
+            continue;
+        }
+        ok := true;
+        for (_, at := range aTerms) {
+            for (_, tt := range tTerms) {
+                if (!numericWidensPair(at, tt)) { ok = false; break; }
+            }
+            if (!ok) break;
+        }
+        if (ok) return t;
     }
     return zero(*ast.Type);
 }
@@ -240,6 +260,9 @@ func coerce(c *Checker, n *ast.Node, d *ast.Type, at *ast.Node) bool {
         if (isTypeList(d) && !isTypeList(t) && !inTerms(c, t, d)) {
             w := c.TypeListWidenTarget(t, d);
             if (!nilT(w)) n.widenTarget = w;
+        } else if (d.kind == ast.TK.Dyn && t.kind == ast.TK.Dyn && isTypeList(d.elem) && !isTypeList(t.elem) && !inTerms(c, t.elem, d.elem)) {
+            w := c.TypeListWidenTarget(t.elem, d.elem);
+            if (!nilT(w)) n.widenTarget = w;
         }
         return checkBufferToPointer(c, n, t, d, at);
     }
@@ -248,6 +271,10 @@ func coerce(c *Checker, n *ast.Node, d *ast.Type, at *ast.Node) bool {
         if (!checkBufferToPointer(c, n, t, d, at)) return false;
         if (IsOptional(d) && len(d.args) == 1) {
             if (!checkBufferToPointer(c, n, t, d.args[0], at)) return false;
+            if (isTypeList(d.args[0]) && !isTypeList(t) && !inTerms(c, t, d.args[0])) {
+                w := c.TypeListWidenTarget(t, d.args[0]);
+                if (!nilT(w)) n.widenTarget = w;
+            }
         } else if (d.kind == ast.TK.Param) {
             for (_, ti := range constraintTermInfos(c, d)) {
                 if (IsOptional(ti.ty) && len(ti.ty.args) == 1) {
@@ -356,12 +383,29 @@ func coerceIntLitOpt(c *Checker, n *ast.Node, d *ast.Type, at *ast.Node, allowOp
     }
     u := d;
     if (isTypeList(u)) {
-        for (_, entry := range constraintTermInfos(c, u)) {
+        for (_, entry := range typeListOwnTerms(c, u)) {
             if (entry.tilde) continue;
             term := entry.ty;
             if (term.kind == ast.TK.Int && litFits(l, term.bits, term.signed)) { setLitType(c, n, term); return true; }
             if (term.kind == ast.TK.Float) { setLitType(c, n, term); return true; }
-            if (term.kind != ast.TK.Named && IsComplex(term)) { ce := ComplexElem(term); setLitType(c, n, ce); n.widenTarget = term; warnLiteralInfinity(c, at, l, ce); return true; }
+            if (term.kind != ast.TK.Named && IsComplex(term)) { ce := ComplexElem(term); setLitType(c, n, ce); n.widenTarget = term; if (ce.kind == ast.TK.Float) warnLiteralInfinity(c, at, l, ce); return true; }
+            if (term.kind == ast.TK.Param) {
+                pts := constraintTermInfos(c, term);
+                ok := len(pts) > 0;
+                for (_, pi := range pts) {
+                    if (pi.tilde || pi.ty.kind == ast.TK.Named) { ok = false; break; }
+                    if (pi.ty.kind == ast.TK.Int && !litFits(l, pi.ty.bits, pi.ty.signed)) { ok = false; break; }
+                    if (pi.ty.kind != ast.TK.Int && pi.ty.kind != ast.TK.Float && !IsComplex(pi.ty)) { ok = false; break; }
+                }
+                if (ok) {
+                    for (_, pi := range pts) {
+                        if (pi.ty.kind == ast.TK.Float) warnLiteralInfinity(c, at, l, pi.ty);
+                        else if (IsComplex(pi.ty)) warnLiteralInfinity(c, at, l, ComplexElem(pi.ty));
+                    }
+                    setLitType(c, n, term);
+                    return true;
+                }
+            }
         }
         dt := defaultLitType(l);
         setLitType(c, n, dt);
@@ -446,10 +490,23 @@ func coerceFloatLitOpt(c *Checker, n *ast.Node, d *ast.Type, at *ast.Node, allow
     }
     if (u.kind == ast.TK.Float) { setLitType(c, n, d); return true; }
     if (isTypeList(u)) {
-        for (_, entry := range constraintTermInfos(c, u)) {
+        for (_, entry := range typeListOwnTerms(c, u)) {
             term := entry.ty;
-            if (!entry.tilde && term.kind == ast.TK.Float) { setLitType(c, n, term); return true; }
-            if (!entry.tilde && term.kind != ast.TK.Named && IsComplex(term)) { setLitType(c, n, ComplexElem(term)); n.widenTarget = term; return true; }
+            if (entry.tilde) continue;
+            if (term.kind == ast.TK.Float) { setLitType(c, n, term); return true; }
+            if (term.kind != ast.TK.Named && IsComplex(term)) { setLitType(c, n, ComplexElem(term)); n.widenTarget = term; return true; }
+            if (term.kind == ast.TK.Param) {
+                pts := constraintTermInfos(c, term);
+                ok := len(pts) > 0;
+                for (_, pi := range pts) {
+                    if (pi.tilde || (pi.ty.kind != ast.TK.Float && !(pi.ty.kind != ast.TK.Named && IsComplex(pi.ty)))) { ok = false; break; }
+                }
+                if (ok) {
+                    for (_, pi := range pts) checkF32Literal(c, n, IsComplex(pi.ty) ? ComplexElem(pi.ty) : pi.ty);
+                    setLitType(c, n, term);
+                    return true;
+                }
+            }
         }
     }
     setLitType(c, n, tFloat);
@@ -461,7 +518,14 @@ func coerceFloatLitOpt(c *Checker, n *ast.Node, d *ast.Type, at *ast.Node, allow
 // setLitType assigns a concrete type to an untyped literal expression tree.
 func setLitType(c *Checker, n *ast.Node, t *ast.Type) {
     // an untyped float literal is range-checked once it has its float type
-    if (n.kind == ast.NK.FloatLit && !nilT(t) && Underlying(t).kind == ast.TK.Float && (nilT(n.ty) || n.ty.kind == ast.TK.UntypedFloat)) { n.ty = t; checkF32Literal(c, n, Underlying(t)); }
+    if (n.kind == ast.NK.FloatLit && !nilT(t) && (nilT(n.ty) || n.ty.kind == ast.TK.UntypedFloat)) {
+        if (Underlying(t).kind == ast.TK.Float) { n.ty = t; checkF32Literal(c, n, Underlying(t)); }
+        else if (t.kind == ast.TK.Param) {
+            for (_, ti := range constraintTermInfos(c, t)) {
+                if (ti.ty.kind == ast.TK.Float) checkF32Literal(c, n, ti.ty);
+            }
+        }
+    }
     n.ty = t;
     if (n.kind == ast.NK.Unary) setLitType(c, n.a, t);
     if (n.flag3 && n.kind == ast.NK.Comma) return;
