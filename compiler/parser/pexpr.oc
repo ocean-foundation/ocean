@@ -141,6 +141,15 @@ func binary1(p *Parser, minPrec int) *ast.Node {
 
 func unary(p *Parser) *ast.Node {
     k := tk(p);
+    if (k == scanner.Kind.KwTry) {
+        n := node(p, ast.NK.Try);
+        next(p);
+        p.depth++;
+        if (p.depth > 400) { err(p, "Parser nesting limit exceeded"); p.depth--; return n; }
+        n.a = unary(p);
+        p.depth--;
+        return finish(p, n);
+    }
     if (k == scanner.Kind.Minus || k == scanner.Kind.Bang || k == scanner.Kind.Tilde || k == scanner.Kind.Star ||
         k == scanner.Kind.Amp || k == scanner.Kind.PlusPlus || k == scanner.Kind.MinusMinus || k == scanner.Kind.Plus) {
         if (k == scanner.Kind.Plus) { err(p, "Unexpected '+', expected expression"); return node(p, ast.NK.Bad); }
@@ -206,7 +215,7 @@ func fixEligible(p *Parser, n *ast.Node) bool {
 }
 
 func compositeAllowed(p *Parser, n *ast.Node) bool {
-    return n.kind == ast.NK.Ident || n.kind == ast.NK.Member || n.kind == ast.NK.Inst;
+    return n.kind == ast.NK.Ident || n.kind == ast.NK.Member || n.kind == ast.NK.Inst || n.kind == ast.NK.DotVariant;
 }
 
 func postfix(p *Parser, n *ast.Node) *ast.Node {
@@ -235,7 +244,15 @@ func postfix1(p *Parser, n *ast.Node) *ast.Node {
                 a := nodeAt(p, ast.NK.Assert, n);
                 a.a = n;
                 a.line = tok(p).line; a.col = tok(p).col;
-                a.b = typeChecked(p);
+                if (is(p, scanner.Kind.Dot) && peek(p, 1) == scanner.Kind.Ident) {
+                    dv := node(p, ast.NK.DotVariant);
+                    next(p);
+                    dv.name = tok(p).text; dv.nameLine = tok(p).line; dv.nameCol = tok(p).col;
+                    next(p);
+                    a.b = finish(p, dv);
+                } else {
+                    a.b = typeChecked(p);
+                }
                 if (is(p, scanner.Kind.LBrace)) { a.flag = true; a.list = compositeBody(p); }
                 if (!accept(p, scanner.Kind.RParen)) { err(p, "Expected closing type assertion parenthesis"); return a; }
                 n = finish(p, a);
@@ -442,6 +459,41 @@ func parenType(p *Parser, k ast.NK, msg string) *ast.Node {
     return finish(p, n);
 }
 
+// trySizeofType checks whether '(' { '(' } Type { ')' } ')' follows sizeof (§3.4).
+func trySizeofType(p *Parser) bool {
+    key := trialKey(p, 5);
+    ft, fok := p.failedTrials[key];
+    if (fok && ft) return false;
+    m := save(p);
+    next(p); next(p);
+    parens := 0;
+    for (accept(p, scanner.Kind.LParen)) parens++;
+    tStart := p.pos;
+    p.trial++;
+    typ(p);
+    ok := !p.failed;
+    if (ok) {
+        for (i := 0; i < parens; i++) {
+            if (!accept(p, scanner.Kind.RParen)) { ok = false; break; }
+        }
+        if (ok) ok = is(p, scanner.Kind.RParen);
+    }
+    if (!p.failed && !ok && parens == 0 && (is(p, scanner.Kind.Star) || is(p, scanner.Kind.LBrack))) {
+        r := legacy.TypeRewrite(&p.toks, tStart, p.src.text, true);
+        if (r.ok && tStart + r.consumed < len(p.toks) && p.toks[tStart + r.consumed].kind == scanner.Kind.RParen) {
+            t0 := p.toks[tStart];
+            if ((r.kinds & legacy.PointerKind()) != 0 || peek(p, 1) == scanner.Kind.RBrack ||
+                (t0.kind == scanner.Kind.Ident && isBuiltinTypeName(t0.text) && t0.text != "string" && !isShadowed(p, t0.text))) {
+                ok = true;
+            }
+        }
+    }
+    p.trial--;
+    restore(p, m);
+    if (!ok) p.failedTrials[key] = true;
+    return ok;
+}
+
 // tryParenType checks whether '(' Type ')' follows the current name.
 func tryParenType(p *Parser) bool {
     key := trialKey(p, 2);
@@ -493,9 +545,14 @@ func primary1(p *Parser) *ast.Node {
             }
             if (name == "sizeof") {
                 n := node(p, ast.NK.Sizeof);
-                if (tryParenType(p)) {
+                if (trySizeofType(p)) {
                     next(p); next(p);
+                    parens := 0;
+                    for (accept(p, scanner.Kind.LParen)) parens++;
                     n.a = typeChecked(p);
+                    for (i := 0; i < parens; i++) {
+                        if (!accept(p, scanner.Kind.RParen)) err(p, "Expected right paren");
+                    }
                     if (!accept(p, scanner.Kind.RParen)) err(p, "Expected right paren");
                     return finish(p, n);
                 }
@@ -567,11 +624,20 @@ func primary1(p *Parser) *ast.Node {
     if (k == scanner.Kind.Float) { n := node(p, ast.NK.FloatLit); n.text = t.text; next(p); return finish(p, n); }
     if (k == scanner.Kind.Str) { n := node(p, ast.NK.StrLit); n.text = t.text; next(p); return finish(p, n); }
     if (k == scanner.Kind.KwNull) { n := node(p, ast.NK.Null); next(p); return finish(p, n); }
+    if (k == scanner.Kind.Dot && peek(p, 1) == scanner.Kind.Ident) {
+        dv := node(p, ast.NK.DotVariant);
+        next(p);
+        dv.name = tok(p).text; dv.nameLine = tok(p).line; dv.nameCol = tok(p).col;
+        next(p);
+        return finish(p, dv);
+    }
+    if (k == scanner.Kind.KwMatch) return matchExpr(p);
     if (k == scanner.Kind.LParen) {
         next(p);
         e := expr(p);
         if (!accept(p, scanner.Kind.RParen)) { err(p, "Expected right paren"); return e; }
         e.flag3 = true; // parenthesized
+        e.paren = true;
         return e;
     }
     if (k == scanner.Kind.KwExtern) {
