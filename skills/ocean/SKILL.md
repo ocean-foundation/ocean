@@ -906,7 +906,7 @@ Choose the collection explicitly; these types have different storage and APIs:
 | `[n]T` | Value array with length in its type when constant; immutable `.size` is payload bytes, `.data` exposes raw elements. |
 | `array<T>` | Length-independent array value/constraint; accepts `[n]T` of any length. |
 | `[]T` | Heap-backed dynamic array with length, capacity, and data; grows with mutation methods. |
-| `buffer<T, n>` | Raw unchecked storage with lexical length metadata; runtime `buffer<T, n>` and `buffer<T>{…}` literals are block-scoped stack views. |
+| `buffer<T, n>` | Raw unchecked storage with lexical length metadata; runtime `buffer<T, n>` and function-body `buffer<T>{…}` literals are block-scoped stack views (global-initializer `buffer<T>{…}` literals have process-lifetime storage). |
 | `buffer<T>` | Non-nullable raw pointer view, without stored length or ownership (`zero(buffer<T>)` is `0x0`; use `Optional<buffer<T>>` if nullable). |
 | `string` | Immutable heap-backed bytes; capacity equals length. |
 | `map[K]V` | Hash map with independently typed keys and values; interface sides always allow mixed concrete types. |
@@ -1006,24 +1006,28 @@ or `st->(*int)`), and an integer address casts directly to a pointer or unsized
 view (`(a + 19)->(buffer<i8>)`); for a sized view cast through a pointer or
 unsized buffer first (`(a + 48)->(*i8)->(buffer<i8, 4>)`).
 Fixed `buffer<T, N>` parameters borrow addressable mutable caller storage
-(non-addressable rvalues and map entries copy into an aligned call-scoped
-temporary; addressable read-only and unaddressable packed fields are rejected;
-`len(b)` is rejected directly on a `buffer<T, N>` parameter). A defined type
+(non-addressable rvalues—including packed fields of temporary records such as
+`P{}.buf` or `makeP().buf`—and map entries copy into an aligned call-scoped
+temporary; addressable read-only fixed buffers and unaddressable packed fields
+of addressable records are rejected; `len(b)` is rejected directly on a
+`buffer<T, N>` parameter). A defined type
 over a fixed buffer (`type MyBuf buffer<T, N>;`) is an ordinary value-copy type
 (never borrows, `len(m)` works on parameters, rejected as `extern`/`extern func`
 parameters/results, C variadic args, and `@abi("transparent")` fields).
 Runtime `buffer<T, n>` allocations (`x: buffer<T, n>;`, or bodyless
 `buffer<T, n>` expressions—which always produce a runtime-sized view even if
 `n` is constant; use `buffer<T, N>{}` for fixed) and `buffer<T>{…}` literals
-allocate block-scoped stack storage (live until block exit, or function exit
-with `defer`; repeated evaluations in a loop do not invalidate earlier live
-views in the same block). Runtime `n == 0` is permitted (unlike constant
-`buffer<T, 0>`); negative `n` traps. Runtime-sized buffers cannot have `&`
-taken or be captured by closures; binding/reassignment aliases storage and
-adopts the source's length. Returning a stack buffer as an unsized view, or
-assigning a stack buffer view to an outer-scope local or global, emits a
-compiler warning (casting to `*T` or returning `&buf` on a fixed/unsized buffer
-does not).
+evaluated inside a function body (including function literals) allocate
+block-scoped stack storage (live until block exit, or function exit with
+`defer`; repeated evaluations in a loop do not invalidate earlier live views in
+the same block). A `buffer<T>{…}` literal evaluated directly in a package-level
+global initializer has process-lifetime storage instead. Runtime `n == 0` is
+permitted (unlike constant `buffer<T, 0>`); negative `n` traps. Runtime-sized
+buffers cannot have `&` taken or be captured by closures; binding/reassignment
+aliases storage and adopts the source's length. Returning a stack buffer as an
+unsized view, or assigning a stack buffer view to an outer-scope local or
+global, emits a compiler warning (casting to `*T` or returning `&buf` on a
+fixed/unsized buffer does not).
 `new(T)` returns an explicitly managed `*T` initialized to `zero(T)`;
 `free(pointer)` releases owned contents and the allocation, without following
 pointer fields. Calling `free(&local)` or `free(&global)` is a compile error.
