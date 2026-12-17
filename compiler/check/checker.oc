@@ -738,6 +738,7 @@ func declareTypeParams(c *Checker, nodes []*ast.Node, owner *ast.Symbol) []*ast.
         }
         s := newSym(c, ast.SK.TypeParam, n.name, n);
         s.ty = ParamType(s);
+        s.defaultNode = n.b;
         n.sym = s;
         out.append(s);
     }
@@ -776,6 +777,70 @@ func constraintReaches(t *ast.Type, active *map[int]bool, seenType *map[int]bool
     return false;
 }
 
+func typeMentionsParamFrom(t *ast.Type, params []*ast.Symbol, start int) bool {
+    if (nilT(t)) return false;
+    switch (t.kind) {
+    case ast.TK.Param:
+        for (i := start; i < len(params); i++) { if (t.sym == params[i]) return true; }
+        return false;
+    case ast.TK.Ptr, ast.TK.Dyn, ast.TK.Array, ast.TK.Buffer:
+        return typeMentionsParamFrom(t.elem, params, start);
+    case ast.TK.Map:
+        return typeMentionsParamFrom(t.key, params, start) || typeMentionsParamFrom(t.elem, params, start);
+    case ast.TK.Func, ast.TK.Tuple:
+        for (_, p := range t.params) { if (typeMentionsParamFrom(p, params, start)) return true; }
+        for (_, r := range t.results) { if (typeMentionsParamFrom(r, params, start)) return true; }
+        return false;
+    case ast.TK.Struct, ast.TK.Enum:
+        for (_, a := range t.args) { if (typeMentionsParamFrom(a, params, start)) return true; }
+        return false;
+    case ast.TK.Interface:
+        for (_, a := range t.args) { if (typeMentionsParamFrom(a, params, start)) return true; }
+        if (nilS(t.sym)) {
+            for (_, m := range t.methods) { if (typeMentionsParamFrom(m.ty, params, start)) return true; }
+            for (_, term := range t.terms) { if (typeMentionsParamFrom(term, params, start)) return true; }
+        }
+        return false;
+    case ast.TK.Union:
+        for (_, term := range t.terms) { if (typeMentionsParamFrom(term, params, start)) return true; }
+        return false;
+    }
+    return false;
+}
+
+func allParamsDefaulted(params []*ast.Symbol) bool {
+    if (len(params) == 0) return false;
+    for (_, p := range params) {
+        if (nilN(p.defaultNode) && nilT(p.defaultType)) return false;
+    }
+    return true;
+}
+
+func completeTypeArgs(c *Checker, at *ast.Node, params []*ast.Symbol, supplied []*ast.Type) ([]*ast.Type, bool) {
+    if (len(supplied) > len(params)) {
+        err(c, at, "type argument count mismatch");
+        return supplied, false;
+    }
+    if (len(supplied) == len(params)) return supplied, true;
+    resolveConstraints(c, params);
+    out := make([]*ast.Type);
+    for (_, a := range supplied) out.append(a);
+    for (i := len(supplied); i < len(params); i++) {
+        p := params[i];
+        if (nilT(p.defaultType)) {
+            err(c, at, "type argument count mismatch");
+            return out, false;
+        }
+        if (p.defaultType.kind == ast.TK.Invalid) {
+            out.append(tInvalid);
+            continue;
+        }
+        env := makeEnv(params[0:i], out);
+        out.append(Subst(p.defaultType, env));
+    }
+    return out, true;
+}
+
 func resolveConstraints(c *Checker, params []*ast.Symbol) {
     for (_, s := range params) {
         if (!nilT(s.constraint) || s.state == 1) continue;
@@ -793,6 +858,59 @@ func resolveConstraints(c *Checker, params []*ast.Symbol) {
         if (constraintReaches(s.constraint, &active, &seenType)) {
             err(c, s.node, "cyclic type constraint: " + s.name);
             s.constraint = tAny;
+        }
+    }
+    firstDef := -1;
+    for (i, s := range params) {
+        if (nilN(s.defaultNode)) continue;
+        if (firstDef < 0) firstDef = i;
+        if (s.defaultState == 2) continue;
+        if (s.defaultState == 1) {
+            err(c, s.defaultNode, "cyclic type parameter default: " + s.name);
+            s.defaultType = tInvalid;
+            s.defaultState = 2;
+            continue;
+        }
+        s.defaultState = 1;
+        dt := resolveType(c, s.defaultNode);
+        if (dt.kind == ast.TK.Void) { err(c, s.defaultNode, "void is not a valid type argument"); dt = tInvalid; }
+        if (dt.kind == ast.TK.Family) { err(c, s.defaultNode, "incomplete generic type cannot be a default type argument"); dt = tInvalid; }
+        declRuntimeSize(c, s.defaultNode, dt);
+        if (hasInferredArray(dt)) { err(c, s.defaultNode, "Inferred array length requires a literal body"); dt = tInvalid; }
+        if (dt.kind != ast.TK.Invalid && typeMentionsParamFrom(dt, params, i)) {
+            err(c, s.defaultNode, "type parameter default cannot reference itself or a later type parameter: " + s.name);
+            dt = tInvalid;
+        }
+        s.defaultType = dt;
+        s.defaultState = 2;
+    }
+    if (firstDef >= 0) {
+        // Validate every possible cut k in [firstDef, len(params)-1] (§6.15).
+        for (k := firstDef; k < len(params); k++) {
+            completed := make([]*ast.Type);
+            for (i := 0; i < k; i++) completed.append(params[i].ty);
+            ok := true;
+            for (j := k; j < len(params); j++) {
+                dt := params[j].defaultType;
+                if (nilT(dt) || dt.kind == ast.TK.Invalid) { ok = false; break; }
+                env := makeEnv(params[0:j], completed);
+                completed.append(Subst(dt, env));
+            }
+            if (!ok) continue;
+            if (c.resolvingDecls) {
+                pc: PendingConstraint;
+                pc.at = params[k].defaultNode; pc.params = params; pc.args = completed;
+                c.pendingConstraints.append(pc);
+            } else {
+                env := makeEnv(params, completed);
+                for (j := k; j < len(params); j++) {
+                    cons := Subst(params[j].constraint, env);
+                    if (!satisfies(c, completed[j], cons)) {
+                        err(c, params[j].defaultNode, "default type argument for " + params[j].name + " does not satisfy its constraint");
+                        break;
+                    }
+                }
+            }
         }
     }
 }
