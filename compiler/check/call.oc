@@ -51,7 +51,7 @@ func checkArgs(c *Checker, n *ast.Node, ft *ast.Type, args []*ast.Node, spread b
                 if (!ft.variadic || i < len(ft.params)) { err(c, a, "expanded argument requires an Ocean variadic function and its fixed parameters"); continue; }
                 ut := Underlying(t);
                 if (ut.kind != ast.TK.Dyn && ut.kind != ast.TK.Array) { err(c, a, "expanded argument must be an array"); continue; }
-                checkCVariadic(c, a, ut.elem);
+                checkCVariadic(c, a, ut.elem, true);
                 continue;
             }
             if (!ft.variadic) { err(c, a, "expanded argument requires an Ocean variadic function and its fixed parameters"); continue; }
@@ -75,12 +75,11 @@ func argCheckOne(c *Checker, a *ast.Node, ft *ast.Type, i int, isExtern bool, pr
             if (!prechecked) expr(c, a, params[i]);
             c.cDataOK = saved;
             coerce(c, a, params[i], a);
-            checkPackedSizedArg(c, a, params[i]);
-            checkConstSizedArg(c, a, params[i]);
+            checkSizedBufArg(c, a, params[i], true);
             checkExternArg(c, a, params[i]);
         } else {
             t := prechecked ? defaultType(c, a, a.ty) : valueExpr(c, a);
-            checkCVariadic(c, a, t);
+            checkCVariadic(c, a, t, false);
         }
         return;
     }
@@ -98,26 +97,33 @@ func argCheckOne(c *Checker, a *ast.Node, ft *ast.Type, i int, isExtern bool, pr
         return;
     }
     coerce(c, a, pt, a);
-    if (!(ft.variadic && i >= len(params) - 1)) checkPackedSizedArg(c, a, pt);
+    if (!(ft.variadic && i >= len(params) - 1)) checkSizedBufArg(c, a, pt, false);
 }
 
-// checkPackedSizedArg rejects a sized buffer stored below its alignment (in a
-// packed field) passed to a sized buffer parameter: the parameter borrows the
-// caller's storage, and the callee would access it at a misaligned address.
-func checkPackedSizedArg(c *Checker, a *ast.Node, pt *ast.Type) {
-    if (nilT(pt)) return;
-    p := paramBound(pt);
-    if (!isDirectFixedBuf(p)) return;
-    if (lf := lowField(c, a); lf != "") err(c, a, "cannot pass a buffer in packed field " + lf + " to a sized buffer parameter, which borrows its storage; copy it to a local first");
-}
-
-// checkConstSizedArg rejects const sized-buffer storage passed to a C sized
-// buffer parameter with mutable elements: C receives a pointer to the
-// caller's storage and may write through it (§11.4).
-func checkConstSizedArg(c *Checker, a *ast.Node, pt *ast.Type) {
-    if (nilT(pt)) return;
-    if (!isDirectFixedBuf(pt) || IsReadOnly(pt)) return;
-    if (constPath(a)) err(c, a, "cannot pass " + constRoot(a) + " to a C parameter of type " + TypeString(pt) + ", which C may write through; copy it first");
+// checkSizedBufArg enforces §6.8 borrowing restrictions (const/read-only and
+// packed-field checks) for both Ocean and C fixed-buffer parameters.
+// Non-addressable rvalues and map entries copy into an aligned call-scoped
+// temporary and are always permitted. Inside a generic body, an argument of
+// type-parameter type T passed to a parameter whose substituted type is a type
+// parameter in scope also copies on buffer<E, N> specialization.
+func checkSizedBufArg(c *Checker, a *ast.Node, pt *ast.Type, isExtern bool) {
+    if (nilT(pt) || IsReadOnly(pt)) return;
+    at := a.ty;
+    if (nilT(at) || at.kind == ast.TK.Invalid) return;
+    enforce := false;
+    if (isDirectFixedBuf(at)) {
+        enforce = isDirectFixedBuf(paramBound(pt));
+    } else if (at.kind == ast.TK.Param) {
+        enforce = isDirectFixedBuf(pt);
+    }
+    if (!enforce || !isAddressableStorage(a)) return;
+    if (lf := lowField(c, a); lf != "") {
+        err(c, a, "cannot pass a buffer in packed field " + lf + " to a sized buffer parameter, which borrows its storage; copy it to a local first");
+    }
+    if (constPath(a)) {
+        if (isExtern) err(c, a, "cannot pass " + constRoot(a) + " to a C parameter of type " + TypeString(pt) + ", which C may write through; copy it first");
+        else err(c, a, "cannot pass " + constRoot(a) + " to a sized buffer parameter of type " + TypeString(pt) + ", which borrows its storage; copy it first");
+    }
 }
 
 func checkExternArg(c *Checker, a *ast.Node, param *ast.Type) {
@@ -126,9 +132,15 @@ func checkExternArg(c *Checker, a *ast.Node, param *ast.Type) {
     if (!nilT(t) && Underlying(t).kind == ast.TK.Int && Underlying(t).bits > 64) err(c, a, "integers wider than 64 bits require an explicit narrowing cast for C interoperability");
 }
 
-func checkCVariadic(c *Checker, a *ast.Node, t *ast.Type) {
+func checkCVariadic(c *Checker, a *ast.Node, t *ast.Type, isSpread bool) {
     eff := UnwrapTransparent(c, t);
     u := Underlying(eff);
+    if (u.kind == ast.TK.Param) {
+        terms := constraintTermInfos(c, u);
+        if (len(terms) == 0) { err(c, a, "C variadic arguments must be scalars, pointers, or C-compatible structs"); return; }
+        for (_, ti := range terms) checkCVariadic(c, a, ti.ty, isSpread);
+        return;
+    }
     if (u.kind == ast.TK.Int && u.bits > 64) { err(c, a, "integers wider than 64 bits require an explicit narrowing cast for C interoperability"); return; }
     if (u.kind == ast.TK.Float) { checkCFloat(c, a, eff); return; }
     if (u.kind == ast.TK.Int || u.kind == ast.TK.Bool || u.kind == ast.TK.Ptr) return;
@@ -137,7 +149,7 @@ func checkCVariadic(c *Checker, a *ast.Node, t *ast.Type) {
             err(c, a, TypeString(t) + " cannot be a C variadic argument: defined types over fixed buffers are value types, not C pointers; cast to the underlying buffer type or pass a pointer instead");
             return;
         }
-        if (u.len > 0) {
+        if (u.len > 0 && !isSpread && isAddressableStorage(a)) {
             if (constPath(a)) err(c, a, "cannot pass " + constRoot(a) + " as a C variadic argument; copy it or pass a const pointer");
             if (lf := lowField(c, a); lf != "") err(c, a, "cannot use a buffer in packed field " + lf + " as a pointer or unsized buffer");
         }

@@ -45,21 +45,64 @@ func argValues(g *Gen, n *ast.Node, ft *ast.Type) []V {
     return out;
 }
 
+// isBorrowableFixedBuf reports whether n denotes addressable storage that
+// a sized buffer parameter or direct C variadic may borrow directly (rather
+// than copying into an aligned call-scoped temporary).
+func isBorrowableFixedBuf(g *Gen, n *ast.Node) bool {
+    if (nilN(n)) return false;
+    switch (n.kind) {
+    case ast.NK.Comma:
+        if (len(n.list) > 0) return isBorrowableFixedBuf(g, n.list[len(n.list) - 1]);
+        return false;
+    case ast.NK.Ident:
+        return n.sem == ast.Sem.LocalVar || n.sem == ast.Sem.GlobalVar;
+    case ast.NK.ExternRef:
+        return n.sem == ast.Sem.ExternGlobal;
+    case ast.NK.Member:
+        if (n.sem == ast.Sem.PkgMember && !nilS(n.sym) && n.sym.kind == ast.SK.Var) return true;
+        if (n.sem == ast.Sem.Field || n.sem == ast.Sem.EnumRecordField) {
+            bt := typeOf(g, n.a);
+            if (!nilT(bt) && under(bt).kind == ast.TK.Ptr) return true;
+            return isBorrowableFixedBuf(g, n.a);
+        }
+        return false;
+    case ast.NK.Index:
+        at := typeOf(g, n.a);
+        if (!nilT(at)) {
+            u := under(at);
+            if (u.kind == ast.TK.Map) return false;
+            if (u.kind == ast.TK.Ptr || (u.kind == ast.TK.Buffer && u.len <= 0) || u.kind == ast.TK.Dyn || (u.kind == ast.TK.Array && u.len < 0)) return true;
+        }
+        return isBorrowableFixedBuf(g, n.a);
+    case ast.NK.Cast:
+        return !nilT(n.ty) && sub(g, n.ty).kind == ast.TK.Buffer && sub(g, n.ty).len > 0 && n.flag2;
+    case ast.NK.Unary:
+        return n.op == scanner.Kind.Star;
+    }
+    return false;
+}
+
 // argValue evaluates one argument. Sized buffers are raw storage passed by
-// address (the callee aliases the caller's elements); others are owned copies.
-// Const storage is passed as a copy, since the callee may write its buffer
-// and the caller can never see a const change. The checker rejects a buffer
-// in a packed field below its alignment, so the address is always aligned.
+// address (the callee aliases the caller's elements for addressable non-const
+// aligned storage); non-addressable rvalues, map entries, and generic
+// read-only/packed storage copy into an aligned call-scoped temporary (§6.8).
 func argValue(g *Gen, a *ast.Node, pt *ast.Type) V {
     if (isSizedBuffer(pt)) {
         v: V;
-        lvalue := isLvalue(a);
-        if (lvalue) v = mkV(addrOf(g, a), pt);
-        else v = genExpr(g, a);
-        if (isLow(g, v.r) && alignOf(g, pt) > 1) {
-            fail(g, a, "cannot pass a buffer in a packed field to a sized buffer parameter, which borrows its storage; copy it to a local first");
+        borrow := isBorrowableFixedBuf(g, a) && !check.ConstPath(a);
+        if (borrow && isLvalue(a)) {
+            v = mkV(addrOf(g, a), pt);
+            if (isLow(g, v.r) && alignOf(g, pt) > 1) v = copyV(g, v);
+        } else if (borrow) {
+            v = genExpr(g, a);
+            if (isLow(g, v.r) && alignOf(g, pt) > 1) v = copyV(g, v);
+        } else {
+            v = genExpr(g, a);
+            if (!v.fresh || (isLow(g, v.r) && alignOf(g, pt) > 1)) {
+                v.fresh = false;
+                v = copyV(g, v);
+            }
         }
-        if (lvalue && check.ConstPath(a)) v = copyV(g, v);
         v.borrowed = true;
         return v;
     }
@@ -423,12 +466,14 @@ func cCallArgs(g *Gen, n *ast.Node, ft *ast.Type, sig *CSig) (string, *CDups) {
                 args += cArgText(g, sig.params[i], mkV(r, ft.params[i]));
                 continue;
             }
-            v = conv(g, genExpr(g, a), ft.params[i]);
+            if (isSizedBuffer(ft.params[i])) v = argValue(g, a, ft.params[i]);
+            else v = conv(g, genExpr(g, a), ft.params[i]);
             if (args != "") args += ", ";
             args += cArgText(g, sig.params[i], v);
             continue;
         }
         if (stringData(g, a)) v = mkV(cdupPush(g, dups, genExpr(g, a.a)), typeOf(g, a));   // a scratch copy, as for fixed arguments
+        else if (isSizedBuffer(typeOf(g, a))) v = argValue(g, a, typeOf(g, a));
         else v = genExpr(g, a);
         if (args != "") args += ", ";
         args += cExtraArg(g, v, &gpr, &fpr);
@@ -505,7 +550,11 @@ func ffiCapture(g *Gen, n *ast.Node, deferred bool) ([]V, *CDups) {
             out.append(mkV(cdupPush(g, dups, sv), ft.params[i]));
             continue;
         }
-        if (deferred && isSizedBuffer(ft.params[i])) { out.append(deferredSizedArg(g, a, ft.params[i])); continue; }
+        if (isSizedBuffer(ft.params[i])) {
+            if (deferred) out.append(deferredSizedArg(g, a, ft.params[i]));
+            else out.append(argValue(g, a, ft.params[i]));
+            continue;
+        }
         v := conv(g, genExpr(g, a), ft.params[i]);
         // Snapshot by-value structs before evaluating later arguments.
         // A fixed buffer is passed as a pointer to its original storage.
@@ -548,6 +597,11 @@ func ffiCapture(g *Gen, n *ast.Node, deferred bool) ([]V, *CDups) {
             for (sv.t.kind == ast.TK.Ptr) sv = load(g, sv.t.elem, sv.r);
             if (deferred) ev = sv;   // copy the string when the defer runs
             else ev = mkV(cdupPush(g, dups, sv), typeOf(g, a));   // a scratch copy
+        } else if (isSizedBuffer(typeOf(g, a))) {
+            at := typeOf(g, a);
+            bvArg := deferred ? deferredSizedArg(g, a, at) : argValue(g, a, at);
+            if (!deferred || (bvArg.borrowed && !bvArg.fresh)) ev = mkV(bvArg.r, check.TVoidPtr());
+            else ev = bvArg;
         } else ev = genExpr(g, a);
         bv := copyV(g, conv(g, ev, anyT));
         slot := tmp(g);
