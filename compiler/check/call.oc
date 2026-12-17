@@ -28,7 +28,8 @@ func checkArgs(c *Checker, n *ast.Node, ft *ast.Type, args []*ast.Node, spread b
             for (i, r := range t.results) {
                 pt := zero(*ast.Type);
                 if (ft.variadic && i >= len(params) - 1) pt = params[len(params) - 1].elem; else pt = params[i];
-                if (!c.Assignable(r, pt)) mismatch(c, args[0], pt, r);
+                if (bufferAsPointer(r, pt)) err(c, args[0], "cannot use a non-addressable fixed buffer as a pointer or unsized buffer");
+                else if (!c.Assignable(r, pt)) mismatch(c, args[0], pt, r);
             }
             n.flag2 = true;
             return;
@@ -51,7 +52,7 @@ func checkArgs(c *Checker, n *ast.Node, ft *ast.Type, args []*ast.Node, spread b
                 if (!ft.variadic || i < len(ft.params)) { err(c, a, "expanded argument requires an Ocean variadic function and its fixed parameters"); continue; }
                 ut := Underlying(t);
                 if (ut.kind != ast.TK.Dyn && ut.kind != ast.TK.Array) { err(c, a, "expanded argument must be an array"); continue; }
-                checkCVariadic(c, a, ut.elem);
+                checkCVariadic(c, a, ut.elem, true, false);
                 continue;
             }
             if (!ft.variadic) { err(c, a, "expanded argument requires an Ocean variadic function and its fixed parameters"); continue; }
@@ -75,12 +76,11 @@ func argCheckOne(c *Checker, a *ast.Node, ft *ast.Type, i int, isExtern bool, pr
             if (!prechecked) expr(c, a, params[i]);
             c.cDataOK = saved;
             coerce(c, a, params[i], a);
-            checkPackedSizedArg(c, a, params[i]);
-            checkConstSizedArg(c, a, params[i]);
+            checkSizedBufArg(c, a, params[i], true);
             checkExternArg(c, a, params[i]);
         } else {
             t := prechecked ? defaultType(c, a, a.ty) : valueExpr(c, a);
-            checkCVariadic(c, a, t);
+            checkCVariadic(c, a, t, false, false);
         }
         return;
     }
@@ -98,27 +98,36 @@ func argCheckOne(c *Checker, a *ast.Node, ft *ast.Type, i int, isExtern bool, pr
         return;
     }
     coerce(c, a, pt, a);
-    if (!(ft.variadic && i >= len(params) - 1)) checkPackedSizedArg(c, a, pt);
+    if (!(ft.variadic && i >= len(params) - 1)) checkSizedBufArg(c, a, pt, false);
 }
 
-// checkPackedSizedArg rejects a sized buffer stored below its alignment (in a
-// packed field) passed to a sized buffer parameter: the parameter borrows the
-// caller's storage, and the callee would access it at a misaligned address.
-func checkPackedSizedArg(c *Checker, a *ast.Node, pt *ast.Type) {
-    if (nilT(pt)) return;
-    pu := Underlying(paramBound(pt));
-    if (pu.kind != ast.TK.Buffer || pu.len <= 0) return;
-    if (lf := lowField(c, a); lf != "") err(c, a, "cannot pass a buffer in packed field " + lf + " to a sized buffer parameter, which borrows its storage; copy it to a local first");
-}
-
-// checkConstSizedArg rejects const sized-buffer storage passed to a C sized
-// buffer parameter with mutable elements: C receives a pointer to the
-// caller's storage and may write through it (§11.4).
-func checkConstSizedArg(c *Checker, a *ast.Node, pt *ast.Type) {
-    if (nilT(pt)) return;
-    pu := Underlying(pt);
-    if (pu.kind != ast.TK.Buffer || pu.len <= 0 || IsReadOnly(pt)) return;
-    if (constPath(a)) err(c, a, "cannot pass " + constRoot(a) + " to a C parameter of type " + TypeString(pt) + ", which C may write through; copy it first");
+// checkSizedBufArg enforces §6.8 borrowing restrictions (const/read-only and
+// packed-field checks) for both Ocean and C fixed-buffer parameters.
+// Non-addressable rvalues and map entries copy into an aligned call-scoped
+// temporary and are always permitted. Inside a generic body, an argument of
+// type-parameter type T passed to a parameter whose substituted type is a type
+// parameter in scope also copies on buffer<E, N> specialization.
+func checkSizedBufArg(c *Checker, a *ast.Node, pt *ast.Type, isExtern bool) {
+    if (nilT(pt) || IsReadOnly(pt)) return;
+    at := a.ty;
+    if (nilT(at) || at.kind == ast.TK.Invalid) return;
+    enforce := false;
+    if (isDirectFixedBuf(at)) {
+        enforce = isDirectFixedBuf(paramBound(pt));
+    } else if (at.kind == ast.TK.Param) {
+        if (pt.kind == ast.TK.Param) { a.copyGenericBufArg = true; return; }
+        enforce = isDirectFixedBuf(pt);
+    }
+    if (!enforce || !isAddressableStorage(c, a)) return;
+    lf := at.kind == ast.TK.Param ? packedFieldName(c, a) : lowField(c, a);
+    if (lf == "") lf = lowField(c, a);
+    if (lf != "") {
+        err(c, a, "cannot pass a buffer in packed field " + lf + " to a sized buffer parameter, which borrows its storage; copy it to a local first");
+    }
+    if (constPath(a)) {
+        if (isExtern) err(c, a, "cannot pass " + constRoot(a) + " to a C parameter of type " + TypeString(pt) + ", which C may write through; copy it first");
+        else err(c, a, "cannot pass " + constRoot(a) + " to a sized buffer parameter of type " + TypeString(pt) + ", which borrows its storage; copy it first");
+    }
 }
 
 func checkExternArg(c *Checker, a *ast.Node, param *ast.Type) {
@@ -127,14 +136,31 @@ func checkExternArg(c *Checker, a *ast.Node, param *ast.Type) {
     if (!nilT(t) && Underlying(t).kind == ast.TK.Int && Underlying(t).bits > 64) err(c, a, "integers wider than 64 bits require an explicit narrowing cast for C interoperability");
 }
 
-func checkCVariadic(c *Checker, a *ast.Node, t *ast.Type) {
+func checkCVariadic(c *Checker, a *ast.Node, t *ast.Type, isSpread bool, fromParam bool) {
     eff := UnwrapTransparent(c, t);
     u := Underlying(eff);
+    if (u.kind == ast.TK.Param) {
+        if (!isSpread) a.copyGenericBufArg = true;
+        terms := constraintTermInfos(c, u);
+        if (len(terms) == 0) { err(c, a, "C variadic arguments must be scalars, pointers, or C-compatible structs"); return; }
+        for (_, ti := range terms) {
+            if (isTildeFixedBuf(ti)) {
+                err(c, a, TypeString(t) + " cannot be a C variadic argument: defined types over fixed buffers are value types, not C pointers; cast to the underlying buffer type or pass a pointer instead");
+                return;
+            }
+            checkCVariadic(c, a, ti.ty, isSpread, true);
+        }
+        return;
+    }
     if (u.kind == ast.TK.Int && u.bits > 64) { err(c, a, "integers wider than 64 bits require an explicit narrowing cast for C interoperability"); return; }
     if (u.kind == ast.TK.Float) { checkCFloat(c, a, eff); return; }
     if (u.kind == ast.TK.Int || u.kind == ast.TK.Bool || u.kind == ast.TK.Ptr) return;
     if (u.kind == ast.TK.Buffer) {
-        if (u.len > 0) {
+        if (isNamedFixedBuf(eff)) {
+            err(c, a, TypeString(t) + " cannot be a C variadic argument: defined types over fixed buffers are value types, not C pointers; cast to the underlying buffer type or pass a pointer instead");
+            return;
+        }
+        if (u.len > 0 && !isSpread && !fromParam && isAddressableStorage(c, a)) {
             if (constPath(a)) err(c, a, "cannot pass " + constRoot(a) + " as a C variadic argument; copy it or pass a const pointer");
             if (lf := lowField(c, a); lf != "") err(c, a, "cannot use a buffer in packed field " + lf + " as a pointer or unsized buffer");
         }
@@ -306,7 +332,12 @@ func receiverOK(c *Checker, recv *ast.Node, m *ast.Symbol) {
         if (IsReadOnly(memberPtr(t))) err(c, recv, "pointer method " + m.name + " cannot be called through a " + TypeString(memberPtr(t)));
         return;
     }
-    if (constPath(recv)) { err(c, recv, "pointer method " + m.name + " cannot be called on " + constRoot(recv)); return; }
+    if (constPath(recv)) {
+        root := constRoot(recv);
+        if (root == "immutable struct parameter or field") err(c, recv, "pointer receiver cannot borrow an immutable value");
+        else err(c, recv, "pointer method " + m.name + " cannot be called on " + root);
+        return;
+    }
     lf := lowField(c, recv);
     if (lf != "") { err(c, recv, "pointer method " + m.name + " cannot be called on packed field " + lf); return; }
     switch (recv.kind) {
@@ -319,7 +350,7 @@ func receiverOK(c *Checker, recv *ast.Node, m *ast.Symbol) {
         if (!nilT(recv.a.ty)) {
             au := Underlying(paramBound(recv.a.ty));
             if (au.kind == ast.TK.Map) { err(c, recv, "cannot take the address of a map entry"); return; }
-            if (au.kind == ast.TK.Buffer || au.kind == ast.TK.Ptr) return;
+            if (au.kind == ast.TK.Ptr || (au.kind == ast.TK.Buffer && au.len <= 0)) return;
         }
         receiverOK(c, recv.a, m);
         return;
@@ -340,6 +371,8 @@ func receiverOK(c *Checker, recv *ast.Node, m *ast.Symbol) {
             receiverOK(c, recv.a, m);
             return;
         }
+    case ast.NK.Cast:
+        if (recv.flag2 && allDirectFixedBuf(c, recv.ty)) return;
     case ast.NK.Unary:
         if (recv.op == scanner.Kind.Star) return;
     }
@@ -545,8 +578,8 @@ func builtinCall(c *Checker, n *ast.Node, name string) *ast.Type {
         t := valueExpr(c, n.list[0]);
         u := Underlying(t);
         if (u.kind == ast.TK.Array || u.kind == ast.TK.Dyn || u.kind == ast.TK.String || u.kind == ast.TK.Map) return tInt;
-        // a sized buffer parameter is a view of the caller's storage
-        if (u.kind == ast.TK.Buffer && u.len > 0 && n.list[0].kind == ast.NK.Ident && !nilS(n.list[0].sym) && n.list[0].sym.param) { err(c, n, "len requires an array, dynamic array, string, or buffer with known length"); return tInt; }
+        // a sized buffer parameter is a view of the caller's storage (defined types like MyBuf pass by value copy)
+        if (t.kind == ast.TK.Buffer && t.len > 0 && n.list[0].kind == ast.NK.Ident && !nilS(n.list[0].sym) && n.list[0].sym.param) { err(c, n, "len requires an array, dynamic array, string, or buffer with known length"); return tInt; }
         if (u.kind == ast.TK.Buffer && (u.len > 0 || u.len == -1)) return tInt;
         if (u.kind == ast.TK.Param && supportsLen(c, u)) return tInt;
         if (t.kind != ast.TK.Invalid) err(c, n, "len requires an array, dynamic array, string, or buffer with known length");
@@ -859,14 +892,18 @@ func dataAssign(c *Checker, n *ast.Node, target *ast.Node) *ast.Type {
                 err(c, v, "array data literal type must be an array or buffer");
             } else {
                 checkLenNodes(c, lt);
-                ult := Underlying(lt);
-                if (ult.kind != ast.TK.Array && ult.kind != ast.TK.Dyn && ult.kind != ast.TK.Buffer) {
+                checkNestedRuntimeLen(c, v, lt);
+                badPrefix := lt.kind == ast.TK.Named ||
+                    (lt.kind != ast.TK.Array && lt.kind != ast.TK.Dyn && lt.kind != ast.TK.Buffer) ||
+                    (lt.kind == ast.TK.Array && lt.len == -2) ||
+                    (lt.kind == ast.TK.Buffer && (nilT(lt.elem) || lt.len == -1));
+                if (badPrefix) {
                     err(c, v, "array data literal type must be an array or buffer");
-                } else if (!nilT(ult.elem) && !Identical(ult.elem, u.elem)) {
+                } else if (!Identical(lt.elem, u.elem)) {
                     mismatch(c, v, DynOf(u.elem), lt);
                 } else if (u.kind == ast.TK.Array && u.len >= 0 && len(v.list) > u.len) {
                     err(c, v, "too many array literal entries");
-                } else if ((ult.kind == ast.TK.Array || ult.kind == ast.TK.Buffer) && ult.len >= 0 && len(v.list) > ult.len) {
+                } else if ((lt.kind == ast.TK.Array || lt.kind == ast.TK.Buffer) && lt.len >= 0 && len(v.list) > lt.len) {
                     err(c, v, "too many array literal entries");
                 }
             }
@@ -879,9 +916,19 @@ func dataAssign(c *Checker, n *ast.Node, target *ast.Node) *ast.Type {
     }
     vt := valueExpr(c, v);
     if (vt.kind == ast.TK.Invalid) return tVoid;
-    uv := Underlying(vt);
-    if (uv.kind != ast.TK.Buffer || nilT(uv.elem)) { err(c, n, "array.data assignment requires a buffer or composite literal"); return tVoid; }
-    if (!Identical(uv.elem, u.elem)) mismatch(c, v, BufferOf(u.elem, -2), vt);
+    if (!c.Assignable(vt, ConstBufferOf(u.elem))) {
+        uv := Underlying(vt);
+        if (uv.kind != ast.TK.Buffer || nilT(uv.elem) || isNamedFixedBuf(vt)) {
+            err(c, n, "array.data assignment requires a buffer or composite literal");
+        } else {
+            mismatch(c, v, ConstBufferOf(u.elem), vt);
+        }
+        return tVoid;
+    }
+    if (admitsDirectFixedBuf(c, vt)) {
+        if (lowField(c, v) != "") err(c, n, "cannot use a buffer in packed field " + lowField(c, v) + " as a pointer or unsized buffer");
+        else if (!isAddressableStorage(c, v)) err(c, n, "cannot use a non-addressable fixed buffer in array.data assignment");
+    }
     return tVoid;
 }
 
@@ -901,7 +948,11 @@ func multiAssign(c *Checker, n *ast.Node) {
     if (len(values) == 1 && len(targets) > 1) {
         vt := multiValue(c, n, values[0], len(targets));
         if (vt.kind != ast.TK.Tuple) return;
-        for (i, r := range vt.results) { if (!nilT(tts[i]) && !c.Assignable(r, tts[i])) mismatch(c, n, tts[i], r); }
+        for (i, r := range vt.results) {
+            if (nilT(tts[i])) continue;
+            if (bufferAsPointer(r, tts[i])) err(c, n, "cannot use a non-addressable fixed buffer as a pointer or unsized buffer");
+            else if (!c.Assignable(r, tts[i])) mismatch(c, n, tts[i], r);
+        }
         for (_, t := range targets) freedReassign(c, t);
         return;
     }

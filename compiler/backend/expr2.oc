@@ -55,7 +55,8 @@ func genI64Index(g *Gen, n *ast.Node) V {
 func indexBaseMode(g *Gen, n *ast.Node, readOnly bool) V {
     bt := typeOf(g, n.a);
     u := under(bt);
-    if (u.kind == ast.TK.Array && u.len >= 0 && isLvalue(n.a)) return mkV(addrOfMode(g, n.a, readOnly), bt);
+    if (u.kind == ast.TK.Array && u.len >= 0 && isLvalue(g, n.a)) return mkV(addrOfMode(g, n.a, readOnly), bt);
+    if (u.kind == ast.TK.Buffer && u.len > 0 && isLvalue(g, n.a) && (!readOnly || isStableLvalue(g, n.a))) return mkV(addrOfMode(g, n.a, false), bt);
     return genExpr(g, n.a);
 }
 func indexBase(g *Gen, n *ast.Node) V { return indexBaseMode(g, n, false); }
@@ -63,7 +64,7 @@ func indexBase(g *Gen, n *ast.Node) V { return indexBaseMode(g, n, false); }
 func mapGetAddr(g *Gen, n *ast.Node) string {
     mt := under(typeOf(g, n.a));
     m := genExpr(g, n.a);
-    if (!m.fresh && mayMutate(n.b, rootSym(n.a))) m = copyV(g, m);
+    if (!m.fresh && mayMutate(g, n.b, rootSym(g, n.a))) m = copyV(g, m);
     k := genAs(g, n.b, mt.key);
     r := tmp(g);
     emit(g, r + " = call ptr @oc_map_get(ptr " + m.r + ", ptr " + spill(g, k) + ", ptr " + desc(g, mt.key) + ")");
@@ -83,10 +84,21 @@ func indexAddr(g *Gen, n *ast.Node, readOnly bool) string {
     bt := typeOf(g, n.a);
     u := under(bt);
     if (u.kind == ast.TK.Map) return readOnly ? mapGetAddr(g, n) : mapSlot(g, n);
-    base := indexBaseMode(g, n, readOnly);
-    // an index expression that changes the array reads the array as it was
-    if (readOnly && u.kind != ast.TK.Buffer && mayMutate(n.b, rootSym(n.a))) base = copyV(g, base);
-    idxV := genExpr(g, n.b);
+    base: V;
+    idxV: V;
+    unstableBase := u.kind == ast.TK.Dyn || (u.kind == ast.TK.Array && u.len < 0) ||
+        ((u.kind == ast.TK.Array || (u.kind == ast.TK.Buffer && u.len > 0)) && !isStableLvalue(g, n.a));
+    if (!readOnly && unstableBase && isLvalue(g, n.a) && mayMutate(g, n.b, rootSym(g, n.a))) {
+        lp := captureLPath(g, n.a);
+        idxV = genExpr(g, n.b);
+        base = load(g, bt, resolveLPath(g, lp));
+        dropLPath(g, lp);
+    } else {
+        base = indexBaseMode(g, n, readOnly);
+        // an index expression that changes the array (or an unstable fixed buffer) reads it as it was
+        if (readOnly && (u.kind != ast.TK.Buffer || (u.len > 0 && !isStableLvalue(g, n.a))) && mayMutate(g, n.b, rootSym(g, n.a))) base = copyV(g, base);
+        idxV = genExpr(g, n.b);
+    }
     idx := toI64Index(g, idxV.r, idxV.t);
     if (u.kind == ast.TK.Buffer || u.kind == ast.TK.Ptr) {
         r := gepDyn(g, base.r, idx, sizeOf(g, u.elem));
@@ -139,7 +151,7 @@ func genIndexOk(g *Gen, n *ast.Node, t0 *ast.Type) V {
     srcp := "";
     if (u.kind == ast.TK.Map) {
         m := genExpr(g, n.a);
-        if (!m.fresh && mayMutate(n.b, rootSym(n.a))) m = copyV(g, m);
+        if (!m.fresh && mayMutate(g, n.b, rootSym(g, n.a))) m = copyV(g, m);
         k := genAs(g, n.b, u.key);
         r := tmp(g);
         emit(g, r + " = call ptr @oc_map_get(ptr " + m.r + ", ptr " + spill(g, k) + ", ptr " + desc(g, u.key) + ")");
@@ -148,7 +160,7 @@ func genIndexOk(g *Gen, n *ast.Node, t0 *ast.Type) V {
         srcp = r;
     } else {
         base := indexBaseMode(g, n, true);
-        if (u.kind != ast.TK.Buffer && mayMutate(n.b, rootSym(n.a))) base = copyV(g, base);
+        if ((u.kind != ast.TK.Buffer || (u.len > 0 && !isStableLvalue(g, n.a))) && mayMutate(g, n.b, rootSym(g, n.a))) base = copyV(g, base);
         idxV := genExpr(g, n.b);
         idx := toI64Index(g, idxV.r, idxV.t);
         length := collectionLen(g, base);
@@ -218,15 +230,12 @@ func assignTo(g *Gen, target *ast.Node, v V) V {
     p := addrOf(g, target);
     val := conv(g, v, tt);
     storeReplace(g, tt, p, val);
+    ut := under(tt);
+    if (ut.kind == ast.TK.Buffer && ut.len == -1 && val.bufLen == "") {
+        val.bufLen = collectionLen(g, load(g, tt, p));
+    }
     if (target.kind == ast.NK.Ident && target.sem == ast.Sem.LocalVar && !nilS(target.sym)) {
-        ut := under(tt);
-        if (ut.kind == ast.TK.Buffer && ut.len == -1) {
-            if (val.bufLen != "") setBufLen(g, target.sym, val.bufLen);
-            else {
-                _, has := g.fn.bufLens[target.sym.id];
-                if (has) setBufLen(g, target.sym, collectionLen(g, load(g, tt, p)));
-            }
-        }
+        if (ut.kind == ast.TK.Buffer && ut.len == -1 && val.bufLen != "") setBufLen(g, target.sym, val.bufLen);
     }
     return stored(val);
 }
@@ -248,6 +257,20 @@ func isStableLvalue(g *Gen, n *ast.Node) bool {
             if (u.kind == ast.TK.Ptr || (u.kind == ast.TK.Buffer && u.len <= 0)) return true;
         }
         return isStableLvalue(g, n.a);
+    case ast.NK.Comma:
+        if (len(n.list) > 0) return isStableLvalue(g, n.list[len(n.list) - 1]);
+        return false;
+    case ast.NK.Cast:
+        if (!nilT(n.ty)) {
+            ct := sub(g, n.ty);
+            ut := under(ct);
+            if (ut.kind == ast.TK.Buffer && ut.len == -1) return true;
+            if (isSizedBuffer(ct) && n.flag2) {
+                if (!nilN(n.a) && !nilT(n.a.ty) && isSizedBuffer(sub(g, n.a.ty))) return isStableLvalue(g, n.a);
+                return true;
+            }
+        }
+        return false;
     }
     return false;
 }
@@ -289,7 +312,7 @@ func captureLPath(g *Gen, n *ast.Node) *LPath {
             v := derefChain(g, genExpr(g, n.a));
             lp.fixedPtr = v.r;
             lp.bitSt = v.t.elem;
-        } else if (isLvalue(n.a)) {
+        } else if (isLvalue(g, n.a)) {
             lp.parent = captureLPath(g, n.a);
             lp.bitSt = bt;
         } else {
@@ -299,10 +322,18 @@ func captureLPath(g *Gen, n *ast.Node) *LPath {
         }
         return lp;
     case ast.NK.Index:
-        lp.isIdx = true;
         bt := typeOf(g, n.a);
         u := under(bt);
-        if (isLvalue(n.a)) lp.parent = captureLPath(g, n.a);
+        if (u.kind == ast.TK.Ptr || (u.kind == ast.TK.Buffer && u.len <= 0)) {
+            base := genExpr(g, n.a);
+            idxV := genExpr(g, n.b);
+            r := gepDyn(g, base.r, toI64Index(g, idxV.r, idxV.t), sizeOf(g, u.elem));
+            if (u.kind == ast.TK.Buffer && isLow(g, base.r)) g.fn.low[r] = true;
+            lp.fixedPtr = r;
+            return lp;
+        }
+        lp.isIdx = true;
+        if (isLvalue(g, n.a)) lp.parent = captureLPath(g, n.a);
         else lp.fixedPtr = spill(g, genExpr(g, n.a));
         if (u.kind == ast.TK.Map) {
             lp.isMap = true;
@@ -317,6 +348,13 @@ func captureLPath(g *Gen, n *ast.Node) *LPath {
             lp.keyVal = mkV(toI64Index(g, idxV.r, idxV.t), check.TInt());
         }
         return lp;
+    case ast.NK.Cast:
+        if (n.flag2 && isSizedBuffer(typeOf(g, n)) && isSizedBuffer(typeOf(g, n.a)) && isLvalue(g, n.a)) return captureLPath(g, n.a);
+    case ast.NK.Comma:
+        if (len(n.list) > 0) {
+            for (i := 0; i < len(n.list) - 1; i++) genExpr(g, n.list[i]);
+            return captureLPath(g, n.list[len(n.list) - 1]);
+        }
     }
     lp.fixedPtr = addrOf(g, n);
     return lp;
@@ -392,14 +430,15 @@ func genAssign(g *Gen, n *ast.Node) V {
         // and stores reach it through an aligned slot (rtSlot), written back
         lp := captureLPath(g, target);
         slot := resolveLPath(g, lp);
-        if (mayMutate(n.b, rootSym(target)) || target.kind != ast.NK.Ident) {
+        if (mayMutate(g, n.b, rootSym(g, target)) || target.kind != ast.NK.Ident) {
             cur := tmp(g); emit(g, cur + " = load ptr, ptr " + rtView(g, slot, tt));
             cp := tmp(g); emit(g, cp + " = call ptr @oc_arr_copy(ptr " + cur + ", ptr " + desc(g, u.elem) + ")");
             snap := alloca(g, check.TVoidPtr());
             emit(g, "store ptr " + cp + ", ptr " + snap);
             snapUnwind := registerUnwindSlot(g, snap, tt);
-            bv := copyV(g, genExpr(g, n.b));
-            appendSide(g, snap, bv, isArraySide(g, bv.t, tt), u.elem);
+            arrSide := isArraySide(g, typeOf(g, n.b), tt);
+            bv := arrSide ? copyV(g, genExpr(g, n.b)) : genForConv(g, n.b, u.elem);
+            appendSide(g, snap, bv, arrSide, u.elem);
             homCheckSlot(g, tt, snap, "0", "9223372036854775807");
             nv := tmp(g); emit(g, nv + " = load ptr, ptr " + snap);
             dst := rtSlot(g, resolveLPath(g, lp), tt);
@@ -411,9 +450,10 @@ func genAssign(g *Gen, n *ast.Node) V {
             dropLPath(g, lp);
             return res;
         }
-        bv := copyV(g, genExpr(g, n.b));
+        arrSide := isArraySide(g, typeOf(g, n.b), tt);
+        bv := arrSide ? copyV(g, genExpr(g, n.b)) : genForConv(g, n.b, u.elem);
         slot = rtSlot(g, slot, tt);
-        appendSide(g, slot, bv, isArraySide(g, bv.t, tt), u.elem);
+        appendSide(g, slot, bv, arrSide, u.elem);
         homCheckSlot(g, tt, slot, "0", "9223372036854775807");
         res := load(g, tt, slot);
         rtFlush(g);
@@ -563,7 +603,7 @@ func genDataAssign(g *Gen, n *ast.Node) {
     lp := zero(*LPath);
     raw := zero(V);
     usePtr := bt.kind == ast.TK.Ptr;
-    useLPath := !usePtr && isLvalue(target.a);
+    useLPath := !usePtr && isLvalue(g, target.a);
     if (usePtr) pv = derefChain(g, genExpr(g, target.a));
     else if (useLPath) lp = captureLPath(g, target.a);
     else raw = genExpr(g, target.a);
@@ -685,7 +725,7 @@ func genComposite(g *Gen, n *ast.Node, t *ast.Type) V {
         data := gep(g, p, g.c.ArrayDataOffset(u.elem));
         es := sizeOf(g, u.elem);
         for (i, e := range n.list) store(g, u.elem, gep(g, data, i * es), genAs(g, e.b, u.elem));
-        if (len(n.list) < u.len && hasRuntimeElems(t)) initRuntimeElemsFrom(g, t, p, len(n.list));
+        if (!nilN(n.a) && len(n.list) < u.len && hasRuntimeElems(t)) initRuntimeElemsFrom(g, t, p, len(n.list));
         return result;
     case ast.TK.Buffer:
         es := sizeOf(g, u.elem);
@@ -748,11 +788,26 @@ func genComposite(g *Gen, n *ast.Node, t *ast.Type) V {
 // ---- casts ----
 
 func genCast(g *Gen, n *ast.Node, t *ast.Type) V {
-    v := genExpr(g, n.a);
-    st := v.t;
-    us := under(st); ut := under(t);
+    ut := under(t);
+    at := typeOf(g, n.a);
+    aliasingBuf := isSizedBuffer(t) && n.flag2;
+    takeAddr := isSizedBuffer(at) && isLvalue(g, n.a) &&
+        (ut.kind == ast.TK.Ptr || (ut.kind == ast.TK.Buffer && !nilT(ut.elem) && ut.len < 0) || aliasingBuf || ut.kind == ast.TK.Int);
     if (ut.kind == ast.TK.Buffer && ut.len == -1 && !nilN(t.lenNode)) {
-        cnt := genI64Index(g, t.lenNode);
+        v: V;
+        cnt: V;
+        if (takeAddr && !isStableLvalue(g, n.a) && mayMutate(g, t.lenNode, rootSym(g, n.a))) {
+            lp := captureLPath(g, n.a);
+            cnt = genI64Index(g, t.lenNode);
+            lengthCheck(g, t.lenNode, cnt.r);
+            v = mkV(resolveLPath(g, lp), at);
+            dropLPath(g, lp);
+        } else {
+            v = takeAddr ? mkV(addrOf(g, n.a), at) : genExpr(g, n.a);
+            cnt = genI64Index(g, t.lenNode);
+            lengthCheck(g, t.lenNode, cnt.r);
+        }
+        us := under(v.t);
         res := v;
         if (us.kind == ast.TK.Int) {
             x := intConv(g, v.r, us, check.TInt());
@@ -765,6 +820,14 @@ func genCast(g *Gen, n *ast.Node, t *ast.Type) V {
         }
         res.bufLen = cnt.r;
         return res;
+    }
+    v := takeAddr ? mkV(addrOf(g, n.a), at) : genExpr(g, n.a);
+    st := v.t;
+    us := under(st);
+    if (ut.kind == ast.TK.Buffer && ut.len > 0 && !aliasingBuf) {
+        v2 := copyV(g, v);
+        v2.t = t;
+        return v2;
     }
     if (check.Identical(st, t)) return v;
     if (check.IsComplex(t)) return complexConv(g, v, t);
@@ -800,6 +863,23 @@ func genCast(g *Gen, n *ast.Node, t *ast.Type) V {
         return freshV(g, p, t);
     }
     if (ut.kind == ast.TK.Array && ut.len < 0 && (us.kind == ast.TK.Buffer || us.kind == ast.TK.Ptr) && !nilN(t.lenNode)) {
+        if (isSizedBuffer(st) && !v.fresh && mayMutate(g, t.lenNode, rootSym(g, n.a))) {
+            snapSlot := alloca(g, st);
+            zeroInto(g, st, snapSlot);
+            trackTemp(g, snapSlot, st);
+            nonNull := tmp(g); emit(g, nonNull + " = icmp ne ptr " + v.r + ", null");
+            doCopy := newLabel(g, "rcastcopy"); doneCopy := newLabel(g, "rcastcopied");
+            fromNull := g.fn.cur;
+            condBr(g, nonNull, doCopy, doneCopy);
+            label(g, doCopy);
+            if (owned(g, st)) emit(g, "call void @oc_copy(ptr " + snapSlot + ", ptr " + v.r + ", ptr " + desc(g, st) + ")");
+            else memcpy(g, snapSlot, v.r, sizeOf(g, st));
+            fromCopy := g.fn.cur;
+            br(g, doneCopy);
+            label(g, doneCopy);
+            phi := tmp(g); emit(g, phi + " = phi ptr [ " + snapSlot + ", %" + fromCopy + " ], [ null, %" + fromNull + " ]");
+            v = mkV(phi, st);
+        }
         cnt := genI64Index(g, t.lenNode);
         lengthCheck(g, t.lenNode, cnt.r);
         gt0 := tmp(g); emit(g, gt0 + " = icmp sgt i64 " + cnt.r + ", 0");
@@ -821,7 +901,7 @@ func genCast(g *Gen, n *ast.Node, t *ast.Type) V {
     // representation-compatible values (defined types, pointers, buffers, layouts)
     v2 := conv(g, v, t);
     v2.t = t;
-    if (ut.kind == ast.TK.Ptr || (ut.kind == ast.TK.Buffer && ut.len <= 0)) { v2.tmp = 0; v2.fresh = false; }
+    if (ut.kind == ast.TK.Ptr || (ut.kind == ast.TK.Buffer && ut.len <= 0) || aliasingBuf) { v2.tmp = 0; v2.fresh = false; }
     return v2;
 }
 
@@ -1065,6 +1145,13 @@ func sizedFields(g *Gen, u *ast.Type, p string, inited []bool) {
     if (len(vsyms) == 0) return;
     fs := g.c.FieldsOf(u);
     l := g.c.StructLayoutOf(u);
+    saved := make([]string);
+    savedOk := make([]bool);
+    for (_, vs := range vsyms) {
+        prev, ok := g.fn.locals[vs.id];
+        saved.append(prev);
+        savedOk.append(ok);
+    }
     k := 0;
     for (i, f := range fs) {
         if (f.valueParam && k < len(vsyms)) { g.fn.locals[vsyms[k].id] = fieldAddr(g, p, l.places[i]); k++; }
@@ -1077,6 +1164,10 @@ func sizedFields(g *Gen, u *ast.Type, p string, inited []bool) {
         } else if (hasRuntimeElems(f.ty)) {
             initRuntimeElems(g, f.ty, fp);
         }
+    }
+    for (j, vs := range vsyms) {
+        if (savedOk[j]) g.fn.locals[vs.id] = saved[j];
+        else delete(g.fn.locals, vs.id);
     }
 }
 

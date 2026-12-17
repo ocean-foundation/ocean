@@ -307,7 +307,21 @@ func stackBufferScope(c *Checker, n *ast.Node) *ast.Scope {
     return none;
 }
 
+func isUnsizedBufType(t *ast.Type) bool {
+    if (nilT(t)) return false;
+    u := Underlying(t);
+    return u.kind == ast.TK.Buffer && u.len == -2;
+}
+
 func assignStackBuffer(c *Checker, target *ast.Node, storage *ast.Scope) {
+    if (nilT(target.ty)) return;
+    u := Underlying(target.ty);
+    if (u.kind != ast.TK.Buffer || u.len > 0) return;
+    if ((target.kind == ast.NK.Ident && target.sem == ast.Sem.GlobalVar) ||
+        (target.kind == ast.NK.Member && target.sem == ast.Sem.PkgMember && !nilS(target.sym) && target.sym.kind == ast.SK.Var)) {
+        if (!ast.NilScope(storage)) warn(c, target, "buffer view assigned to a global variable can outlive its backing storage");
+        return;
+    }
     if (target.kind != ast.NK.Ident || target.sem != ast.Sem.LocalVar || nilS(target.sym)) return;
     if (!ast.NilScope(storage) && !scopeContains(storage, target.sym.scope)) {
         warn(c, target, "buffer view assigned to an outer local can outlive its backing storage");
@@ -343,6 +357,7 @@ func localVar(c *Checker, n *ast.Node) {
     if (!nilN(n.a)) {
         t := resolveType(c, n.a);
         n.tyAlt = t;
+        checkNestedRuntimeLen(c, n, t);
         checkLenNodes(c, t);
         if (hasInferredArray(t)) err(c, n, "Inferred array length requires a literal body");
         if (t.kind == ast.TK.Void) err(c, n, "void is not a variable storage type");
@@ -364,9 +379,15 @@ func localVar(c *Checker, n *ast.Node) {
         if (len(values) == 1 && len(names) > 1) {
             vt := multiValue(c, n, values[0], len(names));
             if (vt.kind == ast.TK.Tuple) {
-                for (i, r := range vt.results) { if (!c.Assignable(r, t)) mismatch(c, n, t, r); }
+                for (i, r := range vt.results) {
+                    if (bufferAsPointer(r, t)) err(c, n, "cannot use a non-addressable fixed buffer as a pointer or unsized buffer");
+                    else if (!c.Assignable(r, t)) mismatch(c, n, t, r);
+                }
             }
-            for (_, id := range names) declareLocal(c, id, t);
+            for (_, id := range names) {
+                declareLocal(c, id, t);
+                if (!nilS(id.sym) && t.kind == ast.TK.Buffer && t.len > 0) id.sym.stackBufScope = c.scope;
+            }
             return;
         }
         if (len(values) != len(names)) { err(c, n, "initializer count mismatch"); for (_, v := range values) valueExpr(c, v); }
@@ -381,7 +402,7 @@ func localVar(c *Checker, n *ast.Node) {
         for (i, id := range names) {
             declareLocal(c, id, t);
             if (!nilS(id.sym)) {
-                if (u.kind == ast.TK.Buffer && u.len > 0 && i < len(values) && values[i].kind != ast.NK.Call && values[i].kind != ast.NK.Cast) id.sym.stackBufScope = c.scope;
+                if (t.kind == ast.TK.Buffer && t.len > 0) id.sym.stackBufScope = c.scope;
                 else if (i < len(values)) id.sym.stackBufScope = stackBufferScope(c, values[i]);
             }
         }
@@ -394,6 +415,7 @@ func localVar(c *Checker, n *ast.Node) {
             t := tInvalid;
             if (vt.kind == ast.TK.Tuple && i < len(vt.results)) t = vt.results[i];
             declareLocal(c, id, t);
+            if (!nilS(id.sym) && t.kind == ast.TK.Buffer && t.len > 0) id.sym.stackBufScope = c.scope;
         }
         return;
     }
@@ -413,7 +435,10 @@ func localVar(c *Checker, n *ast.Node) {
     }
     for (i, id := range names) {
         declareLocal(c, id, types[i]);
-        if (!nilS(id.sym)) id.sym.stackBufScope = stackBufferScope(c, values[i]);
+        if (!nilS(id.sym)) {
+            if (types[i].kind == ast.TK.Buffer && types[i].len > 0) id.sym.stackBufScope = c.scope;
+            else id.sym.stackBufScope = stackBufferScope(c, values[i]);
+        }
     }
 }
 
@@ -485,7 +510,8 @@ func switchStmt(c *Checker, n *ast.Node) {
                 continue;
             }
             if (isUntyped(et)) { coerce(c, e, tag, e); continue; }
-            if (!c.Assignable(et, tag) && !comparable(c, e, tag, et)) mismatch(c, e, tag, et);
+            if (c.Assignable(et, tag)) checkBufferToPointer(c, e, et, tag, e);
+            else if (!comparable(c, e, tag, et)) mismatch(c, e, tag, et);
         }
         if (ci < len(n.list) - 1) {
             last := -1;
@@ -518,6 +544,7 @@ func typeSwitch(c *Checker, n *ast.Node) {
             if (ct.kind == ast.TK.Void) { err(c, e, "void is not a valid type switch case"); ct = tInvalid; }
             if (hasInferredArray(ct)) { err(c, e, "Inferred array length requires a literal body"); ct = tInvalid; }
             checkLenNodes(c, ct);
+            checkNestedRuntimeLen(c, e, ct);
             e.tyAlt = ct;
             cl.types.append(ct);
         }
@@ -641,14 +668,17 @@ func returnStmt(c *Checker, n *ast.Node) {
     if (len(n.list) == 0) {
         if (len(results) > 0 && len(c.fn.named) == 0) err(c, n, "return count mismatch: Expected " + itoa(len(results)) + " return values, but got 0.");
         for (_, ns := range c.fn.named) {
-            if (!ast.NilScope(ns.stackBufScope)) { warn(c, n, "returning stack-allocated buffer escapes its enclosing scope"); break; }
+            if (isUnsizedBufType(ns.ty) && !ast.NilScope(ns.stackBufScope)) { warn(c, n, "returning stack-allocated buffer escapes its enclosing scope"); break; }
         }
         return;
     }
     if (len(n.list) == 1 && len(results) > 1) {
         t := valueExpr(c, n.list[0]);
         if (t.kind == ast.TK.Tuple && len(t.results) == len(results)) {
-            for (i, r := range t.results) { if (!c.Assignable(r, results[i])) mismatch(c, n.list[0], results[i], r); }
+            for (i, r := range t.results) {
+                if (bufferAsPointer(r, results[i])) err(c, n.list[0], "cannot use a non-addressable fixed buffer as a pointer or unsized buffer");
+                else if (!c.Assignable(r, results[i])) mismatch(c, n.list[0], results[i], r);
+            }
             n.flag2 = true;
             return;
         }
@@ -661,7 +691,7 @@ func returnStmt(c *Checker, n *ast.Node) {
         if (t.kind == ast.TK.Tuple) { err(c, n, "return count mismatch: Expected 1 return values, but got " + itoa(len(t.results)) + "."); return; }
         defaultType(c, n.list[0], t);
         coerce(c, n.list[0], results[0], n.list[0]);
-        if (!ast.NilScope(stackBufferScope(c, n.list[0]))) warn(c, n.list[0], "returning stack-allocated buffer escapes its enclosing scope");
+        if (isUnsizedBufType(results[0]) && !ast.NilScope(stackBufferScope(c, n.list[0]))) warn(c, n.list[0], "returning stack-allocated buffer escapes its enclosing scope");
         return;
     }
     if (len(n.list) != len(results)) {
@@ -672,7 +702,7 @@ func returnStmt(c *Checker, n *ast.Node) {
     for (i, v := range n.list) {
         expr(c, v, results[i]);
         coerce(c, v, results[i], v);
-        if (!ast.NilScope(stackBufferScope(c, v))) warn(c, v, "returning stack-allocated buffer escapes its enclosing scope");
+        if (isUnsizedBufType(results[i]) && !ast.NilScope(stackBufferScope(c, v))) warn(c, v, "returning stack-allocated buffer escapes its enclosing scope");
     }
 }
 
@@ -707,7 +737,8 @@ func checkGlobal(c *Checker, d *ast.Node) {
         if (vt.kind == ast.TK.Tuple && len(vt.results) == len(d.list)) {
             for (i, r := range vt.results) {
                 gt := d.list[i].sym.ty;
-                if (!c.Assignable(r, gt)) mismatch(c, d, gt, r);
+                if (bufferAsPointer(r, gt)) err(c, d, "cannot use a non-addressable fixed buffer as a pointer or unsized buffer");
+                else if (!c.Assignable(r, gt)) mismatch(c, d, gt, r);
             }
         } else if (vt.kind != ast.TK.Invalid) {
             err(c, d, "initializer count mismatch");
