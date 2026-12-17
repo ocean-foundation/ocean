@@ -172,6 +172,7 @@ func resolveUseDecl(c *Checker, n *ast.Node, topLevel bool, order int) {
                 b := newSym(c, ast.SK.UseAlias, s.name, n);
                 b.useTarget = s;
                 b.useOrder = order;
+                b.useDeclEnd = n.end;
                 b.local = !topLevel;
                 pending.append(b);
             }
@@ -183,6 +184,7 @@ func resolveUseDecl(c *Checker, n *ast.Node, topLevel bool, order int) {
                 b := newSym(c, ast.SK.UseAlias, ex.name, n);
                 b.useTarget = ex;
                 b.useOrder = order;
+                b.useDeclEnd = n.end;
                 b.local = !topLevel;
                 pending.append(b);
             }
@@ -213,6 +215,8 @@ func resolveUseDecl(c *Checker, n *ast.Node, topLevel bool, order int) {
                 b := newSym(c, ast.SK.UseAlias, bindName, item);
                 b.useTarget = target;
                 b.useOrder = order;
+                b.useExplicitAlias = item.text != "";
+                b.useDeclEnd = n.end;
                 b.local = !topLevel;
                 pending.append(b);
             }
@@ -231,6 +235,7 @@ func resolveUseDecl(c *Checker, n *ast.Node, topLevel bool, order int) {
                 b.useArgs = useArgs;
                 b.useHasArgs = hasArgs;
                 b.useOrder = order;
+                b.useDeclEnd = n.end;
                 b.local = !topLevel;
                 pending.append(b);
             }
@@ -263,6 +268,8 @@ func resolveUseDecl(c *Checker, n *ast.Node, topLevel bool, order int) {
                 b.useArgs = useArgs;
                 b.useHasArgs = hasArgs;
                 b.useOrder = order;
+                b.useExplicitAlias = item.text != "";
+                b.useDeclEnd = n.end;
                 b.local = !topLevel;
                 pending.append(b);
             }
@@ -595,20 +602,35 @@ func inferSimpleExprType(c *Checker, n *ast.Node) *ast.Type {
     return zero(*ast.Type);
 }
 
-// hasConcreteEnumBranch reports whether a non-deferring expression independently has a concrete enum type (§6.10.1).
-func hasConcreteEnumBranch(c *Checker, n *ast.Node) bool {
-    if (nilN(n) || isDefaultDeferring(c, n)) return false;
+// classifyEnumInfer returns (deferring, concreteEnum) in a single traversal so
+// nested ternaries and match expressions are not visited exponentially (§6.10.1).
+// When needConcrete is false, non-deferring leaves skip concrete-type inference
+// to avoid mutual recursion with inferSimpleExprType.
+func classifyEnumInfer(c *Checker, n *ast.Node, needConcrete bool) (bool, bool) {
+    if (nilN(n)) return false, false;
+    if (n.kind == ast.NK.DotVariant) return true, false;
+    if ((n.kind == ast.NK.Call || n.kind == ast.NK.Composite) && !nilN(n.a) && n.a.kind == ast.NK.DotVariant) return true, false;
+    if (isBareGenericEnumNode(c, n)) return true, false;
     if (n.kind == ast.NK.Ternary) {
-        if (n.b.kind == ast.NK.Null || untypedLiteral(n.b) || isDefaultDeferring(c, n.b)) {
-            return hasConcreteEnumBranch(c, n.c);
+        if (n.b.kind == ast.NK.Null || untypedLiteral(n.b)) {
+            return classifyEnumInfer(c, n.c, needConcrete);
         }
-        return hasConcreteEnumBranch(c, n.b);
+        bDef, bConc := classifyEnumInfer(c, n.b, needConcrete);
+        if (bDef) {
+            _, cConc := classifyEnumInfer(c, n.c, true);
+            if (cConc) return false, true;
+            return true, false;
+        }
+        return false, bConc;
     }
     if (n.kind == ast.NK.MatchExpr) {
-        if (len(n.list) == 0) return false;
+        if (len(n.list) == 0) return false, false;
+        savedIdx := c.index;
+        c.index = zero(*Index);
         snap := beginProbe(c);
         t := valueExpr(c, n.a);
-        ok := false;
+        d := false;
+        conc := false;
         if (c.diags.errors == snap.diagErrs && !nilT(t) && t.kind == ast.TK.Enum) {
             vs := c.VariantsOf(t);
             seen := make([]bool);
@@ -616,57 +638,40 @@ func hasConcreteEnumBranch(c *Checker, n *ast.Node) bool {
             hasDefault := false;
             push(c);
             checkMatchArmHead(c, n.list[0], t, vs, &seen, &hasDefault);
-            ok = hasConcreteEnumBranch(c, n.list[0].b);
+            d, conc = classifyEnumInfer(c, n.list[0].b, needConcrete);
             pop(c);
+        } else {
+            d, _ = classifyEnumInfer(c, n.list[0].b, false);
         }
         rollbackProbe(c, snap, n.a, n.list[0]);
-        return ok;
+        c.index = savedIdx;
+        return d, conc;
     }
+    if (!needConcrete) return false, false;
     t := inferSimpleExprType(c, n);
     if (!nilT(t) && !HasParams(t)) {
-        return t.kind == ast.TK.Enum;
+        return false, t.kind == ast.TK.Enum;
     }
+    savedIdx := c.index;
+    c.index = zero(*Index);
     snap := beginProbe(c);
     pt := expr(c, n, zero(*ast.Type));
     ok := c.diags.errors == snap.diagErrs && !nilT(pt) && pt.kind == ast.TK.Enum;
     rollbackProbe(c, snap, n, zero(*ast.Node));
-    return ok;
+    c.index = savedIdx;
+    return false, ok;
+}
+
+// hasConcreteEnumBranch reports whether a non-deferring expression independently has a concrete enum type (§6.10.1).
+func hasConcreteEnumBranch(c *Checker, n *ast.Node) bool {
+    _, conc := classifyEnumInfer(c, n, true);
+    return conc;
 }
 
 // isDefaultDeferring reports whether n defers type-parameter defaults for sibling lookup (§6.10.1).
 func isDefaultDeferring(c *Checker, n *ast.Node) bool {
-    if (nilN(n)) return false;
-    if (n.kind == ast.NK.DotVariant) return true;
-    if ((n.kind == ast.NK.Call || n.kind == ast.NK.Composite) && !nilN(n.a) && n.a.kind == ast.NK.DotVariant) return true;
-    if (isBareGenericEnumNode(c, n)) return true;
-    if (n.kind == ast.NK.Ternary) {
-        if (isDefaultDeferring(c, n.b)) {
-            if (hasConcreteEnumBranch(c, n.c)) return false;
-            return true;
-        }
-        if ((n.b.kind == ast.NK.Null || untypedLiteral(n.b)) && isDefaultDeferring(c, n.c)) return true;
-        return false;
-    }
-    if (n.kind == ast.NK.MatchExpr && len(n.list) > 0) {
-        snap := beginProbe(c);
-        t := valueExpr(c, n.a);
-        res := false;
-        if (c.diags.errors == snap.diagErrs && !nilT(t) && t.kind == ast.TK.Enum) {
-            vs := c.VariantsOf(t);
-            seen := make([]bool);
-            for (i := 0; i < len(vs); i++) seen.append(false);
-            hasDefault := false;
-            push(c);
-            checkMatchArmHead(c, n.list[0], t, vs, &seen, &hasDefault);
-            res = isDefaultDeferring(c, n.list[0].b);
-            pop(c);
-        } else {
-            res = isDefaultDeferring(c, n.list[0].b);
-        }
-        rollbackProbe(c, snap, n.a, n.list[0]);
-        return res;
-    }
-    return false;
+    d, _ := classifyEnumInfer(c, n, false);
+    return d;
 }
 
 // ---- if payload bindings (§10.5.1) ----
