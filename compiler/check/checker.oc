@@ -58,6 +58,7 @@ struct Checker {
     errors int;
     resultSym *ast.Symbol;
     optionalSym *ast.Symbol;
+    errorSym *ast.Symbol;
     complexSym *ast.Symbol;           // the builtin complex<T>
     globals []*ast.Symbol;
     funcs []*ast.Symbol;       // all function and method symbols
@@ -185,11 +186,14 @@ func lookup(c *Checker, name string) *ast.Symbol {
 
 // ---- universe ----
 
-func builtinType(c *Checker, name string, t *ast.Type) {
+func builtinType(c *Checker, name string, t *ast.Type) *ast.Symbol {
     s := newSym(c, ast.SK.BuiltinType, name, zero(*ast.Node));
     s.ty = t;
+    s.self = t;
+    s.state = 2;
     s.exported = true;
     c.universe.Insert(s);
+    return s;
 }
 
 func initUniverse(c *Checker) {
@@ -199,7 +203,8 @@ func initUniverse(c *Checker) {
     builtinType(c, "i16", tI16); builtinType(c, "i32", tI32); builtinType(c, "uint", tUint);
     builtinType(c, "u64", tUint); builtinType(c, "u8", tU8); builtinType(c, "u16", tU16);
     builtinType(c, "u32", tU32); builtinType(c, "float", tFloat); builtinType(c, "f64", tFloat);
-    builtinType(c, "f32", tF32); builtinType(c, "f16", tF16); builtinType(c, "bf16", tBF16); builtinType(c, "f80", tF80); builtinType(c, "f128", tF128); builtinType(c, "bool", tBool); builtinType(c, "string", tString);
+    builtinType(c, "f32", tF32); builtinType(c, "f16", tF16); builtinType(c, "bf16", tBF16); builtinType(c, "f80", tF80); builtinType(c, "f128", tF128); builtinType(c, "bool", tBool);
+    tString.sym = builtinType(c, "string", tString);
     builtinType(c, "any", tAny); builtinType(c, "void", tVoid);
     names := []string{"len", "free", "delete", "recover", "true", "false", "real", "imag"};
     for (_, n := range names) {
@@ -213,15 +218,17 @@ func BuiltinSource() string {
     // complex<T> is a pair of floats; f80 exists only on x86
     floats := util.BuildTarget().arch == "x86_64" ? "f16 | f32 | float | f80 | f128" : "f16 | f32 | float | f128";
     return "package builtin;\n" +
+        "interface Error { String() string; }\n" +
+        "func (s string) String() string { return s; }\n" +
         "struct complex<T " + floats + "> { re T; im T; }\n" +
         "type complex64 = complex<f32>;\n" +
         "type complex128 = complex<float>;\n" +
-        "enum Result<T> { value(T), error(string) }\n" +
-        "func (r Result<T>) hasError() bool { return r == Result<T>.error; }\n" +
-        "func (r Result<T>) error() string { match (r) { Result<T>.error(m) => return m; Result => {} } return panic \"Result.error() called on a value result\"; }\n" +
-        "func (r Result<T>) unwrap() T { match (r) { Result<T>.value(v) => return v; Result<T>.error(m) => return panic m; } return zero(T); }\n" +
-        "func (r Result<T>) unwrapOrElse(fallback T) T { match (r) { Result<T>.value(v) => return v; Result => {} } return fallback; }\n" +
-        "func (r Result<T>) unwrapOrZero() T { match (r) { Result<T>.value(v) => return v; Result => {} } return zero(T); }\n" +
+        "enum Result<V, E Error = string> { value(V), error(E) }\n" +
+        "func (r Result<V, E>) hasError() bool { return r == Result<V, E>.error; }\n" +
+        "func (r Result<V, E>) error() E { match (r) { Result<V, E>.error(e) => return e; Result => {} } return panic \"Result.error() called on a value result\"; }\n" +
+        "func (r Result<V, E>) unwrap() V { match (r) { Result<V, E>.value(v) => return v; Result<V, E>.error(e) => return panic e.String(); } return zero(V); }\n" +
+        "func (r Result<V, E>) unwrapOrElse(fallback V) V { match (r) { Result<V, E>.value(v) => return v; Result => {} } return fallback; }\n" +
+        "func (r Result<V, E>) unwrapOrZero() V { match (r) { Result<V, E>.value(v) => return v; Result => {} } return zero(V); }\n" +
         "enum Optional<T> { none, value(T) }\n" +
         "func (o Optional<T>) hasValue() bool { return o != Optional<T>.none; }\n" +
         "func (o Optional<T>) unwrap() T { match (o) { Optional<T>.value(v) => return v; Optional => {} } return panic \"Optional.unwrap() called on none\"; }\n";
@@ -335,7 +342,8 @@ func collectPackage(c *Checker, p *ast.Package) {
 
 func attachMethod(c *Checker, p *ast.Package, src *ast.Source, d *ast.Node, owner *ast.Symbol, base *ast.Node, refSymNode *ast.Symbol, ptr bool) {
     recv := d.a;
-    if (owner.kind != ast.SK.Struct && owner.kind != ast.SK.Enum && owner.kind != ast.SK.TypeDef) {
+    if (owner.kind != ast.SK.Struct && owner.kind != ast.SK.Enum && owner.kind != ast.SK.TypeDef &&
+        !(p == c.builtinPkg && owner.kind == ast.SK.BuiltinType && owner.name == "string")) {
         err(c, recv, "method receiver must name a struct, enum, or defined type");
         return;
     }
@@ -456,6 +464,9 @@ func collectMethods(c *Checker, p *ast.Package) {
             ptr := false;
             if (base.kind == ast.NK.TPtr) { ptr = true; base = base.a; }
             owner := p.scope.LookupLocal(base.name);
+            if (p == c.builtinPkg && nilS(owner) && base.name == "string") {
+                owner = c.universe.LookupLocal("string");
+            }
             if (!nilS(owner) && owner.kind == ast.SK.Alias) {
                 dm: DeferredMethod;
                 dm.pkg = p; dm.src = src; dm.decl = d; dm.recv = recv; dm.base = base; dm.alias = owner; dm.ptr = ptr;
@@ -523,10 +534,11 @@ func (c *Checker) Check(order []*ast.Package, stdRoot string) int {
     c.packages = all;
     for (_, p := range all) collectPackage(c, p);
     if (!nilPkg(c.builtinPkg)) {
+        e := c.builtinPkg.scope.LookupLocal("Error");
         r := c.builtinPkg.scope.LookupLocal("Result");
         o := c.builtinPkg.scope.LookupLocal("Optional");
-        c.resultSym = r; c.optionalSym = o;
-        c.universe.Insert(r); c.universe.Insert(o);
+        c.errorSym = e; c.resultSym = r; c.optionalSym = o;
+        c.universe.Insert(e); c.universe.Insert(r); c.universe.Insert(o);
         cx := c.builtinPkg.scope.LookupLocal("complex");
         c.complexSym = cx;
         c.universe.Insert(cx);
@@ -591,6 +603,9 @@ func resolveDecls(c *Checker, p *ast.Package) {
             for (_, m := range s.methodList) { c.src = m.src; resolveFuncSig(c, m); }
             checkMethodNames(c, s);
         }
+    }
+    if (p == c.builtinPkg && !nilS(tString.sym)) {
+        for (_, m := range tString.sym.methodList) { c.src = m.src; resolveFuncSig(c, m); }
     }
     c.resolvingDecls = false;
     flushPendingDeclChecks(c);
