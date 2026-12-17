@@ -478,6 +478,28 @@ func genTypeSwitch(g *Gen, n *ast.Node) {
     label(g, done);
 }
 
+func emitPatternExtract(g *Gen, p *ast.Node, sv V, et *ast.Type, vs []*ast.VariantInfo) {
+    v := vs[p.labelId];
+    fs := g.c.VariantFields(v);
+    l := g.c.VariantLayout(under(et), p.labelId);
+    base := gep(g, sv.r, g.c.EnumPayloadOffset(under(et)));
+    if (p.ival == 1) {
+        for (i, b := range p.list) {
+            if (nilS(b.sym)) continue;
+            ft := fs[i].ty;
+            slot := ownedLocal(g, b.sym, ft);
+            storeReplace(g, ft, slot, copyV(g, load(g, ft, gep(g, base, l.places[i].offset))));
+        }
+    } else if (p.ival == 2) {
+        for (_, b := range p.list) {
+            if (nilS(b.sym)) continue;
+            ft := fs[b.ival].ty;
+            slot := ownedLocal(g, b.sym, ft);
+            storeReplace(g, ft, slot, copyV(g, load(g, ft, gep(g, base, l.places[b.ival].offset))));
+        }
+    }
+}
+
 func genMatch(g *Gen, n *ast.Node) {
     sv := genExpr(g, n.a);
     if (!sv.fresh) sv = copyV(g, sv);
@@ -488,42 +510,81 @@ func genMatch(g *Gen, n *ast.Node) {
     pushLoop(g, n, done, "");
     defaultArm := zero(*ast.Node);
     for (_, arm := range n.list) {
-        p := arm.a;
-        if (p.name == "") { defaultArm = arm; continue; }
-        yes := newLabel(g, "arm"); next := newLabel(g, "narm");
-        c := tmp(g); emit(g, c + " = icmp eq i64 " + tag + ", " + itoa(p.labelId));
-        condBr(g, c, yes, next);
-        label(g, yes);
-        v := vs[p.labelId];
-        fs := g.c.VariantFields(v);
-        l := g.c.VariantLayout(under(et), p.labelId);
-        base := gep(g, sv.r, g.c.EnumPayloadOffset(under(et)));
-        // each arm, with its bindings, has its own scope, as in the checker (§11.8)
+        if (arm.a.name == "") { defaultArm = arm; continue; }
+        bodyLbl := newLabel(g, "armbody");
+        nextArm := newLabel(g, "narm");
+        pats := make([]*ast.Node);
+        pats.append(arm.a);
+        pats.append(arm.list...);
+        // Push arm scope once so all alternatives share the same ownedLocal slots.
         pushScope(g);
-        if (p.ival == 1) {
-            for (i, b := range p.list) {
-                if (nilS(b.sym)) continue;
-                ft := fs[i].ty;
-                slot := ownedLocal(g, b.sym, ft);
-                storeReplace(g, ft, slot, copyV(g, load(g, ft, gep(g, base, l.places[i].offset))));
-            }
-        } else if (p.ival == 2) {
-            for (_, b := range p.list) {
-                if (nilS(b.sym)) continue;
-                ft := fs[b.ival].ty;
-                slot := ownedLocal(g, b.sym, ft);
-                storeReplace(g, ft, slot, copyV(g, load(g, ft, gep(g, base, l.places[b.ival].offset))));
-            }
+        for (pi, p := range pats) {
+            extLbl := newLabel(g, "armext");
+            nxt := pi == len(pats) - 1 ? nextArm : newLabel(g, "armalt");
+            c := tmp(g); emit(g, c + " = icmp eq i64 " + tag + ", " + itoa(p.labelId));
+            condBr(g, c, extLbl, nxt);
+            label(g, extLbl);
+            emitPatternExtract(g, p, sv, et, vs);
+            br(g, bodyLbl);
+            if (pi < len(pats) - 1) label(g, nxt);
         }
+        label(g, bodyLbl);
         genStmt(g, arm.b);
         popScope(g);
         br(g, done);
-        label(g, next);
+        label(g, nextArm);
     }
     if (!nilN(defaultArm)) genStmt(g, defaultArm.b);
     br(g, done);
     popLoop(g);
     label(g, done);
+}
+
+func genMatchExpr(g *Gen, n *ast.Node, t *ast.Type) V {
+    sv := genExpr(g, n.a);
+    if (!sv.fresh) sv = copyV(g, sv);
+    et := sv.t;
+    tag := tagOf(g, sv);
+    done := newLabel(g, "endmatchexpr");
+    vs := g.c.VariantsOf(under(et));
+    resSlot := alloca(g, t);
+    zeroInto(g, t, resSlot);
+    defaultArm := zero(*ast.Node);
+    for (_, arm := range n.list) {
+        if (arm.a.name == "") { defaultArm = arm; continue; }
+        bodyLbl := newLabel(g, "mearm");
+        nextArm := newLabel(g, "menarm");
+        pats := make([]*ast.Node);
+        pats.append(arm.a);
+        pats.append(arm.list...);
+        pushScope(g);
+        for (pi, p := range pats) {
+            extLbl := newLabel(g, "meext");
+            nxt := pi == len(pats) - 1 ? nextArm : newLabel(g, "mealt");
+            c := tmp(g); emit(g, c + " = icmp eq i64 " + tag + ", " + itoa(p.labelId));
+            condBr(g, c, extLbl, nxt);
+            label(g, extLbl);
+            emitPatternExtract(g, p, sv, et, vs);
+            br(g, bodyLbl);
+            if (pi < len(pats) - 1) label(g, nxt);
+        }
+        label(g, bodyLbl);
+        store(g, t, resSlot, genAs(g, arm.b, t));
+        popScope(g);
+        br(g, done);
+        label(g, nextArm);
+    }
+    if (!nilN(defaultArm)) {
+        store(g, t, resSlot, genAs(g, defaultArm.b, t));
+        br(g, done);
+    } else {
+        term(g, "unreachable");
+    }
+    label(g, done);
+    if (isAgg(t)) return freshV(g, resSlot, t);
+    v := load(g, t, resSlot);
+    if (owned(g, t)) return freshV(g, v.r, t);
+    return v;
 }
 
 func clearForwardSite(g *Gen, n *ast.Node) {

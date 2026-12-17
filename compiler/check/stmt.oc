@@ -586,6 +586,153 @@ func typeSwitch(c *Checker, n *ast.Node) {
     pop(c);
 }
 
+// checkMatchArmHead validates an arm's pattern(s) against subject enum type t,
+// declares shared arm bindings in the current scope, and returns whether this
+// arm is a default arm.
+func checkMatchArmHead(c *Checker, arm *ast.Node, t *ast.Type, vs []*ast.VariantInfo, seen *[]bool, hasDefault *bool) bool {
+    p := arm.a;
+    // Wildcard default: `_ =>`
+    if (p.ival == 3 || (!nilN(p.a) && p.a.kind == ast.NK.Blank)) {
+        if (len(arm.list) > 0) { err(c, p, "wildcard '_' cannot be combined with '|' in a match arm"); return true; }
+        if (*hasDefault) { err(c, p, "duplicate default enum pattern"); return true; }
+        *hasDefault = true;
+        p.ival = 0; p.name = "";
+        p.sem = ast.Sem.TypeName;
+        return true;
+    }
+    // Legacy default: `EnumRef =>` (must not be a use-bound variant, must not have payload or '|')
+    if (p.a.kind != ast.NK.DotVariant) {
+        isUseVar := p.a.kind == ast.NK.Ident && !nilS(lookupRaw(c, p.a.name)) && lookupRaw(c, p.a.name).kind == ast.SK.UseVariant;
+        if (!isUseVar) {
+            rt, isType := enumQualifierType(c, p.a);
+            if (isType) {
+                if (rt.kind != ast.TK.Enum && rt.kind != ast.TK.Family) { err(c, p, "default match pattern must name the enum type"); return true; }
+                if (rt.sym != t.sym) { err(c, p, "match pattern belongs to a different enum"); return true; }
+                if (rt.kind == ast.TK.Enum && !Identical(rt, t)) { err(c, p, "match pattern has different enum type arguments"); return true; }
+                if (len(p.list) > 0 || p.ival != 0) { err(c, p, "default enum pattern cannot bind a payload"); return true; }
+                if (len(arm.list) > 0) { err(c, p, "default enum pattern cannot be combined with '|'"); return true; }
+                if (*hasDefault) { err(c, p, "duplicate default enum pattern"); return true; }
+                *hasDefault = true;
+                p.ival = 0; p.name = "";
+                p.sem = ast.Sem.TypeName;
+                return true;
+            }
+        }
+    }
+    // One or more variant patterns separated by '|'
+    pats := make([]*ast.Node);
+    pats.append(arm.a);
+    pats.append(arm.list...);
+    sharedSyms := make(map[string]*ast.Symbol);
+    firstCount := 0;
+    for (pi, pat := range pats) {
+        if (pat.ival == 3 || (!nilN(pat.a) && pat.a.kind == ast.NK.Blank)) {
+            err(c, pat, "wildcard '_' cannot be combined with '|' in a match arm");
+            continue;
+        }
+        v := resolveVariantRefForSubject(c, pat.a, t);
+        if (nilV(v)) continue;
+        if ((*seen)[v.index]) { err(c, pat, "duplicate enum match variant"); continue; }
+        (*seen)[v.index] = true;
+        pat.name = v.name;
+        pat.sem = ast.Sem.EnumSelector;
+        pat.labelId = v.index;
+
+        altSeen := make(map[string]bool);
+        altCount := 0;
+        if (pat.ival == 1) {
+            if (v.vkind != 1 && v.vkind != 3) {
+                err(c, pat, "enum pattern does not match variant payload form");
+            } else {
+                types := v.types;
+                if (v.vkind == 3) { types = make([]*ast.Type); types.append(v.fixedType); }
+                if (len(pat.list) != len(types)) {
+                    err(c, pat, "tuple enum pattern count mismatch; use _ to omit a field");
+                } else {
+                    for (i, b := range pat.list) {
+                        if (b.kind == ast.NK.Blank) continue;
+                        if (b.name == "true" || b.name == "false") { err(c, b, b.name + " cannot be used as a binding name"); continue; }
+                        _, ldup := altSeen[b.name];
+                        if (ldup) { err(c, b, "duplicate binding name in pattern: " + b.name); continue; }
+                        altSeen[b.name] = true;
+                        altCount++;
+                        if (pi == 0) {
+                            declareLocal(c, b, types[i]);
+                            if (!nilS(b.sym)) { sharedSyms[b.name] = b.sym; firstCount++; }
+                        } else {
+                            sh, ok := sharedSyms[b.name];
+                            if (!ok) { err(c, b, "alternative pattern binding mismatch: " + b.name); continue; }
+                            if (!Identical(types[i], sh.ty)) { err(c, b, "alternative pattern binding type mismatch for " + b.name); continue; }
+                            b.sym = sh; b.ty = sh.ty;
+                        }
+                    }
+                }
+            }
+        } else if (pat.ival == 2) {
+            if (v.vkind != 2) {
+                err(c, pat, "enum pattern does not match variant payload form");
+            } else {
+                usedField := make(map[string]bool);
+                for (_, b := range pat.list) {
+                    if (b.name == "true" || b.name == "false") { err(c, b, b.name + " cannot be used as a binding name"); continue; }
+                    idx := -1;
+                    for (i, f := range v.fields) { if (f.name == b.text) idx = i; }
+                    if (idx < 0) { err(c, b, "unknown enum payload field: " + b.text); continue; }
+                    _, fdup := usedField[b.text];
+                    if (fdup) { err(c, b, "duplicate enum pattern field"); continue; }
+                    usedField[b.text] = true;
+                    _, ldup := altSeen[b.name];
+                    if (ldup) { err(c, b, "duplicate binding name in pattern: " + b.name); continue; }
+                    altSeen[b.name] = true;
+                    altCount++;
+                    b.ival = idx;
+                    if (pi == 0) {
+                        id := new(ast.Node);
+                        id.kind = ast.NK.Ident; id.src = b.src; id.line = b.line; id.col = b.col; id.name = b.name;
+                        declareLocal(c, id, v.fields[idx].ty);
+                        b.sym = id.sym;
+                        if (!nilS(b.sym)) { sharedSyms[b.name] = b.sym; firstCount++; }
+                    } else {
+                        sh, ok := sharedSyms[b.name];
+                        if (!ok) { err(c, b, "alternative pattern binding mismatch: " + b.name); continue; }
+                        if (!Identical(v.fields[idx].ty, sh.ty)) { err(c, b, "alternative pattern binding type mismatch for " + b.name); continue; }
+                        b.sym = sh;
+                    }
+                }
+            }
+        }
+        if (pi > 0 && altCount != firstCount) {
+            err(c, pat, "alternative patterns in a match arm must bind the same set of names");
+        }
+    }
+    return false;
+}
+
+func checkMatchCoverage(c *Checker, n *ast.Node, t *ast.Type, vs []*ast.VariantInfo, seen []bool, hasDefault bool, isExpr bool) bool {
+    if (hasDefault) return true;
+    if (len(vs) == 0) {
+        if (isExpr) err(c, n, "non-exhaustive enum match on empty enum; add a default arm");
+        else warn(c, n, "non-exhaustive enum match on empty enum; add a default arm");
+        return false;
+    }
+    missing := "";
+    hasPrivMissing := false;
+    for (i, v := range vs) {
+        if (!seen[i]) {
+            if (!nilS(t.sym) && !t.sym.builtin && t.sym.pkg != c.pkg && !v.exported) { hasPrivMissing = true; continue; }
+            if (missing != "") missing += ", ";
+            missing += v.name;
+        }
+    }
+    if (missing == "" && !hasPrivMissing) return true;
+    msg := "";
+    if (missing != "" && hasPrivMissing) msg = "non-exhaustive enum match: missing " + missing + " and unexported variant(s)";
+    else if (missing != "") msg = "non-exhaustive enum match: missing " + missing;
+    else msg = "non-exhaustive enum match: enum has unexported variants; add a default arm";
+    if (isExpr) err(c, n, msg); else warn(c, n, msg);
+    return false;
+}
+
 func matchStmt(c *Checker, n *ast.Node) {
     t := valueExpr(c, n.a);
     if (t.kind == ast.TK.Invalid) return;
@@ -597,85 +744,69 @@ func matchStmt(c *Checker, n *ast.Node) {
     c.fn.switchDepth++;
     c.fn.branchTargets.append(n);
     for (_, arm := range n.list) {
-        p := arm.a;
         push(c);
-        ref := p.a;
-        // default arm: the bare enum name
-        rt, isType := typeOfExpr(c, ref);
-        if (isType) {
-            if (rt.kind != ast.TK.Enum && rt.kind != ast.TK.Family) { err(c, p, "default match pattern must name the enum type"); pop(c); continue; }
-            if (rt.sym != t.sym) { err(c, p, "match pattern belongs to a different enum"); pop(c); continue; }
-            if (len(p.list) > 0 || p.ival != 0) { err(c, p, "default enum pattern cannot bind a payload"); pop(c); continue; }
-            if (hasDefault) { err(c, p, "duplicate default enum pattern"); pop(c); continue; }
-            hasDefault = true;
-            p.ival = 0; p.name = "";
-            p.sem = ast.Sem.TypeName;
-            stmtScoped(c, arm.b);
-            pop(c);
-            continue;
-        }
-        if (ref.kind != ast.NK.Member) { err(c, p, "default match pattern must name the enum type"); pop(c); continue; }
-        et, ok := typeOfExpr(c, ref.a);
-        if (!ok || (et.kind != ast.TK.Enum && et.kind != ast.TK.Family)) { err(c, p, "match pattern belongs to a different enum"); pop(c); continue; }
-        if (et.sym != t.sym) { err(c, p, "match pattern belongs to a different enum"); pop(c); continue; }
-        if (et.kind == ast.TK.Enum && !Identical(et, t)) { err(c, p, "match pattern has different enum type arguments"); pop(c); continue; }
-        v := zero(*ast.VariantInfo);
-        for (_, x := range vs) { if (x.name == ref.name) v = x; }
-        if (nilV(v)) { err(c, ref, "unknown enum variant: " + ref.name); pop(c); continue; }
-        checkVariantExport(c, ref, t, v);
-        warnDeprecatedVariant(c, ref, t.sym, v);
-        if (seen[v.index]) { err(c, p, "duplicate enum match variant"); pop(c); continue; }
-        seen[v.index] = true;
-        p.name = v.name;
-        p.sem = ast.Sem.EnumSelector;
-        p.labelId = v.index;
-        if (p.ival == 1) {
-            if (v.vkind != 1 && v.vkind != 3) { err(c, p, "enum pattern does not match variant payload form"); }
-            else {
-                types := v.types;
-                if (v.vkind == 3) { types = make([]*ast.Type); types.append(v.fixedType); }
-                if (len(p.list) != len(types)) err(c, p, "tuple enum pattern count mismatch; use _ to omit a field");
-                else { for (i, b := range p.list) declareLocal(c, b, types[i]); }
-            }
-        } else if (p.ival == 2) {
-            if (v.vkind != 2) err(c, p, "enum pattern does not match variant payload form");
-            else {
-                used: map[string]bool;
-                for (_, b := range p.list) {
-                    idx := -1;
-                    for (i, f := range v.fields) { if (f.name == b.text) idx = i; }
-                    if (idx < 0) { err(c, b, "unknown enum payload field: " + b.text); continue; }
-                    _, dup := used[b.text];
-                    if (dup) { err(c, b, "duplicate enum pattern field"); continue; }
-                    used[b.text] = true;
-                    b.ival = idx;
-                    id := new(ast.Node);
-                    id.kind = ast.NK.Ident; id.src = b.src; id.line = b.line; id.col = b.col; id.name = b.name;
-                    declareLocal(c, id, v.fields[idx].ty);
-                    b.sym = id.sym;
-                }
-            }
-        }
+        checkMatchArmHead(c, arm, t, vs, &seen, &hasDefault);
         stmtScoped(c, arm.b);
         pop(c);
     }
     c.fn.branchTargets.pop();
     c.fn.switchDepth--;
-    if (!hasDefault) {
-        missing := "";
-        hasPrivMissing := false;
-        for (i, v := range vs) {
-            if (!seen[i]) {
-                if (!nilS(t.sym) && !t.sym.builtin && t.sym.pkg != c.pkg && !v.exported) { hasPrivMissing = true; continue; }
-                if (missing != "") missing += ", ";
-                missing += v.name;
+    n.flag = checkMatchCoverage(c, n, t, vs, seen, hasDefault, false);
+}
+
+func matchExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
+    lookupOnly := c.lookupOnly;
+    c.lookupOnly = false;
+    t := valueExpr(c, n.a);
+    if (t.kind == ast.TK.Invalid) return tInvalid;
+    if (t.kind != ast.TK.Enum) { err(c, n.a, "match requires an enum value"); return tInvalid; }
+    if (len(n.list) == 0) { err(c, n, "match expression requires at least one arm"); return tInvalid; }
+    vs := c.VariantsOf(t);
+    seen := make([]bool);
+    for (i := 0; i < len(vs); i++) seen.append(false);
+    hasDefault := false;
+    hasDest := !nilT(expected) && !lookupOnly;
+    resT := hasDest ? expected : zero(*ast.Type);
+    for (ai, arm := range n.list) {
+        push(c);
+        checkMatchArmHead(c, arm, t, vs, &seen, &hasDefault);
+        if (hasDest || ai > 0) {
+            if (!nilT(resT) && resT.kind != ast.TK.Invalid) {
+                if (arm.b.kind == ast.NK.Composite && nilN(arm.b.a)) allowContext(c, arm.b);
+                bt := expr(c, arm.b, resT);
+                if (bt.kind == ast.TK.Void) err(c, arm.b, "match expression arm cannot have void type");
+                else if (bt.kind == ast.TK.Tuple) err(c, arm.b, "match expression arm cannot be a multi-value result");
+                else coerce(c, arm.b, resT, arm.b);
+            } else {
+                valueExpr(c, arm.b);
+            }
+        } else {
+            // First arm without assignment destination (§10.9.3): may use lookupOnly context.
+            firstExp := lookupOnly ? expected : zero(*ast.Type);
+            bt := expr(c, arm.b, firstExp);
+            if (!checkValue(c, arm.b)) {
+                resT = tInvalid;
+            } else if (bt.kind == ast.TK.Void) {
+                err(c, arm.b, "match expression arm cannot have void type");
+                resT = tInvalid;
+            } else if (bt.kind == ast.TK.Tuple) {
+                err(c, arm.b, "match expression arm cannot be a multi-value result");
+                resT = tInvalid;
+            } else if (bt.kind == ast.TK.Null) {
+                err(c, arm.b, "first arm of match expression cannot be untyped null");
+                resT = tInvalid;
+            } else if (bt.kind == ast.TK.Family) {
+                err(c, arm.b, "first arm of match expression has unresolved generic enum type");
+                resT = tInvalid;
+            } else {
+                resT = defaultType(c, arm.b, bt);
             }
         }
-        if (missing != "" && hasPrivMissing) warn(c, n, "non-exhaustive enum match: missing " + missing + " and unexported variant(s)");
-        else if (missing != "") warn(c, n, "non-exhaustive enum match: missing " + missing);
-        else if (hasPrivMissing) warn(c, n, "non-exhaustive enum match: enum has unexported variants; add a default arm");
+        pop(c);
     }
-    n.flag = hasDefault;
+    checkMatchCoverage(c, n, t, vs, seen, hasDefault, true);
+    if (nilT(resT)) return tInvalid;
+    return resT;
 }
 
 func returnStmt(c *Checker, n *ast.Node) {
