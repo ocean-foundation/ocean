@@ -408,6 +408,23 @@ func dropLPath(g *Gen, lp *LPath) {
     if (!nilLPath(lp.parent)) dropLPath(g, lp.parent);
 }
 
+func mapGetOrPanic(g *Gen, lp *LPath, target *ast.Node) string {
+    mapSlot := lp.fixedPtr != "" ? lp.fixedPtr : resolveLPath(g, lp.parent);
+    mt := under(typeOf(g, target.a));
+    mv := load(g, mt, mapSlot);
+    found := tmp(g);
+    emit(g, found + " = call ptr @oc_map_get(ptr " + mv.r + ", ptr " + lp.keySlot + ", ptr " + desc(g, mt.key) + ")");
+    missing := tmp(g);
+    emit(g, missing + " = icmp eq ptr " + found + ", null");
+    bad := newLabel(g, "mapmiss"); ok := newLabel(g, "maphit");
+    condBr(g, missing, bad, ok);
+    label(g, bad);
+    emit(g, "call void @oc_panic(ptr " + strConst(g, "map key does not exist") + ", i64 " + itoa(site(g, target)) + ")");
+    term(g, "unreachable");
+    label(g, ok);
+    return found;
+}
+
 func genAssign(g *Gen, n *ast.Node) V {
     target := n.a;
     tt := typeOf(g, target);
@@ -444,6 +461,20 @@ func genAssign(g *Gen, n *ast.Node) V {
             dropLPath(g, lp);
             return stored(v);
         }
+        if (target.kind == ast.NK.Member && (target.sem == ast.Sem.Field || target.sem == ast.Sem.BitField)) {
+            // Field/bitfield target: evaluate base/pointer/index BEFORE RHS (§10.2).
+            lp := captureLPath(g, target);
+            v := genAs(g, n.b, tt);
+            p := resolveLPath(g, lp);
+            if (lp.isBit) {
+                res := writeBitfield(g, p, fieldPlace(g, lp.bitSt, target.ival), tt, v);
+                dropLPath(g, lp);
+                return res;
+            }
+            storeReplace(g, tt, p, v);
+            dropLPath(g, lp);
+            return stored(v);
+        }
         v: V;
         if (target.kind == ast.NK.Ident && target.sem == ast.Sem.LocalVar && ownLocalSym(g, target.sym)) v = genLocalValue(g, n.b, tt, symDepth(g, target.sym));
         else v = genAs(g, n.b, tt);
@@ -456,7 +487,7 @@ func genAssign(g *Gen, n *ast.Node) V {
         // a packed field's slot may be misaligned: the runtime and these loads
         // and stores reach it through an aligned slot (rtSlot), written back
         lp := captureLPath(g, target);
-        slot := resolveLPath(g, lp);
+        slot := lp.isMap ? mapGetOrPanic(g, lp, target) : resolveLPath(g, lp);
         if (mayMutate(g, n.b, rootSym(g, target)) || target.kind != ast.NK.Ident) {
             cur := tmp(g); emit(g, cur + " = load ptr, ptr " + rtView(g, slot, tt));
             cp := tmp(g); emit(g, cp + " = call ptr @oc_arr_copy(ptr " + cur + ", ptr " + desc(g, u.elem) + ")");
@@ -500,20 +531,7 @@ func genAssign(g *Gen, n *ast.Node) V {
         return res;
     }
     lp := captureLPath(g, target);
-    p1 := "";
-    if (lp.isMap) {
-        // A missing entry supplies zero. Insertion happens once, after the RHS.
-        mapSlot := lp.fixedPtr != "" ? lp.fixedPtr : resolveLPath(g, lp.parent);
-        mt := under(typeOf(g, target.a));
-        mv := load(g, mt, mapSlot);
-        found := tmp(g);
-        emit(g, found + " = call ptr @oc_map_get(ptr " + mv.r + ", ptr " + lp.keySlot + ", ptr " + desc(g, mt.key) + ")");
-        missing := tmp(g);
-        emit(g, missing + " = icmp eq ptr " + found + ", null");
-        empty := spill(g, zeroV(g, tt));
-        p1 = tmp(g);
-        emit(g, p1 + " = select i1 " + missing + ", ptr " + empty + ", ptr " + found);
-    } else p1 = resolveLPath(g, lp);
+    p1 := lp.isMap ? mapGetOrPanic(g, lp, target) : resolveLPath(g, lp);
     old := load(g, tt, p1);
     if (isAgg(tt) || owned(g, tt)) old = copyV(g, old);
     b := genExpr(g, n.b);
@@ -565,7 +583,15 @@ func genMultiAssign(g *Gen, n *ast.Node) {
     if (len(values) == 1 && len(targets) > 1) {
         tv := genExpr(g, values[0]);
         rts := under(tv.t).results;
-        for (i, rt := range rts) vals.append(copyV(g, load(g, rt, gep(g, tv.r, tupleOffset(g, rts, i)))));
+        for (i, rt := range rts) {
+            v := copyV(g, load(g, rt, gep(g, tv.r, tupleOffset(g, rts, i))));
+            if (targets[i].kind != ast.NK.Blank) {
+                tt := typeOf(g, targets[i]);
+                v = conv(g, v, tt);
+                if (isAgg(v.t)) v = copyIntoTemp(g, v);
+            }
+            vals.append(v);
+        }
     } else {
         for (i, v := range values) {
             tt := targets[i].kind == ast.NK.Blank ? typeOf(g, v) : typeOf(g, targets[i]);
