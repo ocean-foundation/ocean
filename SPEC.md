@@ -170,7 +170,9 @@ source character) or the escape's value. `''` and an unterminated literal are er
   newlines; no escapes and no UTF-8 validation.
 
 The literal's value is the sequence of decoded bytes. **No terminating NUL is
-added**; write `"\0"` explicitly when a C API needs one. Both forms have type `string`.
+added**; write `"\0"` explicitly when a C API needs one without using the
+isolated NUL-terminated copy provided for `string.data` passed directly to an
+`extern` call (§11.6). Both forms have type `string`.
 
 ### 2.9 Escape sequences (strings and character literals)
 
@@ -353,16 +355,28 @@ arguments only if the tokens parse as a comma-separated list of types closed by
 **Array types in expressions.** An operand that starts with `[` is a type. With
 a literal body it is a typed composite literal (`[]int{1, 2}`, `[3]int{1}`,
 `[...]int{1, 2}`, `[]*Node{&n}`). Without a body, `[n]T` allocates a new dynamic
-array of `n` zero-valued elements (`n` evaluated once); `[]T` and `[...]T`
-without a body are errors except as a `sizeof` operand. Likewise `buffer<T, n>`
-without a body allocates a raw buffer of `n` elements, and `buffer<T>{…}` /
-`buffer<T, N>{…}` are buffer literals. In `buffer<…>` only a buffer whose size
+array of `n` zero-valued elements (`n` evaluated once); `[]T` without a body is
+an error except as a `sizeof` operand, and `[...]T` without a body is always an
+error. Likewise a bodyless
+`buffer<T, n>` expression inside a function body (§13.2) allocates a block-scoped
+runtime-sized buffer view of `n` zero-initialized elements—always yielding
+runtime-sized buffer type even when `n` is a constant `N` (write
+`buffer<T, N>{…}` for a fixed-size `buffer<T, N>` value, §6.8; bodyless
+`buffer<T, n>` allocations are rejected outside a function body, §13.2)—and
+`buffer<T>{…}` / `buffer<const T>{…}` / `buffer<T, N>{…}` are buffer literals. In `buffer<…>` only a buffer whose size
 argument is present or that has a literal body is treated as a type in
 expression position; a variable named `buffer` remains an ordinary value
 (`buffer[1]`).
 
 **`sizeof`.** `sizeof(T)` takes a type and `sizeof(expr)` takes a value
-expression.
+expression. A bodyless operand that would otherwise be an allocation expression
+(a bracket-prefixed array type such as `[n]T`, or `buffer<T, n>`) resolves as a
+type (so `sizeof(buffer<int, 4>)` is `4*sizeof(int)`, and
+`sizeof(buffer<int, 0>)` is the compile-time error for a constant
+`buffer<T, 0>`, §8). An identifier, qualified identifier, instantiation, or
+`*X` operand is a type only when it names a type; otherwise it is a value
+expression (`sizeof(x)`, `sizeof(*p)`). Length expressions inside a `sizeof`
+operand are never evaluated.
 
 **`zero`, `new`, `make`.** `zero(T)` is always builtin syntax. `new(T)` is
 builtin when the parenthesized content is a type. `make(T)` is builtin when `T`
@@ -700,8 +714,11 @@ back to the default capitalization (or `extern`) rule:
     positional composite literal (whether typed or untyped `{...}`, including
     inside `case`, `==`, map keys, or nested literals). Empty literals `S{}`
     (subject to value-parameter rules, §6.7) and keyed literals that omit
-    private fields are permitted; omitted private fields are zero-initialized
-    (note that `t == S{Public: 1}` compares `t`'s private fields against zero).
+    private fields are permitted; omitted private fields follow §9.6
+    (ordinary fields are zero-initialized, and omitted private array fields
+    whose type has runtime dimensions at any depth—such as `[n]int` or
+    `[2][n]int`—evaluate their declared runtime dimensions; note that
+    `t == S{Public: 1}` compares `t`'s private fields against those values).
   - Value conversions `x -> T` cannot bypass `@private` (§7.5), and a `union`
     cannot declare a field whose type (at any nesting depth) contains a
     `@private` field inaccessible to the union's declaring package (§6.7.2);
@@ -853,9 +870,13 @@ _, y := f();
   `float`; a string literal `string`; an untyped composite literal infers a
   fixed array (§9.6); `null` cannot be inferred and requires an explicit
   nullable type (`Optional<T>`, interface, `any`, or union).
-- Declaring an uninitialized `array<T>`, an unsized `buffer<T>`, or a struct
-  with value parameters (§6.7) without an initializer is an error. A
-  runtime-sized buffer cannot have an initializer.
+- Declaring a variable directly with type `array<T>`, unsized `buffer<T>`, or a
+  struct with value parameters (§6.7) without an initializer is an error (a
+  type-parameter variable `x: T;` is permitted and initializes to `zero(T)`,
+  §7.6). A variable declared explicitly with a runtime-sized buffer type
+  (`x: buffer<T, n>;`) cannot have an initializer (inferred declarations from
+  runtime-sized buffer expressions such as `v := p->buffer<T, n>;` or
+  `w := buffer<T, n>;` are permitted, §6.8).
 - `void` is never a variable type.
 
 ---
@@ -994,7 +1015,7 @@ w := b -> complex128;            // part by part; also from a real number
   quotient, which avoids overflow and subnormal underflow on finite quotients
   without extra rounding on ordinary values. Unlike C's Annex G, a NaN result is
   not recovered as an infinity.
-- `x -> complex<U>` converts a complex number part by part, or a real number
+- `x -> (complex<U>)` converts a complex number part by part, or a real number
   with a zero imaginary part; a typed real value is not converted implicitly.
 - Through extern functions (§11.6) `complex<T>` is C's `T _Complex`
   (`float _Complex`, `double _Complex`, and `long double _Complex` as
@@ -1010,8 +1031,14 @@ of `i8` (§6.6) whose capacity always equals its length.
 - `s[i]` reads the byte at `i` as an `i8` (signed), with bounds checking.
 - Strings cannot be mutated: element assignment, `&s[i]`, `s.data = …`,
   `&s.data`, `append`, `prepend`, `add`, `remove`, `pop`, and compound
-  assignments other than `=` and `+=` are errors. `s.data` has type
-  `buffer<i8>`.
+  assignments other than `=` and `+=` are errors. `s.data` has raw type
+  `buffer<i8>`, or `buffer<const i8>` when the string is immutable storage or
+  reached through a read-only path (`*const T`, `buffer<const T>`,
+  value-parameter field, enum payload; §6.4, §6.7, §6.10, §6.16), except that
+  `.data` passed directly as an `extern` argument is `buffer<i8>` (an isolated
+  copy, §11.6). Writing through `s.data` into the string's own storage is
+  undefined behavior (§13.4); a C callee may write into the isolated copy it
+  receives when `.data` is passed directly as an `extern` argument (§11.6).
 - Reassignment and `+=` produce a new independent string.
 - `string` and `[]i8` are mutually assignable and convertible; conversion copies
   bytes (a mutable copy never aliases the string).
@@ -1041,11 +1068,21 @@ of `i8` (§6.6) whose capacity always equals its length.
 - An uninitialized pointer (or `zero(*T)`) is the **zero address** (`0x0`),
   which is a valid machine address (e.g. on microprocessors and flat-memory
   targets) and corresponds to C `NULL` when passed to `extern` functions.
-- `*T` and unsized buffer pointers convert implicitly to `*void` in assignment,
-  arguments, returns, comparisons, and ternaries; the reverse requires a cast.
-  This does not apply through more levels of indirection (`**T` ↛ `**void`).
-- Pointers to `string` and pointers or buffers to mutable values (e.g. `*[]i8`,
-  `buffer<i8>`) are not inter-convertible even with a cast.
+- Mutable `*T`, mutable unsized `buffer<T>`, and `extern func` types (§6.13)
+  convert implicitly to `*void` in assignment, arguments, returns, comparisons,
+  and ternaries; the reverse requires a cast. This does not apply through more
+  levels of indirection (`**T` ↛ `**void`).
+- Pointers or buffers whose pointee/element type (ignoring `const`, and
+  following defined types to their underlying type) is `string` (`*string`,
+  `*const string`, `buffer<string>`, `buffer<const string>`,
+  `buffer<string, M>`, `buffer<string, m>`, or pointers/buffers to a defined
+  type over `string`) and pointers or buffers whose pointee/element type
+  (ignoring `const`, and following defined types to their underlying type) is
+  any other non-`void` type (whether mutable or `const`, such as `*[]i8`,
+  `*const []i8`, `*i8`, `*const i8`, `buffer<i8>`, `buffer<const i8>`,
+  `buffer<i8, N>`, `buffer<i8, n>`) are not inter-convertible in either
+  direction even with a cast (casting through `*void` or `*const void` is
+  unaffected).
 - Member access through a pointer auto-dereferences: `p.field`, `p.method()`.
 
 **Read-only pointers.** `*const T` points to a `T` that cannot be changed
@@ -1063,22 +1100,60 @@ other paths may still change it, and reads see the current value.
   but const is shallow (§6.16): a pointer field `p.q` is an ordinary `*U`.
   Member access follows the last pointer of a chain, so given `pp **const S`,
   `pp.x` is read-only, and given `pp *const *S` it is not (only `*pp` is).
-- `*T` converts implicitly to `*const T`, `buffer<T>` (or a sized buffer) to
-  `buffer<const T>`, and any pointer or unsized buffer to `*const void`; a
-  read-only pointer converts to `*void` or `*T` only with an explicit cast
-  (`p -> (*T)`), which drops const. As with `*void`, this applies to one level
-  of indirection only (`**T` ↛ `**const T`). Pointers that differ only in const
-  compare with `==`/`!=`.
+  Likewise, `.data` of an array, dynamic array, or string accessed through a
+  `*const T` or `buffer<const T>` (such as `p.data`, `p.arr.data`, `p.xs.data`,
+  or `b[i].arr.data`) has read-only type `buffer<const E>` (except that a
+  string's `.data` passed directly as an argument of an `extern` call is
+  `buffer<i8>`, since the call receives an isolated copy, §11.6).
+  An addressable sized buffer accessed through a `*const T` or `buffer<const T>`
+  (such as `p.buf` for `p: *const Holder`; non-addressable map entries such as
+  `p.m["k"]` cannot decay or form address casts per §6.8/§7.5 and follow §6.8's
+  call-scoped temporary copy rule when passed to `buffer<U, N>` parameters) is
+  read-only storage: it converts implicitly
+  only to `buffer<const U>` (not to mutable `buffer<U>`), cannot be cast
+  directly with `->` to a mutable pointer, buffer view, or `extern func` type
+  (unsized `buffer<V>`, fixed `buffer<V, N>`, runtime-sized `buffer<V, n>`,
+  `*V`, `*void`, or `extern func(...) ...`; read-only reinterpretation such as
+  `buffer<const V>`, `*const V`, `*const void`, integer address casts, and
+  non-aliasing value/copy conversions such as same-type identity casts
+  (`-> buffer<U, N>`), defined-type buffer copies, or `-> [N]V` / `-> [n]V`
+  array copies are permitted under §7.5; dropping const via pointer/buffer
+  reinterpretation to obtain a mutable pointer, buffer view, or `extern func`
+  requires casting through a read-only pointer/buffer first per the next
+  bullet, though unchecked integer address round trips remain permitted under
+  §7.5), and cannot be passed directly to any Ocean or C parameter of
+  sized `buffer<U, N>` type or as a C variadic argument (§11.6), since either
+  passes a mutable pointer to the caller's storage (§6.8); copy it to a mutable
+  local first (or pass `b -> buffer<const U>` to a C variadic; `&b` is allowed
+  only for `const` and `*const` storage, not value-parameter or enum-payload
+  fields, §11.6).
+- `*T` converts implicitly to `*const T`, `buffer<T>` (or an addressable sized
+  buffer, including a fixed buffer in an addressable struct's value-parameter
+  field or enum payload, §6.7, §6.10, an aliasing `p->buffer<T, N>` cast view,
+  or a runtime-sized `buffer<T, n>` / `buffer<T>{…}` literal, §6.8) to
+  `buffer<const T>`, and any pointer, unsized buffer, or `extern func` type to
+  `*const void`; a read-only pointer or unsized buffer converts to `*void`, `*T`, a mutable
+  buffer, or an `extern func` type only with an explicit cast (`p -> (*T)`),
+  which drops const. As with `*void`, this applies to one level
+  of indirection only (`**T` ↛ `**const T`). Pointers or unsized buffers that
+  differ only in const compare with `==`/`!=` (§9.3).
 - `*const T` is a distinct type: boxed in `any`, it asserts as `*const T`, not
   `*T`. It has only `T`'s value methods, so it implements an interface only
   through those.
-- A sized buffer is storage, not a view: `buffer<const T, N>` is an error
-  (declare the variable const instead), and `const` appears only right after
-  `*` or as `buffer<const T>`'s element (`[]const T` and `const const T` are
-  errors).
+- A sized buffer cannot have a `const` element: `buffer<const T, N>` and
+  `buffer<const T, n>` are errors (for immutable storage use a `const` global
+  `buffer<T, N>`, §6.16; for read-only access use `buffer<const T>`;
+  `p->buffer<T, N>` / `p->buffer<T, n>` from a read-only pointer or unsized
+  buffer (`*const U`, `*const void`, `buffer<const U>`) drops `const` (§7.5),
+  and pointer/buffer reinterpretation from a read-only fixed buffer requires
+  casting to one of these first), and in pointer/buffer types
+  `const` appears only right after `*` or as `buffer<const T>`'s element
+  (`[]const T` and `const const T` are errors; for `const` globals and
+  `extern const` variables see §6.16 and §11.6).
 - The address of immutable storage (§6.16) is read-only: `&Limit` is a
   `*const T`, and `Limit.data` of a const array, dynamic array, or string is a
-  `buffer<const T>`.
+  `buffer<const T>` (except that a string's `.data` passed directly as an
+  `extern` argument is `buffer<i8>`, §11.6).
 
 ### 6.5 Fixed arrays: `[N]T`, `[n]T`, `array<T>`
 
@@ -1087,18 +1162,27 @@ an immutable `int` header holding the **payload size in bytes**.
 
 - `[N]T` with `N` a constant length (§8) has a static length that is part of the
   type. `N` must be nonnegative.
-- `x: [n]T` with a runtime `n` allocates an array of that length (evaluated once)
-  with stack lifetime.
+- `x: [n]T` with a runtime `n` declares an array whose length is tracked at
+  runtime. Without an initializer, `n` is evaluated once and `x` is allocated
+  with `n` zero-valued elements; when initialized or reassigned, its runtime
+  dimension accepts any `[N]T`, `[m]T`, `array<T>`, or untyped composite
+  literal and adopts the supplied length (§7.2, §8, §9.6).
 - `[...]T{e1, …}` infers `N` from the number of entries (only valid with a literal body).
 - `array<T>` is an array of `T` whose length is not part of the static type. It
   is valid for parameters, results, and variables initialized from an existing
   array. It cannot construct values: `array<T>{…}`, `zero(array<T>)`,
-  `new(array<T>)`, and an uninitialized `array<T>` variable are errors. Bare
+  `new(array<T>)`, and a variable declared directly with type `array<T>`
+  without an initializer (§5.3) are errors (implicit zero values of `array<T>`
+  produce a length-`0` array, §7.6). Bare
   `array` is not a type.
 - Operations: `len(a)` (element count = `a.size / sizeof(T)`), `a.size`
   (read-only, bytes), `a.data` (§6.8), checked indexing, two-value indexing
   (§9.4), slicing, `range`, `==`/`!=`, and `+` (§9.3).
 - `sizeof([N]T) = 8 + N*sizeof(T)` plus alignment; the header is included.
+  A runtime-sized array `[n]T` (and a runtime-sized `buffer<T, n>`, §6.8) has
+  pointer-sized reference storage (so `sizeof([n]T)` and `sizeof(buffer<T, n>)`
+  equal `sizeof(*void)`, and `sizeof([N][n]T)` is the 8-byte header plus `N`
+  pointer-sized references; length expressions in `sizeof` are not evaluated).
   Static type layout sizes must not overflow signed pointer width (`isize::MAX`:
   `INT64_MAX` / `2^63 - 1` on 64-bit targets, `INT32_MAX` / `2^31 - 1` (2 GiB)
   on 32-bit/`wasm32`); larger static types are compile errors.
@@ -1121,7 +1205,8 @@ elements. It can grow.
   slicing, or the expression `[count]T` (a dynamic array of `count`
   zero-valued elements).
 - Fields: `.length`, `.capacity` (read-only `int`), `.size` (payload bytes),
-  `.data` (a `buffer<T>` view of the elements).
+  `.data` (a `buffer<T>` view of the elements, or `buffer<const T>` on immutable
+  or read-only storage, §6.4, §6.16).
 - Methods (not available on strings):
 
   | Method | Effect |
@@ -1173,11 +1258,25 @@ FieldName   = identifier | '_' .
   order. The full field order is value parameters then body fields. Value
   parameters must be named and not variadic; they must not duplicate type
   parameters or body fields.
-- Value-parameter fields cannot be assigned, incremented, compound-assigned, or
-  have their address taken. Elements reachable through a buffer/pointer held in
-  such a field remain writable.
+- Value-parameter fields follow §6.16's shallow immutability rules, except that
+  taking `&` of a value-parameter field or any inline part of it (`&s.vp`,
+  `&s.vp.nested`, `&s.vp[0]`) is a compile-time error (§9.9): neither the field
+  nor any part held inline by value (nested fields,
+  array/dynamic-array/fixed-buffer elements, `.data = ...`, mutation methods,
+  `delete`, `free`, or pointer-receiver methods) may be modified; `.data` of an
+  array, dynamic array, or string held in such a field has read-only type
+  `buffer<const T>` (with §11.6's extern-string copy exception); and when a
+  fixed `buffer<T, N>` expression in such a field is itself addressable (not an
+  rvalue, map entry such as `c.m["k"]`, or unaddressable packed field), it
+  obeys §6.16's read-only sized-buffer rules (converting implicitly only to
+  `buffer<const T>`, permitting read-only casts and integer address casts, and
+  disallowing direct mutable pointer, buffer-view, or `extern func` casts,
+  borrowing `buffer<T, N>` parameters, and C variadic arguments). Elements reachable through a pointer (`*T`) or
+  unsized `buffer<T>` held in such a field remain writable.
 - Every literal of a struct with value parameters must initialize all value
-  parameters; a declaration of such a struct requires an initializer.
+  parameters; a variable declaration naming such a struct directly requires an
+  initializer (a type-parameter variable `x: T;` initializes to `zero(T)`,
+  §5.3, §7.6).
 - Value-embedding type cycles (through structs, enums, tuples, fixed arrays,
   sized buffers, or defined-type aliases) are rejected; recursion must go
   through pointers, dynamic arrays, maps, or interfaces. The compiler reports
@@ -1416,8 +1515,18 @@ struct Header {
   These are compile errors:
   - `&s.field`, or `&` of anything stored in such a field;
   - calling a pointer-receiver method on such a field;
-  - passing a sized buffer stored in it to a sized buffer parameter (which
-    borrows its storage, below), converting it to `buffer<T>` or a pointer,
+  - passing a sized buffer stored in it on an addressable record to a sized
+    buffer parameter or as a C variadic argument (§11.6) (which borrows its
+    storage, below; packed fields of non-addressable rvalues and map entries
+    such as `P{}.buf`, `makeP().buf`, or `mp["k"].buf` copy into an aligned
+    call-scoped temporary per §6.8),
+    converting or casting it to any pointer, aliasing buffer view,
+    `extern func` type, integer address, or buffer-to-array copy (`buffer<V>`,
+    `buffer<const V>`, `buffer<V, N>`, `buffer<V, n>`, `*V`, `*const V`,
+    `*void`, `*const void`, `extern func(...) ...`, an integer type, or
+    `[N]V` / `[n]V`, §7.5; non-aliasing value copies such as copying `s.buf`
+    to a local, same-type identity casts `-> buffer<U, N>`, or defined-type
+    buffer copies remain allowed),
     or taking the `.data` view of a fixed array stored in it (direct indexing
     `s.arr.data[i]` and `.data = ...` copy assignment remain allowed).
 
@@ -1451,9 +1560,11 @@ struct Header {
     implementation detail).
   - **`@abi("transparent")`**: valid on `struct` only (rejected on `union`,
     incompatible with `@pack`, bitfields, blank fields, value parameters, field
-    `@align(n)`, sized `buffer<T, N>` fields—which borrow by address rather
-    than passing by value, §6.8—and any record `@align(n)` that differs from
-    the inner field's alignment). The struct must have **exactly one field**.
+    `@align(n)`, fields whose underlying type is a sized `buffer<T, N>`—since
+    `buffer<T, N>` borrows by address rather than passing by value (§6.8) and
+    defined types over `buffer<T, N>` have no C by-value array ABI (§11.6,
+    §11.9)—and any record `@align(n)` that differs from the inner field's
+    alignment). The struct must have **exactly one field**.
     It has the same size and alignment as that field and is passed and returned
     identically to that field's type across both Ocean-to-Ocean and foreign/C
     calls (applying recursively if that field is itself `@abi("transparent")`
@@ -1473,36 +1584,173 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
 
 - `buffer<T, N>` — fixed-size inline storage of `N > 0` elements (constant `N`).
 - `x: buffer<T, n>` — runtime-sized **block-scoped** stack storage, evaluated
-  once and live until the end of the enclosing block (repeated evaluations inside
+  once and live until the end of the enclosing block (or until function exit in
+  a function containing `defer`, §12; repeated evaluations inside
   a block or loop do not invalidate earlier live buffers in that block); elements
-  uninitialized; no initializer allowed; not allowed for globals or in type declarations.
+  are zero-initialized (§7.6, and any owned elements are released with the
+  backing storage at block/function exit, §12); an
+  explicit initializer (`x: buffer<T, n> = …`) is not allowed; not allowed for
+  globals or in type declarations, cannot have its address taken with `&` (§9.9),
+  and cannot be captured by a closure (§11.8; capture an unsized view instead). A runtime-sized buffer value (from
+  `x: buffer<T, n>;`, a bodyless `buffer<T, n>` allocation expression—which
+  always produces a runtime-sized buffer view of `n` zero-initialized elements
+  even when `n` is a constant `N` (write `buffer<T, N>{}` for a fixed-size
+  `buffer<T, N>` value)—or a nonconstant
+  cast `p->buffer<T, n>`) carries its base address and runtime length: binding
+  it with `:=` (e.g. `v := p->buffer<T, n>;`, `w := buffer<T, n>;`,
+  `x := flag ? a : b;`) or reassigning a runtime-sized buffer variable
+  (`a = b;`) copies the address (aliasing the storage) and adopts the source's
+  runtime length (updating `len(a)`, making `a == b` true, and warning if
+  assigning a narrower-scoped stack buffer to an outer-scope variable). Unlike
+  constant `buffer<T, 0>` (which is a compile-time error, §8), a runtime length
+  `n == 0` in `x: buffer<T, n>;`, a bodyless `buffer<T, n>` expression, or
+  `p->buffer<T, n>` is permitted and yields a valid length-`0` buffer view (a
+  negative runtime length stops the program with a runtime error, §8); for a
+  length-`0` `buffer<T, n>` allocation its base address is unspecified (not
+  guaranteed to equal `0x0`, and must not be dereferenced), while
+  `p->buffer<T, n>` preserves `p`'s address. Untyped `{…}` composite literals
+  are rejected for runtime-sized buffer destinations (§9.6).
 - `buffer<T>` — an unsized raw pointer to elements, with no length. As a
   constraint or type-switch case it also matches buffers of element `T` of any
-  size. A local unsized buffer requires an initializer (an existing buffer, an
-  extern result, or a `buffer<T>{…}` literal, which allocates block-scoped
-  stack storage). Unsized `buffer<T>` is **non-nullable** (`null` is neither
+  size. A variable declared directly with an unsized buffer type requires
+  an initializer (an existing buffer, an extern result, or an unsized buffer
+  literal—typed `buffer<T>{…}` / `buffer<const T>{…}` or untyped `{…}`—which
+  allocates block-scoped stack storage when evaluated inside a function body
+  including function literals, or process-lifetime storage when evaluated
+  directly during package-level global initialization, and is rejected when
+  evaluated directly in an enum fixed-variant payload, §6.10, §12, §13.2; a
+  type-parameter variable `x: T;` initializes to `zero(T)`, §5.3, §7.6). Unsized `buffer<T>` is **non-nullable** (`null` is neither
   assignable to nor comparable with `buffer<T>`; use `Optional<buffer<T>>`, and
   `zero(buffer<T>)` is address `0x0`).
 - Buffers behave as indexable `*T` (for example, `*buffer<T>` is an indexable
   `**T`).
-- Returning a stack-allocated buffer (`buffer<T, N>`, `buffer<T, n>`, or
-  `buffer<T>{…}` literal, including via a buffer-to-buffer cast, ternary, or
-  bare `return;` with a named result) emits a compiler **warning**; assigning a
-  stack buffer view to an outer-scope local also warns. Returning a
-  heap-allocated buffer, a stack buffer cast to `*T` (`return buf -> *T;`), or
-  its address (`return &buf;` of type `*buffer<T>`) does **not** warn.
+- Returning a stack-allocated buffer (`buffer<T, N>`, `buffer<T, n>`, or an
+  unsized buffer literal—typed `buffer<T>{…}` / `buffer<const T>{…}` or untyped
+  `{…}` with an unsized-buffer destination—evaluated inside a function body) as
+  an unsized buffer view (`buffer<T>` or
+  `buffer<const T>`, including via a buffer-to-buffer cast, ternary, or
+  bare `return;` with a named result) emits a compiler **warning** (returning a
+  fixed `buffer<T, N>` by value copies its `N` elements and does not warn);
+  assigning a stack buffer view to an outer-scope local or a package-level
+  global also warns. Returning a
+  heap-allocated buffer, a stack buffer cast to `*T` (`return buf -> (*T);`), or
+  its address (`return &buf;` of type `*buffer<T, N>` for a fixed buffer or
+  `*buffer<T>` for an unsized buffer; `&` on a runtime-sized buffer is rejected,
+  §9.9) does **not** warn.
 - `buffer` — the family of all buffers; only usable as a constraint or
   parameter type; must be narrowed (type switch) before indexing.
 - Indexing a buffer is **not** bounds-checked. Buffers have no members.
-- `len(b)` works on sized buffers (`buffer<T, N>` and runtime-sized local
-  `buffer<T, n>`), except buffer parameters (whose length is erased).
-- Passing a sized buffer to a `buffer<T>` parameter passes its address; buffer
-  parameters erase their length. A sized cast `p->buffer<T, n>` restores length metadata.
-- Passing a sized buffer to a sized parameter borrows its storage. The caller
-  retains ownership and element writes through the parameter affect that storage.
-- Assigning or passing an unsized buffer copies the pointer (aliasing).
+- `len(b)` works on any sized buffer expression with known length
+  (`buffer<T, N>`, runtime-sized `buffer<T, n>` locals or allocations, and
+  sized cast views `p->buffer<T, n>`), except that calling `len(b)` directly
+  on a buffer parameter `b` is rejected (even when `b` has type `buffer<T, N>`,
+  or is a parameter declared with a type parameter `T` whose constraint admits
+  a buffer type).
+- Passing an addressable mutable fixed buffer, an aliasing `p->buffer<T, N>` cast
+  view, a runtime-sized `buffer<T, n>`, or a `buffer<T>{…}` literal to an
+  unsized `buffer<T>` parameter passes its address, erasing its length
+  (addressable read-only fixed buffers convert only to `buffer<const T>`, §7.2
+  rule 11; non-addressable fixed-buffer rvalues, map entries, and unaddressable
+  packed fields are rejected, §6.7.4, §6.9, §9.9). A sized cast `p->buffer<T, N>` (with constant
+  `N`, §8, where not every admitted substitution targeting `buffer<T, N>` has
+  `p`'s underlying type identical to `buffer<T, N>`, §6.15, §7.5) has
+  fixed-buffer type `buffer<T, N>` and aliases `p`'s storage (behaving like a
+  borrowed `buffer<T, N>` parameter: element writes such as
+  `(p->buffer<T, N>)[i] = v` and passing to a `buffer<T, N>` parameter mutate
+  `p`'s storage, decaying to `buffer<T>` aliases `p`, and assigning to a
+  `buffer<T, N>` variable, return, or box copies `N` elements; such an aliasing
+  view counts as addressable non-`const` fixed-buffer storage for §7.2 rule 11
+  and §7.5 bullets 3, 5, 6, and 7 because it designates `p`'s storage; if every
+  admitted substitution targeting `buffer<T, N>` has `p`'s underlying type
+  identical to `buffer<T, N>`, the cast is a non-aliasing value copy under
+  §7.5 bullet 1), while `p->buffer<T, n>` (with nonconstant `n`)
+  produces a runtime-sized buffer view of type `buffer<T, n>` aliasing `p` with
+  length `n`. A runtime-sized cast view `p->buffer<T, n>` (from any valid
+  source), or a fixed-buffer cast view `p->buffer<T, N>` formed from a pointer,
+  `extern func`, unsized buffer, or runtime-sized buffer, starts a new stable
+  storage location; a fixed-buffer cast view `p->buffer<T, N>` formed from a
+  fixed buffer `buffer<U, M>` inherits `p`'s stability classification
+  (§9.1, §11.3).
+- Passing an addressable non-`const` `buffer<T, N>` (or an aliasing
+  `p->buffer<T, N>` cast view, §7.5) to a sized `buffer<T, N>` parameter
+  borrows its storage: the caller retains ownership and element writes through
+  the parameter affect that storage. Passing a non-addressable fixed-buffer
+  rvalue (including `buffer<T, N>{…}` / untyped `{…}` literals, same-type
+  identity casts, packed fields of rvalues such as `P{}.buf` or `makeP().buf`,
+  and non-addressable value-parameter or enum-payload rvalues such as
+  `Config{…}.buf` or `e.(E.Rec).buf`) or map entry (such as `m["k"]`,
+  `m["k"].buf`, `mp["k"].buf`, or a `const` map entry `CM["k"]`) copies the `N`
+  elements into an aligned call-scoped temporary (so callee writes do not
+  affect the original storage, §6.9, §9.9, matching §11.3's defer copy rule;
+  runtime-sized `buffer<T, n>` and unsized `buffer<T>` / `buffer<T>{…}` are
+  distinct types and rejected by §7.1/§7.2, unaddressable packed fields of
+  addressable records are rejected by §6.7.4, and addressable `const`,
+  `*const`, value-parameter, and enum-payload fixed buffers are rejected by
+  §6.4, §6.7, §6.10, §6.16). The parameter retains its static type
+  `buffer<T, N>` for type checking, `sizeof`, equality (§9.3), slicing (§9.5),
+  `for range` (§10.6), and copying to locals (only direct `len(b)` on the
+  parameter is rejected above). Assigning to the whole parameter (`b = expr`)
+  copies `N` elements into the borrowed caller storage (or into the call-scoped
+  temporary when called with a non-addressable fixed-buffer rvalue or map
+  entry). A parameter whose type specializes to `buffer<U, N>` (from a
+  type-parameter declaration `x: T`) borrows caller storage in the same way (so
+  whole-parameter assignment writes through to the caller's buffer, any call
+  site passing an argument of fixed-buffer type `buffer<U, N>` enforces the
+  same `const`/packed restrictions of §6.4, §6.7, §6.7.4, §6.10, and
+  §6.16—whether the parameter's substituted type is `buffer<U, N>` or a type
+  parameter constrained to `buffer<U, N>`—and direct `len(x)` is rejected in
+  the generic body whenever `T`'s constraint admits a buffer type). Inside a
+  generic body, however, when an argument of type-parameter type `T` (not
+  concrete `buffer<U, N>`) denotes read-only storage (`const`, `*const`,
+  value-parameter, or enum-payload) or any storage reached inline through a
+  `@pack` field or `@pack` struct/union (including field-level `@pack` on a
+  non-`@pack` record, nested inline fields such as `o.inner.val`, and
+  fixed-array or fixed-buffer elements such as `o.arr[0]`), the call is
+  classified by the parameter's **substituted type at the call site in the
+  enclosing generic body** (after substituting any callee or receiver type
+  arguments):
+  - When that substituted parameter type is a type parameter in scope of the
+    enclosing generic body (`T` itself or another type parameter `U` in scope,
+    as in `mutate<T>(*p)`, `sT.Put(*p)`, `<T buffer<i32, 4>, U buffer<i32, 4>>`
+    calls passing `T` to `func(U)`, indirect `func(U)` calls, and `defer`
+    calls), any `buffer<E, N>` specialization copies the `N`
+    elements into an aligned call-scoped temporary (or into an aligned
+    temporary at defer registration for `defer` calls, §11.3) rather than
+    borrowing the caller's storage (preserving §6.15 universal generic checking
+    without mutating read-only storage or forming misaligned aliases).
+  - Conversely, when that substituted parameter type is a fixed buffer
+    `buffer<E, N>` (which is assignable only when `T`'s constraint admits only
+    `buffer<E, N>`, including direct calls like `takeBuf(*p)`, specialized
+    generic calls like `mutate<buffer<i32, 4>>(*p)`, method calls on
+    specialized receivers like `s.Put(*p)` for `s: Sink<buffer<i32, 4>>`,
+    indirect `func(buffer<i32, 4>)` calls, and `defer` calls), the call
+    enforces the ordinary fixed-buffer restrictions of §6.4, §6.7, §6.7.4,
+    §6.10, and §6.16 directly in the generic body (rejecting addressable
+    read-only or packed storage).
+- A defined type whose underlying type is a fixed buffer (`type MyBuf buffer<T, N>;`,
+  §6.14) is an ordinary value type: parameters and value receivers of type
+  `MyBuf` pass by value copy (never borrowing caller storage, so `len(m)` is
+  permitted on `MyBuf` parameters, `const`/packed borrowing restrictions do not
+  apply, and value-receiver methods on `const MyBuf` follow §6.16 and §9.7).
+  Because C has no by-value array parameter or return ABI, a defined type over
+  a fixed buffer is rejected as an `extern` function parameter or result, as
+  an `extern func` parameter or result (including `extern func` types), as a C
+  variadic argument, and as the single field of an `@abi("transparent")` struct
+  (§6.7.4, §11.6, §11.9); it remains valid as a field of a non-transparent
+  C-compatible struct or union (C's `T field[N]`) and as an `extern` global
+  variable (C's `extern T name[N]`). To pass one across a C boundary, pass a
+  pointer (`*MyBuf` / `*const MyBuf`), wrap it in a non-transparent struct,
+  cast its address (`(&m) -> buffer<T>` or `(&m) -> buffer<const T>`, §7.5), or
+  copy it to a `buffer<T, N>` (`m -> buffer<T, N>`, passing a call-scoped copy
+  to a `buffer<T, N>` parameter or storing into an addressable local
+  `buffer<T, N>`).
+- Assigning or `:=`-binding an unsized or runtime-sized buffer copies the
+  pointer (aliasing; a runtime-sized destination also adopts the runtime
+  length); passing either to an unsized buffer parameter or as a C variadic
+  argument passes only its address (§7.2, §11.6).
 - Element types must have a fixed storage size.
-- An array's `.data` has type `buffer<T>`.
+- An array's `.data` has type `buffer<T>` (or `buffer<const T>` on immutable or
+  read-only storage, §6.4, §6.16).
 
 ### 6.9 Maps
 
@@ -1512,8 +1760,8 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   `zero(map[K]V)`, or an uninitialized declaration (empty map). Map literals
   require `key: value` entries.
 - `m[k]` reads; if `k` is absent this **panics** ("map key does not exist").
-- `v, ok := m[k]` returns the value and `true`, or `zero(V)` and `false`. Reads
-  never insert.
+- `v, ok := m[k]` returns the value and `true`, or the zero value of `V` (§7.6)
+  and `false`. Reads never insert.
 - `m[k] = v` inserts or replaces; compound assignment `m[k] += 1` is allowed.
 - `len(m)` is the number of entries. `delete(m, k)` removes `k` if present
   (absent keys are ignored); `m` must be writable.
@@ -1554,7 +1802,11 @@ Field      = identifier { ',' identifier } Type .
   - unit: `E.V` (also `E<T>.V`)
   - tuple: `E.V(a, b)` (argument count must match; spread not allowed)
   - record: `E.V{x: 1, y: 2}` (or positional; all fields must be initialized)
-  - fixed: `E.V` (the variant's fixed payload is evaluated on construction)
+  - fixed: `E.V` (the variant's fixed payload is evaluated on construction;
+    unsized buffer literals and bodyless `buffer<T, n>` allocations evaluated
+    directly in a fixed-payload expression—including for enums declared inside a
+    function body, but not inside a function literal nested in the payload—are
+    rejected, §6.8, §9.6, §12, §13.2)
   - Generic enums infer type arguments from context when a matching enum type is
     expected (e.g., `return Result.value(42);`); otherwise explicit type
     arguments are required (`Result<int>.value(42)`).
@@ -1563,7 +1815,10 @@ Field      = identifier { ',' identifier } Type .
 - **Selector comparison:** `e == E.V` / `e != E.V` tests only the tag. Comparing
   two enum *values* compares tag and payload. Comparing different enum types, or
   different specializations, is an error.
-- **Extraction** `e.(E.V)`:
+- **Extraction** `e.(E.V)` produces a non-addressable extracted value copy
+  (so payload fields of an inline extraction `e.(E.V).f` are non-addressable
+  rvalues; store the extracted record in an addressable local `r := e.(E.V)`
+  when addressable storage is required):
   - tuple with one field → that field; with several → a multi-value, unpacked
     as `a, b := e.(E.V)` (use `_` to discard);
   - record → the whole payload record (immutable fields, accessible by name);
@@ -1574,7 +1829,22 @@ Field      = identifier { ',' identifier } Type .
     diagnostic).
   - `E.V` without type arguments infers the specialization from `e`; explicit
     type arguments must match.
-- Payload fields are immutable.
+- Payload fields are immutable under the same shallow immutability rules as
+  §6.16, except that taking `&` of a payload field or any inline part of it
+  (`&r.f`, `&r.f.nested`, `&r.buf[0]`) is a compile-time error (§9.9): neither
+  the field nor any part held inline by value (nested fields,
+  array/dynamic-array/fixed-buffer elements, `.data` which yields
+  `buffer<const T>`, with §11.6's extern-string copy exception, §6.3) may be
+  modified; when a fixed `buffer<T, N>` expression in
+  such a field is itself addressable (for example `r.buf` on a local
+  `r := e.(E.V)`, as opposed to an inline rvalue `e.(E.V).buf`, a map entry
+  such as `r.m["k"]`, or an unaddressable packed field), it obeys §6.16's
+  read-only sized-buffer rules (converting implicitly only to `buffer<const T>`, permitting read-only casts
+  and integer address casts, and disallowing direct mutable pointer,
+  buffer-view, or `extern func` casts, borrowing `buffer<T, N>` parameters, and
+  C variadic arguments). Elements reachable through a
+  pointer (`*T`) or unsized `buffer<T>` held in a payload field remain
+  writable.
 - **Methods** may be declared on enums (value or pointer receivers), including
   generic receivers `func (r Result<T>) m() T`. A method name must not equal a
   variant name or any record payload field name. Enum methods are called on
@@ -1683,20 +1953,27 @@ and ignored for identity. A final `...T` marks a variadic parameter.
   - Values come from `&extern.name` (§11.9), from C (results, struct fields,
     globals), and from `->` conversion of a raw pointer, buffer, or integer.
   - For `->` it is a raw pointer (§7.5): it converts to and from any pointer
-    type, unsized buffer, or integer, reinterpreting the code address as a C
-    cast does (`f -> (*u8)` to read code bytes, `p -> (extern func(i32) i32)`;
-    a multi-token cast type is parenthesized). Neither assignment nor `->`
+    type, buffer (subject to §7.5's fixed-buffer addressability, read-only, and
+    packed-field rules for `buffer -> extern func`, and producing an aliasing
+    view for `extern func -> buffer<T, N>` / `buffer<T, n>`), or integer,
+    reinterpreting the code address as a C cast does (`f -> (*u8)` to read code
+    bytes, `p -> (extern func(i32) i32)`; a multi-token cast type is
+    parenthesized). Neither assignment nor `->`
     generates an ABI adapter between incompatible calling conventions. Using
     the result as a pointer of another type is unchecked: `f -> (*[]int)`
     compiles, and using it reads code as an array.
   - Calling one, `f(args)`, passes the arguments under its calling convention
-    (§11.6). Calling a null value panics like an uninitialized function value.
-    It cannot be dereferenced, and cannot be called directly in `defer`.
+    (§11.6). Calling a zero-valued (`0x0`) `extern func` panics like an
+    uninitialized function value. It cannot be dereferenced, and cannot be
+    called directly in `defer`.
   - Identity: the same parameter and result types, both extern, and the same
     normalized calling convention (`extern func(i32) i32` ≡
-    `@callconv("c") extern func(i32) i32`). It is assignable to `*void`,
-    compares with `==` and `!=`, and its zero value is null. It is distinct
-    from the closure type `func(P) R`.
+    `@callconv("c") extern func(i32) i32`). Like raw pointers (§6.4) and unsized
+    buffers (§6.8), an `extern func` type is **non-nullable** (`null` is neither
+    assignable to nor comparable with it; use `Optional<extern func(P) R>`); its
+    zero value is the zero address (`0x0`, §7.6). It converts implicitly to
+    `*void` and `*const void` (§7.2), compares with `==` and `!=`, and is
+    distinct from the closure type `func(P) R`.
 - A pointer to a function type, such as `new(func(int) string)`, is callable
   without an explicit dereference (§9.7, §11.8).
 - Generic functions must be specialized (`f<int>`) before use as values.
@@ -1729,6 +2006,8 @@ TypeDecl = 'type' identifier [ '=' ] Type ';'
   definitions; convert explicitly with `->`. Methods are not inherited from `T`.
   Untyped literals do not implicitly convert to a defined type (write `1->N`).
   Arithmetic between two values of the same numeric definition yields that type.
+  A defined type over a fixed buffer (`type MyBuf buffer<T, N>;`) passes by
+  value copy rather than borrowing caller storage (§6.8).
 - `type N = T` (**alias**) is another name for exactly `T` (shares methods,
   identity, everything). Generic arguments may be applied through an alias to a
   generic struct.
@@ -1752,7 +2031,9 @@ TypeParamGroup = identifier { ',' identifier } [ Constraint ] .
   applies to all names in the group; `<T, U>` gives both `any`.
 - **Explicit type arguments are required** for generic function calls
   (`f<int>(x)`), generic method calls (`b.pair<bool>(true)`), struct literals
-  (`Box<int>{…}`), and enum construction. There is no type-argument inference.
+  (`Box<int>{…}`), and enum construction (except that generic enum construction
+  infers type arguments from a matching expected enum type, §6.10). There is no
+  other type-argument inference.
 - **Receiver type parameters**: in `func (b *Box<T>) m()`, `T` is a fresh name
   bound positionally to the receiver's type arguments, inheriting the struct's
   constraint. Receiver arguments must be fresh identifiers (not existing type
@@ -1762,16 +2043,20 @@ TypeParamGroup = identifier { ',' identifier } [ Constraint ] .
   specialization (monomorphization).
 - Generic bodies are checked once, universally: every operation must be valid
   for every type the constraint admits (§9.2). `==`/`!=` are always available.
+  Explicit casts to fixed buffers (§7.5) are selected once in the generic body
+  using the declared static types.
 
 ### 6.16 `const`
 
 `const T` as the type of a global variable (`Limit: const int = 10;`) makes
 the variable immutable. It is only allowed there and in `extern` variables
 (§11.6); a local variable, parameter, struct field, element, map, result,
-type argument, or cast type cannot be `const T` (parameters and locals are
-copies, so const would protect nothing the caller can see); as a pointee it
-makes a read-only pointer, `*const T` or `buffer<const T>` (§6.4). A
-const variable requires an initializer. `p: const *T` is an immutable pointer
+type argument, or cast type cannot be `const T` (ordinary parameters and locals
+are copies, so const would protect nothing the caller can see; for borrowed
+`buffer<T, N>` parameters see §6.8); as a pointee it
+makes a read-only pointer, `*const T` or `buffer<const T>` (§6.4). An
+Ocean-defined `const` global requires an initializer (`extern const T name;`
+does not, §11.6). `p: const *T` is an immutable pointer
 variable; what it points to is not const (that is `*const T`, §6.4).
 
 Immutable storage is a const variable and any part of it held by
@@ -1787,10 +2072,23 @@ Pointers to immutable storage are read-only (§6.4): its address (`&Limit`,
 `xs.data` of a const array, string, or dynamic array is a `buffer<const T>`,
 except that a const string's `.data` passed directly as an argument of an
 extern call is a `buffer<i8>`, since the call receives an isolated copy
-(§11.6). A const sized buffer converts, implicitly or with `->`, only to a
-`buffer<const T>` or `*const T`, not to a mutable buffer or pointer; nor is
-it passed to a C parameter of sized `buffer<T, N>` type (C's `T name[N]`),
-which C receives as a pointer to its elements and may write through.
+(§11.6). A const sized buffer converts implicitly only to `buffer<const T>`, and cannot
+be cast directly with `->` to a mutable pointer, buffer view, or `extern func`
+type (unsized `buffer<U>`, fixed `buffer<U, N>`, runtime-sized `buffer<U, n>`,
+`*U`, `*void`, or `extern func(...) ...`; read-only casts such as
+`buffer<const U>`, `*const U`, `*const void`, integer address casts, and
+non-aliasing value/copy conversions such as same-type identity casts
+(`-> buffer<T, N>`), defined-type buffer copies, or `-> [N]U` / `-> [n]U` array
+copies follow §6.4 and §7.5; dropping const via pointer/buffer
+reinterpretation to obtain a mutable pointer, buffer view, or `extern func`
+requires casting through a read-only pointer/buffer first, §6.4, though
+unchecked integer address round trips remain permitted under §7.5); nor may an
+addressable const sized buffer be passed to any Ocean or C parameter of sized
+`buffer<T, N>` type or as a C variadic argument (§11.6) (which borrows the
+caller's storage and may write through it, §6.8; copy it to a mutable local
+first, or pass a read-only pointer/buffer such as `b -> buffer<const T>` or
+`&b` to a C variadic—non-addressable `const` map entries such as `CM["k"]`
+follow §6.8's call-scoped temporary copy rule).
 Const does not reach through pointers: given `s: const S` with a field
 `q *int`, `*s.q = 1` is allowed.
 
@@ -1809,7 +2107,16 @@ elements, same lengths/sizes, same `mixed` flag, same normalized calling
 convention for `extern func` types, and for anonymous records the same
 normalized `@pack`, explicit record `@align(n)`, `@abi(...)`, and field
 `@pack`/`@align(n)`); or the same built-in type (treating `i64`≡`int`,
-`u64`≡`uint`, `f64`≡`float`). Defined types are identical only to themselves.
+`u64`≡`uint`, `f64`≡`float`). All runtime-sized array types with identical
+element types are identical to each other regardless of their runtime length
+expressions (so `[n]T` and `[m]T` are identical, and `*[n]T` and `*[m]T` are
+identical), while remaining distinct from fixed `[N]T` and length-erased
+`array<T>` (so `*[n]T` is not implicitly assignable to `*array<T>`; use an
+explicit pointer cast `p -> (*array<T>)`, §7.5). Likewise, all runtime-sized
+buffer types with identical element types are identical to each other
+regardless of their runtime length expressions (so `buffer<T, n>` and
+`buffer<T, m>` are identical), while remaining distinct from fixed
+`buffer<T, N>` and unsized `buffer<T>`. Defined types are identical only to themselves.
 An empty `interface{}` is identical to `any`.
 
 ### 7.2 Assignability (implicit conversion)
@@ -1830,19 +2137,39 @@ assignments, arguments, returns, composite elements, `+=` operands) if:
    interface/`any` and `D` is an interface, or
 5. `A` is `null` and `D` (or its underlying type) is an interface, `any`,
    `Optional<T>`, or union, or
-6. `D` is `*void` and `A` is a pointer or unsized buffer, or
+6. `D` is `*void` and `A` is a mutable pointer, mutable unsized buffer, or
+   `extern func` type (§6.13); or `D` is `*const void` and `A` is any pointer
+   (mutable or `const`), unsized buffer (mutable or `const`), or `extern func`
+   type; or `A` is `*T` and `D` is `*const T`, or `A` is `buffer<T>` and `D` is
+   `buffer<const T>` (§6.4), or
 7. `D` is a type list / type-set interface `A` belongs to (§7.3), or
 8. `D` is a generic family (bare generic struct name `Box`, `buffer`,
-   `buffer<T>`, `array<T>`) that `A` belongs to (§7.3), or
+   `buffer<T>`, `array<T>`) that `A` belongs to (§7.3; sized-to-unsized
+   `buffer<T, N>` / `buffer<T, n>` conversions remain subject to rule 11's
+   addressability and read-only restrictions), or
 9. `A` and `D` are `string` and `[]i8` (either direction; copies), or
 10. buffers and fixed arrays of the same kind with identical element types and
-    equal static lengths (or length erasure such as `[2][2]int` →
-    `array<array<int>>` and `array<any>`); or dynamic arrays where either the
+    equal static lengths (or recursive length erasure to `array<…>` from fixed
+    or runtime-sized dimensions, such as `[2][2]int` → `array<array<int>>`,
+    `[2][n]int` → `array<array<int>>`, and `[N]T` / `[n]T` → `array<any>`); or dynamic arrays where either the
     element types are identical, `[]C` → `[]I` / `mixed []I` (when `C` satisfies
     `I`), `[]I1` → `[]I2` (interface element types), or `[]I` → `mixed []I`.
     (`[]i8` is **not** assignable to `[]i32`.)
-11. A fixed array `[N]T` is assignable to `array<T>`; an unsized-buffer
-    destination accepts a sized buffer (by address).
+11. A fixed or runtime-sized array (`[N]T` or `[n]T`) is assignable to
+    `array<T>` (including recursively across nested array dimensions). Any
+    destination whose type has runtime array dimensions (including local
+    variables, struct fields, pointer dereferences `*p`, indexed array
+    elements `cells[i]`, and expression destinations such as ternary
+    branches) accepts the array shapes specified in §8, adopting the supplied
+    length at each runtime dimension. An unsized-buffer destination (`buffer<T>`
+    or `buffer<const T>`) accepts a sized buffer with identical element type `T`
+    by address: an addressable mutable fixed buffer `buffer<T, N>`, an aliasing
+    `p->buffer<T, N>` cast view (§6.8), a runtime-sized `buffer<T, n>`, or a
+    `buffer<T>{…}` literal converts to `buffer<T>` or `buffer<const T>`, while
+    an addressable read-only fixed buffer (`const`, reached through `*const`/`buffer<const T>`, value-parameter
+    field, or enum payload, §6.4, §6.7, §6.10, §6.16) converts only to
+    `buffer<const T>`; non-addressable fixed-buffer rvalues, map entries, and
+    unaddressable packed fields are rejected (§6.7.4, §6.8, §6.9, §9.9).
 
 Converting an already-typed `float` (`f64`) value to `f32` requires an
 explicit cast. A literal can take the destination type, as in
@@ -1921,9 +2248,15 @@ are `string`.
 
 `x->T` is valid when any of the following hold:
 
-- `x` is assignable to `T`, or their underlying representations are compatible
+- `x` is assignable to `T` (excluding casts whose target has a runtime array
+  length `[n]U` or runtime buffer length `buffer<U, n>`, and fixed-buffer
+  targets governed by bullet 6 below), or their underlying
+  representations are compatible
   (this covers conversion between a defined type and its underlying type, and
-  between layout-equivalent definitions), **except** that layout-equivalent
+  between layout-equivalent definitions; casts targeting a fixed buffer
+  `buffer<U, N>`—except where bullet 6 selects bullet 1's identical-underlying-type
+  copy—or a runtime-sized `buffer<U, n>` / `[n]U` are governed exclusively by
+  bullets 6 and 7 below), **except** that layout-equivalent
   struct/union conversions between distinct types are rejected whenever either
   source or destination (at any nesting depth through value records, fixed
   arrays, or sized buffers) contains a `@private` field inaccessible to the
@@ -1937,20 +2270,113 @@ are `string`.
   - float → float: round to nearest;
   - number → `bool`: `true` iff the value is nonzero;
   - `bool` → number: 0 or 1;
-- both are raw pointers or buffers (`*T ↔ *U`, `buffer<T> ↔ buffer<U>`):
-  reinterpretation of address (except between `*string` and mutable
-  pointers/buffers such as `*[]i8` or `buffer<i8>`). Extern func types
+- both are raw pointers or buffers, where the destination is a raw pointer,
+  unsized buffer (`buffer<U>` / `buffer<const U>`), or `extern func` type
+  (sized buffer targets `buffer<U, N>` and `buffer<U, n>` are governed
+  exclusively by bullet 6 below):
+  reinterpretation of address (except between any pointer or buffer whose
+  pointee/element type, ignoring `const` and following defined types to their
+  underlying type, is `string`—`*string`, `*const string`, `buffer<string>`,
+  `buffer<const string>`, `buffer<string, M>`, `buffer<string, m>`, or
+  defined-type equivalents—and any pointer or buffer whose pointee/element type
+  is another non-`void` type, whether mutable or `const`, such as `*[]i8`,
+  `*const []i8`, `*i8`, `*const i8`, `buffer<i8>`, or `buffer<const i8>`, in
+  either direction). Extern func types
   (§6.13) count as raw pointers, so `f -> (*T)` and `p -> (extern func(P) R)`
-  convert directly, without going through `*void`;
-- both are fixed arrays (`[M]T → [N]U`, e.g. `[8]i32 → [4]i64`): permitted only
-  when both element types are **unowned**, neither element type (at any nesting
+  convert directly, without going through `*void`. Casting a fixed buffer
+  `buffer<U, M>` to a pointer, unsized buffer, or `extern func` requires an
+  addressable fixed buffer (rejecting non-addressable rvalues, map entries, and
+  unaddressable packed fields, §6.7.4, §6.9, §9.9; `const`, `*const`,
+  value-parameter, and enum-payload fixed buffers inside addressable storage
+  follow §6.4, §6.7, §6.10, and §6.16; defined types over fixed buffers such as
+  `type MyBuf buffer<U, M>;` are ordinary value types, §6.8, and do not convert
+  directly under this rule—take `&m` first or convert to `buffer<U, M>` via
+  bullet 1);
+- both are fixed arrays (`[M]T → [N]U`, e.g. `[8]i32 → [4]i64`) that are not
+  already assignable under bullet 1: permitted only
+  when both element types are **plain data** (§6.7.2, excluding owned types,
+  interfaces, and enums), neither element type (at any nesting
   depth) contains a `@private` field inaccessible to the converting package, and
   total payload byte sizes are equal (`M * sizeof(T) == N * sizeof(U)`);
   mismatched payload byte sizes and cross-element `array<T> → array<U>` casts
-  involving owned element types are compile errors;
-- pointer/buffer/extern func ↔ integer (address conversion);
-- `p->buffer<T, n>` restores a length on a buffer view; `p->[n]T` views a buffer as
-  an array of length `n`.
+  (other than assignable conversions such as `array<T> → array<any>`) are
+  compile errors;
+- pointer/buffer/extern func → integer (address conversion; converting a fixed
+  buffer `buffer<U, M>` to an integer requires an addressable fixed buffer,
+  rejecting non-addressable rvalues, map entries, and unaddressable packed
+  fields, §6.7.4, §6.9, §9.9, while addressable `const`, `*const`,
+  value-parameter, and enum-payload fixed buffers remain permitted, §6.4,
+  §6.7, §6.10, §6.16; defined types over fixed buffers are ordinary value types
+  and do not convert directly under this rule—take `&m` first); and integer →
+  raw pointer (`*T`, `*const T`, `*void`,
+  `*const void`), unsized buffer (`buffer<T>`, `buffer<const T>`), or
+  `extern func` (sized buffer targets `buffer<T, N>` and `buffer<T, n>` are not
+  directly reachable from an integer—cast through a pointer or unsized buffer
+  first);
+- For any cast whose target is (or admits) a fixed buffer `buffer<T, N>`
+  (constant `N`, §8), examine the admitted substitutions where the target is a
+  fixed buffer `buffer<T, N>`, choosing between bullet 1 (non-aliasing
+  value/underlying-type copy) and this bullet (aliasing buffer view) **once in
+  the generic body** (§6.15): bullet 1 applies iff every such substitution has
+  `p`'s **underlying type** (following aliases and definitions) identical to
+  that target `buffer<T, N>` (uniformly covering `T -> T`,
+  `buffer<T, N> -> buffer<T, N>`, `MyBuf -> buffer<u8, 4>`,
+  `T ~buffer<u8, 4> -> buffer<u8, 4>`, and mixed targets such as `C -> D` for
+  `D buffer<u8, 4> | *const u8` where bullet 3 handles `*const u8`), in which
+  case those substitutions perform non-aliasing value/underlying-type copies.
+  Otherwise, this bullet applies iff every such substitution has a valid
+  aliasing-view source (rejecting mixed constraints such as `T MyBuf | *u8`),
+  producing a `buffer<T, N>` aliasing `p`'s storage uniformly across all
+  fixed-buffer-target instantiations—including when generic type parameters
+  happen to coincide at specialization (such as `T = U = u8` in
+  `x -> buffer<U, 4>` or `A = buffer<u8, 4>` in `x -> buffer<u8, 4>`)—borrowing
+  `p` like a `buffer<T, N>` parameter and copying `N` elements only when stored
+  into a `buffer<T, N>` value (§6.8, §11.3). Likewise, `p->buffer<T, n>`
+  (nonconstant `n`) produces a runtime-sized `buffer<T, n>` view aliasing `p`
+  with length `n`. Valid sources `p` for these aliasing buffer-view casts are
+  raw pointers (`*U`, `*void`, or read-only `*const U` / `*const void` dropping
+  const per §6.4), `extern func` types (§6.13), unsized buffers (`buffer<U>`,
+  or `buffer<const U>` dropping const per §6.4), runtime-sized buffers
+  (`buffer<U, m>`), and addressable
+  non-`const` fixed buffers (`buffer<U, M>`; whenever a generic source's
+  constraint admits a fixed buffer, `p` must be addressable non-`const` storage
+  in the generic body; non-addressable fixed-buffer rvalues and map entries are
+  rejected, and `const`, `*const`, value-parameter, enum-payload, and
+  unaddressable packed fixed buffers follow §6.4, §6.7, §6.7.4, §6.10, and
+  §6.16). As in §6.4 and bullet 3, aliasing buffer-view casts cannot
+  inter-convert in either direction between any pointer or buffer whose
+  pointee/element type (ignoring `const`, and following defined types to their
+  underlying type) is `string` (`*string`, `*const string`, `buffer<string>`,
+  `buffer<const string>`, `buffer<string, M>`, `buffer<string, m>`, or
+  defined-type equivalents) and any pointer or buffer whose pointee/element
+  type is another non-`void` type, whether mutable or `const` (for example
+  `*string -> buffer<i8, 4>`, `buffer<string> -> buffer<i8, 16>`,
+  `*const []i8 -> buffer<string, 1>`, and `buffer<const i8> -> buffer<string, n>`
+  are all rejected). Converting to a defined type whose underlying type is a fixed buffer
+  follows bullet 1's underlying-type copy rule rather than forming an aliasing
+  view;
+- `p->[N]T` (constant `N`) and `p->[n]T` (nonconstant `n`) accept any typed
+  buffer `p` (unsized, read-only, runtime-sized, or an addressable fixed
+  buffer—including addressable `const`, `*const`, value-parameter, and
+  enum-payload fixed buffers, §6.4, §6.7, §6.10, §6.16; non-addressable
+  fixed-buffer rvalues, map entries, and unaddressable packed fields are
+  rejected as in bullets 3 and 6, §6.7.4, §6.9, §9.9, and non-buffer sources
+  such as arrays cannot be cast to a runtime-sized `[n]T`
+  target despite being assignable to `[n]T` destinations—use `a -> (array<T>)`
+  or assign to a `[n]T` variable instead)
+  and construct a new headered array value (`[N]T` or `[n]T`, §6.5) by copying
+  `N` or `n` elements from `p`'s storage (`T` must not contain runtime lengths,
+  §8; when the count is `0`, no reads are performed and `0x0` is permitted; when
+  the count is positive and `p` is `0x0`, the cast **traps**, §13.4): when `p`'s
+  element type (ignoring only the outer `buffer<const T>` view qualifier) is
+  identical to `T`, owned
+  elements are copied **deeply** (§12, matching `arr.data = p` in §10.3 and
+  slicing in §9.5); when `p`'s element type differs from `T` (cross-element
+  reinterpretation), both element types must be **plain data** (§6.7.2,
+  excluding owned types, interfaces, and enums) with no inaccessible `@private`
+  fields (compile-time error otherwise), and the cast copies `N` or `n`
+  elements reinterpreted from `p`'s base address as `T` (unchecked as with raw
+  buffer casts).
 
 For interfaces and unions:
 - Unboxing an `any`/interface value to a concrete type (`int`, `float`, `bool`,
@@ -1976,15 +2402,39 @@ For interfaces and unions:
 | `[N]T` | `N` zero elements |
 | `buffer<T, N>` | `N` zero elements |
 | `map[K]V` | empty map |
-| pointer, `*void`, unsized `buffer<T>` | zero address (`0x0`) |
+| pointer, `*void`, unsized `buffer<T>`, `extern func` | zero address (`0x0`) |
 | interface, `any` | `null` |
 | struct | every field (including value parameters) zero |
 | enum | variant 0 with zero payload (`Optional` → `none`) |
-| function | uninitialized (calling it panics) |
+| function (`func`) | uninitialized (calling it panics) |
 
-`zero(T)` produces this value. It is rejected for `void`, `any` (the literal
-type `any`; a type parameter is fine), bare `buffer`, `array<T>`, bare generic
-families, runtime-sized arrays `[n]T`, and runtime-sized buffers.
+`zero(T)` produces this value. In the zero value of a struct with value
+parameters (§6.7), value parameters and ordinary fields are zeroed; for any
+array field with runtime dimensions, each runtime dimension has length `0`
+without evaluating its declared runtime length expressions, while each static
+dimension keeps its declared length `N` with zero-initialized elements
+(matching §8's zero-padding rule and keeping §13.1 step 1 global
+zero-initialization side-effect-free and non-trapping). `zero(T)` is rejected for `void`, `any` (the literal type `any`; a type
+parameter is fine), bare `buffer`, `array<T>` (the literal type `array<T>`; a
+type parameter instantiated with `array<E>` yields the length-`0` zero value
+below), bare generic families,
+arrays with runtime dimensions at any depth (such as `[n]T` or `[2][n]int`),
+and runtime-sized buffers. Whenever the language
+requires an implicit zero value for `array<E>` or a type containing length-erased
+or runtime array dimensions—including uninitialized type-parameter variables
+`x: T;` (§5.3), named function results (§11.1),
+fallthrough returns (§10.10), returns after `recover()` (§11.4), failed
+two-value index or map reads `v, ok := x[i]` (§9.4), failed two-value type
+assertions `v, ok := x.(T)` (§9.8), omitted struct fields of `array<E>` type,
+nested collection elements, and global zero-initialization (excluding
+uninitialized locals and `new(...)` allocations whose array type has runtime
+dimensions at any depth—such as `x: [2][n]int;` or `new([2][n]int)`—omitted
+array fields with runtime dimensions at any depth in struct literals, and padded
+typed array literals that allocate from evaluated runtime length expressions
+under §6.5, §8, §9.6, and §9.10)—each length-erased or
+runtime dimension has length `0` without evaluating declared runtime length
+expressions, while each static dimension keeps its declared length `N` with
+zero-initialized elements.
 
 ---
 
@@ -1995,7 +2445,10 @@ Array dimensions in types are `TernaryExpr` expressions and buffer sizes are
 literal (excluding character literals), a `const` global of integer type
 whose initializer is a constant length (`N`, or `pkg.N` from another
 package), `sizeof(T)` or `sizeof(expr)` of a type with a fixed layout and no
-type parameters (`buffer<u8, sizeof(Header)>`), a cast of a constant length
+type parameters (`buffer<u8, sizeof(Header)>`; including `sizeof([n]T)`,
+`sizeof([N][n]T)`, and `sizeof(buffer<T, n>)`, which have fixed pointer-based
+storage size and do not evaluate `n`, §6.5, §9.10, usable wherever `n` is in
+scope), a cast of a constant length
 to an integer type, which wraps to that type (`[2 -> I]T`; `(300 -> u8)` is
 44), or unary `-`/`~` and binary `+ - * / % << >> & | ^` on constant
 lengths (`[N * 2 + 1]T`); it is a
@@ -2003,12 +2456,79 @@ compile-time length (`[0]T` is allowed; `buffer<T, 0>` is an error). A type
 cannot contain its own size: `struct S { b buffer<u8, sizeof(S)>; }` is an
 error. A struct's value parameter is never constant, even when a `const`
 global has its name. Any other expression (including `sizeof` of a type
-parameter) is evaluated at runtime (once, at the declaration) and must have
-integer type; only local variables and the fields of structs with value
-parameters may have runtime lengths. Globals, other struct fields, and type
-declarations require constant lengths. Negative constant counts are
-compile-time errors for arrays and buffers. A negative runtime length stops
-the program with a runtime error naming the length.
+parameter) must have integer type and (except when skipped in destination
+dimensions below or inside an unevaluated `sizeof` operand, §3.4, §9.10) is
+evaluated at runtime (once, in source order, for an uninitialized
+local variable's type, an omitted array field whose type has runtime dimensions
+at any depth in a struct literal after evaluating explicit entries including
+value parameters, the literal's own omitted elements at the outermost static
+dimension of an explicitly typed array literal with inner runtime dimensions
+after evaluating its explicit entries (§9.6; except as the top-level source
+literal of `.data` copy assignment, §10.3), an allocation including
+`new([n]T)`, or a cast after evaluating the source); in declared storage types,
+runtime lengths are permitted only as dimensions of an array type (possibly
+nested, such as `[n]T`, `[2][n]T`, or `[r][c]T`) or a local `buffer<T, n>`, and
+only for local variables and for array fields of structs with value parameters
+(§6.7). Globals, other struct fields, and type declarations require constant
+lengths. A runtime length can also occur as the outermost count of a dynamic-array
+allocation `[n]T` (§3.4, where `T` itself must not contain runtime lengths—use
+`new([n][m]T)` or a local `x: [n][m]T;` instead), as the size of
+`buffer<T, n>` inside a function body (§3.4, §13.2), as an array dimension in
+`new([n]T)` / `new([2][n]int)`
+(§9.10), as a dimension of an explicitly typed array literal (such as
+`[2][n]int{row}`, §9.6), as the outermost length of a buffer/pointer cast
+that supplies a length (`p->[n]T` or `p->buffer<T, n>`, where `p` must be a
+valid buffer or pointer source per §7.5 and `T` itself must not contain runtime
+lengths), or in a `sizeof` type operand (`sizeof([n]T)`, `sizeof([N][n]T)`, or
+`sizeof(buffer<T, n>)`, where length expressions are type-checked as integer
+expressions but never evaluated, §3.4, §6.5, §9.10). In written type syntax
+(declarations, fields, parameters, results, type arguments, `sizeof` type
+operands, and element/key/value/pointee positions), runtime lengths nested
+inside other compound types (such as `*[n]T`, `[][n]T`, `map[K][n]T`, or
+`func([n]T)`) are rejected (use `*array<T>`, `[]array<T>`, etc. instead);
+expressions such as `&x` (for `x: [n]T`) and `new([n]T)` still produce values of
+type `*[n]T` that may be bound with `:=`, dereferenced, or cast to `*array<T>`
+(§7.1, §7.5); `new([n]T)` results may also be passed to `free` (`free(&x)`
+remains a compile error, §9.10, §12).
+Negative constant counts are compile-time errors for arrays and buffers (including
+a bodyless `buffer<T, N>` with negative constant `N`, and constant `buffer<T, 0>`
+in a type or literal; a bodyless `buffer<T, 0>` expression inside a function
+body is runtime-sized and allowed, §3.4, §13.2). A negative runtime length stops the
+program with a runtime error naming the length; a runtime length of `0`
+produces a valid length-`0` array or buffer view (§6.8).
+
+For **any destination whose type has runtime array dimensions** (including
+initialized or reassigned local variables, struct fields, pointer dereferences
+`*p`, indexed array elements `cells[i]`, and expression destinations such as
+ternary branches), skip the declared runtime length expressions (so any side
+effects in a skipped runtime length do not execute at
+runtime, though the expression is still type-checked). Check each dimension
+from the outside in, recursively through nested array elements.
+
+- A runtime dimension accepts a statically sized `[N]T`, runtime-sized
+  `[m]T` or length-erased `array<T>` source, preserving the supplied
+  length at that dimension (and replacing the variable's previous runtime
+  length on reassignment). A static dimension requires the same static
+  length. A dynamic array `[]T` cannot supply either dimension.
+- For an untyped literal, use its entry count at a runtime dimension and
+  the declared length at a static one (§9.6). Check each entry against
+  the corresponding element destination. If zero padding at a static
+  dimension leaves a runtime dimension unspecified, its length is zero.
+  (By contrast, in an **explicitly typed** array literal with runtime
+  dimensions such as `[n]int{1, 2}` or `[2][n]int{row}`, an outer runtime
+  dimension takes the entry count and its length expression is skipped—still
+  type-checked—while any declared inner runtime length(s) are evaluated once per
+  literal in source order after the explicit entries only if the literal's own
+  outermost dimension is static and has fewer entries than its declared length,
+  allocating zero-initialized elements for each of the literal's own padded
+  slots; padding inside nested untyped `{…}` entries follows the untyped rule
+  above, giving unspecified runtime dimensions length `0`, §9.6; as the
+  top-level source literal of `.data` copy assignment, padding follows §10.3.)
+- The innermost element types of supplied arrays must be identical.
+  Individual literal entries use ordinary assignment conversions.
+  For example, a field or local `cells [r][c]int` accepts both `[1][2]int{{1, 2}}`
+  and `{{1, 2}}`. Both supply one row of length two, independently of
+  the values of `r` and `c`.
 
 `zero` is evaluated at compile time where applicable, but is not accepted
 as a constant length.
@@ -2022,8 +2542,25 @@ as a constant length.
 - Operands of binary operators are evaluated left to right, each exactly once;
   the left value is captured before evaluating the right.
 - `&&` and `||` short-circuit.
-- Call arguments are evaluated left to right; array arguments are copied as
-  they are evaluated.
+- The callee (and method receiver, if any) is evaluated before any arguments;
+  calling an uninitialized function value (`func`), a zero-valued (`0x0`)
+  `extern func` value, or a `null` interface receiver panics during callee
+  evaluation (§13.4) before arguments run (for allowed deferred calls, this
+  check happens at defer registration, §11.3; `extern func` values cannot be
+  deferred, §6.13). Call arguments are evaluated left to right; array arguments
+  are copied as they are evaluated.
+- For an indexed read (including two-value reads, §9.4), the base is evaluated
+  before the index or key: for arrays, dynamic arrays, strings, and maps, the
+  base value is retained as a snapshot (as `for range` does, §10.6), so
+  mutating, reallocating, reassigning, or freeing the base while evaluating the
+  index/key cannot affect the read (bounds checks and lookups operate on that
+  snapshot); for unsized buffers, runtime-sized buffers, and fixed buffers in
+  stable storage (§11.3), the base address is retained (computing the storage
+  address of a stable fixed-buffer base directly—evaluating subexpressions left
+  to right and bounds-checking any statically sized fixed-array indices—without
+  snapshotting intermediate fixed arrays, so the read sees element writes made
+  while evaluating the index), while for unstable fixed buffers the contents are
+  retained before evaluating the index.
 - `sizeof(expr)` does not evaluate `expr`.
 - The ternary evaluates the condition, then exactly one branch.
 
@@ -2120,13 +2657,23 @@ parameters:
 - strings and `[]i8`: content equality.
 - structs: field-by-field recursive equality (padding ignored).
 - unions (§6.7.2): bytewise equality of their storage.
-- arrays / dynamic arrays / fixed buffers: equal length and element-wise equal
-  (capacity and address ignored). Fixed, runtime-sized, and dynamic arrays with
-  matching element types are comparable; different lengths compare unequal.
-- unsized buffer views and pointers: address equality (pointees are not compared).
+- arrays / dynamic arrays / fixed buffers (`buffer<T, N>`, including
+  constant-length casts `p->buffer<T, N>`): equal length and
+  element-wise equal (capacity and address ignored). Fixed, runtime-sized, and
+  dynamic arrays with matching element types are comparable; different lengths
+  compare unequal. Fixed buffers with matching element types are comparable;
+  different static lengths compare unequal.
+- unsized buffers (`buffer<T>`, `buffer<const T>`), runtime-sized buffers
+  (`buffer<T, n>`, including nonconstant-length casts `p->buffer<T, n>`),
+  pointers (`*T`, `*const T`, `*void`, `*const void`), and `extern func` values
+  (§6.13): address equality (pointees are not compared; pointers or unsized
+  buffers differing only in `const` compare by address, §6.4). Comparing a
+  fixed buffer `buffer<T, N>` with an unsized or runtime-sized buffer of
+  matching element type compares unequal.
 - enums: tag and payload; against a selector `E.V`: tag only.
 - maps: same set of entries.
-- functions: closure identity.
+- Ocean function values (`func`): closure identity (`extern func` values
+  compare by code address above).
 - `any`/interface values: compare by dynamic type; different dynamic types are
   unequal, except that boxed numbers compare by exact mathematical value
   (`1 == 1.0`, and an `int` 5 equals a `uint` 5). Unlike concrete operands, boxed
@@ -2135,7 +2682,9 @@ parameters:
   concrete operands (§9.2). This keeps boxed equality transitive and consistent
   with `map[any]` key hashing.
 - `null`: compared with interfaces, `any`, `Optional`, and unions.
-- `*void` may be compared with any pointer.
+- `*void` and `*const void` may be compared (by address equality) with any
+  pointer (`*T`, `*const T`, `*void`, `*const void`), unsized buffer
+  (`buffer<T>`, `buffer<const T>`), or `extern func` type.
 
 Operand types must otherwise be compatible (e.g. comparing a struct with an
 unrelated struct is an error).
@@ -2151,8 +2700,8 @@ unrelated struct is an error).
 - Fixed arrays: `[N]T + [M]T` is `[N+M]T` (or `array<T>` if a length is not static).
 - For a writable dynamic array, `A += B` / `A += e` replaces `A` with the
   concatenation. `+=` cannot widen the element type to `any`. When `+` is used
-  on fixed arrays, it constructs a bigger fixed array. Using `+=` on `[N]T`
-  or `array<T>` is a compile error.
+  on fixed arrays, it constructs a bigger fixed array. Using `+=` on `[N]T`,
+  `[n]T`, or `array<T>` is a compile error.
 - Operands are unchanged; elements are copied by value. Two raw buffers cannot be added.
 
 ### 9.4 Indexing
@@ -2161,7 +2710,9 @@ unrelated struct is an error).
   runtime (`0 ≤ i < len(x)`), including for writes, compound assignments, and
   increments. An out-of-range index is a fatal runtime error (§13.4).
 - Two-value form `v, ok := x[i]` (or `v, ok = x[i]`) on arrays, dynamic arrays,
-  and maps: no trap; on failure `v` is `zero(T)` and `ok` is `false`.
+  and maps: no trap; on failure `v` is the zero value of the element/value type
+  (§7.6, including implicit length-`0` dimensions for `array<E>` or
+  runtime-sized element types) and `ok` is `false`.
 - Buffers: unchecked; `.data[i]` is unchecked.
 - Maps: §6.9.
 - Strings cannot be indexed for writing.
@@ -2187,9 +2738,13 @@ buffer<T>{…}, buffer<T, N>{…}
 mixed []I{…}, []interface{…}{…}, map[K]V{…}
 ```
 
-- A literal prefix must name an array, buffer, dynamic array, `string`, map, or
-  struct type (`[]int{…}`, `[3]int{…}`, `buffer<int, 4>{…}`, `buffer<int>{…}`,
-  `Box<int>{…}`, `pkg.T{…}`). Enum record construction uses `E.V{…}`.
+- A literal prefix must name an array, buffer (fixed `buffer<T, N>` or unsized
+  `buffer<T>` / `buffer<const T>`; buffer literals with nonconstant sizes such
+  as `buffer<T, n>{…}` are rejected—use a bodyless `buffer<T, n>` allocation
+  expression inside a function, §3.4, §6.8),
+  dynamic array, `string`, map, or struct type (`[]int{…}`, `[3]int{…}`,
+  `buffer<int, 4>{…}`, `buffer<int>{…}`, `Box<int>{…}`, `pkg.T{…}`). Enum record
+  construction uses `E.V{…}`.
 - **Untyped `{…}`** takes its type from the destination wherever one is known:
   variable declarations with an explicit type and assignments (`x: T = {…}`,
   `x = {…}`), fixed enum variants with an explicit type, elements and fields of
@@ -2201,19 +2756,40 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
   an element when the elements are structs, arrays, or maps (as `+=` does), and
   a literal beside a fixed array is a fixed array sized by its own entries
   (`a + {3}`, `a == {1}`). The destination must be a struct,
-  union, fixed array, sized buffer, dynamic array, or map; with an interface or
+  union, fixed or runtime-sized array (§8; length-erased `array<T>` cannot
+  construct values directly, §6.5), buffer (fixed `buffer<T, N>` or unsized
+  `buffer<T>` / `buffer<const T>`, subject to §6.8 and §6.10; runtime-sized
+  `buffer<T, n>` destinations are rejected),
+  dynamic array, or map; with an interface or
   generic destination, and in inferred declarations (`x := {…}`), it is typed
   **standalone** as a fixed array `[n]E` (n = entry count, `E` = type of the
   first entry) and then checked against the destination.
 - `{}` cannot be typed standalone; `{null, …}` needs an explicit type unless
   a destination gives it one.
 - Keyed and positional entries cannot be mixed.
-- **Arrays/dynamic arrays:** positional only; for `[]T` the length is the entry
-  count. For `[N]T` / `buffer<T, N>`, fewer entries pad with zero values; more
-  entries are an error.
-- **Unsized buffer destination:** allocates block-scoped stack storage for the entries (§6.8).
+- **Arrays/dynamic arrays:** positional only; for `[]T` and runtime-sized
+  `[n]T` (§8) the length is the entry count (for `[n]T{…}`, the outer runtime
+  length expression is skipped). For `[N]T` / `buffer<T, N>`, fewer
+  entries pad with zero values (for an explicitly typed array literal with inner
+  runtime dimensions such as `[2][n]int{row}`, the literal's own omitted entries
+  at its outermost static dimension use the declared inner runtime length(s),
+  evaluated once per literal in source order after the explicit entries and only
+  when such padding occurs, whereas padding inside nested untyped `{…}` entries
+  leaves unspecified runtime dimensions with length `0`, §8; for a top-level
+  `.data` copy-assignment source literal see §10.3); more entries are
+  an error.
+- **Unsized buffer destination:** allocates block-scoped stack storage when
+  evaluated inside a function body (including function literals), or
+  process-lifetime storage when evaluated directly during package-level global
+  initialization; rejected when evaluated directly in an enum fixed-variant
+  payload (§6.8, §6.10, §12, §13.2).
 - **Structs:** positional entries fill fields in full field order (value
-  parameters first); keyed entries name fields; unmentioned fields are zero;
+  parameters first); keyed entries name fields; unmentioned ordinary fields are
+  zero, and unmentioned array fields whose type has runtime dimensions at any
+  depth (such as `[n]int` or `[2][n]int`) evaluate their declared
+  runtime length expressions once in source order using the initialized value
+  parameters and allocate zero-initialized elements (§8; unlike `zero(S)`,
+  which gives length `0` without evaluating runtime lengths, §7.6);
   duplicate fields, unknown fields, and too many entries are errors; all value
   parameters must be provided. Generic structs need concrete type arguments.
 - **Maps:** every entry must be `key: value`.
@@ -2252,7 +2828,8 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 - Single-value form yields `x`'s dynamic value as `T`; if the dynamic type does
   not match, the program **traps** (abnormal termination; no diagnostic message).
 - Two-value form `v, ok := x.(T)` (also in `=` assignments and `if`/`switch`
-  initializers): never traps; on failure `v = zero(T)`, `ok = false`.
+  initializers): never traps; on failure `v` is the zero value of `T` (§7.6,
+  including implicit length-`0` dimensions for `array<E>`), `ok = false`.
 - `T` may be a concrete type, an interface (checks satisfaction), `[]any`
   (matches homogeneous arrays), `mixed []any` (matches any array), or `mixed []I`
   (checks each element).
@@ -2263,29 +2840,38 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 ### 9.9 Address-of and dereference
 
 - `&x` for addressable `x` gives `*T`. Not allowed: map entries, `arr.data`,
-  immutable value-parameter fields, bitfields (§6.7.1), string elements.
+  runtime-sized buffer (`buffer<T, n>`) variables (cast or decay to an unsized
+  buffer to access elements, §6.8),
+  immutable value-parameter fields and enum payload fields (and inline parts of
+  them, §6.7, §6.10; read-only `buffer<const T>` decay and read-only/integer
+  casts of a fixed buffer inside an addressable struct's value-parameter field
+  or an addressable enum payload record remain governed by §6.7/§6.10/§6.16),
+  bitfields (§6.7.1), string elements.
 - `*p` requires a typed pointer; `*void` must be cast first.
 
 ### 9.10 Built-in functions and forms
 
 | Form | Meaning |
 |---|---|
-| `len(x)` | element count of array, dynamic array, string, map, or sized buffer (except buffer parameters); `int` |
-| `sizeof(T)` / `sizeof(expr)` | storage size in bytes (`int`), target layout with padding (bounded by `isize::MAX`); expr not evaluated; `void` is an error |
+| `len(x)` | element count of array, dynamic array, string, map, or sized buffer expression (except calling `len` directly on a buffer parameter, §6.8); `int` |
+| `sizeof(T)` / `sizeof(expr)` | storage size in bytes (`int`), target layout with padding (bounded by `isize::MAX`; `[n]T` and `buffer<T, n>` have pointer-sized reference storage, §6.5); operand and any length expressions are not evaluated; `void` is an error |
 | `zero(T)` | zero value (§7.6) |
-| `new(T)` | allocate zeroed heap storage, initialize to `zero(T)`, return `*T`; each call returns a distinct allocation; `void`, `array<T>`, unsized/runtime-sized/bare buffers, `[...]T`, and bare generic families rejected; allocation failure traps |
+| `new(T)` | allocate zeroed heap storage, initialize to the zero value of `T` (§7.6; for arrays with runtime dimensions at any depth such as `[n]T` or `[2][n]int`, evaluate runtime lengths once in source order per §8 and allocate/zero the elements; runtime lengths inside non-array compound types such as `new([][n]int)` are rejected per §8), return `*T` (released with `free(p)`); each call returns a distinct allocation; `void`, the literal types `array<T>` and unsized `buffer<T>` (a type parameter instantiated with `array<E>` or unsized `buffer<E>` allocates the §7.6 zero value: a length-`0` array or a `0x0` buffer), runtime-sized/bare buffers, `[...]T`, and bare generic families are rejected; allocation failure traps |
 | `make([]T)`, `make(map[K]V)` | empty dynamic array / map; other types rejected |
 | `free(x)` | release a dynamic array/string's storage, or a pointer's allocation (after releasing the pointee's owned contents, including a heap closure's environment, without following nested pointers); rejects `free(&local)` and `free(&global)`; exactly one argument |
 | `delete(m, k)` | remove map entry |
 | `recover()` | §11.4; returns `any`; no arguments |
 | `complex(re, im)`, `real(z)`, `imag(z)` | build a `complex<T>` from two float parts; its real or imaginary part (§6.2.2) |
 | `[n]T` (expression) | new dynamic array of `n` zero elements (`n ≥ 0`, evaluated once) |
-| `buffer<T, n>` (expression) | new block-scoped raw buffer of `n` elements (§6.8) |
+| `buffer<T, n>` (expression) | inside a function body (§13.2), new block-scoped runtime-sized buffer view of `n` zero-initialized elements (always runtime-sized even for constant `n`, §6.8; rejected outside a function body, §13.2) |
 
 ### 9.11 Ternary
 
 `c ? a : b`: `c` must be `bool`. `b` must be assignable to `a`'s type (or, if
-either is `*void`, both are treated as `*void`; if `a` is `null`, `b` must have
+one operand is `*void` and the other converts implicitly to `*void` per §6.4 /
+§7.2 rule 6, the result is `*void`; otherwise, if one operand is `*const void`
+(or `*void`) and both operands convert implicitly to `*const void` per §6.4 /
+§7.2 rule 6, the result is `*const void`; if `a` is `null`, `b` must have
 a nullable type — `Optional<T>`, interface, `any`, or union — and the result
 has `b`'s type).
 
@@ -2301,9 +2887,10 @@ discard the results.
 ### 10.2 Assignment
 
 - `x = e` requires `x` writable: a variable, a field of a writable struct, a
-  checked index, a map entry, a dereference, or `arr.data`. Immutable targets:
+  checked index, a mutable buffer index or writable `arr.data[i]`, a map entry,
+  a dereference, or `arr.data`. Immutable targets:
   value-parameter fields (also via `&`), enum payload fields, `.size`,
-  `.length`, `.capacity`, string bytes.
+  `.length`, `.capacity`, string elements (`s[i]`).
 - **Simultaneous assignment** `a, b = e1, e2` evaluates all right-hand values
   first, then assigns: `x, y = y, x` swaps. `_` discards. A single multi-result
   call may supply all values. Counts must match.
@@ -2318,15 +2905,39 @@ discard the results.
 ### 10.3 `.data` copy assignment
 
 `arr.data = src` (arrays and dynamic arrays) copies into the existing elements
-without changing length:
+without changing length. The destination location (`arr`) is evaluated once
+before `src`; its current storage and `len(arr)` are obtained after evaluating
+`src` and before checking bounds or copying:
 
-- If `src` is a buffer, exactly `len(arr)` elements are read from it (`src` must
-  not be `0x0`/invalid).
-- For owned element types, overwritten elements of `arr` are destroyed and
-  copied elements are deep-copied (§12).
-- If `src` is a literal (typed or untyped), its entries are all evaluated first,
-  then copied; fewer entries pad with zero values; more entries than `len(arr)`
-  is a runtime bounds error.
+- If `src` is a literal, it must be an untyped positional `{…}` literal (entries
+  checked against `arr`'s element type via assignment conversion, §7.2) or a
+  typed positional array, dynamic-array, or buffer literal (`[]T{…}`, `[N]T{…}`,
+  `[n]T{…}`, `[...]T{…}`, `buffer<T>{…}`, `buffer<const T>{…}`,
+  `buffer<T, N>{…}`) whose element type is identical to `arr`'s element type
+  (ignoring only the outer `buffer<const T>` view qualifier; qualifiers inside
+  `T` are preserved). All explicit entries are evaluated first, then copied
+  (only explicit entries count toward `len(arr)`, not a typed literal's declared
+  length, and any runtime length expressions in the source typed literal's own
+  type are type-checked but not evaluated for padding); fewer entries than `len(arr)` pad remaining
+  slots with §7.6 zero values; more entries than `M` for a statically sized
+  `[M]T` destination (or than `N` for a typed `[N]T{…}` / `buffer<T, N>{…}`
+  literal, §9.6) is a compile-time error, while more entries than `len(arr)` for
+  a runtime-sized `[m]T`, `array<T>`, or `[]T` destination is a fatal runtime
+  error (§13.4).
+- Otherwise, `src` must be a non-literal buffer expression assignable to
+  `buffer<const T>` (where `T` is `arr`'s element type, §7.2 rules 1, 6, and
+  11—accepting unsized buffers, runtime-sized buffers, aliasing `p->buffer<T, N>`
+  cast views, and addressable fixed buffers including read-only ones; for
+  fixed-buffer sources requiring decay, non-addressable rvalues, map entries,
+  and unaddressable packed fields are rejected, §6.7.4, §6.8, §6.9, §9.9). If
+  `src` is a sized buffer (`buffer<T, N>` or `buffer<T, n>`) whose length is
+  less than `len(arr)`, the assignment **traps** before copying (§13.4); if
+  `len(arr) == 0`, no reads are performed (`0x0` is permitted); if `len(arr) > 0`
+  and `src` is `0x0`, the assignment **traps** before copying (§13.4); otherwise
+  exactly `len(arr)` elements are read from `src` (other invalid non-null
+  addresses are undefined behavior, §13.4).
+- Copy assignment is overlap-safe: for owned element types, source elements are
+  deep-copied (§12) before overwritten elements of `arr` are destroyed.
 - It must stand alone (not part of a simultaneous assignment); compound forms
   are errors.
 
@@ -2360,8 +2971,9 @@ ForHeader = [ Init ] ';' [ 'defer' ] [ Expr ] ';' [ Expr ]     (* three-clause *
   (including after `continue`).
 - `defer` before the condition skips **only the first** check: the body always
   runs at least once (`for (defer c) body` is a do-while).
-- **Range** over arrays, dynamic arrays, strings, and fixed-size buffers
-  sized buffers: `for (i, v := range x)` binds
+- **Range** over arrays, dynamic arrays, strings, and sized buffer expressions
+  (`buffer<T, N>` and runtime-sized `buffer<T, n>`, including `p->buffer<T, n>`
+  cast views and `buffer<T, N>` parameters, §6.8): `for (i, v := range x)` binds
   the index (`int`) and a copy of the element (`i8` for strings); one binding
   receives only the index. Over maps: key, value (or key only). The range
   expression is evaluated once and iterates over a snapshot of the collection,
@@ -2552,12 +3164,46 @@ runs when the enclosing **function** returns (not at block end), in reverse
 registration order (including defers registered in loops). Deferred calls run
 after return values are evaluated and can modify named results (directly via a
 closure or through pointers). A deferred call to a method on an interface
-dispatches dynamically. A sized buffer passed to a sized buffer parameter, of
-an Ocean or a C function, is borrowed as in an immediate call when it is
-stable storage (a variable, or a field or element of one, or storage reached
-through a pointer, but not an element of a dynamic array or map): the call
-reads and writes that storage when it runs. Any other sized buffer argument is
-copied at registration.
+dispatches dynamically. A fixed buffer (`buffer<T, N>`) passed to a sized buffer
+parameter (of an Ocean or a C function) or as a C variadic argument (§11.6) is
+borrowed as in an immediate call when it is in stable storage (except that
+inside a generic body, passing read-only or packed storage of type-parameter
+type to a parameter whose substituted type at the call site is a type parameter
+in scope of the enclosing generic body, or as a C variadic argument, is copied
+into an aligned temporary at defer registration at `buffer<E, N>`
+specializations, whereas a parameter whose substituted type is `buffer<E, N>`
+enforces the ordinary fixed-buffer restrictions directly, §6.8). The call reads
+and writes that storage when it runs. Copy any other fixed-buffer argument
+passed to a sized-buffer parameter or directly as a C variadic argument at
+registration. A fixed buffer passed to an unsized buffer parameter (`buffer<T>`
+or `buffer<const T>`, §6.8, §7.2 rule 11), or a runtime-sized buffer
+(`buffer<T, n>`) passed to an unsized buffer parameter or as a C variadic
+argument (§11.6), captures its element pointer at defer registration.
+
+For this rule and indexed reads (§9.1), classify **stable storage**
+statically by the expression used to reach it. Ignore parentheses.
+
+- A variable is stable. Dereferencing a pointer, forming a runtime-sized buffer
+  cast view (`p->buffer<T, n>`, §6.8), or forming a fixed-buffer cast view
+  (`p->buffer<T, N>`, §6.8) from a pointer, `extern func`, unsized buffer, or
+  runtime-sized buffer starts a new stable location regardless of how the
+  pointer or buffer was obtained. This includes implicit pointer dereferences
+  for member access (§6.4) and indexing through an unsized or runtime-sized
+  buffer view (§6.8).
+- An inline field, an element of a statically sized fixed array, an element of
+  a fixed buffer `buffer<T, N>`, or a fixed-buffer cast view `p->buffer<T, N>`
+  formed from a fixed buffer `buffer<U, M>` inherits the base
+  location's classification.
+- Indexing a dynamic array, a runtime-sized or length-erased array,
+  or a map gives an unstable location even when the collection is
+  reached through a pointer. Other expressions, including temporaries,
+  are unstable unless a subsequent dereference starts a stable location.
+
+For a dynamic array `xs` of fixed buffers and `p := &xs[0];`, the expression
+`xs[0]` is unstable and `*p` is stable: `defer takeBuf(*p);` borrows `*p` and
+sees later writes through `xs[0]`, whereas `defer takeBuf(xs[0]);` copies at
+registration. The pointer must remain valid until the deferred call runs (§12).
+This classification does not extend the lifetime of the pointee.
 
 ### 11.4 `panic` and `recover`
 
@@ -2637,7 +3283,9 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   one Ocean cannot assign or take a mutable address of: `&extern.name` is a
   `*const T` (§6.4). `T` must be a C type: a C ABI
   scalar, pointer (including an unsized `buffer<T>`, C's `T *`), extern func
-  type, sized `buffer<T, N>` (C's `T name[N]`), or C-compatible struct.
+  type, sized `buffer<E, N>` (or a defined type over one, C's `E name[N]`,
+  where `E` is recursively a valid C extern-variable type), or
+  C-compatible struct.
   Since a variable shares C's storage rather than passing a copy, its struct
   (or array element) may also have bitfields. They keep Ocean's layout
   (§6.7.1), which sizes a storage unit by its bits rather than by the
@@ -2669,8 +3317,10 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   active deprecated declaration in lexicographic file and source order).
   Declarations binding one C symbol under different Ocean names (whether in the
   same package or across packages) or in different packages must agree at the C
-  level: raw data pointer-like types (`*T`, `*void`, unsized buffers) are
-  compatible with each other; an `extern func` type is compatible with `*void`,
+  level: raw data pointer-like types (`*T`, `*const T`, `*void`, `*const void`,
+  unsized buffers `buffer<T>` / `buffer<const T>`, and sized `buffer<T, N>`
+  function parameters) are compatible with each other; an `extern func` type is
+  compatible with `*void` and `*const void`,
   and any pair of `extern func` types must agree on normalized calling
   convention and C-level compatibility of their parameter and result types;
   `@thread_local` must agree on variables; and other types must be identical or
@@ -2694,7 +3344,14 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
 - Types must match the C ABI by hand (C `int` is `i32`; Ocean `int` is 64-bit).
   Use `buffer<i8>` for `char *`, `*void` for `void *`, and their read-only
   forms (`buffer<const i8>`, `*const void`, `*const T`) for `const char *`,
-  `const void *` and `const T *` (§6.4).
+  `const void *` and `const T *` (§6.4). While a sized `buffer<T, N>` `extern`
+  parameter borrows caller storage as a C pointer `T *` (§6.8, §11.3), neither
+  `buffer<T, N>` nor a defined type over `buffer<T, N>` may be an `extern`
+  function result, and a defined type over `buffer<T, N>` (which passes by
+  value copy in Ocean, §6.8) is also rejected as an `extern` function parameter
+  and as a C variadic argument (pass `*MyBuf`/`*const MyBuf`, wrap it in a
+  non-transparent struct, cast `(&m) -> buffer<T>` or `(&m) -> buffer<const T>`,
+  or copy it to a `buffer<T, N>`).
 - An extern parameter or result may be `varint(n)` or `varuint(n)` (directly or
   through a defined type or alias) only when `n` is 8, 16, 32, 64, or 128; the
   first four are passed exactly like `i8`…`int` and `u8`…`uint`, including in
@@ -2746,10 +3403,11 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   copy, as that target's C ABI requires). A struct is C-compatible when it has
   at least one field and every field is
   - `bool`, a float, an 8, 16, 32, 64 or 128-bit integer (including `varint(n)` and
-    `varuint(n)` of those widths), a pointer, or an unsized `buffer<T>`;
-  - a sized buffer `buffer<T, N>` of any C-compatible field type (a C array
-    `T[N]`, including C-compatible structs, unions, and `@abi("vector")`
-    structs); or
+    `varuint(n)` of those widths), a pointer, an `extern func` type (§6.13), or
+    an unsized `buffer<T>`;
+  - a sized buffer `buffer<T, N>` (or a defined type over one) of any
+    C-compatible field type (a C array `T[N]`, including C-compatible structs,
+    unions, and `@abi("vector")` structs); or
   - a C-compatible struct or union (§6.7.2).
 
   Its Ocean layout is then exactly C's layout of the same fields: natural, or
@@ -2765,8 +3423,8 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   `@align(n)` raises it; on Apple ARM64 neither uses an aligned pair; on
   Windows ARM64 and RISC-V variadics both do). Bitfields, fixed arrays
   `[N]T` (which are not laid out like C arrays; use `buffer<T, N>`), strings,
-  dynamic arrays, maps, interfaces, function values, enums, and empty structs
-  are rejected, naming the offending field. Structs with value parameters
+  dynamic arrays, maps, interfaces, Ocean function values, enums, and empty
+  structs are rejected, naming the offending field. Structs with value parameters
   (§6.7) are rejected too, at any depth: value parameters are immutable, and
   a C function could change them. A struct owns nothing, so it is
   copied bytewise into and out of the call. Generic struct instances qualify
@@ -2780,21 +3438,55 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   ARM64; `@abi("transparent")` structs unwrap to their inner field's type
   before C default argument promotions).
 - `string.data` / `array.data` may be passed as a buffer argument. For strings,
-  the callee receives an isolated temporary copy, valid only during the call
-  (a deferred call copies the string when the `defer` runs), so a const
+  the callee receives an isolated NUL-terminated temporary copy, valid only
+  during the call (a deferred call snapshots the string at registration and
+  passes the isolated copy when the `defer` runs), so a const or read-only
   string's `.data` may be passed too.
 - **C variadics** (`, ...`): require at least one fixed parameter. Extra
-  arguments must be scalars, pointers, buffers, strings, C-compatible structs,
+  arguments must be scalars, pointers, `extern func` types (§6.13, passed as
+  raw code pointers), buffers (excluding defined types over
+  fixed buffers, which are compile errors when passed statically—directly or as
+  a typed array spread—and panic at the call if encountered at run time inside
+  an `any`, type-list union, or boxed spread), strings, C-compatible structs,
   interfaces (`any`), or type-list unions, and follow C's default argument
   promotions: `bool` and integers narrower than 32 bits become `i32`, with
   `varint(n)` sign-extended and `varuint(n)` zero-extended; other parameterized
   widths up to 64 bits widen to the next of 32 or 64 bits (so `varint(40)` is
-  passed as a 64-bit integer, read with `%lld`); and `f32` becomes `double`. A final array spread
-  (including `...any` packs) passes its elements. A struct among elements
+  passed as a 64-bit integer, read with `%lld`); and `f32` becomes `double`. A
+  final array spread (of any fixed `[N]T`, runtime-sized `[n]T`, length-erased
+  `array<T>`, or dynamic `[]T` array, including `...any` packs) expands its
+  elements at run time. A struct among elements
   expanded at run time passes as C passes a struct of the same members laid
   out naturally; one with bitfields, value parameters, fields with no C
   equivalent, union members, or fields off their natural offsets (`@pack`,
   `@align(n)`, `@abi(...)`, blank padding elsewhere) panics at the call.
+  Unsized and runtime-sized buffers pass their element pointer `T *`. A fixed
+  buffer `buffer<T, N>` passed directly as a C variadic argument passes a `T *`
+  pointer to its elements under the same borrowing, temporary-copy,
+  defer-registration, and read-only/packed restriction rules as a
+  `buffer<T, N>` `extern` parameter (§6.4, §6.7, §6.7.4, §6.8, §6.10, §6.16,
+  §11.3): in an immediate call, addressable non-`const` storage (or an aliasing
+  `p->buffer<T, N>` cast view) is borrowed—while in a `defer` call it is
+  borrowed only when in stable storage and otherwise (including elements of
+  dynamic, runtime-sized, or length-erased arrays and aliasing `p->buffer<T, N>`
+  views inheriting instability) copied into an aligned registration-time
+  temporary (§11.3); non-addressable fixed-buffer rvalues and map entries
+  copy into an aligned call-scoped temporary (or registration-time temporary
+  for `defer`); unaddressable packed fields of addressable records (copy to a
+  mutable local) and addressable read-only fixed buffers (`const`, `*const`,
+  value-parameter, enum-payload: copy to a mutable local, pass
+  `b -> buffer<const T>`, or—for `const` and `*const` storage, not
+  value-parameter or enum-payload fields—pass `&b`) are compile errors; and
+  inside a generic
+  body read-only or packed storage of type-parameter type `T` copies into an
+  aligned call-scoped/defer-registration temporary at `buffer<U, N>`
+  specializations. A `buffer<T, N>` passed via a boxed `any` argument, a
+  type-list union argument, or any array spread (typed or boxed, whether
+  mutable or read-only, including `[N]buffer<T, M>...`, `[n]buffer<T, M>...`,
+  `array<buffer<T, M>>...`, and `[]buffer<T, M>...`) is never borrowed from the
+  source container; each such element passes a `T *` pointer to an aligned
+  call-scoped copy (or registration-time copy for `defer`) of its `N`
+  elements.
 
 ### 11.7 Entry point
 
@@ -2808,7 +3500,9 @@ library (`os`).
   enclosing type parameters.
 - A function value is a code pointer plus an **environment** that holds the
   enclosing local variables (including parameters and named results) its body
-  refers to. A literal that captures nothing has no environment. Function
+  refers to. A literal that captures nothing has no environment. Capturing a
+  runtime-sized buffer (`buffer<T, n>`) variable is a compile-time error
+  (capture an unsized buffer view instead, §6.8). Function
   values are owned values (§12): like dynamic arrays and strings, each one owns
   its environment's heap storage, and that storage is released with it.
 - **Local closures share the enclosing function's variables.** While a closure
@@ -2887,10 +3581,13 @@ library (`os`).
   still reach a block's variables, so these are kept until the function
   returns instead of being released at the end of their block: captured
   variables (deferred closures share them), variables whose address is taken
-  (`&x`, a pointer-receiver method called on `x`, or an `x.data` view of its
-  storage), variables that root the
-  receiver or an argument of a `defer` statement (such as `defer free(s);` or
-  `defer xs.append(v);`), and runtime-sized buffers. Every other variable is
+  (`&x`, a pointer-receiver method called on `x`, an `x.data` view of its
+  storage, or a fixed-buffer decay to `buffer<T>` / `buffer<const T>`,
+  pointer/aliasing-buffer-view/integer cast per §7.5, or borrow by a
+  `buffer<T, N>` parameter or C variadic argument per §6.8/§11.6), variables
+  that root the receiver or an argument of a `defer` statement (such as
+  `defer free(s);` or `defer xs.append(v);`), runtime-sized buffers, and
+  block-scoped unsized buffer literals (§12). Every other variable is
   released at the end of its block, as in a function without `defer`. Each
   execution of a declaration of a kept variable (for example, in each loop
   iteration) creates a new variable.
@@ -2955,10 +3652,12 @@ through a foreign ABI.
   `name(...)` call or using `name` as a function value is an error; wrap it
   in a function literal if an Ocean function value is needed.
 - **C function pointers.** `&extern.name` is the address of the C symbol, of
-  the extern func type with its signature and calling convention (§6.13), for
+  the extern func type with its signature and calling convention (§6.13)—with
+  any sized `buffer<T, N>` parameter of an `extern` declaration decayed to
+  unsized `buffer<T>`, matching C's array-parameter decay to `T *` (§11.6)—for
   passing to C as a callback (for example a `qsort` comparator or a
-  `pthread_create` start routine); it converts implicitly to `*void`. For a C
-  variadic extern it has type `*void`. It names the same symbol
+  `pthread_create` start routine); it converts implicitly to `*void` and
+  `*const void`. For a C variadic extern it has type `*void`. It names the same symbol
   `extern.name(...)` calls: an extern func of this package, or the package's
   `extern` declaration (§11.6), so it also gives the address of a C function. C
   may call it from any thread, including threads C created: such a call runs
@@ -2971,12 +3670,13 @@ through a foreign ABI.
   its function pointer) as `pkg.name`, with its calling convention.
 - At most one result. Each parameter and the result must be a C ABI scalar:
   `bool`, a float, an integer of 8, 16, 32, 64, or 128 bits (including `varint(n)`
-  and `varuint(n)` of those widths), a pointer (including `*void`), or an
-  unsized buffer (`buffer<T>`, received as a C pointer); or a C-compatible
-  struct (§11.6), received and returned as C passes it. Strings, arrays,
-  maps, other structs, enums, interfaces, and function values are rejected; pass
-  `.data` buffers or pointers instead. `bool` and integers narrower than 32 bits
-  are extended as C requires.
+  and `varuint(n)` of those widths), a pointer (including `*void`), an
+  `extern func` type, or an unsized buffer (`buffer<T>`, received as a C
+  pointer); or a C-compatible struct (§11.6), received and returned as C passes
+  it. Strings, arrays, sized buffers (and defined types over them), maps, other
+  structs, enums, interfaces, and function values are rejected; pass `.data`
+  buffers, non-transparent structs, or pointers instead. `bool` and integers
+  narrower than 32 bits are extended as C requires.
 - Each `extern func` defines a global assembler-level symbol (the declared name
   with the target's C prefix, or `@symbol("...")` verbatim). Duplicate
   `extern func` definitions and `extern`↔`extern func` signature agreement
@@ -3259,15 +3959,23 @@ refuses to write `-o` over a named header (as a path or found in an `-I` or
 
 Ocean has no garbage collector and no reference counting; ownership is static.
 
-- **Owned values**: arrays, dynamic arrays, strings, maps, function values
-  (their environments, §11.8), and any struct, enum payload, or collection
-  containing them. Assignment, initialization, argument passing, return,
-  collection insertion, and boxing copy owned values **deeply**; the copy is
-  independent of the source. The one exception is a function value kept local
-  to its creating function, which shares that function's variables (§11.8).
+- **Owned values**: arrays, dynamic arrays, strings, maps, interfaces (`any`,
+  method interfaces, and type-list interfaces/unions, whose values are boxed,
+  §6.11, §7.3), function values
+  (their environments, §11.8), and any struct, enum payload, fixed buffer, or
+  collection containing them. Assignment, initialization, argument passing,
+  return, collection insertion, and boxing copy owned values **deeply**; the
+  copy is independent of the source. Exceptions: a function value kept local to
+  its creating function shares that function's variables (§11.8), and a fixed
+  buffer (`buffer<T, N>`) borrowed by a sized-buffer parameter (§6.8) or passed
+  directly as a C variadic argument (§11.6) is passed by address without copying
+  or callee cleanup (boxed, spread, call-scoped, and defer-registration
+  temporaries for fixed-buffer arguments are independent deep copies released
+  when the call or deferred call finishes, §6.8, §11.3, §11.6).
 - **Scope exit** (including early `return`, `break`, `continue`, and panic)
-  releases owned values held by locals, parameters, named results, and
-  temporaries. Returned values are copied before the callee's cleanup. (Locals
+  releases owned values held by locals, parameters (excluding borrowed
+  `buffer<T, N>` parameters, which remain owned by the caller), named results,
+  and temporaries. Returned values are copied before the callee's cleanup. (Locals
   in blocks exited via `goto` are released at function exit or when
   overwritten. In a function containing `defer`, the locals deferred calls may
   still reach are released at function exit, §11.8.)
@@ -3278,13 +3986,33 @@ Ocean has no garbage collector and no reference counting; ownership is static.
   to that allocation. The compiler does not track freed raw pointers.
 - Accessing a released allocation or releasing the same allocation twice is
   undefined behavior. The programmer is responsible for avoiding both.
-- Runtime `buffer<T, n>` allocations and `buffer<T>{…}` literals are
-  **block-scoped** stack views (released on block exit, or at function exit in
-  a function containing `defer`; repeated evaluations in
-  a loop do not invalidate earlier live views in the same block). Returning a
-  stack buffer (`buffer<T, N>`, `buffer<T, n>`, or `buffer<T>{…}`) or assigning
-  its view to an outer-scope local warns; returning a heap buffer, casting to
-  `*T`, or returning `&buf` (`*buffer<T>`) does not warn.
+- Runtime `buffer<T, n>` allocations and unsized buffer literals (typed
+  `buffer<T>{…}` / `buffer<const T>{…}` or untyped `{…}` with an unsized-buffer
+  destination) evaluated inside a function body (including function literals,
+  but excluding expressions evaluated directly in enum fixed-variant payloads,
+  §6.10) are **block-scoped** stack views: elements of `buffer<T, n>` are
+  zero-initialized (§6.8, §7.6), and the backing storage together with any owned
+  elements it holds is released on block exit (or at function exit in a function
+  containing `defer`; repeated evaluations in a loop do not invalidate earlier
+  live views in the same block, and reassigning a runtime-sized buffer variable
+  rebinds its view without releasing earlier block-scoped storage until block
+  exit). An unsized buffer literal (typed `buffer<T>{…}` / `buffer<const T>{…}`
+  or untyped `{…}` with an unsized-buffer destination) evaluated directly during
+  package-level global initialization allocates process-lifetime storage, and
+  any owned elements it holds live for the whole process (§13.2; unsized buffer
+  literals and bodyless `buffer<T, n>` allocations evaluated directly in enum
+  fixed-variant payloads—even for enums declared inside a function body—as well
+  as bodyless `buffer<T, n>` allocations evaluated directly outside a function
+  body, are rejected, §6.10). Returning a
+  stack buffer (`buffer<T, N>`, `buffer<T, n>`, or an unsized buffer
+  literal—typed `buffer<T>{…}` / `buffer<const T>{…}` or untyped `{…}` with an
+  unsized-buffer destination—evaluated inside a function body) as an
+  unsized buffer view (not returning a fixed `buffer<T, N>` by value copy) or
+  assigning its view to an outer-scope local or a package-level global warns;
+  returning a heap buffer,
+  casting to `*T`, or returning `&buf` (`*buffer<T, N>` for a fixed buffer or
+  `*buffer<T>` for an unsized buffer; `&` on a runtime-sized buffer is rejected,
+  §9.9) does not warn.
 - Variables captured by closures are released at the end of their block, or
   when their function returns if it contains `defer` (§11.8). An escaping closure's environment is released with the value that
   holds it: at scope exit, on reassignment, with its containing struct,
@@ -3294,9 +4022,7 @@ Ocean has no garbage collector and no reference counting; ownership is static.
 - `free(x)` requires writable storage for a dynamic array or string and clears
   that storage after releasing its value.
 - Mutating an array parameter affects only the callee's copy; use `*[]T`/`&a`
-  for shared mutation. Assigning through `*array<T>` replaces the owned storage;
-  assigning an `array<T>` through `*[N]T` traps if the source has fewer than `N`
-  elements (and copies the first `N` elements otherwise).
+  for shared mutation. Assigning through `*array<T>` replaces the owned storage.
 
 ---
 
@@ -3315,7 +4041,15 @@ Ocean has no garbage collector and no reference counting; ownership is static.
 
 A global referenced before its initializer runs observes its zero value (e.g.
 `a := b * 2; b: int = 21;` leaves `a == 0`). Prefer explicit types for
-forward-referenced globals. Runtime-sized buffer globals are rejected.
+forward-referenced globals. Runtime-sized buffer globals and bodyless
+`buffer<T, n>` allocations evaluated directly outside a function body
+(including package-level global initializers and enum fixed-variant payloads,
+even for enums declared inside a function body, §3.4, §6.10) are rejected;
+an unsized buffer literal (typed `buffer<T>{…}` / `buffer<const T>{…}` or
+untyped `{…}` with an unsized-buffer destination) evaluated directly during
+package-level global initialization allocates process-lifetime storage (§6.8,
+§12), while one evaluated directly in an enum fixed-variant payload is rejected
+(§6.10).
 
 ### 13.3 Termination
 
@@ -3330,16 +4064,16 @@ forward-referenced globals. Runtime-sized buffer globals are rejected.
 | Condition | Behavior |
 |---|---|
 | Array/dynamic array/string index out of range; invalid slice bounds; `remove`/`pop` on invalid index/empty | fatal error, e.g. `Array index out of bounds: index I, length N`, with source location and call trace; exit 1 (not recoverable) |
-| `.data` literal longer than the array | fatal error `Array data literal too large: literal length L exceeds array length N` + location + trace; exit 1 |
-| Calling an uninitialized function value | `Panic: call of an uninitialized function`; recoverable |
+| `.data` literal longer than a runtime-sized, `array<T>`, or `[]T` destination | fatal error `Array data literal too large: literal length L exceeds array length N` + location + trace; exit 1 |
+| Calling an uninitialized function value or a zero-valued (`0x0`) `extern func` | `Panic: call of an uninitialized function`; recoverable |
 | `panic`, `return panic`, `unwrap` failure | `Panic: <message>` + location + call trace; recoverable |
 | Missing map key on single-value read | `Panic: map key does not exist`; recoverable |
 | Using a closed mutex or wait group, including a waiter woken by closing it | `Panic: synchronization object is closed`; recoverable |
 | Method call on null interface | `Panic: method call on null interface`; recoverable |
 | Integer division or remainder by zero | `Panic: ...`; recoverable |
 | Negative shift count | `Panic: ...`; recoverable |
-| Failed single-value type assertion; enum extraction of the wrong variant; narrowing interface cast failure | **trap** (abnormal termination) |
-| Unchecked buffer access out of bounds, invalid pointer dereference, C FFI misuse | undefined behavior |
+| Failed single-value type assertion; enum extraction of the wrong variant; narrowing interface cast failure; `.data` copy from an undersized non-literal sized buffer (§10.3); positive-length buffer-to-array cast (§7.5) or `.data` copy (§10.3) from address `0x0` | **trap** (abnormal termination) |
+| Unchecked buffer access out of bounds, invalid pointer dereference, writing into a string's storage through `string.data` (not the isolated `extern`-argument copy, §11.6), C FFI misuse | undefined behavior |
 | Runtime violation of homogeneous-array or interface conformance | trap/abort |
 
 Diagnostic format (stderr): a header line, `  --> file:line:col`, the source line
@@ -3413,9 +4147,9 @@ executable. File paths are relative to the compiler's working directory.
   `const void *` for `*const` / `buffer<const ...>` or `void *` otherwise; if
   an intervening tagged record is present, emitting its tagged C record type
   already breaks the cycle with its exact by-value C ABI, except that a pointer
-  to a sized `buffer<E, N>` whose element type `E` is still incomplete inside
-  that record definition falls back to `const void *` / `void *` because C
-  forbids pointers to arrays of incomplete element types). Blank fields are
+  to a sized `buffer<E, N>` (or a defined type over one) whose element type `E`
+  is still incomplete inside that record definition falls back to `const void *`
+  / `void *` because C forbids pointers to arrays of incomplete element types). Blank fields are
   padding to the calling convention (§11.6), but C has no unnamed members, so
   the header writes none for bytes C pads by itself (the next field's
   alignment, or tail padding to the struct's), and otherwise padding members

@@ -50,7 +50,7 @@ func (c *Checker) Assignable(a *ast.Type, d *ast.Type) bool {
     if (d.kind == ast.TK.Family) return (a.kind == ast.TK.Struct || a.kind == ast.TK.Enum) && a.sym == d.sym;
     if (a.kind == ast.TK.String && d.kind == ast.TK.Dyn && !d.isMixed && Identical(d.elem, tI8)) return true;
     if (d.kind == ast.TK.String && a.kind == ast.TK.Dyn && !a.isMixed && Identical(a.elem, tI8)) return true;
-    if (d.kind == ast.TK.Buffer) {
+    if (d.kind == ast.TK.Buffer && a.kind != ast.TK.Param) {
         if (nilT(d.elem)) return a.kind == ast.TK.Buffer;
         if (a.kind != ast.TK.Buffer || nilT(a.elem)) return false;
         // buffer<T> (or a sized buffer) to buffer<const T>, but not back
@@ -65,8 +65,8 @@ func (c *Checker) Assignable(a *ast.Type, d *ast.Type) bool {
         }
         if (d.len >= 0 && a.len != d.len) return false;
         if (Identical(a.elem, d.elem)) return true;
-        // nested arrays erase lengths elementwise: [2][2]int → array<array<int>>
-        return d.len < 0 && a.elem.kind == ast.TK.Array && d.elem.kind == ast.TK.Array && c.Assignable(a.elem, d.elem);
+        // nested arrays erase lengths elementwise: [2][2]int → array<array<int>>, [2][3]int → [2][n]int
+        return a.elem.kind == ast.TK.Array && d.elem.kind == ast.TK.Array && c.Assignable(a.elem, d.elem);
     }
     if (d.kind == ast.TK.Dyn && a.kind == ast.TK.Dyn && IsInterface(d.elem) && !IsInterface(Underlying(a.elem)) && c.Assignable(a.elem, d.elem)) return true;
     if (d.kind == ast.TK.Dyn && a.kind == ast.TK.Dyn) {
@@ -123,6 +123,7 @@ func coerce(c *Checker, n *ast.Node, d *ast.Type, at *ast.Node) bool {
 func checkBufferToPointer(c *Checker, n *ast.Node, t *ast.Type, d *ast.Type, at *ast.Node) bool {
     if (constStorageAsPointer(n, t, d)) { err(c, at, "cannot use " + constRoot(n) + " as a mutable pointer or unsized buffer; use *const T or buffer<const T>"); return false; }
     if (bufferAsPointer(t, d) && lowField(c, n) != "") { err(c, at, "cannot use a buffer in packed field " + lowField(c, n) + " as a pointer or unsized buffer"); return false; }
+    if (bufferAsPointer(t, d) && !isAddressableStorage(c, n)) { err(c, at, "cannot use a non-addressable fixed buffer as a pointer or unsized buffer"); return false; }
     return true;
 }
 
@@ -132,12 +133,25 @@ func constStorageAsPointer(n *ast.Node, t *ast.Type, d *ast.Type) bool {
     return bufferAsPointer(t, d) && !IsReadOnly(d) && constPath(n);
 }
 
-// bufferAsPointer reports a sized buffer converted to an unsized buffer or a
-// pointer to its storage.
+// bufferAsPointer reports a direct sized buffer converted to an unsized buffer
+// or a pointer to its storage.
+// singleParamTarget unwraps a TK.Param constrained to exactly one concrete type
+// (matching Assignable:80-84, including single-term non-tilde Union/Interface).
+func singleParamTarget(t *ast.Type) *ast.Type {
+    if (nilT(t)) return t;
+    for (t.kind == ast.TK.Param && !nilS(t.sym) && !nilT(t.sym.constraint)) {
+        k := t.sym.constraint;
+        if (k.kind != ast.TK.Union && k.kind != ast.TK.Interface && k.kind != ast.TK.Family && k.kind != ast.TK.Param) { t = k; continue; }
+        if ((k.kind == ast.TK.Union || k.kind == ast.TK.Interface) && len(k.terms) == 1 && !k.tilde[0]) { t = k.terms[0]; continue; }
+        break;
+    }
+    return t;
+}
+
 func bufferAsPointer(t *ast.Type, d *ast.Type) bool {
-    u := Underlying(t); ud := Underlying(d);
-    if (u.kind != ast.TK.Buffer || u.len <= 0) return false;
-    return ud.kind == ast.TK.Ptr || (ud.kind == ast.TK.Buffer && ud.len < 0);
+    if (!isDirectFixedBuf(singleParamTarget(t))) return false;
+    ud := Underlying(d);
+    return ud.kind == ast.TK.Ptr || (ud.kind == ast.TK.Buffer && !nilT(ud.elem) && ud.len < 0);
 }
 
 func coerceIntLit(c *Checker, n *ast.Node, d *ast.Type, at *ast.Node) bool {
@@ -260,10 +274,133 @@ func defaultType(c *Checker, n *ast.Node, t *ast.Type) *ast.Type {
     return t;
 }
 
-func isStringPtr(t *ast.Type) bool {
+func isStringPtrOrBuf(t *ast.Type) bool {
     if (nilT(t)) return false;
     u := Underlying(t);
-    return u.kind == ast.TK.Ptr && !nilT(u.elem) && Underlying(u.elem).kind == ast.TK.String;
+    return (u.kind == ast.TK.Ptr || (u.kind == ast.TK.Buffer && !nilT(u.elem))) && !nilT(u.elem) && Underlying(u.elem).kind == ast.TK.String;
+}
+
+func isNamedFixedBuf(t *ast.Type) bool {
+    if (nilT(t) || t.kind != ast.TK.Named) return false;
+    u := Underlying(t);
+    return u.kind == ast.TK.Buffer && u.len > 0;
+}
+
+func isDirectFixedBuf(t *ast.Type) bool {
+    return !nilT(t) && t.kind == ast.TK.Buffer && !nilT(t.elem) && t.len > 0;
+}
+
+func isRuntimeSizedTarget(t *ast.Type) bool {
+    if (nilT(t)) return false;
+    u := Underlying(t);
+    return (u.kind == ast.TK.Array || u.kind == ast.TK.Buffer) && u.len == -1;
+}
+
+func paramTermInfos(c *Checker, t *ast.Type) []TermInfo {
+    if (t.kind == ast.TK.Param) return constraintTermInfos(c, t);
+    out := make([]TermInfo);
+    out.append(TermInfo{ty: t, tilde: false});
+    return out;
+}
+
+func isTildeFixedBuf(ti TermInfo) bool {
+    return ti.tilde && isDirectFixedBuf(Underlying(ti.ty));
+}
+
+func mayBeStringElem(c *Checker, t *ast.Type, depth int) bool {
+    if (nilT(t) || depth > 8) return false;
+    u := Underlying(t);
+    if (u.kind == ast.TK.String) return true;
+    if (u.kind == ast.TK.Param) {
+        terms := constraintTermInfos(c, u);
+        if (len(terms) == 0) return true;
+        for (_, ti := range terms) { if (mayBeStringElem(c, ti.ty, depth + 1)) return true; }
+    }
+    return false;
+}
+
+func mayBeNonStringElem(c *Checker, t *ast.Type, depth int) bool {
+    if (nilT(t) || depth > 8) return false;
+    u := Underlying(t);
+    if (u.kind == ast.TK.String) return false;
+    if (u.kind == ast.TK.Param) {
+        terms := constraintTermInfos(c, u);
+        if (len(terms) == 0) return true;
+        for (_, ti := range terms) { if (mayBeNonStringElem(c, ti.ty, depth + 1)) return true; }
+        return false;
+    }
+    return true;
+}
+
+func stringPtrOrBufConflict(c *Checker, ua *ast.Type, ud *ast.Type) bool {
+    if (IsVoidPtr(ua) || IsVoidPtr(ud)) return false;
+    if (nilT(ua.elem) || nilT(ud.elem)) return false;
+    if (Identical(ua.elem, ud.elem)) return false;
+    return (mayBeStringElem(c, ua.elem, 0) && mayBeNonStringElem(c, ud.elem, 0)) ||
+        (mayBeNonStringElem(c, ua.elem, 0) && mayBeStringElem(c, ud.elem, 0));
+}
+
+func validAliasingBufViewSource(c *Checker, ta TermInfo, td TermInfo) bool {
+    if (isNamedFixedBuf(ta.ty) || isTildeFixedBuf(ta) || isTildeFixedBuf(td)) return false;
+    ua := Underlying(ta.ty); ud := Underlying(td.ty);
+    if (ua.kind != ast.TK.Ptr && !(ua.kind == ast.TK.Buffer && !nilT(ua.elem))) return false;
+    if (stringPtrOrBufConflict(c, ua, ud)) return false;
+    return true;
+}
+
+func admitsDirectFixedBuf(c *Checker, t *ast.Type) bool {
+    for (_, ti := range paramTermInfos(c, t)) {
+        if (isDirectFixedBuf(ti.ty)) return true;
+    }
+    return false;
+}
+
+func allDirectFixedBuf(c *Checker, t *ast.Type) bool {
+    if (nilT(t)) return false;
+    if (isDirectFixedBuf(t)) return true;
+    if (t.kind != ast.TK.Param) return false;
+    terms := constraintTermInfos(c, t);
+    if (len(terms) == 0) return false;
+    for (_, ti := range terms) {
+        if (ti.tilde || !isDirectFixedBuf(ti.ty)) return false;
+    }
+    return true;
+}
+
+// fixedBufCastMode classifies casts whose target is (or admits) a direct fixed
+// buffer buffer<T, N> (§7.5 bullet 6):
+//   0: target does not admit any direct fixed buffer
+//   1: bullet 1 (non-aliasing value/underlying-type copy)
+//   2: bullet 6 (aliasing buffer view)
+//  -1: invalid (e.g. mixed constraint MyBuf | *u8, or invalid source)
+func fixedBufCastMode(c *Checker, a *ast.Type, d *ast.Type) int {
+    if (Identical(a, d)) {
+        if (isDirectFixedBuf(d)) return 1;
+        if (d.kind == ast.TK.Param) {
+            for (_, td := range paramTermInfos(c, d)) {
+                if (isDirectFixedBuf(td.ty)) return 1;
+            }
+        }
+        return 0;
+    }
+    tdList := paramTermInfos(c, d);
+    hasFixedTarget := false;
+    for (_, td := range tdList) { if (isDirectFixedBuf(td.ty)) { hasFixedTarget = true; break; } }
+    if (!hasFixedTarget) return 0;
+    taList := paramTermInfos(c, a);
+    if (len(taList) == 0) return -1;
+    allBullet1 := true;
+    allBullet6 := true;
+    for (_, td := range tdList) {
+        if (!isDirectFixedBuf(td.ty)) continue;
+        for (_, ta := range taList) {
+            if (!Identical(Underlying(ta.ty), td.ty)) allBullet1 = false;
+            if (!validAliasingBufViewSource(c, ta, td)) allBullet6 = false;
+        }
+    }
+    if (allBullet1) return 1;
+    if (allBullet6) return 2;
+    return -1;
 }
 
 func containsOwned(c *Checker, t *ast.Type, seen *map[string]bool) bool {
@@ -317,18 +454,36 @@ func paramConvertibleTerms(c *Checker, t *ast.Type) []*ast.Type {
 // Convertible implements explicit -> conversions (§7.5).
 func (c *Checker) Convertible(a *ast.Type, d *ast.Type) bool {
     if (a.kind == ast.TK.Invalid || d.kind == ast.TK.Invalid) return true;
-    if (c.Assignable(a, d)) return true;
+    fbMode := fixedBufCastMode(c, a, d);
+    if (fbMode < 0) return false;
     ua := Underlying(a); ud := Underlying(d);
-    if (Identical(ua, ud)) return true;
+    if (!hasRuntimeLength(d) && !isDirectFixedBuf(d)) {
+        if (c.Assignable(a, d)) return true;
+        if (Identical(ua, ud)) return true;
+    } else if (isDirectFixedBuf(d) && fbMode == 1) {
+        return true;
+    }
     // between complex types (part by part), and a real number to a complex
     if (IsComplex(d) && (IsComplex(a) || IsNumeric(a))) return true;
     if (d.kind == ast.TK.Named && ud.kind == ast.TK.Interface && c.Assignable(a, ud)) return true;
     if (ua.kind == ast.TK.Param || ud.kind == ast.TK.Param) {
-        taList := paramConvertibleTerms(c, ua);
-        tdList := paramConvertibleTerms(c, ud);
+        taList := paramTermInfos(c, ua);
+        tdList := paramTermInfos(c, ud);
         if (len(taList) == 0 || len(tdList) == 0) return false;
         for (_, ta := range taList) {
-            for (_, td := range tdList) { if (!c.Convertible(ta, td)) return false; }
+            for (_, td := range tdList) {
+                if (isTildeFixedBuf(ta)) {
+                    udt := Underlying(td.ty);
+                    seen: map[string]bool;
+                    if (!Identical(Underlying(ta.ty), udt) && !IsAny(udt) && !(isTypeList(udt) && satisfiesTilde(c, ta.ty, udt, &seen))) return false;
+                    continue;
+                }
+                if (isTildeFixedBuf(td)) {
+                    if (!Identical(Underlying(ta.ty), Underlying(td.ty))) return false;
+                    continue;
+                }
+                if (!c.Convertible(ta.ty, td.ty)) return false;
+            }
         }
         return true;
     }
@@ -336,36 +491,35 @@ func (c *Checker) Convertible(a *ast.Type, d *ast.Type) bool {
     numD := ud.kind == ast.TK.Int || ud.kind == ast.TK.Float || ud.kind == ast.TK.Bool;
     if (numA && numD) return true;
     if (ua.kind == ast.TK.Array && ud.kind == ast.TK.Array) {
-        if (ua.len == -3 || ud.len == -3) return false;
+        if (ua.len < 0 || ud.len < 0) return false;
         if (!Identical(ua.elem, ud.elem)) {
             if (HasParams(ua.elem) || HasParams(ud.elem)) return false;
-            seenA: map[string]bool; seenD: map[string]bool;
-            if (containsOwned(c, ua.elem, &seenA) || containsOwned(c, ud.elem, &seenD)) return false;
+            if (plainProblem(c, ua.elem, 0) != "" || plainProblem(c, ud.elem, 0) != "") return false;
             if (containsInaccessiblePrivate(c, ua.elem, c.pkg) != "" || containsInaccessiblePrivate(c, ud.elem, c.pkg) != "") return false;
         }
-        if (ua.len >= 0 && ud.len >= 0) {
-            c.SizeOf(ua); c.SizeOf(ud);
-            if (c.hasLayoutOverflow(ua) || c.hasLayoutOverflow(ud)) return false;
-            sa, ovA := mulCap(ua.len, c.SizeOf(ua.elem), maxStaticSize(c));
-            sd, ovD := mulCap(ud.len, c.SizeOf(ud.elem), maxStaticSize(c));
-            return !ovA && !ovD && sa == sd;
-        }
+        c.SizeOf(ua); c.SizeOf(ud);
+        if (c.hasLayoutOverflow(ua) || c.hasLayoutOverflow(ud)) return false;
+        sa, ovA := mulCap(ua.len, c.SizeOf(ua.elem), maxStaticSize(c));
+        sd, ovD := mulCap(ud.len, c.SizeOf(ud.elem), maxStaticSize(c));
+        return !ovA && !ovD && sa == sd;
+    }
+    ptrA := ua.kind == ast.TK.Ptr || (ua.kind == ast.TK.Buffer && !nilT(ua.elem) && !isNamedFixedBuf(a));
+    ptrD := ud.kind == ast.TK.Ptr || (ud.kind == ast.TK.Buffer && !nilT(ud.elem) && !isNamedFixedBuf(d));
+    if (ptrA && ptrD) {
+        if (stringPtrOrBufConflict(c, ua, ud)) return false;
+        return true;
+    }
+    if (ua.kind == ast.TK.Buffer && !nilT(ua.elem) && !isNamedFixedBuf(a) && ud.kind == ast.TK.Array && (ud.len >= 0 || ud.len == -1)) {
+        if (hasRuntimeLength(ud.elem)) return false;
         if (!Identical(ua.elem, ud.elem)) {
-            return c.SizeOf(ua.elem) == c.SizeOf(ud.elem);
+            if (HasParams(ua.elem) || HasParams(ud.elem)) return false;
+            if (plainProblem(c, ua.elem, 0) != "" || plainProblem(c, ud.elem, 0) != "") return false;
+            if (containsInaccessiblePrivate(c, ua.elem, c.pkg) != "" || containsInaccessiblePrivate(c, ud.elem, c.pkg) != "") return false;
         }
         return true;
     }
-    ptrA := ua.kind == ast.TK.Ptr || (ua.kind == ast.TK.Buffer && !nilT(ua.elem));
-    ptrD := ud.kind == ast.TK.Ptr || (ud.kind == ast.TK.Buffer && !nilT(ud.elem));
-    if (ua.kind == ast.TK.Ptr && ud.kind == ast.TK.Ptr) {
-        sa := isStringPtr(ua); sd := isStringPtr(ud);
-        if (sa != sd && !IsVoidPtr(ua) && !IsVoidPtr(ud)) return false;
-        return true;
-    }
-    if ((isStringPtr(ua) || isStringPtr(ud)) && ptrA && ptrD && !IsVoidPtr(ua) && !IsVoidPtr(ud)) return false;
-    if (ptrA && ptrD) return true;
-    if (ua.kind == ast.TK.Buffer && !nilT(ua.elem) && ud.kind == ast.TK.Array && ud.len != -2 && ud.len != -3) return true;
-    if ((ptrA && ud.kind == ast.TK.Int) || (ua.kind == ast.TK.Int && ptrD)) return true;
+    intToPtrD := ud.kind == ast.TK.Ptr || (ud.kind == ast.TK.Buffer && !nilT(ud.elem) && ud.len == -2);
+    if ((ptrA && ud.kind == ast.TK.Int) || (ua.kind == ast.TK.Int && intToPtrD)) return true;
     if (ua.kind == ast.TK.String && ud.kind == ast.TK.Dyn && Identical(ud.elem, tI8)) return true;
     if (ud.kind == ast.TK.String && ua.kind == ast.TK.Dyn && Identical(ua.elem, tI8)) return true;
     if (ua.kind == ast.TK.Struct && ud.kind == ast.TK.Struct) {

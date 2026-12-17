@@ -406,6 +406,7 @@ func memberExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         if (n.name == "size") { n.sem = ast.Sem.ArraySize; return tInt; }
         if (n.name == "data") {
             n.sem = ast.Sem.ArrayData;
+            if (rs := rootSym(c, n.a); !nilS(rs)) rs.addressTaken = true;
             if (b.len >= 0 && c.dataOK != n && lowField(c, n.a) != "") {
                 err(c, n, "cannot take .data view of array in packed field " + lowField(c, n.a) + " except by direct indexing or .data = copy");
             }
@@ -1007,7 +1008,7 @@ func comparable(c *Checker, n *ast.Node, ta *ast.Type, tb *ast.Type) bool {
     }
     // pointers to the same type compare whether or not one is *const
     if (ta.kind == ast.TK.Ptr && tb.kind == ast.TK.Ptr) return IsVoidPtr(ta) || IsVoidPtr(tb) || Identical(ta.elem, tb.elem);
-    if ((ta.kind == ast.TK.Ptr && tb.kind == ast.TK.Buffer) || (tb.kind == ast.TK.Ptr && ta.kind == ast.TK.Buffer)) return (IsVoidPtr(ta) || IsVoidPtr(tb)) && !nilT(ua.elem) && !nilT(ub.elem);
+    if ((ta.kind == ast.TK.Ptr && tb.kind == ast.TK.Buffer && tb.len == -2) || (tb.kind == ast.TK.Ptr && ta.kind == ast.TK.Buffer && ta.len == -2)) return (IsVoidPtr(ta) || IsVoidPtr(tb)) && !nilT(ua.elem) && !nilT(ub.elem);
     if (ta.kind == ast.TK.Interface || tb.kind == ast.TK.Interface || ta.kind == ast.TK.Union || tb.kind == ast.TK.Union) {
         if (ta.kind == ast.TK.Interface || ta.kind == ast.TK.Union) return c.Assignable(tb, ta) || tb.kind == ast.TK.Interface || tb.kind == ast.TK.Union;
         return c.Assignable(ta, tb);
@@ -1125,15 +1126,12 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     if (isUntyped(tb)) { coerce(c, n.c, ta, n); return ta; }
     if (!c.Assignable(tb, ta) && !(IsVoidPtr(ta) || IsVoidPtr(tb))) { mismatch(c, n, ta, tb); return ta; }
     if (IsVoidPtr(ta) || IsVoidPtr(tb)) {
-        // a read-only arm keeps the result read-only (*const void): a read-only
-        // pointer type, or a sized buffer naming const storage (its type cannot say)
-        if ((ta.kind == ast.TK.Ptr || (ta.kind == ast.TK.Buffer && !nilT(ta.elem))) && (tb.kind == ast.TK.Ptr || (tb.kind == ast.TK.Buffer && !nilT(tb.elem)))) {
-            if (ta.kind == ast.TK.Buffer && ta.len > 0 && lowField(c, n.b) != "") err(c, n.b, "cannot use a buffer in packed field " + lowField(c, n.b) + " as a pointer or unsized buffer");
-            if (tb.kind == ast.TK.Buffer && tb.len > 0 && lowField(c, n.c) != "") err(c, n.c, "cannot use a buffer in packed field " + lowField(c, n.c) + " as a pointer or unsized buffer");
-            roA := ta.ro || (ta.kind == ast.TK.Buffer && ta.len > 0 && constPath(n.b));
-            roB := tb.ro || (tb.kind == ast.TK.Buffer && tb.len > 0 && constPath(n.c));
-            return roA || roB ? ConstPtrTo(tVoid) : tVoidPtr;
+        // a read-only arm keeps the result read-only (*const void): only pointers,
+        // unsized buffers, and extern func types widen with *void (§9.11)
+        if ((ta.kind == ast.TK.Ptr || (ta.kind == ast.TK.Buffer && !nilT(ta.elem) && ta.len == -2)) && (tb.kind == ast.TK.Ptr || (tb.kind == ast.TK.Buffer && !nilT(tb.elem) && tb.len == -2))) {
+            return ta.ro || tb.ro ? ConstPtrTo(tVoid) : tVoidPtr;
         }
+        if (!c.Assignable(tb, ta)) { mismatch(c, n, ta, tb); return ta; }
     }
     coerce(c, n.c, ta, n.c);
     return ta;
@@ -1162,8 +1160,20 @@ func constPath(n *ast.Node) bool {
     case ast.NK.Ident, ast.NK.ExternRef: return !nilS(n.sym) && n.sym.constVar;
     case ast.NK.Member:
         if (n.sem == ast.Sem.PkgMember) return !nilS(n.sym) && n.sym.constVar;
+        if (n.sem == ast.Sem.EnumRecordField) return true;
         if (n.sem == ast.Sem.Field || n.sem == ast.Sem.BitField || n.sem == ast.Sem.ArrayData) {
             if (nilT(n.a.ty)) return false;
+            if (n.sem == ast.Sem.Field || n.sem == ast.Sem.BitField) {
+                bt := paramBound(n.a.ty);
+                for (!nilT(bt) && Underlying(bt).kind == ast.TK.Ptr) bt = Underlying(bt).elem;
+                if (!nilT(bt)) {
+                    su := Underlying(bt);
+                    if (su.kind == ast.TK.Struct && !nilS(su.sym)) {
+                        if (su.sym.immutable) return true;
+                        if (n.ival >= 0 && n.ival < len(su.sym.fields) && su.sym.fields[n.ival].valueParam) return true;
+                    }
+                }
+            }
             if (Underlying(paramBound(n.a.ty)).kind == ast.TK.Ptr) return IsReadOnly(memberPtr(n.a.ty));
             return constPath(n.a);
         }
@@ -1181,6 +1191,7 @@ func constPath(n *ast.Node) bool {
     case ast.NK.Comma:
         return len(n.list) > 0 && constPath(n.list[len(n.list) - 1]);
     case ast.NK.Cast:
+        if (n.flag2) return false;
         return !nilT(n.ty) && Underlying(n.ty).kind == ast.TK.Buffer && Underlying(n.ty).len > 0 && constPath(n.a);
     }
     return false;
@@ -1226,11 +1237,20 @@ func lowField(c *Checker, n *ast.Node) string {
             st := bu;
             for (st.kind == ast.TK.Ptr && !nilT(st.elem)) st = Underlying(st.elem);
             if (st.kind == ast.TK.Struct) {
+                hasP := HasParams(st);
                 l := c.StructLayoutOf(st);
+                earlierHasParam := false;
                 for (i, f := range c.FieldsOf(st)) {
-                    if (f.name == n.name && i < len(l.places) && l.places[i].low) return n.name;
+                    if (f.name == n.name) {
+                        if (hasP && ((!nilS(st.sym) && st.sym.packed) || f.pack) && (HasParams(f.ty) || (earlierHasParam && c.AlignOf(f.ty) > 1))) return n.name;
+                        if (i < len(l.places) && l.places[i].low) return n.name;
+                    }
+                    if (HasParams(f.ty)) earlierHasParam = true;
                 }
             }
+        }
+        if (n.sem == ast.Sem.ArrayData) {
+            if (bu.kind != ast.TK.Array || bu.len < 0) return "";
         }
         if (viaPtr) return "";
         return lowField(c, n.a);
@@ -1242,7 +1262,45 @@ func lowField(c *Checker, n *ast.Node) string {
     case ast.NK.Comma:
         if (len(n.list) > 0) return lowField(c, n.list[len(n.list) - 1]);
     case ast.NK.Cast:
-        if (!nilT(n.ty) && Underlying(n.ty).kind == ast.TK.Buffer && Underlying(n.ty).len > 0) return lowField(c, n.a);
+        if (n.flag2 && !nilN(n.a) && !nilT(n.a.ty) && isDirectFixedBuf(singleParamTarget(n.a.ty))) return lowField(c, n.a);
+    }
+    return "";
+}
+
+// packedFieldName reports the name of any @pack field or field of a @pack
+// struct/union traversed inline along n (matching §6.8's syntactic packed-path
+// rule for generic TK.Param arguments).
+func packedFieldName(c *Checker, n *ast.Node) string {
+    if (nilN(n)) return "";
+    switch (n.kind) {
+    case ast.NK.Member:
+        if (n.sem != ast.Sem.Field && n.sem != ast.Sem.ArrayData) return "";
+        if (nilT(n.a.ty)) return "";
+        bu := Underlying(paramBound(n.a.ty));
+        viaPtr := bu.kind == ast.TK.Ptr;
+        if (n.sem == ast.Sem.ArrayData) {
+            if (bu.kind != ast.TK.Array || bu.len < 0) return "";
+            return packedFieldName(c, n.a);
+        }
+        st := bu;
+        for (st.kind == ast.TK.Ptr && !nilT(st.elem)) st = Underlying(st.elem);
+        if (st.kind == ast.TK.Struct) {
+            if (!nilS(st.sym) && st.sym.packed) return n.name;
+            for (_, f := range c.FieldsOf(st)) {
+                if (f.name == n.name && f.pack) return n.name;
+            }
+        }
+        if (viaPtr) return "";
+        return packedFieldName(c, n.a);
+    case ast.NK.Index:
+        if (nilT(n.a.ty)) return "";
+        u := Underlying(paramBound(n.a.ty));
+        if ((u.kind == ast.TK.Array && u.len >= 0) || (u.kind == ast.TK.Buffer && u.len > 0)) return packedFieldName(c, n.a);
+        if (u.kind == ast.TK.Buffer && u.len == -2 && n.a.kind == ast.NK.Member && n.a.sem == ast.Sem.ArrayData) return packedFieldName(c, n.a);
+    case ast.NK.Comma:
+        if (len(n.list) > 0) return packedFieldName(c, n.list[len(n.list) - 1]);
+    case ast.NK.Cast:
+        if (n.flag2 && !nilN(n.a) && !nilT(n.a.ty) && isDirectFixedBuf(singleParamTarget(n.a.ty))) return packedFieldName(c, n.a);
     }
     return "";
 }
@@ -1254,6 +1312,17 @@ func constRoot(n *ast.Node) string {
     for (v := n; !nilN(v);) {
         if ((v.kind == ast.NK.Ident || v.kind == ast.NK.ExternRef) && !nilS(v.sym) && v.sym.constVar) return "const " + v.sym.name;
         if (v.kind == ast.NK.Member && v.sem == ast.Sem.PkgMember && !nilS(v.sym) && v.sym.constVar) return "const " + v.sym.name;
+        if (v.kind == ast.NK.Member && v.sem == ast.Sem.EnumRecordField) return "immutable struct parameter or field";
+        if (v.kind == ast.NK.Member && (v.sem == ast.Sem.Field || v.sem == ast.Sem.BitField) && !nilT(v.a.ty)) {
+            bt := paramBound(v.a.ty);
+            for (!nilT(bt) && Underlying(bt).kind == ast.TK.Ptr) bt = Underlying(bt).elem;
+            if (!nilT(bt)) {
+                su := Underlying(bt);
+                if (su.kind == ast.TK.Struct && !nilS(su.sym)) {
+                    if (su.sym.immutable || (v.ival >= 0 && v.ival < len(su.sym.fields) && su.sym.fields[v.ival].valueParam)) return "immutable struct parameter or field";
+                }
+            }
+        }
         if (v.kind == ast.NK.Comma && len(v.list) > 0) { v = v.list[len(v.list) - 1]; continue; }
         if (v.kind == ast.NK.Cast && !nilT(v.ty) && Underlying(v.ty).kind == ast.TK.Buffer && Underlying(v.ty).len > 0) { v = v.a; continue; }
         if (v.kind != ast.NK.Member && v.kind != ast.NK.Index) break;
@@ -1332,13 +1401,53 @@ func checkWritable(c *Checker, n *ast.Node, msg string) bool {
         if (!nilT(at)) {
             u := Underlying(at);
             if (u.kind == ast.TK.String) { err(c, n, "strings are immutable; reassign the string instead"); return false; }
-            if (u.kind == ast.TK.Buffer || u.kind == ast.TK.Ptr) return true;
+            if (u.kind == ast.TK.Ptr || (u.kind == ast.TK.Buffer && u.len <= 0)) return true;
         }
         return checkWritable(c, n.a, msg);
+    case ast.NK.Cast:
+        if (n.flag2 && allDirectFixedBuf(c, n.ty)) return true;
     case ast.NK.Unary:
         if (n.op == scanner.Kind.Star) return true;
     }
     err(c, n, msg);
+    return false;
+}
+
+// isAddressableStorage reports whether n denotes addressable storage
+// (including addressable const, *const, value-parameter, and enum-payload
+// storage, and aliasing p->buffer<T, N> views; excluding non-addressable
+// rvalues, map entries, and bitfields).
+func isAddressableStorage(c *Checker, n *ast.Node) bool {
+    if (nilN(n)) return false;
+    switch (n.kind) {
+    case ast.NK.Comma:
+        if (len(n.list) > 0) return isAddressableStorage(c, n.list[len(n.list) - 1]);
+        return false;
+    case ast.NK.Ident:
+        return n.sem == ast.Sem.LocalVar || n.sem == ast.Sem.GlobalVar;
+    case ast.NK.ExternRef:
+        return n.sem == ast.Sem.ExternGlobal;
+    case ast.NK.Member:
+        if (n.sem == ast.Sem.PkgMember && !nilS(n.sym) && n.sym.kind == ast.SK.Var) return true;
+        if (n.sem == ast.Sem.Field || n.sem == ast.Sem.EnumRecordField) {
+            bt := paramBound(n.a.ty);
+            if (!nilT(bt) && Underlying(bt).kind == ast.TK.Ptr) return true;
+            return isAddressableStorage(c, n.a);
+        }
+        return false;
+    case ast.NK.Index:
+        at := paramBound(n.a.ty);
+        if (!nilT(at)) {
+            u := Underlying(at);
+            if (u.kind == ast.TK.Map) return false;
+            if (u.kind == ast.TK.Ptr || (u.kind == ast.TK.Buffer && u.len <= 0)) return true;
+        }
+        return isAddressableStorage(c, n.a);
+    case ast.NK.Cast:
+        return n.flag2 && allDirectFixedBuf(c, n.ty);
+    case ast.NK.Unary:
+        return n.op == scanner.Kind.Star;
+    }
     return false;
 }
 
@@ -1384,9 +1493,11 @@ func checkAddressable(c *Checker, n *ast.Node, mutable bool) bool {
             u := Underlying(at);
             if (u.kind == ast.TK.Map) { err(c, n, "cannot take the address of a map entry"); return false; }
             if (u.kind == ast.TK.String) { err(c, n, "cannot take a mutable address of an immutable struct parameter or field"); return false; }
-            if (u.kind == ast.TK.Buffer || u.kind == ast.TK.Ptr) return true;
+            if (u.kind == ast.TK.Ptr || (u.kind == ast.TK.Buffer && u.len <= 0)) return true;
         }
         return checkAddressable(c, n.a, mutable);
+    case ast.NK.Cast:
+        if (n.flag2 && allDirectFixedBuf(c, n.ty)) return true;
     case ast.NK.Unary:
         if (n.op == scanner.Kind.Star) return true;
     }

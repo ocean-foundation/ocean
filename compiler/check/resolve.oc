@@ -3,24 +3,24 @@ import "github.com/ocean-foundation/ocean/compiler/ast";
 import "github.com/ocean-foundation/ocean/compiler/scanner";
 import "github.com/ocean-foundation/ocean/compiler/util";
 
-struct savedCtx { pkg *ast.Package; src *ast.Source; scope *ast.Scope; fn *FuncCtx; declSym *ast.Symbol; inDep bool; }
+struct savedCtx { pkg *ast.Package; src *ast.Source; scope *ast.Scope; fn *FuncCtx; declSym *ast.Symbol; inDep bool; inFixed bool; }
 
 func enterSym(c *Checker, s *ast.Symbol) savedCtx {
     sv: savedCtx;
     sv.pkg = c.pkg; sv.src = c.src; sv.scope = c.scope; sv.fn = c.fn;
-    sv.declSym = c.curDeclSym; sv.inDep = c.inDeprecated;
+    sv.declSym = c.curDeclSym; sv.inDep = c.inDeprecated; sv.inFixed = c.inFixedVariantPayload;
     if (!nilPkg(s.pkg)) c.pkg = s.pkg;
     if (!nilSrc(s.src)) c.src = s.src;
     if (s.local && !ast.NilScope(s.scope)) c.scope = s.scope;
     else if (!nilPkg(s.pkg)) c.scope = s.pkg.scope;
-    if (!s.local) c.fn = zero(*FuncCtx);
+    if (!s.local) { c.fn = zero(*FuncCtx); c.inFixedVariantPayload = false; }
     c.curDeclSym = s;
     c.inDeprecated = s.deprecated;
     return sv;
 }
 func leave(c *Checker, sv savedCtx) {
     c.pkg = sv.pkg; c.src = sv.src; c.scope = sv.scope; c.fn = sv.fn;
-    c.curDeclSym = sv.declSym; c.inDeprecated = sv.inDep;
+    c.curDeclSym = sv.declSym; c.inDeprecated = sv.inDep; c.inFixedVariantPayload = sv.inFixed;
 }
 
 // selfType returns the type a type symbol declares (generic: with its own parameters).
@@ -111,6 +111,7 @@ func resolveStruct(c *Checker, s *ast.Symbol) {
         f.name = vp.name; f.valueParam = true; f.node = vp;
         f.ty = resolveTypeOrUnion(c, vp.a);
         if (f.ty.kind == ast.TK.Void) err(c, vp, "void is not a field storage type");
+        declRuntimeSize(c, vp, f.ty);
         if (hasInferredArray(f.ty)) err(c, vp, "Inferred array length requires a literal body");
         checkLenNodes(c, f.ty);
         s.fields.append(f);
@@ -131,6 +132,9 @@ func resolveStruct(c *Checker, s *ast.Symbol) {
         if (f.ty.kind == ast.TK.Void) err(c, fd, "void is not a field storage type");
         if (len(n.list2) == 0) declRuntimeSize(c, fd, f.ty);
         else if (f.ty.kind == ast.TK.Buffer && f.ty.len == -1) err(c, fd, "runtime-sized buffers cannot be used in type declarations");
+        else if (f.ty.kind != ast.TK.Array) declRuntimeSize(c, fd, f.ty);
+        else if (runtimeSized(f.ty, 0) == "buffer") err(c, fd, "runtime-sized buffers cannot be used in type declarations");
+        else checkNestedRuntimeLen(c, fd, f.ty);
         if (hasInferredArray(f.ty)) err(c, fd, "Inferred array length requires a literal body");
         if (f.bits > 0 && !checkBitfield(c, fd, f)) {
             f.bits = 0;
@@ -249,6 +253,8 @@ func resolveEnum(c *Checker, s *ast.Symbol) {
                 if (v.fixedType.kind == ast.TK.Void) err(c, vn, "void is not an enum payload type");
                 if (hasInferredArray(v.fixedType)) err(c, vn, "Inferred array length requires a literal body");
                 checkLenNodes(c, v.fixedType);
+                checkNestedRuntimeLen(c, vn, v.fixedType);
+                if (hasRuntimeLength(v.fixedType)) err(c, vn, "enum fixed-variant payload type cannot have a runtime length");
             }
         }
         vn.sym = s;
@@ -257,6 +263,8 @@ func resolveEnum(c *Checker, s *ast.Symbol) {
     pop(c);
     // Fixed values are typed after declarations are known.
     withTypeParams(c, s.typeParams);
+    savedFixed := c.inFixedVariantPayload;
+    c.inFixedVariantPayload = true;
     for (_, v := range s.variants) {
         if (v.vkind != 3) continue;
         if (!nilT(v.fixedType)) {
@@ -267,6 +275,7 @@ func resolveEnum(c *Checker, s *ast.Symbol) {
             v.fixedType = defaultType(c, v.fixedValue, t);
         }
     }
+    c.inFixedVariantPayload = savedFixed;
     pop(c);
 }
 
@@ -472,6 +481,10 @@ func cDataPointer(t *ast.Type) bool {
     return (u.kind == ast.TK.Ptr && !IsCFunc(u)) || (u.kind == ast.TK.Buffer && u.len == -2);
 }
 
+func cParamDataPointer(t *ast.Type) bool {
+    return cDataPointer(t) || isDirectFixedBuf(t);
+}
+
 func cAgree(c *Checker, a *ast.Type, b *ast.Type, seen *map[string]bool) bool {
     if (Identical(a, b)) return true;
     ua := Underlying(a); ub := Underlying(b);
@@ -492,7 +505,11 @@ func cAgree(c *Checker, a *ast.Type, b *ast.Type, seen *map[string]bool) bool {
         _, busy := (*seen)[key];
         if (busy) return true;
         (*seen)[key] = true;
-        for (i, p := range ua.params) { if (!cAgree(c, p, ub.params[i], seen)) return false; }
+        for (i, p := range ua.params) {
+            q := ub.params[i];
+            if (cParamDataPointer(p) && cParamDataPointer(q)) continue;
+            if (!cAgree(c, p, q, seen)) return false;
+        }
         for (i, r := range ua.results) { if (!cAgree(c, r, ub.results[i], seen)) return false; }
         return true;
     }
@@ -750,6 +767,8 @@ func checkExternType(c *Checker, n *ast.Node, t *ast.Type, result bool) {
     checkLenNodes(c, t);
     u := Underlying(t);
     if (!result && u.kind == ast.TK.Void) err(c, n, "void is not a valid extern parameter type");
+    if (isNamedFixedBuf(t)) err(c, n, "defined types over fixed buffers cannot be passed or returned through extern C declarations (use buffer<T, N> or a pointer)");
+    if (result && u.kind == ast.TK.Buffer && u.len > 0) err(c, n, "fixed-size buffer<T, N> cannot be an extern C return type (C functions cannot return arrays; use a pointer or struct)");
     if (u.kind == ast.TK.Array) err(c, n, "Ocean arrays cannot be passed or returned through extern C declarations (use buffer<T, N> or a pointer)");
     if (u.kind == ast.TK.Func) err(c, n, "Ocean function values cannot be passed through extern C declarations");
     if (u.kind == ast.TK.Int && u.varw && !CIntWidth(u.bits)) {
@@ -844,7 +863,7 @@ func globalRuntimeSize(c *Checker, d *ast.Node, t *ast.Type) {
 func sigRuntimeSize(c *Checker, n *ast.Node, t *ast.Type) {
     k := runtimeSized(t, 0);
     if (k == "array") err(c, n, "parameter and result array lengths must be constant");
-    else if (k == "buffer" && !(t.kind == ast.TK.Buffer && t.len == -1)) err(c, n, "parameter and result buffer sizes must be constant");
+    else if (k == "buffer") err(c, n, "parameter and result buffer sizes must be constant");
 }
 
 // declRuntimeSize rejects runtime sizes in a type declaration, field, or payload.
@@ -869,6 +888,7 @@ func resolveConstraint(c *Checker, n *ast.Node) *ast.Type {
         for (_, it := range items) {
             tilde := it.kind == ast.NK.TTilde;
             t := resolveTypeOrFamily(c, tilde ? it.a : it);
+            if (hasRuntimeLength(t)) { err(c, it, "runtime lengths cannot appear inside union or constraint types"); t = tInvalid; }
             if (!tilde && t.kind == ast.TK.Interface && len(t.terms) > 0 && len(t.methods) == 0) {
                 for (i, term := range t.terms) { u.terms.append(term); u.tilde.append(t.tilde[i]); }
                 continue;
@@ -896,6 +916,7 @@ func typeArgsOf(c *Checker, list []*ast.Node) []*ast.Type {
         t := resolveTypeOrUnion(c, a);
         if (t.kind == ast.TK.Void) { err(c, a, "void is not a valid type argument"); t = tInvalid; }
         if (hasInferredArray(t)) { err(c, a, "Inferred array length requires a literal body"); t = tInvalid; }
+        if (hasRuntimeLength(t)) { err(c, a, "type arguments cannot contain runtime lengths"); t = tInvalid; }
         checkLenNodes(c, t);
         out.append(t);
     }
@@ -1521,7 +1542,7 @@ func sizeofLength(c *Checker, n *ast.Node) (int, bool) {
             return 0, false;
         }
     }
-    if (nilT(t) || t.kind == ast.TK.Invalid || HasParams(t) || hasRuntimeLength(t) || c.hasLayoutOverflow(t)) return 0, false;
+    if (nilT(t) || t.kind == ast.TK.Invalid || HasParams(t) || c.hasLayoutOverflow(t)) return 0, false;
     return c.SizeOf(t), true;
 }
 
@@ -1619,6 +1640,31 @@ func checkConstLen(c *Checker, n *ast.Node) bool {
 // hasRuntimeLength reports an array with a length known only at run time.
 func hasRuntimeLength(t *ast.Type) bool { return runtimeSized(t, 0) != ""; }
 
+// checkNestedRuntimeLen rejects runtime lengths nested inside non-array
+// compound types (written type syntax, SPEC §8).
+func checkNestedRuntimeLen(c *Checker, n *ast.Node, t *ast.Type) {
+    if (nilT(t)) return;
+    switch (t.kind) {
+    case ast.TK.Array:
+        if (t.len == -2) {
+            if (hasRuntimeLength(t.elem)) err(c, n, "array<T> element type cannot contain runtime lengths");
+            return;
+        }
+        if (runtimeSized(t.elem, 0) == "buffer") { err(c, n, "array element type cannot contain a runtime-sized buffer"); return; }
+        checkNestedRuntimeLen(c, n, t.elem);
+    case ast.TK.Buffer:
+        if (hasRuntimeLength(t.elem)) err(c, n, "buffer element type cannot contain runtime lengths");
+    case ast.TK.Ptr:
+        if (hasRuntimeLength(t.elem)) err(c, n, "pointer pointee type cannot contain runtime lengths; use *array<T>");
+    case ast.TK.Dyn:
+        if (hasRuntimeLength(t.elem)) err(c, n, "dynamic array element type cannot contain runtime lengths; use []array<T>");
+    case ast.TK.Map:
+        if (hasRuntimeLength(t.key) || hasRuntimeLength(t.elem)) err(c, n, "map key and value types cannot contain runtime lengths; use array<T>");
+    case ast.TK.Union:
+        if (hasRuntimeLength(t)) err(c, n, "runtime lengths cannot appear inside union types");
+    }
+}
+
 // runtimeSized names a runtime-length array ("array") or runtime-sized
 // buffer ("buffer") anywhere inside a type's elements and pointees.
 func runtimeSized(t *ast.Type, depth int) string {
@@ -1631,6 +1677,14 @@ func runtimeSized(t *ast.Type, depth int) string {
         k := runtimeSized(t.key, depth + 1);
         if (k != "") return k;
         return runtimeSized(t.elem, depth + 1);
+    case ast.TK.Func:
+        for (_, p := range t.params) { k := runtimeSized(p, depth + 1); if (k != "") return k; }
+        for (_, r := range t.results) { k := runtimeSized(r, depth + 1); if (k != "") return k; }
+    case ast.TK.Struct, ast.TK.Enum, ast.TK.Interface:
+        for (_, a := range t.args) { k := runtimeSized(a, depth + 1); if (k != "") return k; }
+        for (_, tm := range t.terms) { k := runtimeSized(tm, depth + 1); if (k != "") return k; }
+    case ast.TK.Union:
+        for (_, tm := range t.terms) { k := runtimeSized(tm, depth + 1); if (k != "") return k; }
     }
     return "";
 }

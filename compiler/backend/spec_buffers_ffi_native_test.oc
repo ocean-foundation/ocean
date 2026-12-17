@@ -1,0 +1,256 @@
+@target(native)
+package backend;
+
+import "testing";
+
+type SpecMyBuf buffer<i32, 4>;
+
+@pack struct SpecPackU8<T> { tag u8; b T; }
+struct SpecPackAligned<T> { tag u64; @pack b T; }
+
+func specMutU8Buf(b buffer<u8, 4>) { b[0] = 77; }
+func specMutI64Buf(b buffer<i64, 2>) { b[0] = 999; }
+func specCallPackU8<T>(p *SpecPackU8<T>, f func(T)) { f(p.b); }
+func specCallPackAligned<T>(p *SpecPackAligned<T>, f func(T)) { f(p.b); }
+func specAliasGeneric<T i32 | u32, U i32 | u32>(x buffer<T, 4>, f func(buffer<U, 4>)) { f(x -> buffer<U, 4>); }
+func specBumpRetZero(b buffer<i32, 4>) int { b[0] = 999; return 0; }
+func specBumpFixedArr(a *[2]buffer<i32, 4>) int { (*a)[0][0] = 888; return 0; }
+
+interface SpecRunner {
+    run(x int) int;
+}
+
+struct SpecInner { xs [2]int; }
+struct SpecWrap { p *SpecInner; }
+func specMutInner(in *SpecInner) int { in.xs[0] = 777; return 0; }
+
+func specMutBuf(b buffer<i32, 4>) {
+    b[0] = 99;
+    b[3] = 77;
+}
+
+func specMutMyBuf(m SpecMyBuf) int {
+    m[0] = 88;
+    return len(m);
+}
+
+func specMakeBuf() buffer<i32, 4> {
+    return {10, 20, 30, 40};
+}
+
+func specCallGeneric<T>(p *const T, f func(T)) {
+    f(*p);
+}
+
+func specMutGeneric<T>(x T) {}
+
+@test
+func TestSpecBuffersFfiRuntime(t *testing.T) {
+    // 1. Nested runtime array conversion & single evaluation of runtime dims
+    dimCalls := 0;
+    nextDim := func() int { dimCalls++; return 3; };
+    rtZero: [2][nextDim()]int;
+    if (dimCalls != 1) t.Error("nested runtime dim evaluated more than once: ", dimCalls);
+    if (len(rtZero[0]) != 3 || len(rtZero[1]) != 3) t.Error("nested runtime dim length wrong");
+    src := [2][3]int{{1, 2, 3}, {4, 5, 6}};
+    rt: [2][3]int = src;
+    n3 := 3;
+    rt2: [2][n3]int = rt;
+    erased: [2]array<int> = rt2;
+    if (len(erased[0]) != 3 || erased[0][2] != 3 || erased[1][1] != 5) t.Error("nested runtime array conv bad");
+
+    // 2. Identity cast vs aliasing cast on fixed buffer
+    b: buffer<i32, 4> = {1, 2, 3, 4};
+    cp := b -> buffer<i32, 4>;
+    b[0] = 10;
+    if (cp[0] != 1) t.Error("same-type fixed-buffer cast aliased source: ", cp[0]);
+
+    ((&b[0]) -> buffer<i32, 4>)[1] = 22;
+    if (b[1] != 22) t.Error("aliasing fixed-buffer cast index write did not alias source: ", b[1]);
+    specMutBuf((&b[0]) -> buffer<i32, 4>);
+    if (b[0] != 99 || b[3] != 77) t.Error("aliasing fixed-buffer cast arg did not alias source: ", b[0], b[3]);
+    copied := (&b[0]) -> buffer<i32, 4>;
+    copied[2] = 123;
+    if (b[2] != 3) t.Error("storing aliasing view into local did not copy: ", b[2]);
+
+    // 3. MyBuf passes by value copy and allows len(m)
+    mb: SpecMyBuf = {5, 6, 7, 8};
+    if (specMutMyBuf(mb) != 4) t.Error("len(MyBuf) param wrong");
+    if (mb[0] != 5) t.Error("MyBuf parameter mutated caller: ", mb[0]);
+
+    // 4. Non-addressable rvalue and map entry copy into temp for buffer<T, N> param
+    mp := map[string]buffer<i32, 4>{"k": {1, 2, 3, 4}};
+    specMutBuf(specMakeBuf());
+    specMutBuf(b -> buffer<i32, 4>);
+    specMutBuf(mp["k"]);
+    if (mp["k"][0] != 1 || mp["k"][3] != 4) t.Error("map entry mutated through buffer<T, N> param");
+
+    // 5. Generic *const T -> T copies on buffer<i32, 4> specialization without mutating *p
+    cb: buffer<i32, 4> = {3, 4, 5, 6};
+    cpPtr: *const buffer<i32, 4> = &cb;
+    specCallGeneric<buffer<i32, 4>>(cpPtr, specMutBuf);
+    if (cb[0] != 3 || cb[3] != 6) t.Error("generic *const T mutated through buffer<i32, 4> specialization");
+
+    // 6. §9.1 indexed reads: unstable fixed buffer snapshots before index, stable sees mutation
+    xs := []buffer<i32, 4>{{100, 200, 300, 400}};
+    uVal := xs[0][func() int { xs[0][0] = 999; return 0; }()];
+    if (uVal != 100) t.Error("unstable fixed buffer did not snapshot before index: ", uVal);
+
+    sb: buffer<i32, 4> = {100, 200, 300, 400};
+    sVal := sb[func() int { sb[0] = 555; return 0; }()];
+    if (sVal != 555) t.Error("stable fixed buffer did not see mutation during index: ", sVal);
+
+    // 7. §11.3 defer callee null checks happen BEFORE evaluating arguments
+    argRan := false;
+    side := func() int { argRan = true; return 1; };
+    varFn := zero(func(int) int);
+    if (!mustPanic(func() { defer varFn(side()); })) t.Error("defer nil func did not panic");
+    if (argRan) t.Error("defer nil func evaluated arguments before panicking");
+
+    argRan = false;
+    varIf := zero(SpecRunner);
+    if (!mustPanic(func() { defer varIf.run(side()); })) t.Error("defer nil interface did not panic");
+    if (argRan) t.Error("defer nil interface evaluated arguments before panicking");
+
+    // 8. §11.3 defer stability for aliasing cast from stable storage
+    db: buffer<i32, 4> = {1, 2, 3, 4};
+    func() {
+        defer specMutBuf((&db[0]) -> buffer<i32, 4>);
+    }();
+    if (db[0] != 99 || db[3] != 77) t.Error("deferred aliasing view from stable storage did not borrow: ", db[0], db[3]);
+
+    // 9. ffi.c panics on boxed MyBuf (F_NAMED) in C variadic, while plain fixed buffer works
+    outBuf: buffer<i8, 32>;
+    anyMyBuf: any = SpecMyBuf{1, 2, 3, 4};
+    if (!mustPanic(func() { _ = extern.snprintf(outBuf, 32, "%p".data, anyMyBuf); })) {
+        t.Error("boxed MyBuf in C variadic did not panic");
+    }
+    plainBuf: buffer<i32, 4> = {1, 2, 3, 4};
+    anyPlain: any = plainBuf;
+    if (extern.snprintf(outBuf, 32, "%p".data, anyPlain) <= 0) {
+        t.Error("boxed plain fixed buffer in C variadic failed");
+    }
+
+    // 10. Generic T packed-field specialization copies even when align==1 or aligned offset
+    pu8 := SpecPackU8<buffer<u8, 4>>{tag: 1, b: {1, 2, 3, 4}};
+    specCallPackU8<buffer<u8, 4>>(&pu8, specMutU8Buf);
+    if (pu8.b[0] != 1) t.Error("packed align-1 generic T mutated caller: ", pu8.b[0]);
+
+    pa64 := SpecPackAligned<buffer<i64, 2>>{tag: 1, b: {10, 20}};
+    specCallPackAligned<buffer<i64, 2>>(&pa64, specMutI64Buf);
+    if (pa64.b[0] != 10) t.Error("packed aligned-offset generic T mutated caller: ", pa64.b[0]);
+
+    // 11. Generic x -> buffer<U, 4> aliases even when T == U
+    gb: buffer<i32, 4> = {1, 2, 3, 4};
+    specAliasGeneric<i32, i32>(gb, specMutBuf);
+    if (gb[0] != 99 || gb[3] != 77) t.Error("generic x -> buffer<U, 4> did not alias when T == U: ", gb[0]);
+
+    // 12. §9.1 indexed reads without closure capture & with intermediate fixed arrays
+    xs2 := []buffer<i32, 4>{{11, 22, 33, 44}};
+    vNoClos := xs2[0][specBumpRetZero(xs2[0])];
+    if (vNoClos != 11) t.Error("unstable fixed buffer did not snapshot on direct call arg mutation: ", vNoClos);
+
+    farr := [2]buffer<i32, 4>{{5, 6, 7, 8}, {9, 10, 11, 12}};
+    vStableArr := farr[0][specBumpFixedArr(&farr)];
+    if (vStableArr != 888) t.Error("stable fixed buffer in fixed array did not see mutation: ", vStableArr);
+
+    // 13. §10.3 .data copy with len(arr) == 0 permits 0x0 source
+    emptyArr := []i32{};
+    emptyArr.data = zero(buffer<i32>);
+
+    // 14. Address casts and unsized-buffer decays of fixed buffers in fixed arrays do not snapshot
+    farr2 := [2]buffer<i32, 4>{{5, 6, 7, 8}, {9, 10, 11, 12}};
+    pFarr := farr2[specBumpFixedArr(&farr2)] -> (*i32);
+    *pFarr = 777;
+    if (farr2[0][0] != 777) t.Error("fixed-buffer address cast wrote to dead snapshot: ", farr2[0][0]);
+
+    farr3 := [2]buffer<i32, 4>{{5, 6, 7, 8}, {9, 10, 11, 12}};
+    uFarr: buffer<i32> = farr3[specBumpFixedArr(&farr3)];
+    uFarr[0] = 555;
+    if (farr3[0][0] != 555) t.Error("fixed-buffer decay wrote to dead snapshot: ", farr3[0][0]);
+
+    // 15. §9.1 pointer auto-deref member chain snapshots before mutating index
+    inner := SpecInner{xs: [2]int{10, 20}};
+    wrap := SpecWrap{p: &inner};
+    gotInner := wrap.p.xs[specMutInner(&inner)];
+    if (gotInner != 10) t.Error("pointer auto-deref member chain did not snapshot: ", gotInner);
+
+    // 16. §11.8 block-scoped fixed buffer decaying as map key stays alive for defer
+    deferRead := "";
+    func() {
+        km := make(map[buffer<string>]int);
+        defer func() {
+            for (k, _ := range km) { deferRead = k[0]; }
+        }();
+        {
+            kb := buffer<string, 2>{"alive-" + "key", "second"};
+            km[kb] = 1;
+        }
+        // allocate noise to catch UAF if kb was dropped early
+        noise := "noise-" + "noise-" + "noise";
+        _ = noise;
+    }();
+    if (deferRead != "alive-key") t.Error("block-scoped fixed buffer map key dropped before defer: ", deferRead);
+
+    // 17. captureLPath freezes intermediate unsized-buffer pointer values before later expressions rebind them
+    aMov := []buffer<int, 2>{{1, 2}};
+    bMov := []buffer<int, 2>{{9, 10}};
+    pMov := (&aMov) -> buffer<[]buffer<int, 2>>;
+    qMov := (&bMov) -> buffer<[]buffer<int, 2>>;
+    moveLen := func(pp *buffer<[]buffer<int, 2>>, q buffer<[]buffer<int, 2>>) int {
+        *pp = q;
+        return 2;
+    };
+    vMov := pMov[0][0] -> buffer<int, moveLen(&pMov, qMov)>;
+    if (vMov[0] != 1 || vMov[1] != 2) t.Error("runtime cast reloaded rebound unsized buffer: ", vMov[0], ", ", vMov[1]);
+
+    pMov = (&aMov) -> buffer<[]buffer<int, 2>>;
+    moveIdx := func(pp *buffer<[]buffer<int, 2>>, q buffer<[]buffer<int, 2>>) int {
+        *pp = q;
+        return 0;
+    };
+    pMov[0][moveIdx(&pMov, qMov)][0] = 42;
+    if (aMov[0][0] != 42 || bMov[0][0] != 9) t.Error("indexAddr reloaded rebound unsized buffer: ", aMov[0][0], ", ", bMov[0][0]);
+
+    // 18. snapshotSlot/writeBack writes back to the receiver captured before argument evaluation
+    struct DynBox { xs []int; }
+    firstBox := DynBox{xs: []int{1, 2}};
+    otherBox := DynBox{xs: []int{7, 8}};
+    bp := &firstBox;
+    redir := func(pp **DynBox, q *DynBox) int {
+        *pp = q;
+        return 0;
+    };
+    removed := bp.xs.remove(redir(&bp, &otherBox));
+    if (removed != 1 || len(firstBox.xs) != 1 || firstBox.xs[0] != 2 || len(otherBox.xs) != 2 || otherBox.xs[0] != 7) {
+        t.Error("remove wrote back to redirected receiver: ", removed, ", ", len(firstBox.xs), ", ", len(otherBox.xs));
+    }
+    bp = &firstBox;
+    bp.xs.append(redir(&bp, &otherBox));
+    if (len(firstBox.xs) != 2 || firstBox.xs[1] != 0 || len(otherBox.xs) != 2 || otherBox.xs[0] != 7) {
+        t.Error("append wrote back to redirected receiver: ", len(firstBox.xs), ", ", len(otherBox.xs));
+    }
+
+    // 19. pureTypeLensWalk treats depth > 16 conservatively as impure so base snapshot is taken
+    deepArr := []int{123, 456};
+    deepBuf := (&deepArr) -> buffer<[]int>;
+    resetDeep := func(pb buffer<[]int>) int {
+        pb[0][0] = 999;
+        return 1;
+    };
+    gotDeep := deepBuf[0][([1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][resetDeep(deepBuf)]int{})[0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0]];
+    if (gotDeep != 123) t.Error("deeply nested runtime-length literal skipped base snapshot: ", gotDeep);
+
+    // 20. impureArgs snapshots >16-deep receiver casts without skipping snapshot
+    type DeepSlice [1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][1][]int;
+    deepRecv := DeepSlice{};
+    deepRecv[0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0] = []int{1, 2, 3};
+    swapDeep := func(p *DeepSlice) int {
+        (*p)[0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0] = []int{7, 8, 9};
+        return 0;
+    };
+    remDeep := ((&deepRecv) -> buffer<DeepSlice, 1>)[0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0].remove(swapDeep(&deepRecv));
+    if (remDeep != 1 || len(deepRecv[0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0]) != 2 || deepRecv[0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0] != 2) {
+        t.Error("deep receiver cast skipped snapshot on remove: ", remDeep);
+    }
+}

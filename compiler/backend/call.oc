@@ -45,21 +45,113 @@ func argValues(g *Gen, n *ast.Node, ft *ast.Type) []V {
     return out;
 }
 
+// isBorrowableFixedBuf reports whether n denotes addressable storage that
+// a sized buffer parameter or direct C variadic may borrow directly (rather
+// than copying into an aligned call-scoped temporary).
+func isBorrowableFixedBuf(g *Gen, n *ast.Node) bool {
+    if (nilN(n)) return false;
+    switch (n.kind) {
+    case ast.NK.Comma:
+        if (len(n.list) > 0) return isBorrowableFixedBuf(g, n.list[len(n.list) - 1]);
+        return false;
+    case ast.NK.Ident:
+        return n.sem == ast.Sem.LocalVar || n.sem == ast.Sem.GlobalVar;
+    case ast.NK.ExternRef:
+        return n.sem == ast.Sem.ExternGlobal;
+    case ast.NK.Member:
+        if (n.sem == ast.Sem.PkgMember && !nilS(n.sym) && n.sym.kind == ast.SK.Var) return true;
+        if (n.sem == ast.Sem.Field || n.sem == ast.Sem.EnumRecordField) {
+            bt := typeOf(g, n.a);
+            if (!nilT(bt) && under(bt).kind == ast.TK.Ptr) return true;
+            return isBorrowableFixedBuf(g, n.a);
+        }
+        return false;
+    case ast.NK.Index:
+        at := typeOf(g, n.a);
+        if (!nilT(at)) {
+            u := under(at);
+            if (u.kind == ast.TK.Map) return false;
+            if (u.kind == ast.TK.Ptr || (u.kind == ast.TK.Buffer && u.len <= 0)) return true;
+        }
+        return isBorrowableFixedBuf(g, n.a);
+    case ast.NK.Cast:
+        return !nilT(n.ty) && sub(g, n.ty).kind == ast.TK.Buffer && sub(g, n.ty).len > 0 && n.flag2;
+    case ast.NK.Unary:
+        return n.op == scanner.Kind.Star;
+    }
+    return false;
+}
+
+// hasPackedPath reports whether n reaches storage inline through any @pack
+// field or @pack struct/union (before any pointer/unsized-buffer indirection).
+func hasPackedPath(g *Gen, n *ast.Node) bool {
+    if (nilN(n)) return false;
+    switch (n.kind) {
+    case ast.NK.Comma:
+        if (len(n.list) > 0) return hasPackedPath(g, n.list[len(n.list) - 1]);
+        return false;
+    case ast.NK.Cast:
+        if (n.flag2 && !nilN(n.a) && !nilT(n.a.ty) && isSizedBuffer(sub(g, n.a.ty))) return hasPackedPath(g, n.a);
+        return false;
+    case ast.NK.Index:
+        if (!nilN(n.a) && !nilT(n.a.ty)) {
+            u := under(sub(g, n.a.ty));
+            if ((u.kind == ast.TK.Array && u.len >= 0) || (u.kind == ast.TK.Buffer && u.len > 0)) return hasPackedPath(g, n.a);
+            if (u.kind == ast.TK.Buffer && u.len == -2 && n.a.kind == ast.NK.Member && n.a.sem == ast.Sem.ArrayData) return hasPackedPath(g, n.a);
+        }
+        return false;
+    case ast.NK.Member:
+        if (n.sem == ast.Sem.ArrayData) {
+            bt := typeOf(g, n.a);
+            if (nilT(bt)) return false;
+            bu := under(bt);
+            if (bu.kind != ast.TK.Array || bu.len < 0) return false;
+            return hasPackedPath(g, n.a);
+        }
+        if (n.sem != ast.Sem.Field) return false;
+        bt := typeOf(g, n.a);
+        viaPtr := false;
+        for (!nilT(bt) && under(bt).kind == ast.TK.Ptr) { bt = under(bt).elem; viaPtr = true; }
+        if (!nilT(bt)) {
+            u := under(bt);
+            if (u.kind == ast.TK.Struct) {
+                if (!nilS(u.sym) && u.sym.packed) return true;
+                fs := g.c.FieldsOf(u);
+                if (n.ival >= 0 && n.ival < len(fs) && fs[n.ival].pack) return true;
+            }
+        }
+        if (viaPtr) return false;
+        return hasPackedPath(g, n.a);
+    }
+    return false;
+}
+
 // argValue evaluates one argument. Sized buffers are raw storage passed by
-// address (the callee aliases the caller's elements); others are owned copies.
-// Const storage is passed as a copy, since the callee may write its buffer
-// and the caller can never see a const change. The checker rejects a buffer
-// in a packed field below its alignment, so the address is always aligned.
+// address (the callee aliases the caller's elements for addressable non-const
+// aligned storage); non-addressable rvalues, map entries, and generic
+// read-only/packed storage copy into an aligned call-scoped temporary (§6.8).
 func argValue(g *Gen, a *ast.Node, pt *ast.Type) V {
     if (isSizedBuffer(pt)) {
         v: V;
-        lvalue := isLvalue(a);
-        if (lvalue) v = mkV(addrOf(g, a), pt);
-        else v = genExpr(g, a);
-        if (isLow(g, v.r) && alignOf(g, pt) > 1) {
-            fail(g, a, "cannot pass a buffer in a packed field to a sized buffer parameter, which borrows its storage; copy it to a local first");
+        borrow := isBorrowableFixedBuf(g, a) && !check.ConstPath(a);
+        if (borrow && a.copyGenericBufArg && hasPackedPath(g, a)) borrow = false;
+        if (borrow && isLvalue(g, a)) {
+            v = mkV(addrOf(g, a), pt);
+            if (isLow(g, v.r) && alignOf(g, pt) > 1) {
+                fail(g, a, "cannot pass a buffer in a packed field to a sized buffer parameter, which borrows its storage; copy it to a local first");
+            }
+        } else if (borrow) {
+            v = genExpr(g, a);
+            if (isLow(g, v.r) && alignOf(g, pt) > 1) {
+                fail(g, a, "cannot pass a buffer in a packed field to a sized buffer parameter, which borrows its storage; copy it to a local first");
+            }
+        } else {
+            v = genExpr(g, a);
+            if (!v.fresh || (isLow(g, v.r) && alignOf(g, pt) > 1)) {
+                v.fresh = false;
+                v = copyV(g, v);
+            }
         }
-        if (lvalue && check.ConstPath(a)) v = copyV(g, v);
         v.borrowed = true;
         return v;
     }
@@ -225,7 +317,7 @@ func calleeWritable(g *Gen, e *ast.Node, args []*ast.Node) bool {
         if (!ownLocalSym(g, e.sym) || e.sym.captured) return true;
         _, addressed := g.fn.addressed[e.sym.id];
         if (addressed) return true;
-        for (_, a := range args) { if (mayMutate(a, e.sym)) return true; }
+        for (_, a := range args) { if (mayMutate(g, a, e.sym)) return true; }
         return false;
     }
     return true;
@@ -423,12 +515,14 @@ func cCallArgs(g *Gen, n *ast.Node, ft *ast.Type, sig *CSig) (string, *CDups) {
                 args += cArgText(g, sig.params[i], mkV(r, ft.params[i]));
                 continue;
             }
-            v = conv(g, genExpr(g, a), ft.params[i]);
+            if (isSizedBuffer(ft.params[i])) v = argValue(g, a, ft.params[i]);
+            else v = conv(g, genForConv(g, a, ft.params[i]), ft.params[i]);
             if (args != "") args += ", ";
             args += cArgText(g, sig.params[i], v);
             continue;
         }
         if (stringData(g, a)) v = mkV(cdupPush(g, dups, genExpr(g, a.a)), typeOf(g, a));   // a scratch copy, as for fixed arguments
+        else if (isSizedBuffer(typeOf(g, a))) v = argValue(g, a, typeOf(g, a));
         else v = genExpr(g, a);
         if (args != "") args += ", ";
         args += cExtraArg(g, v, &gpr, &fpr);
@@ -505,8 +599,12 @@ func ffiCapture(g *Gen, n *ast.Node, deferred bool) ([]V, *CDups) {
             out.append(mkV(cdupPush(g, dups, sv), ft.params[i]));
             continue;
         }
-        if (deferred && isSizedBuffer(ft.params[i])) { out.append(deferredSizedArg(g, a, ft.params[i])); continue; }
-        v := conv(g, genExpr(g, a), ft.params[i]);
+        if (isSizedBuffer(ft.params[i])) {
+            if (deferred) out.append(deferredSizedArg(g, a, ft.params[i]));
+            else out.append(argValue(g, a, ft.params[i]));
+            continue;
+        }
+        v := conv(g, genForConv(g, a, ft.params[i]), ft.params[i]);
         // Snapshot by-value structs before evaluating later arguments.
         // A fixed buffer is passed as a pointer to its original storage.
         if (isCStruct(v.t) || (deferred && isAgg(v.t))) v = copyV(g, v);
@@ -548,6 +646,11 @@ func ffiCapture(g *Gen, n *ast.Node, deferred bool) ([]V, *CDups) {
             for (sv.t.kind == ast.TK.Ptr) sv = load(g, sv.t.elem, sv.r);
             if (deferred) ev = sv;   // copy the string when the defer runs
             else ev = mkV(cdupPush(g, dups, sv), typeOf(g, a));   // a scratch copy
+        } else if (isSizedBuffer(typeOf(g, a))) {
+            at := typeOf(g, a);
+            bvArg := deferred ? deferredSizedArg(g, a, at) : argValue(g, a, at);
+            if (!deferred || (bvArg.borrowed && !bvArg.fresh)) ev = mkV(bvArg.r, check.TVoidPtr());
+            else ev = bvArg;
         } else ev = genExpr(g, a);
         bv := copyV(g, conv(g, ev, anyT));
         slot := tmp(g);
@@ -773,7 +876,7 @@ func genBuiltin0(g *Gen, n *ast.Node, t *ast.Type) V {
         at := under(typeOf(g, a));
         if (at.kind == ast.TK.Dyn) { emit(g, "call void @oc_arr_free(ptr " + rtSlot(g, lvalueAddr(g, a), at) + ", ptr " + desc(g, at.elem) + ")"); return mkV("", t); }
         if (at.kind == ast.TK.String) {
-            if (isLvalue(a) && g.trackTemps) emit(g, "call void @oc_drop(ptr " + rtSlot(g, lvalueAddr(g, a), at) + ", ptr " + desc(g, at) + ")");
+            if (isLvalue(g, a) && g.trackTemps) emit(g, "call void @oc_drop(ptr " + rtSlot(g, lvalueAddr(g, a), at) + ", ptr " + desc(g, at) + ")");
             else genExpr(g, a);
             return mkV("", t);
         }
@@ -886,7 +989,9 @@ func genBuiltin0(g *Gen, n *ast.Node, t *ast.Type) V {
     }
     snap := "";
     snapUnwind := "";
-    if (rt.kind == ast.TK.Dyn && impureArgs(n, recv)) { snap, snapUnwind = snapshotSlot(g, recv, elem); }
+    snapPtr := "";
+    snapLP := zero(*LPath);
+    if (rt.kind == ast.TK.Dyn && impureArgs(g, n, recv)) { snap, snapUnwind, snapPtr, snapLP = snapshotSlot(g, recv, elem); }
     if (name == "pop" || name == "remove") {
         out := alloca(g, elem);
         if (name == "pop") {
@@ -901,7 +1006,7 @@ func genBuiltin0(g *Gen, n *ast.Node, t *ast.Type) V {
             slot := snap != "" ? snap : (rt.kind == ast.TK.Ptr ? rawSlot : rtSlot(g, rawSlot, rt));
             emit(g, "call void @oc_arr_remove(ptr " + slot + ", i64 " + idx.r + ", i64 " + itoa(es) + ", ptr " + out + ", i64 " + itoa(site(g, n)) + ")");
         }
-        if (snap != "") writeBack(g, recv, snap, snapUnwind, rt);
+        if (snap != "") writeBack(g, recv, snap, snapUnwind, snapPtr, snapLP, rt);
         v := load(g, elem, out);
         return freshV(g, v.r, elem);
     }
@@ -932,7 +1037,7 @@ func genBuiltin0(g *Gen, n *ast.Node, t *ast.Type) V {
         if (hasSpread) { ni := tmp(g); emit(g, ni + " = add i64 " + index + ", " + itoa(len(vals))); index = ni; }
     }
     if (hasSpread) insertArraySpread(g, rt, slot, index, spread, itoa(site(g, n)));
-    if (snap != "") writeBack(g, recv, snap, snapUnwind, rt);
+    if (snap != "") writeBack(g, recv, snap, snapUnwind, snapPtr, snapLP, rt);
     return mkV("", t);
 }
 
@@ -1027,29 +1132,43 @@ func unusedKind(k scanner.Kind) bool { return k == scanner.Kind.EOF; }
 
 // snapshotSlot copies the receiver array into a private slot, so arguments with
 // side effects on the receiver do not affect the operation (it is written back).
-func snapshotSlot(g *Gen, recv *ast.Node, elem *ast.Type) (string, string) {
+func snapshotSlot(g *Gen, recv *ast.Node, elem *ast.Type) (string, string, string, *LPath) {
     // only read: an aligned view of a packed slot, with no write-back queued,
     // which a builtin among the arguments would flush over a newer pointer
-    rt := typeOf(g, recv);
-    s0 := rt.kind == ast.TK.Ptr ? derefChain(g, genExpr(g, recv)).r : rtView(g, lvalueAddr(g, recv), rt);
+    rawT := typeOf(g, recv);
+    snapPtr := "";
+    snapLP := zero(*LPath);
+    s0 := "";
+    if (rawT.kind == ast.TK.Ptr) {
+        snapPtr = derefChain(g, genExpr(g, recv)).r;
+        s0 = snapPtr;
+    } else {
+        snapLP = captureLPath(g, recv);
+        s0 = rtView(g, resolveLPath(g, snapLP), rawT);
+    }
     cur := tmp(g); emit(g, cur + " = load ptr, ptr " + s0);
     cp := tmp(g); emit(g, cp + " = call ptr @oc_arr_copy(ptr " + cur + ", ptr " + desc(g, elem) + ")");
     snap := alloca(g, check.TVoidPtr());
     emit(g, "store ptr " + cp + ", ptr " + snap);
     uSlot := registerUnwindSlot(g, snap, check.DynOf(elem));
-    return snap, uSlot;
+    return snap, uSlot, snapPtr, snapLP;
 }
-func writeBack(g *Gen, recv *ast.Node, snap string, snapUnwind string, rt *ast.Type) {
-    dst := arraySlot(g, recv);
+func writeBack(g *Gen, recv *ast.Node, snap string, snapUnwind string, snapPtr string, snapLP *LPath, rt *ast.Type) {
+    dst := "";
+    if (snapPtr != "") {
+        dst = snapPtr;
+    } else {
+        dst = rtSlot(g, resolveLPath(g, snapLP), typeOf(g, recv));
+        dropLPath(g, snapLP);
+    }
     v := tmp(g); emit(g, v + " = load ptr, ptr " + snap);
     at := check.DynOf(rt.elem);
     if (g.trackTemps) emit(g, "call void @oc_drop(ptr " + dst + ", ptr " + desc(g, at) + ")");
     emit(g, "store ptr " + v + ", ptr " + dst);
     clearUnwindSlot(g, snapUnwind);
 }
-func impureArgs(n *ast.Node, recv *ast.Node) bool {
-    s := rootSym(recv);
-    if (nilS(s)) return false;
-    for (_, a := range n.list) { if (mayMutate(a, s)) return true; }
+func impureArgs(g *Gen, n *ast.Node, recv *ast.Node) bool {
+    s := rootSym(g, recv);
+    for (_, a := range n.list) { if (mayMutate(g, a, s)) return true; }
     return false;
 }
