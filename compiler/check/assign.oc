@@ -59,7 +59,11 @@ func assignableNoOptWrap(c *Checker, a *ast.Type, d *ast.Type) bool {
     if (Identical(a, d)) return true;
     if (a.kind == ast.TK.Int && d.kind == ast.TK.Int) return intFits(a, d);
     if (a.kind == ast.TK.Float && d.kind == ast.TK.Float) return FloatWidens(a, d);
-    if (a.kind == ast.TK.Null && d.kind == ast.TK.Named) return assignableNoOptWrap(c, a, Underlying(d));
+    if (a.kind == ast.TK.Null && d.kind == ast.TK.Named) {
+        ud := Underlying(d);
+        if (IsOptional(ud)) return false; // §7.2 rule 5: null does not convert to a distinct type defined over Optional
+        return assignableNoOptWrap(c, a, ud);
+    }
     if (a.kind == ast.TK.Null) return d.kind == ast.TK.Interface || IsOptional(d) || d.kind == ast.TK.Union;
     if (isTypeList(d)) {
         if (d.kind == ast.TK.Interface && len(methodsOf(c, d)) > 0) return c.Implements(a, d);
@@ -145,11 +149,25 @@ func coerce(c *Checker, n *ast.Node, d *ast.Type, at *ast.Node) bool {
         return false;
     }
     if (!checkValue(c, n)) return false;
-    if (t.kind == ast.TK.UntypedInt) return coerceIntLit(c, n, d, at);
-    if (t.kind == ast.TK.UntypedFloat) return coerceFloatLit(c, n, d, at);
+    if (t.kind == ast.TK.UntypedInt) return coerceIntLitOpt(c, n, d, at, true);
+    if (t.kind == ast.TK.UntypedFloat) return coerceFloatLitOpt(c, n, d, at, true);
     if (t.kind == ast.TK.Void) { err(c, at, "function returns no value"); return false; }
     if (!checkBufferToPointer(c, n, t, d, at)) return false;
-    if (c.Assignable(t, d)) return true;
+    if (assignableNoOptWrap(c, t, d)) return true;
+    if (c.Assignable(t, d)) {
+        // Single-level Optional<T> wrapping selected (§7.2.1): check buffer rules against payload type
+        if (IsOptional(d) && len(d.args) == 1) {
+            if (!checkBufferToPointer(c, n, t, d.args[0], at)) return false;
+        } else if (d.kind == ast.TK.Param) {
+            for (_, ti := range constraintTermInfos(c, d)) {
+                if (IsOptional(ti.ty) && len(ti.ty.args) == 1) {
+                    if (!checkBufferToPointer(c, n, t, ti.ty.args[0], at)) return false;
+                }
+            }
+        }
+        n.optWrap = true;
+        return true;
+    }
     // An `any` value is not implicitly assignable to collections.
     mismatch(c, at, d, t);
     return false;
@@ -190,11 +208,18 @@ func bufferAsPointer(t *ast.Type, d *ast.Type) bool {
 }
 
 func coerceIntLit(c *Checker, n *ast.Node, d *ast.Type, at *ast.Node) bool {
+    return coerceIntLitOpt(c, n, d, at, true);
+}
+
+func coerceIntLitOpt(c *Checker, n *ast.Node, d *ast.Type, at *ast.Node, allowOptWrap bool) bool {
     l := intLiteral(c, n);
     if (!l.ok) return false;
     // a literal stored in a complex is its real part (not for a distinct defined type)
     if (d.kind != ast.TK.Named && IsComplex(d)) { e := ComplexElem(d); setLitType(c, n, e); warnLiteralInfinity(c, at, l, e); return true; }
-    if (IsOptional(d) && len(d.args) == 1 && !IsOptional(d.args[0])) return coerceIntLit(c, n, d.args[0], at);
+    if (allowOptWrap && IsOptional(d) && len(d.args) == 1 && !IsOptional(d.args[0])) {
+        if (coerceIntLitOpt(c, n, d.args[0], at, false)) { n.optWrap = true; return true; }
+        return false;
+    }
     if (d.kind == ast.TK.Param) {
         // Checked per specialization: every admitted concrete type must accept the literal.
         terms := constraintTermInfos(c, d);
@@ -208,6 +233,25 @@ func coerceIntLit(c *Checker, n *ast.Node, d *ast.Type, at *ast.Node) bool {
             for (_, ti := range terms) { if (ti.ty.kind == ast.TK.Float) warnLiteralInfinity(c, at, l, ti.ty); }
             setLitType(c, n, d);
             return true;
+        }
+        // Optional-constrained type parameter D (§7.2.1, §7.4): all admitted D are Optional<T_i>
+        if (allowOptWrap && len(terms) > 0) {
+            allOpt := true;
+            for (_, ti := range terms) {
+                if (ti.tilde || !IsOptional(ti.ty) || len(ti.ty.args) != 1 || IsOptional(ti.ty.args[0])) { allOpt = false; break; }
+                pt := ti.ty.args[0];
+                if (pt.kind == ast.TK.Int) { if (!litFits(l, pt.bits, pt.signed)) { allOpt = false; break; } }
+                else if (pt.kind != ast.TK.Float) { allOpt = false; break; }
+            }
+            if (allOpt) {
+                for (_, ti := range terms) {
+                    pt := ti.ty.args[0];
+                    if (pt.kind == ast.TK.Float) warnLiteralInfinity(c, at, l, pt);
+                }
+                setLitType(c, n, terms[0].ty.args[0]);
+                n.optWrap = true;
+                return true;
+            }
         }
     }
     u := d;
@@ -245,7 +289,7 @@ func coerceIntLit(c *Checker, n *ast.Node, d *ast.Type, at *ast.Node) bool {
     }
     dt := defaultLitType(l);
     setLitType(c, n, dt);
-    if (c.Assignable(dt, d)) return true;
+    if (allowOptWrap ? c.Assignable(dt, d) : assignableNoOptWrap(c, dt, d)) return true;
     if (u.kind == ast.TK.Ptr) {
         mismatch(c, at, d, dt);
         return false;
@@ -260,8 +304,15 @@ func litTargetName(c *Checker, at *ast.Node) string {
 }
 
 func coerceFloatLit(c *Checker, n *ast.Node, d *ast.Type, at *ast.Node) bool {
+    return coerceFloatLitOpt(c, n, d, at, true);
+}
+
+func coerceFloatLitOpt(c *Checker, n *ast.Node, d *ast.Type, at *ast.Node, allowOptWrap bool) bool {
     if (d.kind != ast.TK.Named && IsComplex(d)) { setLitType(c, n, ComplexElem(d)); return true; }
-    if (IsOptional(d) && len(d.args) == 1 && !IsOptional(d.args[0])) return coerceFloatLit(c, n, d.args[0], at);
+    if (allowOptWrap && IsOptional(d) && len(d.args) == 1 && !IsOptional(d.args[0])) {
+        if (coerceFloatLitOpt(c, n, d.args[0], at, false)) { n.optWrap = true; return true; }
+        return false;
+    }
     u := d;
     if (u.kind == ast.TK.Param) {
         terms := constraintTermInfos(c, u);
@@ -274,6 +325,18 @@ func coerceFloatLit(c *Checker, n *ast.Node, d *ast.Type, at *ast.Node) bool {
             setLitType(c, n, d);
             return true;
         }
+        if (allowOptWrap && len(terms) > 0) {
+            allOpt := true;
+            for (_, ti := range terms) {
+                if (ti.tilde || !IsOptional(ti.ty) || len(ti.ty.args) != 1 || ti.ty.args[0].kind != ast.TK.Float) { allOpt = false; break; }
+            }
+            if (allOpt) {
+                for (_, ti := range terms) checkF32Literal(c, n, ti.ty.args[0]);
+                setLitType(c, n, terms[0].ty.args[0]);
+                n.optWrap = true;
+                return true;
+            }
+        }
     }
     if (u.kind == ast.TK.Float) { setLitType(c, n, d); return true; }
     if (isTypeList(u)) {
@@ -283,7 +346,7 @@ func coerceFloatLit(c *Checker, n *ast.Node, d *ast.Type, at *ast.Node) bool {
         }
     }
     setLitType(c, n, tFloat);
-    if (c.Assignable(tFloat, d)) return true;
+    if (allowOptWrap ? c.Assignable(tFloat, d) : assignableNoOptWrap(c, tFloat, d)) return true;
     mismatch(c, at, d, tFloat);
     return false;
 }
@@ -503,6 +566,18 @@ func (c *Checker) Convertible(a *ast.Type, d *ast.Type) bool {
     // between complex types (part by part), and a real number to a complex
     if (IsComplex(d) && (IsComplex(a) || IsNumeric(a))) return true;
     if (d.kind == ast.TK.Named && ud.kind == ast.TK.Interface && c.Assignable(a, ud)) return true;
+    // Generic cast to Optional<U>: must select ONE uniform rule (all rep/identity OR all wrap, §7.5).
+    if (IsOptional(d) && len(d.args) == 1 && ua.kind == ast.TK.Param) {
+        taList := paramTermInfos(c, ua);
+        if (len(taList) == 0) return false;
+        allRep := true;
+        allWrap := true;
+        for (_, ta := range taList) {
+            if (!Identical(Underlying(ta.ty), d) && ta.ty.kind != ast.TK.Null) allRep = false;
+            if (!assignableNoOptWrap(c, ta.ty, d.args[0])) allWrap = false;
+        }
+        return allRep || allWrap;
+    }
     if (ua.kind == ast.TK.Param || ud.kind == ast.TK.Param) {
         taList := paramTermInfos(c, ua);
         tdList := paramTermInfos(c, ud);
