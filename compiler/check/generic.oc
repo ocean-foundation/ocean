@@ -155,7 +155,7 @@ func substMethod(m *ast.Method, env *Env, memo *map[int]*ast.Type) *ast.Method {
     }
     if (!rebind && ty == m.ty) return m;
     nm := new(ast.Method);
-    nm.name = m.name; nm.ty = ty; nm.typeParams = params; nm.sym = m.sym;
+    nm.name = m.name; nm.ty = ty; nm.typeParams = params; nm.sym = m.sym; nm.pkg = m.pkg; nm.exported = m.exported;
     return nm;
 }
 
@@ -345,6 +345,52 @@ func implementsWalk(c *Checker, t *ast.Type, iface *ast.Type, seen *map[string]b
     return ok;
 }
 
+// StaticWidensTo reports whether ut statically widens to method-only interface ud in pkg
+// without requiring a fresh runtime visibility check (§6.11, §7.2 rule 4).
+func (c *Checker) StaticWidensTo(ut *ast.Type, ud *ast.Type, pkg *ast.Package) bool {
+    if (c.ImplementsIn(ut, ud, pkg)) return true;
+    if (ut.kind == ast.TK.Interface && len(ut.terms) > 0 && len(methodsOf(c, ut)) == 0 && ud.kind == ast.TK.Interface && len(methodsOf(c, ud)) > 0) {
+        for (i, term := range ut.terms) {
+            if (i < len(ut.tilde) && ut.tilde[i]) return false;
+            if (!c.StaticWidensTo(term, ud, pkg)) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+// paramAdmitsInterface reports whether type parameter t's constraint admits interface types (§6.6).
+func paramAdmitsInterface(c *Checker, t *ast.Type) bool {
+    if (nilT(t) || t.kind != ast.TK.Param) return false;
+    cons := t.sym.constraint;
+    if (nilT(cons) || IsAny(cons)) return true;
+    if (cons.kind == ast.TK.Param) return paramAdmitsInterface(c, cons);
+    if (cons.kind == ast.TK.Interface && len(cons.terms) == 0) return true;
+    terms := constraintTermInfos(c, t);
+    if (len(terms) == 0) return true;
+    for (_, ti := range terms) {
+        if (ti.ty.kind == ast.TK.Interface || ti.ty.kind == ast.TK.Union) return true;
+        if (ti.ty.kind == ast.TK.Param && paramAdmitsInterface(c, ti.ty)) return true;
+    }
+    return false;
+}
+
+// constraintAdmitsTypeParamTarget reports reflexivity for type-parameter terms before substitution (§6.15).
+func constraintAdmitsTypeParamTarget(c *Checker, rawCons *ast.Type, env *Env, arg *ast.Type) bool {
+    if (nilT(rawCons) || nilT(arg)) return false;
+    if (rawCons.kind == ast.TK.Param) {
+        sub := env.lookup(rawCons.sym);
+        return !nilT(sub) && Identical(arg, sub);
+    }
+    if (rawCons.kind == ast.TK.Union || (rawCons.kind == ast.TK.Interface && len(rawCons.terms) > 0 && len(methodsOf(c, rawCons)) == 0)) {
+        for (i, term := range rawCons.terms) {
+            tilde := i < len(rawCons.tilde) && rawCons.tilde[i];
+            if (!tilde && constraintAdmitsTypeParamTarget(c, term, env, arg)) return true;
+        }
+    }
+    return false;
+}
+
 func implementsInner(c *Checker, t *ast.Type, iface *ast.Type, seen *map[string]bool) bool {
     reqs := methodsOf(c, iface);
     // Boxed type-list interfaces contribute NO methods for static widening, constraint satisfaction, or try (§6.11).
@@ -361,6 +407,7 @@ func implementsInner(c *Checker, t *ast.Type, iface *ast.Type, seen *map[string]
         return true; // any / empty interface
     }
     if (t.kind == ast.TK.Union) {
+        if (len(reqs) > 0) return false;
         if (len(t.terms) == 0) return false;
         for (i, term := range t.terms) {
             tilde := i < len(t.tilde) && t.tilde[i];
@@ -379,7 +426,9 @@ func implementsInner(c *Checker, t *ast.Type, iface *ast.Type, seen *map[string]
         have := methodsOf(c, t);
         for (_, r := range reqs) {
             found := false;
-            for (_, h := range have) { if (h.name == r.name && sameMethodSpec(c, h.ty, h.typeParams, r)) found = true; }
+            for (_, h := range have) {
+                if (h.name == r.name && (r.exported || (!h.exported && h.pkg == r.pkg)) && sameMethodSpec(c, h.ty, h.typeParams, r)) found = true;
+            }
             if (!found) return false;
         }
         return true;
@@ -397,6 +446,7 @@ func implementsInner(c *Checker, t *ast.Type, iface *ast.Type, seen *map[string]
         m := c.FindMethod(base, r.name);
         if (!m.ok) return false;
         if (!m.sym.exported && !m.sym.builtin && m.sym.pkg != c.pkg) return false;
+        if (!r.exported && (r.pkg -> int) != 0 && m.sym.pkg != r.pkg) return false;
         if (m.ptr && !ptr) return false;
         if (!sameSignature(c, m, r)) return false;
     }
@@ -522,7 +572,13 @@ func satisfiesInner(c *Checker, t *ast.Type, constraint *ast.Type, seen *map[str
         if (constraint.kind == ast.TK.Param && t.sym == constraint.sym) return true;
         tc := t.sym.constraint;
         if (nilT(tc) || IsAny(tc)) return false;
-        if (tc.kind == ast.TK.Union || (tc.kind == ast.TK.Interface && len(tc.terms) > 0)) {
+        if (tc.kind == ast.TK.Union || (tc.kind == ast.TK.Interface && len(tc.terms) > 0 && len(methodsOf(c, tc)) == 0)) {
+            if (constraint.kind == ast.TK.Interface && len(methodsOf(c, constraint)) > 0) {
+                if (len(tc.terms) == 1 && (len(tc.tilde) == 0 || !tc.tilde[0]) && tc.terms[0].kind != ast.TK.Interface && tc.terms[0].kind != ast.TK.Union) {
+                    return satisfiesWalk(c, tc.terms[0], constraint, seen);
+                }
+                return false;
+            }
             for (i, term := range tc.terms) {
                 tilde := i < len(tc.tilde) && tc.tilde[i];
                 if (!satisfiesTerm(c, term, tilde, constraint, seen)) return false;
