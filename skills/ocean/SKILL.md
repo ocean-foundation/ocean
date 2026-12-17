@@ -906,7 +906,7 @@ Choose the collection explicitly; these types have different storage and APIs:
 | `[n]T` | Value array with length in its type when constant; immutable `.size` is payload bytes, `.data` exposes raw elements. |
 | `array<T>` | Length-independent array value/constraint; accepts `[n]T` of any length. |
 | `[]T` | Heap-backed dynamic array with length, capacity, and data; grows with mutation methods. |
-| `buffer<T, n>` | Raw unchecked storage with lexical length metadata; runtime `buffer<T, n>` and function-body `buffer<T>{…}` literals are block-scoped stack views (global-initializer `buffer<T>{…}` literals have process-lifetime storage). |
+| `buffer<T, n>` | Raw unchecked storage with lexical length metadata; runtime `buffer<T, n>` and function-body `buffer<T>{…}` literals are block-scoped stack views (global-initializer `buffer<T>{…}` literals have process-lifetime storage; both are rejected directly in enum fixed-variant payloads). |
 | `buffer<T>` | Non-nullable raw pointer view, without stored length or ownership (`zero(buffer<T>)` is `0x0`; use `Optional<buffer<T>>` if nullable). |
 | `string` | Immutable heap-backed bytes; capacity equals length. |
 | `map[K]V` | Hash map with independently typed keys and values; interface sides always allow mixed concrete types. |
@@ -1021,7 +1021,11 @@ evaluated inside a function body (including function literals) allocate
 block-scoped stack storage (live until block exit, or function exit with
 `defer`; repeated evaluations in a loop do not invalidate earlier live views in
 the same block). A `buffer<T>{…}` literal evaluated directly in a package-level
-global initializer has process-lifetime storage instead. Runtime `n == 0` is
+global initializer has process-lifetime storage instead. Both bodyless
+`buffer<T, n>` allocations and unsized buffer literals (`buffer<T>{…}` or
+untyped `{…}` with an unsized-buffer destination) are rejected when evaluated
+directly in an enum fixed-variant payload expression—even for an enum declared
+inside a function body (though allowed inside a nested function literal). Runtime `n == 0` is
 permitted (unlike constant `buffer<T, 0>`); negative `n` traps. Runtime-sized
 buffers cannot have `&` taken or be captured by closures; binding/reassignment
 aliases storage and adopts the source's length. Returning a stack buffer as an
