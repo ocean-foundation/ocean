@@ -885,10 +885,13 @@ func binaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         want := zero(*ast.Type);
         if (untypedLiteral(n.b)) want = literalOperand(op, ta, n.b);
         else if (complexCallNode(c, n.b) && IsComplex(ta)) want = ta;
-        else if (op == scanner.Kind.Plus && (Underlying(ta).kind == ast.TK.Dyn || Underlying(ta).kind == ast.TK.Array) && !nilT(Underlying(ta).elem) &&
-            n.b.kind == ast.NK.Ternary && (n.b.b.kind == ast.NK.IntLit || n.b.b.kind == ast.NK.FloatLit || n.b.b.kind == ast.NK.Null ||
+        else if (op == scanner.Kind.Plus && (Underlying(ta).kind == ast.TK.Dyn || Underlying(ta).kind == ast.TK.Array) && !nilT(Underlying(ta).elem)) {
+            if (hasUntypedCompositeBranch(n.b)) {
+                want = (Underlying(ta).kind == ast.TK.Dyn && prefersConcatDest(Underlying(ta).elem)) ? ta : Underlying(ta).elem;
+            } else if (n.b.kind == ast.NK.Ternary && (n.b.b.kind == ast.NK.IntLit || n.b.b.kind == ast.NK.FloatLit || n.b.b.kind == ast.NK.Null ||
                 n.b.c.kind == ast.NK.IntLit || n.b.c.kind == ast.NK.FloatLit || n.b.c.kind == ast.NK.Null)) {
-            want = Underlying(ta).elem;
+                want = Underlying(ta).elem;
+            }
         }
         tb = expr(c, n.b, want);
     }
@@ -1026,6 +1029,27 @@ func ptrArith(c *Checker, n *ast.Node, p *ast.Type) {
     checkInstanceBitfields(c, n, p.elem);
 }
 
+func prefersConcatDest(t *ast.Type) bool {
+    if (nilT(t)) return true;
+    u := Underlying(t);
+    if (IsOptional(u) && len(u.args) == 1) u = Underlying(u.args[0]);
+    if (u.kind == ast.TK.Struct || u.kind == ast.TK.Array || u.kind == ast.TK.Dyn || u.kind == ast.TK.Buffer || u.kind == ast.TK.Map) return false;
+    return true;
+}
+
+func hasUntypedCompositeBranch(n *ast.Node) bool {
+    if (nilN(n)) return false;
+    if (n.kind == ast.NK.Ternary) return untypedLiteral(n.b) || untypedLiteral(n.c);
+    if (n.kind == ast.NK.MatchExpr) {
+        for (_, arm := range n.list) { if (untypedLiteral(arm.b)) return true; }
+    }
+    return false;
+}
+
+func needsSiblingLiteral(n *ast.Node) bool {
+    return untypedLiteral(n) && (len(n.list) == 0 || !nilN(n.list[0].a));
+}
+
 // collectionAdd types array/dynamic-array concatenation (§9.3.3).
 // Sets n.ival: 1 = concat (both arrays), 2 = append (a array, b elem), 3 = prepend (a elem, b array).
 func collectionAdd(c *Checker, n *ast.Node, ta *ast.Type, tb *ast.Type) *ast.Type {
@@ -1042,11 +1066,13 @@ func collectionAdd(c *Checker, n *ast.Node, ta *ast.Type, tb *ast.Type) *ast.Typ
         return tInvalid;
     }
     // dynamic arrays with assignable dynamic-array operands concatenate (§9.3.3)
-    if (ta.kind == ast.TK.Dyn && tb.kind == ast.TK.Dyn && !Identical(ta.elem, tb) &&
-        (Identical(tb.elem, ta.elem) || ((IsInterface(ta.elem) || ta.elem.kind == ast.TK.Buffer) && c.Assignable(tb.elem, ta.elem)))) {
-        checkBufferToPointer(c, n.b, tb.elem, ta.elem, n.b);
+    if (ta.kind == ast.TK.Dyn && tb.kind == ast.TK.Dyn && !Identical(ta.elem, tb) && c.Assignable(tb, ta)) {
         n.ival = 1;
         return ta;
+    }
+    if (ta.kind == ast.TK.Dyn && tb.kind == ast.TK.Dyn && !Identical(tb.elem, ta) && c.Assignable(ta, tb)) {
+        n.ival = 1;
+        return tb;
     }
     if (ta.kind == ast.TK.Dyn && c.Assignable(tb, ta.elem)) {
         checkBufferToPointer(c, n.b, tb, ta.elem, n.b);
@@ -1330,10 +1356,10 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     ct := valueExpr(c, n.a);
     if (Underlying(ct).kind != ast.TK.Bool && ct.kind != ast.TK.Invalid) err(c, n.a, "type mismatch: expected bool, got " + TypeString(ct));
     // With an assignment destination (§9.11), check each branch independently against it
-    // (unless exactly one untyped {...} branch needs the sibling branch's concrete literal type).
+    // (unless exactly one keyed/empty {...} branch needs the sibling branch's concrete literal type).
     expLit := !nilT(expected) && (literalType(expected) || (IsOptional(expected) && len(expected.args) == 1 && literalType(expected.args[0])));
     if (!nilT(expected) && !lookupOnly && expected.kind != ast.TK.Invalid && expected.kind != ast.TK.Void &&
-        !((untypedLiteral(n.b) != untypedLiteral(n.c)) && !expLit)) {
+        !((needsSiblingLiteral(n.b) != needsSiblingLiteral(n.c)) && !expLit)) {
         expB := (untypedLiteral(n.b) && !expLit) ? zero(*ast.Type) : expected;
         expC := (untypedLiteral(n.c) && !expLit) ? zero(*ast.Type) : expected;
         if (untypedLiteral(n.b) && expLit) allowContext(c, n.b);
@@ -1362,22 +1388,32 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         c.lookupOnly = svL;
     } else if (untypedLiteral(n.b) && !untypedLiteral(n.c)) {
         tb = expr(c, n.c, expected);
-        allowContext(c, n.b);
+        if (tb.kind == ast.TK.Invalid) return tInvalid;
         if (IsOptional(tb) && len(tb.args) == 1 && literalType(tb.args[0])) {
+            allowContext(c, n.b);
             ta = expr(c, n.b, tb.args[0]);
             coerce(c, n.b, tb, n.b);
             return tb;
         }
-        ta = expr(c, n.b, tb);
+        if (literalType(tb)) {
+            allowContext(c, n.b);
+            ta = expr(c, n.b, tb);
+        } else {
+            ta = expr(c, n.b, zero(*ast.Type));
+        }
+        coerce(c, n.b, tb, n.b);
+        return tb;
     } else {
         c.lookupOnly = lookupOnly;
         ta = expr(c, n.b, lookupOnly ? outerLookup : expected);
         c.lookupOnly = false;
         wantB := lookupOnly ? zero(*ast.Type) : expected;
-        if (untypedLiteral(n.c)) { allowContext(c, n.c); wantB = ta; }
+        if (untypedLiteral(n.c)) {
+            if (ta.kind != ast.TK.Invalid) { allowContext(c, n.c); wantB = ta; }
+            else wantB = zero(*ast.Type);
+        }
         else if (lookupOnly && ta.kind == ast.TK.Null) { c.lookupOnly = true; wantB = outerLookup; }
-        else if (lookupOnly && ta.kind == ast.TK.Enum) { c.lookupOnly = true; wantB = ta; }
-        else if (nilT(expected) && ta.kind == ast.TK.Enum) { wantB = ta; }
+        else if ((lookupOnly || nilT(expected)) && ta.kind == ast.TK.Enum) { wantB = ta; }
         tb = expr(c, n.c, wantB);
         c.lookupOnly = false;
     }
