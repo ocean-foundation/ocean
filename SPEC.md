@@ -1,16 +1,9 @@
 # The Ocean Programming Language — Specification
 
-This document specifies the Ocean language as implemented by `ocean`, the
-self-hosted compiler in `ocean-foundation/ocean`. It is written so that an
-independent implementation can reproduce the same accepted programs, the same
-rejected programs (in kind, not necessarily in diagnostic wording), and the same
-observable runtime behavior.
-
-**Authority.** Where this document and other prose (README, the
-website, the editor skill) disagree, this document has final
-authority of the official intended behavior of the Ocean language.
-Ideally, this document should reflect the actualy behavior of the
-`ocean` compiler.
+This document defines the intended behavior of Ocean. It is authoritative
+where the compiler, README, website, or editor guidance differs. Independent
+implementations must agree on accepted and rejected programs and observable
+behavior. Diagnostic wording may differ unless specified.
 
 **Pipeline.** Ocean processes a program in stages: *scan* (§2) → *parse* (§3)
 → *package resolution and name qualification* (§4) → *semantic check* (§5–§12)
@@ -75,7 +68,7 @@ any       as        asm       break     case      const     continue
 default   defer     else      enum      extern    fallthrough         for
 func      goto      if        import    interface match     mixed
 null      package   panic     range     return    struct    switch
-type      union     varint    varuint
+try       type      union     varint    varuint
 ```
 
 `varint` and `varuint` begin the parameterized integer types `varint(n)` and
@@ -83,7 +76,7 @@ type      union     varint    varuint
 
 **Not keywords** (they are ordinary identifiers that have special meaning only
 in certain positions): `true`, `false`, `sizeof`, `zero`, `make`, `new`, `len`,
-`free`, `delete`, `recover`, `forward`, `map`, `buffer`, `array`,
+`free`, `delete`, `recover`, `forward`, `use`, `map`, `buffer`, `array`,
 `void`, and all built-in type names (`int`, `string`, …). See §5.1 and §9.10.
 
 Reserved spellings with restrictions:
@@ -148,12 +141,12 @@ exponent  = ( 'e' | 'E' ) [ '+' | '-' ] decimal_digits .   (* decimal only *)
   `1.` lexes as the integer `1` followed by `.`; `.5` lexes as `.` then `5`.
 - Exponents are permitted only on decimal literals. Hexadecimal `p` exponents
   are not supported.
-- Float literals default to `float` (binary64). When a context expects
-  `f32`, the literal is rounded directly to binary32 (§7.4); when it expects
-  `f16` or `bf16`, it is rounded to binary64 and then to the 16-bit format;
-  when it expects `f80` or `f128`, it is rounded once, from its exact decimal
-  (or binary) value, to that format, so `x: f128 = 0.1` is the binary128
-  nearest to 0.1, not binary64's 0.1 widened.
+- For a floating-point literal, select the type by §7.4 (default
+  `float`). Each rounding step uses round-to-nearest, ties-to-even.
+  For `f16` and `bf16`, first round the exact value to binary64, then
+  round that result to the chosen 16-bit format. For `f32`, `float`,
+  `f80` and `f128`, round the exact value once to the chosen format.
+  Thus `x: f128 = 0.1;` gives the binary128 number nearest to 0.1.
 - A non-finite result at the selected precision is an error.
 
 ### 2.7 Character literals
@@ -224,7 +217,7 @@ ImportSpec   = [ identifier | '_' | '.' ] string_lit [ 'as' ( identifier | '_' |
 ```
 TopLevelDecl = [ Attributes ] ( FuncDecl | MethodDecl | ExternDecl | ExternFuncDecl
                               | VarDecl ';' | TypeDecl | StructDecl | UnionDecl
-                              | EnumDecl | InterfaceDecl )
+                              | EnumDecl | InterfaceDecl | UseDecl )
              | '@' 'target' '(' TargetSelectors ')' '{' { TopLevelDecl | ImportDecl } '}' .
 ```
 
@@ -256,7 +249,7 @@ Type        = '*' Type                          (* pointer *)
 NamedType   = ( identifier | 'any' ) { '.' identifier } [ TypeArgs ] { '.' identifier } .
 TypeArgs    = '<' Type { ',' Type } [ ',' ] '>' .
 Dimension   = TernaryExpr .                     (* any expression except assignment/comma *)
-BufferSize  = AdditiveExpr .                    (* operands with + - * / % only; parenthesize others *)
+BufferSize  = AdditiveExpr .                    (* includes unary expressions; parenthesize looser operators *)
 Constraint  = [ '~' ] Type { '|' [ '~' ] Type } .
 ```
 
@@ -276,7 +269,7 @@ Notes:
   (`buffer<T>[N]`), is rejected as a syntax error; use prefix syntax instead
   (`[]int`, `[N]T`, `*T`, `[]*T`, `buffer<T, N>`). `ocean fix` (§15) rewrites
   legacy postfix types to prefix syntax.
-- **Angle-bracket closing.** When closing type arguments, `>>` splits into two
+- **Angle-bracket closing.** When closing type parameters or arguments, `>>` splits into two
   `>`, `>=` into `>` and `=`, and `>>=` into `>`, `>`, and `=`.
 - **Casts** (`->`) accept, without parentheses, a single-token type (`int`,
   `MyType`, `any`), `varint(n)`/`varuint(n)`, `buffer<…>`, or a
@@ -287,12 +280,12 @@ Notes:
 ### 3.4 Expressions
 
 Operator precedence, highest first. All binary operators are left-associative;
-ternary and assignment are right-associative.
+prefix operators, ternary and assignment are right-associative.
 
 | Level | Operators | Notes |
 |---|---|---|
 | Postfix | `x.f` `x.(T)` `x[i]` `x[a:b]` `f(args)` `f<T>` `T{…}` `x->T` `x++` `x--` | applied left to right |
-| Unary (prefix) | `-x` `!x` `~x` `*x` `&x` `++x` `--x` | |
+| Unary (prefix) | `-x` `!x` `~x` `*x` `&x` `++x` `--x` `try x` | §9.12 |
 | 10 | `*` `/` `%` | |
 | 9 | `+` `-` | |
 | 8 | `<<` `>>` | |
@@ -316,11 +309,13 @@ Consequences:
 - `x = y = 4` assigns 4 to both.
 
 ```
+UnaryExpr   = Primary | ( '-' | '!' | '~' | '*' | '&' | '++' | '--' | 'try' ) UnaryExpr .
 Primary     = Operand { Postfix } .
 Operand     = literal | identifier | '_' | 'any' | 'null'
             | '(' Expr ')'
+            | '.' identifier                     (* contextual enum variant, §6.10.1 *)
             | 'extern' '.' identifier
-            | FuncLit
+            | FuncLit | MatchExpr
             | CompositeLit                      (* untyped: { ... } *)
             | 'mixed' '[' ']' Type [ CompositeBody ]
             | 'interface' '{' InterfaceBody '}' [ CompositeBody ]
@@ -332,17 +327,17 @@ Operand     = literal | identifier | '_' | 'any' | 'null'
             | ('zero' | 'new' | 'make') '(' Type ')' .
 ArrayType   = '[' [ Dimension | '...' ] ']' Type .
 Postfix     = '.' identifier
-            | '.' '(' Type [ CompositeBody ] ')'      (* assertion / extraction *)
+            | '.' '(' ( Type | '.' identifier ) [ CompositeBody ] ')'  (* assertion / extraction *)
             | '.' '(' 'type' ')'                      (* only in a type-switch header *)
             | '[' Expr ']' | '[' [ Expr ] ':' [ Expr ] ']'
             | TypeArgs                                (* see disambiguation *)
             | '(' [ Arg { ',' Arg } [ ',' ] ] ')'
-            | CompositeBody                           (* only after a name, a.b, or x<…> *)
+            | CompositeBody                           (* after a NamedType or VariantRef *)
             | '->' CastTarget | '++' | '--' .
 Arg         = AssignExpr [ '...' ] .                  (* only the last argument may be spread *)
 CompositeBody = '{' [ Entry { ',' Entry } [ ',' ] ] '}' .
 Entry       = AssignExpr [ ':' AssignExpr ] .        (* all keyed or all positional *)
-FuncLit     = 'func' Params [ Results ] Block .
+FuncLit     = 'func' Params [ Results | Constraint ] Block .
 ```
 
 **Type-argument disambiguation.** In an expression, `<` after an identifier or
@@ -355,28 +350,51 @@ arguments only if the tokens parse as a comma-separated list of types closed by
 **Array types in expressions.** An operand that starts with `[` is a type. With
 a literal body it is a typed composite literal (`[]int{1, 2}`, `[3]int{1}`,
 `[...]int{1, 2}`, `[]*Node{&n}`). Without a body, `[n]T` allocates a new dynamic
-array of `n` zero-valued elements (`n` evaluated once); `[]T` without a body is
-an error except as a `sizeof` operand, and `[...]T` without a body is always an
-error. Likewise a bodyless
-`buffer<T, n>` expression inside a function body (§13.2) allocates a block-scoped
-runtime-sized buffer view of `n` zero-initialized elements—always yielding
-runtime-sized buffer type even when `n` is a constant `N` (write
-`buffer<T, N>{…}` for a fixed-size `buffer<T, N>` value, §6.8; bodyless
-`buffer<T, n>` allocations are rejected outside a function body, §13.2)—and
-`buffer<T>{…}` / `buffer<const T>{…}` / `buffer<T, N>{…}` are buffer literals. In `buffer<…>` only a buffer whose size
+array of `n` zero-valued elements (`n` evaluated once). Neither `[]T` nor
+`[...]T` alone is an allocation expression: `[]T` is a complete type (valid
+without a body as a `sizeof` operand), and `[...]T` needs a literal body to
+supply its length (§6.5). Likewise a bodyless `buffer<T, n>` expression inside
+a function body (§13.2) allocates a block-scoped runtime-sized buffer view of
+`n` zero-initialized elements—always yielding runtime-sized buffer type even
+when `n` is a constant `N` (write `buffer<T, N>{…}` for a fixed-size
+`buffer<T, N>` value, §6.8; bodyless `buffer<T, n>` allocations are rejected
+outside a function body, §13.2)—and `buffer<T>{…}` / `buffer<const T>{…}` /
+`buffer<T, N>{…}` are buffer literals. In `buffer<…>` only a buffer whose size
 argument is present or that has a literal body is treated as a type in
 expression position; a variable named `buffer` remains an ordinary value
 (`buffer[1]`).
 
-**`sizeof`.** `sizeof(T)` takes a type and `sizeof(expr)` takes a value
-expression. A bodyless operand that would otherwise be an allocation expression
-(a bracket-prefixed array type such as `[n]T`, or `buffer<T, n>`) resolves as a
-type (so `sizeof(buffer<int, 4>)` is `4*sizeof(int)`, and
-`sizeof(buffer<int, 0>)` is the compile-time error for a constant
-`buffer<T, 0>`, §8). An identifier, qualified identifier, instantiation, or
-`*X` operand is a type only when it names a type; otherwise it is a value
-expression (`sizeof(x)`, `sizeof(*p)`). Length expressions inside a `sizeof`
-operand are never evaluated.
+**`sizeof`.** Prefer the type form when the entire operand matches
+`Type` (§3.3) and its type names resolve to types. Otherwise use the
+expression form, as in `sizeof(x)` for a variable `x`. For this choice,
+ignore parentheses enclosing the whole operand. Once a type is selected,
+a type error does not trigger a retry as an expression.
+
+In particular, `sizeof([2]int)` and `sizeof(([2]int))` both measure the
+fixed array type. The same priority applies to `buffer<T, n>` (so
+`sizeof(buffer<int, 4>)` is `4*sizeof(int)`, and `sizeof(buffer<int, 0>)` is
+the compile-time error for a constant `buffer<T, 0>`, §8). Every
+array dimension or buffer length written in a `sizeof` type operand
+must be a constant length (§8). For a local variable `n`, both
+`sizeof([n]int)` and `sizeof(buffer<int, n>)` are errors. A length
+in this position cannot contain `try` (§8, §9.12). Neither form of `sizeof`
+evaluates its operand.
+
+In the expression form, use the static storage layout of the result.
+A runtime-sized or length-erased array, a dynamic array and a
+runtime-sized buffer each occupy one pointer-sized reference for
+`sizeof`, including as fields or nested elements. This layout is fixed
+for §8 even though the referenced contents can vary in length, unless
+the `sizeof` operand contains `try` (§8).
+For example, `sizeof(x)` for a local `x: [n]int` with nonconstant `n`
+gives `sizeof(*int)`. A statically sized array includes its header and
+elements (§6.5). A statically sized buffer includes its elements (§6.8).
+
+With `p: buffer<int>` and `o: Optional<int>` in a function allowing
+`try o`, both `sizeof(p -> [try o]int)` and
+`sizeof(flag ? [try o]int : []int{})` give `sizeof(*int)`. Check the
+cast, allocation and `try` statically. No length is evaluated, no
+storage is allocated and no early return occurs (§9.1).
 
 **`zero`, `new`, `make`.** `zero(T)` is always builtin syntax. `new(T)` is
 builtin when the parenthesized content is a type. `make(T)` is builtin when `T`
@@ -390,7 +408,7 @@ unary, or instantiation expression.
 ### 3.5 Statements
 
 ```
-Statement  = Block | VarDecl ';' | SimpleStmt ';' | IfStmt | ForStmt | SwitchStmt
+Statement  = Block | UseDecl | VarDecl ';' | SimpleStmt ';' | IfStmt | ForStmt | SwitchStmt
            | MatchStmt | ReturnStmt | 'panic' AssignExpr ';' | 'return' 'panic' AssignExpr ';'
            | 'forward' 'panic' Statement | DeferStmt | LabeledStmt
            | 'break' [ identifier ] ';' | 'continue' [ identifier ] ';'
@@ -495,22 +513,23 @@ fields, enum variants, grouping blocks, and specific type forms.
   | `@pack` | `struct`, `union`, record fields | §6.7.4 |
   | `@align(N)` | `struct`, `union`, record fields | §6.7.4 |
   | `@abi("vector" \| "transparent")` | `struct` (named or anonymous) | §6.7.4 |
-  | `@export`, `@private` | Top-level decls, methods, `extern`, `extern func`, named struct fields (both rejected on union/anonymous fields), enum variants | §4.5 |
+  | `@export`, `@private` | Top-level decls (except `use`), methods, `extern`, `extern func`, named struct fields (both rejected on union/anonymous fields), enum variants | §4.5 |
   | `@target(selectors)` | `package`, top-level decls, imports, `{ ... }` blocks | §4.1, §4.8 |
   | `@callconv("...")` | `extern`, `extern func` decls and types | §6.13, §11.6, §11.9 |
   | `@symbol("...")` | `extern`, `extern func` | §11.6, §11.9 |
   | `@thread_local` | `extern` global variables | §11.6 |
   | `@inline("always" \| "never")` | Functions, methods, `extern func` | §11.1 |
-  | `@deprecated`, `@deprecated("msg")` | Top-level decls, methods, `extern`, `extern func`, named record fields, enum variants | §3.6 |
+  | `@deprecated`, `@deprecated("msg")` | Top-level decls (except `use`), methods, `extern`, `extern func`, named record fields, enum variants | §3.6 |
   | `@test` | Top-level functions in `_test.oc` files | §14 |
 
-- **`@deprecated` / `@deprecated("msg")`.** Marks a declaration, method, named
+- **`@deprecated` / `@deprecated("msg")`.** Marks a declaration (other than
+  `use`, §4.4.1), method, named
   record field, or enum variant as deprecated (rejected on anonymous-record
   fields, whose types are structurally interned). The optional argument must be
   a string literal. Every resolved source reference or callsite to a deprecated
   symbol—calls, type references, variable/constant reads or writes, address-of,
   aliases, type assertions, field accesses, keyed or positional composite
-  literals, method calls, and `match`/extraction patterns—emits one standard
+  literals, method calls, and patterns (§10.5.1, §10.9) or extractions—emits one standard
   compile-time warning pointing at the source use site (generic instantiations
   do not multiply warnings), including `"msg"` when provided. References inside
   the deprecated declaration's own body, inside another `@deprecated`
@@ -647,11 +666,15 @@ Otherwise resolution fails. **Import cycles are errors.**
 
 ### 4.4 Import bindings
 
+- All active imports bind throughout the file, regardless of position
+  and subject to ordinary shadowing. In particular, `use math.Sqrt;`
+  may precede `import "math";`. A `use` binding itself begins only after
+  its declaration (§4.4.1).
 - The import name defaults to the imported package's declared name; when the
   imported directory is itself a module root, the default is the last segment of
   the import path.
 - `import h "path"` / `import "path" as h` binds the name `h`.
-- `import . "path"` makes the package's **exported** names usable unqualified in
+- `import . "path"` makes the package's **exported** names (except externs, §4.5) usable unqualified in
   this file. If two dot imports provide the same name it is an error ("ambiguous").
   Names declared in the current package take precedence over dot-imported names.
 - `import _ "path"` loads the package (it is initialized) without binding a name.
@@ -659,6 +682,75 @@ Otherwise resolution fails. **Import cycles are errors.**
   package-level declaration name is an error.
 - A qualified reference is `name.Member` (expression) or `name.Type` (type). A
   local variable with the same name as an import shadows the import.
+
+#### 4.4.1 Bringing names into scope with `use`
+
+```
+UseDecl   = 'use' UseSource '.' ( UseItem | '{' UseItem { ',' UseItem } [ ',' ] '}' | '*' ) ';' .
+UseSource = identifier [ '.' identifier ] [ TypeArgs ] .
+UseItem   = identifier [ 'as' identifier ] .
+```
+
+At the start of a top-level declaration or statement, `use` followed by
+an identifier introduces this form. Elsewhere `use` is an ordinary
+identifier, as in `struct Options { use bool; }`. The last dot before the
+item, group or star separates it from the source.
+
+```ocean
+import "math";
+use math.{Sin, Cos as cosine};
+
+func length(x, y float) float {
+    use math.Sqrt;
+    return Sqrt(x*x + y*y);
+}
+
+func wave(x float) float {
+    use math.*;
+    return Sin(x) + cosine(x) + math.Cos(x);
+}
+```
+
+- Resolve the source once in the environment immediately before the
+  declaration. It must name a bound package import (without type arguments)
+  or an accessible enum type, optionally package-qualified. A package
+  supplies the declarations accessible as `pkg.name`, including exported
+  externs. An enum supplies its accessible variants. For example,
+  `use graphics.Color.{Red, Blue};`
+  makes `Red` denote `graphics.Color.Red`. Methods, fields and the package's
+  own import and `use` bindings are never members of these sets.
+- A single item or group binds each selected member under its name or its
+  `as` name. Missing and inaccessible members are errors. A star selects
+  every eligible member under its own name, without recursion. There is no
+  wildcard alias, exclusion, or mixing of a star with named items. Apply
+  target filtering (§4.8) before determining the set.
+- Bindings take effect together immediately after the semicolon through
+  the end of the enclosing file or block (§5.1). At file scope the only
+  permitted attribute is `@target`. In a function, use a statement list
+  (including an active `@target` block), never a header or a lone controlled
+  statement. A binding introduces no runtime action, package dependency,
+  initialization, storage, or re-export. Original qualified names remain
+  usable under the usual shadowing rules.
+- Apply the same duplicate-name rules to single, grouped and wildcard
+  bindings. Reject duplicate bound names in one scope even for the same
+  declaration or unused names. At file scope also reject collisions with
+  imports (including dot-imported names) or package declarations. In a
+  block the bindings can shadow outer names. For example, `use math.*;`
+  and `use math.Sin;` in the same block conflict, while `use math.Sin as s;`
+  can coexist with the star if `s` is free. Ordinary restrictions on
+  declared names (§2.3) apply to the bound name for its kind.
+- A binding denotes the selected declaration, with its original identity,
+  mutability, calling convention and visibility. Use sites have the semantics
+  of qualified references even if the source name is subsequently shadowed.
+  A variant selected from a generic enum retains its qualifier, including
+  any explicit arguments. When the source names a generic enum without
+  arguments, retain the bare qualifier even if all parameters have defaults.
+  Select the specialization at each reference, first from context (§6.10.1)
+  and otherwise from defaults (§6.15). An explicit list, or an alias of
+  an already specialized type, fixes the specialization at the declaration.
+  Explicit selections and subsequent references count
+  separately for deprecation (§3.6). A star itself does not reference each
+  member for warnings.
 
 ### 4.5 Exports and visibility
 
@@ -681,12 +773,13 @@ back to the default capitalization (or `extern`) rule:
 
 - **Valid subjects.** `@export` and `@private` may be attached to package-level
   functions, types, structs, unions, enums, interfaces, variables, constants,
-  methods, `extern` declarations, `extern func` definitions, enum variants, and
-  named struct fields. Both `@export` and `@private` are rejected on **union
+  method declarations, `extern` declarations, `extern func` definitions, enum
+  variants, and named struct fields. Both `@export` and `@private` are rejected on **union
   fields** (whose overlapping members share storage) and on **anonymous-record
   fields** (keeping anonymous structural identity and C mirror matching
   package-independent).
-  Both are rejected on local variables, local type declarations, parameters,
+  Both are rejected on `use` declarations (§4.4.1), interface method
+  signatures (§6.11), local variables, local type declarations, parameters,
   results, and blank `_` declarations. On grouped declarations
   (`@private a, b: int;` for variables or `@private a, b int;` for fields), the
   attribute applies to every declared name.
@@ -702,9 +795,10 @@ back to the default capitalization (or `extern`) rule:
   point, §11.9).
 - **Exported `extern` / `extern func`.** An `@export extern` declaration or
   `@export extern func` definition is accessible from other packages as
-  `pkg.name` (not through a dot import, §4.4), whatever its capitalization.
-  Otherwise it is called/accessed only as `extern.name` within its own package
-  (and through its C symbol from C or other `extern` declarations).
+  `pkg.name` or a `use` binding for it (§4.4.1), whatever its capitalization.
+  A dot import excludes both kinds of extern.
+  The declaring package always uses `extern.name`. Ocean visibility does
+  not affect access through the C symbol from C or other `extern` declarations.
 - **Private struct fields.** A field marked `@private` on a named struct is
   accessible only within the package that defines the struct:
   - External packages cannot read, write, or take the address of a `@private`
@@ -733,15 +827,14 @@ back to the default capitalization (or `extern`) rule:
     uppercase letter (`@private` excludes an uppercase field from JSON, while
     `@export` on a lowercase struct field does not override `encoding/json`'s
     uppercase convention).
-- **Private enum variants.** External packages cannot construct (`E.V`),
-  compare (`e == E.V`), extract (`e.(E.V)`), or match (`E.V =>`) a `@private`
-  variant. An external `match` (§10.9) on an enum with any `@private` variant
-  is non-exhaustive without a default arm (`E =>`) and emits the standard
-  non-exhaustive `match` warning. `zero(E)` still yields variant 0 even if
-  variant 0 is `@private`.
+- **Unexported enum variants.** Outside the declaring package an inaccessible
+  variant cannot be selected, constructed, brought into scope, extracted,
+  tested or named in a pattern. This includes lowercase variants without
+  `@export`. A match on such an enum needs a default for exhaustiveness
+  (§10.9). `zero(E)` still yields variant 0 even if it is private.
 - Referencing an unexported or nonexistent member is a compile error.
-- The built-in `Result` and `Optional` types and all their variants and methods
-  are accessible everywhere regardless of capitalization.
+- The built-in `Error`, `Result` and `Optional` types and all their variants
+  and methods are public regardless of capitalization.
 
 ### 4.6 Program kinds
 
@@ -753,9 +846,11 @@ back to the default capitalization (or `extern`) rule:
 
 ### 4.7 Built-in names and shadowing
 
-The universe scope contains `Result` and `Optional` (§6.12). A package that
-declares its own top-level `Result` or `Optional` (type, struct, enum,
-interface, or function) shadows the built-in for that package only.
+The universe scope contains `Error`, `Result` and `Optional` (§6.12). Ordinary
+declarations can shadow those names (§5.1). References in built-in declarations
+always resolve in the universe scope. Rules specific to a built-in type
+follow its identity through aliases. A new definition or a same-named
+declaration does not acquire these rules.
 
 ### 4.8 Conditional compilation (`@target`)
 
@@ -829,7 +924,7 @@ Unknown selectors are errors.
 
 ### 5.1 Scopes
 
-Scopes nest: universe → package → file (imports, externs) → function →
+Scopes nest: universe → package → file (imports and file-level `use`) → function →
 blocks. A block is introduced by `{…}`, and also implicitly by `if`, `for`,
 `switch`, `match`, each `case`/match arm, and each function body.
 
@@ -839,7 +934,7 @@ blocks. A block is introduced by `{…}`, and also implicitly by `if`, `for`,
 - **Order within a block.** Structs, type declarations, enums, and
   interfaces declared in a block are visible throughout that block (they are
   pre-declared). Variables are visible only after their declaration.
-- **Package scope.** All top-level names are visible throughout the package
+- **Package scope.** All package-level names are visible throughout the package
   regardless of order. Global variables may reference each other in any order
   (see §13.2 for runtime values). If a global's type cannot be inferred because
   of circular inference, it is an error; give it an explicit type.
@@ -869,7 +964,8 @@ _, y := f();
 - Inference rules: an untyped integer literal infers `int`; a float literal
   `float`; a string literal `string`; an untyped composite literal infers a
   fixed array (§9.6); `null` cannot be inferred and requires an explicit
-  nullable type (`Optional<T>`, interface, `any`, or union).
+  nullable type (`Optional<T>` or interface, including `any` and boxed
+  type-list interfaces).
 - Declaring a variable directly with type `array<T>`, unsized `buffer<T>`, or a
   struct with value parameters (§6.7) without an initializer is an error (a
   type-parameter variable `x: T;` is permitted and initializes to `zero(T)`,
@@ -933,15 +1029,13 @@ Structs cannot be indexed.
   where the hardware has it (x87 for `f80`) and otherwise calls the C
   toolchain's soft-float routines (compiler-rt or libgcc, such as `__addtf3`),
   which a WebAssembly host must supply.
-- Arithmetic on `f16` and `bf16` is done in `f32` and each result is rounded
-  back to the operand type (correctly rounded, as `f32` holds every exact
-  sum, difference, product and quotient of 16-bit values before rounding);
-  comparisons compare the exact values.
+- When both operands are `f16` or both are `bf16`, arithmetic is done in
+  `f32` and each result is rounded back to the operand type. Comparisons
+  compare the exact values.
 - Mixing float types in an operation gives the wider type (`f16` with `f32`
   is `f32`, `float` with `f80` is `f80`, `f80` with `f128` is `f128`); `f16`
-  with `bf16` gives `f32`, which holds both exactly. An untyped float literal
-  beside an `f80` or `f128` operand takes that type (keeping its precision),
-  while beside a narrower float it is a `float`.
+  with `bf16` gives `f32`, which holds both exactly. Type an untyped
+  floating literal by §7.4 before applying these rules.
 - Arithmetic on integers **wraps** modulo 2ⁿ of the operation's type.
 
 #### 6.2.1 Parameterized integers: `varint(n)` and `varuint(n)`
@@ -1040,6 +1134,11 @@ of `i8` (§6.6) whose capacity always equals its length.
   undefined behavior (§13.4); a C callee may write into the isolated copy it
   receives when `.data` is passed directly as an `extern` argument (§11.6).
 - Reassignment and `+=` produce a new independent string.
+- The built-in value method `String() string` returns the receiver unchanged,
+  including embedded NULs. It participates in ordinary method lookup,
+  interface satisfaction, generic constraints and dynamic dispatch. Thus
+  `string` implements `Error` (§6.12). Aliases share this method. A distinct
+  type defined over `string` and the type `[]i8` do not inherit it.
 - `string` and `[]i8` are mutually assignable and convertible; conversion copies
   bytes (a mutable copy never aliases the string).
 - Comparisons: see §9.3.
@@ -1178,11 +1277,9 @@ an immutable `int` header holding the **payload size in bytes**.
 - Operations: `len(a)` (element count = `a.size / sizeof(T)`), `a.size`
   (read-only, bytes), `a.data` (§6.8), checked indexing, two-value indexing
   (§9.4), slicing, `range`, `==`/`!=`, and `+` (§9.3).
-- `sizeof([N]T) = 8 + N*sizeof(T)` plus alignment; the header is included.
-  A runtime-sized array `[n]T` (and a runtime-sized `buffer<T, n>`, §6.8) has
-  pointer-sized reference storage (so `sizeof([n]T)` and `sizeof(buffer<T, n>)`
-  equal `sizeof(*void)`, and `sizeof([N][n]T)` is the 8-byte header plus `N`
-  pointer-sized references; length expressions in `sizeof` are not evaluated).
+- For constant `N`, `sizeof([N]T) = 8 + N*sizeof(T)` plus alignment,
+  including the header. For runtime-sized and length-erased array
+  expressions see §3.4.
   Static type layout sizes must not overflow signed pointer width (`isize::MAX`:
   `INT64_MAX` / `2^63 - 1` on 64-bit targets, `INT32_MAX` / `2^31 - 1` (2 GiB)
   on 32-bit/`wasm32`); larger static types are compile errors.
@@ -1232,6 +1329,54 @@ elements. It can grow.
   **homogeneous**: all elements must have the same concrete type (checked at
   compile time for literals and at runtime otherwise). `mixed` is only valid
   before a dynamic array type `[]I` whose element is an interface.
+- **Parameter-dependent dynamic arrays.** When `map[K]V.keys()` / `.values()`
+  (§6.9), a variadic parameter `...T` (§9.7), or slicing a
+  fixed/runtime-sized/length-erased array or typed buffer (`[N]T`, `[n]T`,
+  `array<T>`, `buffer<T, N>`, `buffer<T, n>`, `buffer<T>`, `buffer<const T>`,
+  §9.5) has an element type `T` that is a type parameter whose constraint
+  admits interface types, the dynamic array specializes to `mixed []I` when `T`
+  is instantiated with an interface `I` and to `[]C` when `T` is instantiated
+  with a concrete type `C`. In the generic body, this type is **distinct from**
+  (not identical to) homogeneous `[]T`:
+  - It supports all dynamic-array fields, methods, indexing, slicing (which
+    preserves this parameter-dependent type), `len`, `free`, `for range`,
+    `==`/`!=` (with `[]T`, fixed/runtime-sized arrays of `T`, or itself),
+    `+`/`+=` when the parameter-dependent array is the target `A` (§9.3.3,
+    accepting any operand assignable to its element type `T` or to its
+    parameter-dependent dynamic-array type under the rule below; whenever
+    `A = h` is a homogeneous dynamic array `[]E` and the other operand is a
+    parameter-dependent dynamic array `xs`—across `h + xs`, `xs + h` when
+    `A = h` is tried after `A = xs` fails, and `h += xs`—choosing `A = h`
+    never falls back from concatenation to one-element append/prepend when
+    §9.3.3 rule 3 prefers concatenation, and `h + xs` does not fall back to
+    `A = xs`, so `[]T + xs`, `[]U + xs`, `[]any + xs`, `xs + []any`, and
+    `[]any += xs` are compile-time errors whereas `[](mixed []any) + xs`,
+    `xs + [](mixed []any)`, and `[](mixed []any) += xs` add one element), and
+    spreading (`xs...`) into any
+    variadic parameter or `append`/`prepend`/`add` receiver whose
+    dynamic-array type (a `mixed []I` or parameter-dependent dynamic array,
+    never a homogeneous `[]D`) `xs` is assignable to under the rule below.
+  - Homogeneous `[]T` is assignable to it (safely widening `[]I` to `mixed []I`
+    at interface instantiations without runtime checks). Destinationless
+    ternaries (§9.11) and match expressions (§10.9.3) follow their ordinary
+    first-branch/first-arm rules (so `cond ? xs : h` and
+    `match (s) { .Left => xs, .Right => h }` succeed with the
+    parameter-dependent type, while `[]T`-first forms are rejected unless an
+    outer assignment destination applies).
+  - It is **not** implicitly assignable to homogeneous `[]T` (since
+    `mixed []I → []I` would introduce a trapping runtime homogeneity check at
+    interface instantiations, §6.15, §7.2 rule 10); it is assignable to a
+    destination `D` iff every admitted substitution (`[]C` for concrete `C`,
+    `mixed []I` for interface `I`) is assignable to `D` without introducing a
+    runtime homogeneity check—and, when `D` is `mixed []L` for a boxed
+    type-list interface `L`, element conversion from `T` to `L` follows §7.3's
+    generic-body rule (direct membership or one uniform widening target chosen
+    once in the generic body, as in §7.2)—for example `any`, `Empty`,
+    `mixed []any`, or `mixed []I` when `T` statically satisfies `I` as a
+    constraint. Explicit casts `xs -> []T` follow §7.5 (identity for concrete
+    `C`, homogeneity check for interface `I`).
+  - If `T`'s constraint admits only concrete types, all of these forms have
+    exact static type `[]T`.
 
 ### 6.7 Structs
 
@@ -1628,15 +1773,15 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   unsized buffer literal—typed `buffer<T>{…}` / `buffer<const T>{…}` or untyped
   `{…}` with an unsized-buffer destination—evaluated inside a function body) as
   an unsized buffer view (`buffer<T>` or
-  `buffer<const T>`, including via a buffer-to-buffer cast, ternary, or
-  bare `return;` with a named result) emits a compiler **warning** (returning a
-  fixed `buffer<T, N>` by value copies its `N` elements and does not warn);
-  assigning a stack buffer view to an outer-scope local or a package-level
-  global also warns. Returning a
-  heap-allocated buffer, a stack buffer cast to `*T` (`return buf -> (*T);`), or
-  its address (`return &buf;` of type `*buffer<T, N>` for a fixed buffer or
-  `*buffer<T>` for an unsized buffer; `&` on a runtime-sized buffer is rejected,
-  §9.9) does **not** warn.
+  `buffer<const T>`, including via a buffer-to-buffer cast, ternary, match
+  expression, or bare `return;` with a named result) emits a compiler
+  **warning** (returning a fixed `buffer<T, N>` by value copies its `N`
+  elements and does not warn); assigning a stack buffer view to an outer-scope
+  local or a package-level global also warns. Returning a heap-allocated
+  buffer, a stack buffer cast to `*T` (`return buf -> (*T);`), or its address
+  (`return &buf;` of type `*buffer<T, N>` for a fixed buffer or `*buffer<T>`
+  for an unsized buffer; `&` on a runtime-sized buffer is rejected, §9.9) does
+  **not** warn.
 - `buffer` — the family of all buffers; only usable as a constraint or
   parameter type; must be narrowed (type switch) before indexing.
 - Indexing a buffer is **not** bounds-checked. Buffers have no members.
@@ -1759,6 +1904,11 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
 - Construction: `map[K]V{k: v, …}`, contextual `{k: v}`, `make(map[K]V)`,
   `zero(map[K]V)`, or an uninitialized declaration (empty map). Map literals
   require `key: value` entries.
+- In `m[k]` and `delete(m, k)`, the key has assignment destination `K`
+  (§7.2). This applies to ordinary and two-value reads, assignment targets,
+  compound assignments and deletions. With `counts: map[Color]int`,
+  both `counts[.Red] = 1;` and `delete(counts, .Blue);` resolve the variant
+  in `Color` (§6.10.1). Convert the key before hashing and comparison.
 - `m[k]` reads; if `k` is absent this **panics** ("map key does not exist").
 - `v, ok := m[k]` returns the value and `true`, or the zero value of `V` (§7.6)
   and `false`. Reads never insert.
@@ -1772,14 +1922,17 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   unmodified map, both use the same order, so `keys()[i]` maps to `values()[i]`.
   An empty map yields empty arrays. When `K` (or `V`) is an interface type the
   result is `mixed []K` (or `mixed []V`), since map interface sides always permit
-  mixed concrete types. They take no arguments and also work through `*map[K]V`.
+  mixed concrete types. When `K` (or `V`) is a type parameter whose constraint
+  admits interface types, the result is a parameter-dependent dynamic array
+  (§6.6). They take no arguments and also work through `*map[K]V`.
 - `&m[k]` is an error.
 - Keys use Ocean equality (§9.3): strings and aggregates by content, pointers by
   address, boxed numbers numerically (so `1` and `1.0` are the same key in a
   `map[any]V`); `+0.0 == -0.0`; NaN never matches.
 - Interface key/value types always permit mixed concrete types; there is no
   `mixed` modifier for maps.
-- Map types are invariant: `map[K]V` is assignable only to the identical map type.
+- Map types are invariant. Assignment between map types requires identical
+  map types. Boxing or wrapping a whole map follows §7.2.
 - Map copies are deep; map equality compares entries regardless of order.
 
 ### 6.10 Enums
@@ -1807,14 +1960,19 @@ Field      = identifier { ',' identifier } Type .
     directly in a fixed-payload expression—including for enums declared inside a
     function body, but not inside a function literal nested in the payload—are
     rejected, §6.8, §9.6, §12, §13.2)
-  - Generic enums infer type arguments from context when a matching enum type is
-    expected (e.g., `return Result.value(42);`); otherwise explicit type
-    arguments are required (`Result<int>.value(42)`).
-  - A tuple or record variant used without construction is an error, except as a
-    comparison selector or pattern.
-- **Selector comparison:** `e == E.V` / `e != E.V` tests only the tag. Comparing
-  two enum *values* compares tag and payload. Comparing different enum types, or
-  different specializations, is an error.
+  - A bare generic enum qualifier uses the matching expected specialization
+    when available (e.g. `return Result.value(42);`). In an optional
+    assignment destination, check for a matching qualifier as in §7.2.1
+    before applying defaults (§6.15).
+  - A tuple or record variant without construction is valid only as a
+    selector (comparison, switch case, extraction, pattern or `use` item).
+- **Selector comparison.** Comparing an enum value with a bare variant
+  selector (`e == E.V`, `e != .V`, either operand order) compares tags only.
+  No payload is constructed or evaluated for the selector, even for a fixed
+  variant. Two bare selectors of the same specialization compare by tag.
+  Comparing two constructed or stored values compares tag and payload.
+  Different enum types or specializations are incompatible. See §10.5.1
+  for binding patterns in `if` conditions.
 - **Extraction** `e.(E.V)` produces a non-addressable extracted value copy
   (so payload fields of an inline extraction `e.(E.V).f` are non-addressable
   rvalues; store the extracted record in an addressable local `r := e.(E.V)`
@@ -1846,18 +2004,115 @@ Field      = identifier { ',' identifier } Type .
   pointer (`*T`) or unsized `buffer<T>` held in a payload field remain
   writable.
 - **Methods** may be declared on enums (value or pointer receivers), including
-  generic receivers `func (r Result<T>) m() T`. A method name must not equal a
-  variant name or any record payload field name. Enum methods are called on
-  values; `E.m(v)` is not valid.
-- `zero(E)` and an uninitialized enum variable hold variant 0 with a zero payload.
+  generic receivers such as `func (b Box<T>) Get() T` for an enum `Box<T>`.
+  A user-declared method name must not equal a variant name or any record
+  payload field name. Enum methods are called on values; `E.m(v)` is not valid.
+- `zero(E)` and an uninitialized enum variable hold variant 0 with a zero
+  payload. For an empty enum the zero value has no corresponding variant,
+  compares equal to itself and can only select a default arm (§10.9).
 - Enum type switches are rejected; use `match` (§10.9).
+
+#### 6.10.1 Contextual variants
+
+A leading dot in operand or pattern position selects a variant of a known
+enum type. `.V`, `.V(args)` and `.V{entries}` have exactly the meaning of
+the corresponding fully qualified forms. A dot following a primary remains
+a postfix selector. Lookup is confined to the expected enum, regardless of
+local declarations or `use` bindings. No search across enums is performed.
+
+- A typed initializer, assignment target, parameter, result position, or
+  typed composite slot supplies its expected type. Map keys include
+  indexing and deletion operands as well as literal keys (§6.9).
+  A constructor supplies the specialized types of its payload slots,
+  so `return .error(.InvalidPath);` works for `Result<File, FileError>`
+  when `FileError` implements `Error` and declares a visible unit variant
+  `InvalidPath`. Parentheses preserve context.
+- Distinguish an **assignment destination** (§7.2) from an enum supplied
+  for **variant lookup alone**. In `==` and `!=`, a non-deferring
+  independently typed enum operand supplies its enum to a default-deferring
+  sibling operand (classified below) for lookup alone. This resolves
+  omitted qualifiers or arguments without making either operand assignable
+  to the other or inserting an optional wrapper. If both operands require
+  such context the comparison is invalid.
+- A value switch supplies a destination to ordinary case expressions and
+  a lookup type to bare selectors (§10.7). A match subject, extraction
+  operand or binding test subject supplies the lookup type for its variant
+  references (§10.9, §10.5.1). For example, `e.(.V)` is the same trapping
+  extraction as `e.(E.V)`.
+- A ternary with an enum assignment destination passes it to both result
+  branches; with an outer lookup type alone, it supplies that lookup type
+  to its type-determining branch (§9.11). Without an outer assignment
+  destination or expected enum, an independently typed enum second branch
+  can supply the first branch with a lookup type, while the inferred type
+  of the first branch supplies an assignment destination to the second
+  branch (§9.11). Apply §9.11 for branch conversions. A lookup type on a
+  match expression can resolve variants in its first arm (§10.9.3).
+  Neither form turns lookup alone into an assignment destination. Context
+  does not flow backwards through a call, field access, cast or other
+  operation to infer its operand's enum.
+- The enum and its arguments must be known statically after alias resolution
+  and default expansion. Arguments may themselves be in-scope type
+  parameters. An interface, an unspecialized family or a type parameter
+  alone supplies no enum. `x := .Red;` and `.Red == .Blue` are errors.
+  A leading dot in an optional destination selects only from `Optional`
+  itself. For `Optional<Color>`, use `Color.Red` or `.value(.Red)` to wrap
+  a color. Bare `.Red` is invalid there.
+- The same context can supply the entire omitted argument list of a
+  matching named enum qualifier. An explicit list is completed by §6.15
+  and must agree with the subject in a pattern, comparison or extraction.
+  Thus for `r: Result<int, FileError>`, `r == Result.error` is valid while
+  `r == Result<int>.error` compares incompatible specializations.
+- For **sibling lookup** (`==`, `!=` and ternaries without an outer
+  assignment destination or expected enum), an expression **defers
+  type-parameter defaults** when it is a leading-dot variant, a bare
+  generic enum qualifier (or bare `use`-bound variant, §4.4.1), a
+  parenthesized default-deferring expression, a ternary `c ? a : b` that
+  has no non-deferring concrete enum branch and whose type-determining
+  branch is default-deferring (either `a` is default-deferring, or `a` is
+  `null` or an untyped composite literal `{…}` and `b` is
+  default-deferring), or a `match` expression whose first arm's result
+  expression is default-deferring.
+  A default-deferring operand or branch yields to a sibling that
+  independently has a non-deferring concrete enum type, regardless of
+  operand order (passing that enum as an outer lookup type into
+  parentheses, ternaries and `match` first arms). Sibling lookup supplies
+  an outer lookup type **only** to default-deferring expressions—for
+  example, with `c: Color` and `o: Optional<Color>`, `flag ? .none : c`
+  has a non-deferring enum branch `c` and does not yield to `o` in
+  `(flag ? .none : c) == o` (whereas `flag ? .none : .value(c)` does, and
+  `flag ? .none : c` still works under an `Optional<Color>` assignment
+  destination). Fall back to defaults (§6.15) only when neither side
+  supplies a non-deferring concrete enum type; if one side defaults to a
+  concrete enum type, that type supplies an outer lookup type to a
+  default-deferring sibling that cannot infer a type on its own
+  (propagating into parentheses, ternaries and `match` first arms as
+  above). For example, given `enum Box<T = int> { Empty, Full(T) }` and
+  `b: Box<string>`, `b == Box.Empty`, `Box.Empty == b`,
+  `flag ? Box.Empty : b`, `(flag ? Box.Empty : .Full("hi")) == b` and
+  `match (b) { _ => Box.Empty } == b` all specialize `Box.Empty` to
+  `Box<string>`, while `Box.Empty == Box.Full(1)`, `Box.Empty == .Full(1)`,
+  `Box.Empty == (flag ? .Empty : .Full(1))` and
+  `Box.Empty == match (Box.Empty) { _ => .Full(1) }` all use the default
+  `Box<int>`.
+- Visibility and deprecation rules apply to every spelling. A contextual
+  reference must select an accessible variant, even when the type is
+  obtained from another package's return value.
+
+```ocean
+enum Color { Red, Green, Blue }
+func choose(flag bool) Color {
+    c: Color = .Red;
+    if (flag) c = .Blue;
+    return c == .Red ? .Green : c;
+}
+```
 
 ### 6.11 Interfaces
 
 ```
 InterfaceDecl = 'interface' identifier [ TypeParams ] '{' InterfaceBody '}' .
 InterfaceBody = { MethodSpec } | Constraint [ ';' ] .
-MethodSpec    = [ 'func' ] identifier [ TypeParams ] Params [ Results | Type ] ';' .
+MethodSpec    = [ 'func' ] identifier [ TypeParams ] Params [ Results | Constraint ] ';' .
 ```
 
 An interface body contains **either** method signatures **or** exactly one
@@ -1866,61 +2121,159 @@ type list; mixing them is an error.
 - Method signatures have an implied receiver. Parameter names are optional
   (but named/unnamed may not be mixed). Methods may have constrained type
   parameters. Duplicate method names are errors.
+- **Interface method names.** An exported signature is identified by its
+  spelling. An unexported signature (§4.5) is identified by its spelling
+  and declaring package. Only that package may select it through the
+  interface or a parameter constrained by it. Embedding and aliasing
+  preserve these names. Use them when comparing interfaces for identity,
+  satisfaction and widening. Thus `interface { code() int; }` declared in
+  two different packages gives two distinct types. Neither statically
+  satisfies the other.
 - `any` ≡ `interface{}`.
-- **Method satisfaction:** a type `S` (struct, enum, or defined type) or `*S`
+- **Method satisfaction:** a type `S` (struct, enum, defined type, or `string`) or `*S`
   satisfies a method interface if, for every required method, `S` declares a
-  method with the same name, the same number of type parameters with equivalent
-  constraints, the same number of parameters and results, the same variadic
-  flag, and identical parameter/result types (names ignored). A method with a
+  visible method with the same spelling, the same number of type
+  parameters with equivalent constraints (defaults are ignored for
+  satisfaction), the same number of parameters and results, the same
+  variadic flag, and identical
+  parameter/result types (names ignored). A method with a
   **pointer receiver** is satisfied only by a `*S` value; value-receiver methods
-  are satisfied by both `S` and `*S`. A package-private method (by
-  capitalization or `@private`, §4.5) satisfies an interface method only when
-  the satisfaction check (implicit conversion, `->` cast, generic constraint
-  satisfaction checked against the instantiating package §7.3, runtime `x.(I)`
-  assertion, or type switch) occurs inside the method's declaring package;
-  runtime method tables carry method visibility so cross-package checks cannot
-  invoke private methods (if an implicit interface-to-interface assignment such
-  as `i: p.I = anyVal` or a narrowing `->` cast fails this visibility check at
-  runtime on a non-null value, it traps, §7.5).
-- A type-list interface is satisfied by any type in its list (§7.3). A
-  single-term type list naming another interface embeds it (methods are
-  inherited); union terms contribute no methods.
+  are satisfied by both `S` and `*S`.
+- **Visibility at satisfaction.** A private concrete method (§4.5) can
+  establish satisfaction only in its declaring package. Check this when
+  boxing a concrete value, checking a concrete type argument in the
+  instantiating package, or inspecting the dynamic type (assertions,
+  type switches and conversions requiring a runtime check). Runtime
+  method tables retain visibility. On a non-null value an implicit
+  interface assignment or narrowing cast that fails its dynamic
+  conformance check traps (§7.5). For example, a package's `code() int`
+  requirement can be met by another package's `@export` method of that
+  spelling. An interface from that other package promising its own private
+  `code` requires a dynamic check on assignment. If the implementation is
+  private to that other package, the check fails here.
+- **Static interface widening.** When the source interface already
+  guarantees all methods of the destination, assignment or a cast between
+  these method interfaces preserves the established implementations,
+  including across package boundaries. No new check of the concrete
+  methods occurs. Dispatch through the resulting interface is permitted.
+  For instance, a package may supply an interface with `String() string`
+  and `Code() int` backed by a private concrete `String`. A caller can
+  widen that interface to `Error`, including in `try` (§9.12.2). This gives
+  the caller no direct access to the concrete method. Conversion from
+  `any` to `Error` still requires a fresh dynamic check.
+- For static method satisfaction an interface supplies the methods its
+  signature guarantees, including inherited methods. A type parameter
+  supplies the methods guaranteed by its constraint. In particular
+  `Error` satisfies itself and `any` does not satisfy `Error`. Permissive
+  interface assignments requiring runtime checks (§7.2) do not establish
+  constraint satisfaction.
+- A **method-only interface** is an interface whose body contains only
+  method signatures (including `any`), or—after type-argument substitution for
+  a generic or parameterized interface such as `interface Wrap<X> { X }` or
+  `interface { T }`—recursively a single-term non-`~` type list naming a
+  method-only interface (which embeds it and inherits its methods, e.g.
+  `interface Sub { Error }`, `Wrap<Error>`, `Wrap<any>`). Every other type-list
+  interface—any multi-term union (whether its terms are concrete types or
+  interfaces), single-term concrete type (such as `interface Single { MyErr }`
+  or `Wrap<MyErr>`), single-term boxed type-list interface (such as `Wrap<Num>`),
+  `~T` term or family—is a **boxed type-list interface** satisfied by any
+  type in its list (§7.3). Inside a generic body, a single-term interface
+  naming a type parameter `T` (`Wrap<T>` or `interface { T }`) is checked
+  universally across every kind produced by `T`'s admitted substitutions (for
+  example, `Wrap<T>` is guaranteed to be a boxed type-list interface only when
+  `T`'s constraint admits no method-only interfaces). Every boxed type-list interface contributes no
+  methods for direct method calls, static interface widening, constraint
+  satisfaction or `try` error propagation (§9.12.2), even when every term
+  has a method with the same signature. The same holds for a type
+  parameter constrained by a multi-term union (directly or through a named
+  interface), a `~T` term or a family. For example, neither `E1 | E2`,
+  `Error | SubError`, `Single`, nor a parameter bounded only by `E1 | E2`
+  supplies `String() string` for the `Error` constraint (ordinary
+  assignment to a method-only interface still follows §7.2 rule 4 and
+  preserves already-established implementations from its method-only
+  interface terms without a fresh runtime visibility check). By contrast, a type parameter whose expanded constraint (§7.3) is a single
+  exact concrete type (such as `T MyErr` or `T Single` for
+  `interface Single { MyErr }`) provides that concrete type's own methods.
+- **Interface cycles.** An interface must not directly or transitively appear
+  as a type-list term of itself (with or without `~`, including through aliases
+  or generic instantiations, bounded by the compiler's generic expansion limit
+  as in §6.7). For example, `interface A { B }; interface B { A };`,
+  `interface Loop { Loop | int }`, and
+  `interface GenLoop<X> { GenLoop<*X> | int }` are compile-time errors.
+  Self-reference inside method signatures (such as
+  `interface Node { Next() Node; }`) is allowed.
 - Interface values (including `any`) are **boxed**: they hold a concrete value
   and its dynamic type. Their zero value is `null`. Calling a method on a null
   interface panics ("method call on null interface").
 - Method calls on interface values dispatch to the concrete receiver.
+  Complete method arguments using the static interface signature before
+  dispatch, even if the implementation declares different defaults.
+  For a receiver of type parameter `T`, use the signature provided by
+  `T`'s constraint. If `I` declares `F<U = int>(x U) U`, then in
+  `func g<T I>(x T) int { return x.F(1); }` the call selects `F<int>`
+  even when the concrete method declares no default.
 - Uninstantiated generic interfaces cannot be satisfied as value types
   (instantiated generic interfaces such as `Reader<int>` can).
 
-### 6.12 Built-in `Result<T>` and `Optional<T>`
+### 6.12 Built-in `Error`, `Result` and `Optional`
 
-Both are available in every package without imports and behave exactly as if
-declared as follows (with public lowercase variants/methods):
+The universe provides these types and method signatures. All variants and
+methods shown here are public, including lowercase names.
 
 ```ocean
-enum Result<T> { value(T), error(string) }
-func (r Result<T>) hasError() bool        // tag == error
-func (r Result<T>) error() string         // error string; else return panic "Result.error() called on a value result"
-func (r Result<T>) unwrap() T             // value; else return panic <error string>
-func (r Result<T>) unwrapOrElse(fallback T) T   // value; else fallback (fallback always evaluated)
-func (r Result<T>) unwrapOrZero() T       // value; else zero(T)
+interface Error {
+    String() string;
+}
+
+enum Result<V, E Error = string> { value(V), error(E) }
+func (r Result<V, E>) hasError() bool
+func (r Result<V, E>) error() E
+func (r Result<V, E>) unwrap() V
+func (r Result<V, E>) unwrapOrElse(fallback V) V
+func (r Result<V, E>) unwrapOrZero() V
 
 enum Optional<T> { none, value(T) }
 func (o Optional<T>) hasValue() bool
-func (o Optional<T>) unwrap() T           // value; else return panic "Optional.unwrap() called on none"
+func (o Optional<T>) unwrap() T
 ```
 
-- For `Optional<T>`: `null` is assignable and converts to `none`; `o == null`
-  tests for `none`; zero value is `none` (tag 0). `Optional<T>.value(null)` is a
-  present value.
-- `unwrap` uses `return panic` (§11.5), so the panic location is the caller's call site.
-- The `error()` method intentionally shares its name with the `error` variant.
+- `Result<V>` and `Result<V, string>` are identical (§6.15). Only `E` is
+  constrained by `Error`. A string argument works directly with the default
+  error type and boxes normally for `Result<V, Error>` (§6.3). For any
+  other `E`, apply the usual argument rules. There is no automatic conversion
+  of arbitrary messages to user-defined errors or of errors to strings.
+- The zero value of `Result<V, E>` is `value` with a zero payload.
+  `hasError()` tests the tag, including when an error payload is a null
+  interface. `error()` returns that payload unchanged or, on success, executes
+  `return panic "Result.error() called on a value result";`. This built-in
+  method alone shares a variant name. `Result<V, E>.error(e)` constructs a
+  variant and `r.error()` invokes the method.
+- All three result unwrapping methods return the payload on success. On
+  failure `unwrap()` executes `return panic e.String();`, calling the error
+  method once. A panic evaluating that call, including dispatch on a null
+  interface, follows ordinary call rules (§11.4). `unwrapOrElse` returns its
+  eagerly evaluated argument and `unwrapOrZero` returns the zero value of
+  `V`. Neither calls `String`.
+- The zero optional is `none`. `hasValue()` tests for `value`. `unwrap()`
+  returns that payload or executes
+  `return panic "Optional.unwrap() called on none";`. All the above
+  `return panic` statements attribute the failure to the caller (§11.5).
+- `o == null` tests for `none`. Implicit wrapping and the distinction between
+  absence and a present null payload are defined in §7.2.1.
+
+For example, `r := Result<int>.error("failed");` gives `r.error()` type
+`string` and `r.error().String()` yields `"failed"`. With
+`r := Result<int, Error>.error("failed");`, the method returns an
+`Error` containing the string and the same call yields `"failed"`.
+`Result<int, int>` violates the constraint even for a success variant.
 
 ### 6.13 Function types
 
 Function types begin with `func`, followed by the parameter list and optional
 results. Write `func(P1, P2) R` for one result, `func(P) (R1, R2)` for multiple
-results, or `func()` for no parameters or results. Parameter names are permitted
+results, or `func()` for no parameters or results. Parenthesize a boxed
+type-list result in a function type (`func(P) (int | float)`) so `|` binds to
+an enclosing type list rather than the result. Parameter names are permitted
 and ignored for identity. A final `...T` marks a variadic parameter.
 
 - Two function types are identical when they have the same number of
@@ -1976,7 +2329,8 @@ and ignored for identity. A final `...T` marks a variadic parameter.
     distinct from the closure type `func(P) R`.
 - A pointer to a function type, such as `new(func(int) string)`, is callable
   without an explicit dereference (§9.7, §11.8).
-- Generic functions must be specialized (`f<int>`) before use as values.
+- A generic function used as a value must have a complete specialization,
+  whether supplied explicitly (`f<int>`) or by defaults (§6.15).
 - Equality compares identity: a closure equals its copies (escaping copies
   included); separately created closures are not equal, even when one was
   released before the other was created, and a named function equals itself.
@@ -2002,8 +2356,12 @@ TypeDecl = 'type' identifier [ '=' ] Type ';'
   anonymous record type on the right-hand side (`type Name = @align(16) struct { ... };`, §3.6).
 
 - `type N T` (**definition**) creates a new type with `T`'s representation and
-  operations but a distinct identity. It is not assignable to/from `T` or other
-  definitions; convert explicitly with `->`. Methods are not inherited from `T`.
+  operations but a distinct identity. Shared representation alone never
+  permits implicit assignment between `N` and `T` or another definition.
+  Use `->` for representation conversion (§7.5). Independent conversions
+  such as interface boxing and optional wrapping (§7.2) can still store
+  `N` as a payload without erasing its identity. Methods are not inherited
+  from `T`.
   Untyped literals do not implicitly convert to a defined type (write `1->N`).
   Arithmetic between two values of the same numeric definition yields that type.
   A defined type over a fixed buffer (`type MyBuf buffer<T, N>;`) passes by
@@ -2019,32 +2377,107 @@ TypeDecl = 'type' identifier [ '=' ] Type ';'
 ### 6.15 Generics
 
 ```
-TypeParams    = '<' TypeParamList '>' .
-TypeParamList = TypeParamGroup { ',' TypeParamGroup } .
-TypeParamGroup = identifier { ',' identifier } [ Constraint ] .
+TypeParams    = '<' TypeParamList '>' | '[' TypeParamList ']' .
+TypeParamList = TypeParam { ',' TypeParam } [ ',' ] .
+TypeParam     = identifier [ Constraint ] [ '=' Type ] .
 ```
 
-- Functions, methods, structs, enums, and interfaces may declare type parameters.
-  Square brackets are not accepted for enums; for functions/structs/interfaces
-  the parser accepts `[` as a start token but the canonical form is `<…>`.
-- An omitted constraint means `any`; in a group like `<T, U any>` the constraint
-  applies to all names in the group; `<T, U>` gives both `any`.
-- **Explicit type arguments are required** for generic function calls
-  (`f<int>(x)`), generic method calls (`b.pair<bool>(true)`), struct literals
-  (`Box<int>{…}`), and enum construction (except that generic enum construction
-  infers type arguments from a matching expected enum type, §6.10). There is no
-  other type-argument inference.
-- **Receiver type parameters**: in `func (b *Box<T>) m()`, `T` is a fresh name
-  bound positionally to the receiver's type arguments, inheriting the struct's
-  constraint. Receiver arguments must be fresh identifiers (not existing type
-  names); their count must equal the struct's type-parameter count; method type
-  parameters must use different names.
-- Each distinct list of concrete type arguments produces a separate
-  specialization (monomorphization).
+- Functions, methods (including interface methods), structs, enums, and
+  interfaces may declare type parameters. Use angle brackets for enums
+  (§6.10). The other declarations also accept square brackets. Arguments
+  at use sites always take angle brackets (§3.3). Names in a list must be
+  distinct. A trailing comma introduces no parameter.
+- Each constraint applies **only to the immediately preceding name**. An
+  omitted constraint means `any`. In `<T, U G>` only `U` must satisfy `G`.
+  To preserve the former grouped meaning write `<T G, U G>`. This change
+  affects neither value parameter groups nor field or result groups.
+- Resolve constraints and defaults in the declaration's lexical environment,
+  including any enclosing type parameters. All names in this parameter list
+  shadow outer names throughout the list. A **constraint** may refer to
+  later parameters. For `<T U, U>`, check `T` against the supplied type for
+  `U` even if an outer type is named `U`. Reject cycles of parameter bounds
+  through aliases or type-list terms, including `<T T>` and `<T U, U T>`.
+  An occurrence inside a constructed type such as `Comparable<T>` does
+  not by itself create such a cycle.
+- A **default** may refer to earlier parameters in its list only. Reject
+  self and forward references even if an outer name has the same spelling.
+  Reject cyclic default expansion, including cycles through other
+  declarations or aliases. After the first default all parameters must have
+  defaults.
+- Validate each default at declaration, even when unused. For each possible
+  cut between supplied and omitted arguments, complete the entire omitted
+  suffix using its defaults. Each default must be a valid type argument
+  satisfying its substituted constraint for every admissible supplied
+  prefix. In particular, a later parameter mentioned in that constraint
+  will also have its default when this argument is omitted.
+- **Valid type arguments.** Every type argument instantiating a generic
+  declaration (or written as a default) must be a complete value type—not
+  `void`, `const T` (§6.16), `[...]T`, a runtime-sized array `[n]T`, a
+  runtime-sized buffer `buffer<T, n>`, or a family (`array<T>`, bare `buffer`,
+  or a bare generic struct/enum/interface with required parameters; families
+  appear as type arguments only inside family constraints such as `Box<Box>`,
+  §7.3).
+- **Application.** Supply a positional prefix, then substitute trailing
+  defaults left to right into subsequent defaults. Substitute the completed
+  list into all constraints before checking them.
+  For `<T, U = T, V = []U>`, supplying `int` yields `int, int, []int`.
+  Check the completed list at the use site, including method visibility.
+  Missing required arguments, extra arguments, holes, and empty `<>` are
+  errors. A trailing comma supplies no argument. Completion precedes
+  identity, method lookup, satisfaction, and specialization. Omission
+  substitutes the resolved types, never their source spellings. A default
+  may name a private type visible where declared. Another package can
+  omit that argument without permission to name the type, but gains no
+  access to its private members. Check satisfaction in the instantiating
+  package (§6.11). A deprecated name in a default is a reference at the
+  declaration, with no new reference when the default is applied (§3.6).
+- These rules cover type references, literals, function values, calls and
+  method calls. Omitting the entire list applies all defaults when all
+  parameters have them. Otherwise a bare name retains its family meaning
+  where allowed (§7.3), and is invalid where a specialization is required.
+  For a bare enum qualifier (§6.10.1), a variant selected by `use` (§4.4.1)
+  or an enum name as a default pattern (§10.9.1), apply contextual
+  specialization before defaults. An explicit list always uses defaults
+  for omitted slots.
+  There is no inference from call arguments, payloads, or function signatures.
+- **Receiver type parameters** declare fresh names for every position, even
+  defaulted ones. In `func (b *Box<T>) m()`, `T` inherits the corresponding
+  receiver constraint. Receiver arguments must be fresh identifiers, distinct
+  from existing type names and from method type parameters. Constraints,
+  defaults, and partial lists are invalid in the receiver itself.
+- Each distinct list of resolved type arguments produces a separate
+  specialization (monomorphization). A boxed type-list interface value
+  type cannot instantiate a type parameter constrained by a type list,
+  concrete type, `~T` term or family (§7.3); however, for any type-parameter
+  term `A` produced by recursively expanding type-list interfaces in the
+  declared constraint **before** substituting `A = L` (where `A` itself was
+  validly instantiated with `L`, as in `struct Pair<T Empty, U T = T>`,
+  `struct Triple<T, U T = T, V U = U>`, or a generic type-list interface such
+  as `interface Wrap<X> { X }` or `interface OrString<X> { X | string }`),
+  substituting `L` for `A` matches `L` identically (in addition to `L`'s
+  members), preserving reflexivity (`T` satisfies `T` and `OrString<T>`).
 - Generic bodies are checked once, universally: every operation must be valid
   for every type the constraint admits (§9.2). `==`/`!=` are always available.
-  Explicit casts to fixed buffers (§7.5) are selected once in the generic body
-  using the declared static types.
+  Resolve names, complete omitted arguments, choose implicit conversions,
+  array/string `+` interpretations (§9.3.3) and explicit casts to optionals,
+  boxed type lists, or fixed buffers (§7.5), and select `try` rules **in the generic body** using the declared
+  static types. Specialization substitutes types into those decisions. It
+  cannot introduce or remove a conversion or change which return rule
+  applies because two types now coincide.
+
+For example, `Pair<int>` below denotes `Pair<int, int>`. The call
+`identity(1)` uses the declared default even if its result is assigned to
+`any`. The call `identity("x")` fails because the parameter then has type
+`int`. Write `identity<string>("x")` to select another specialization.
+
+```ocean
+struct Pair<T, U = T> { Left T; Right U; }
+func identity<T = int>(x T) T { return x; }
+```
+
+Declarations with `<T = int, U>`, `<T = U, U = int>` or `<T Error = int>`
+are invalid, respectively for a missing trailing default, a forward
+reference and an unsatisfied constraint.
 
 ### 6.16 `const`
 
@@ -2119,12 +2552,42 @@ regardless of their runtime length expressions (so `buffer<T, n>` and
 `buffer<T, N>` and unsized `buffer<T>`. Defined types are identical only to themselves.
 An empty `interface{}` is identical to `any`.
 
+For anonymous method interfaces, compare the method sets by name
+(including the package for unexported names) and signature (§6.11),
+ignoring method order and renaming method type
+parameters positionally. **Identity** additionally requires defaults
+at the same positions with identical resolved types after this renaming.
+Satisfaction and identity are separate checks. For example,
+`interface { F<T = int>() T; }` and `interface { F<T = string>() T; }`
+satisfy each other but are distinct types. They cannot share a payload
+binding across alternative patterns (§10.9.1). Calls through either
+interface use its own defaults.
+
+Anonymous boxed type-list interfaces (`interface { ... }`, §6.11) and inline
+boxed type lists (`T1 | T2`, §7.3, including synthesized boxed type-list
+results) are identical to each other iff, after recursively expanding any
+non-`~` boxed type-list interface terms in source order (without expanding
+type parameters into their constraints, deduplicating, or reordering), they
+have the same number of terms and identical term types and `~` flags at every
+position. Named boxed type-list interfaces follow the named-declaration rule
+above and remain distinct from anonymous/inline lists and from other named
+declarations with the same terms (while an anonymous `interface { Num }`
+expands `Num` and is therefore identical to `interface { i16 | i32 }` and
+`i16 | i32` when `interface Num { i16 | i32 }`). Single-term `interface { M }`
+naming a method-only interface `M` is an anonymous method interface (§6.11)
+and follows the method-interface rule above.
+
 ### 7.2 Assignability (implicit conversion)
 
 A value of type `A` is assignable to destination `D` (in declarations,
-assignments, arguments, returns, composite elements, `+=` operands) if:
+assignments, arguments, returns, composite elements, map keys, switch
+cases, contextually typed ternary branches (§9.11), match arm results
+and the element or collection selected in §9.3.3) under any of the rules
+below.
+Resolve aliases first. In numeric and collection rules a distinct definition
+does not stand for its underlying type (§6.14).
 
-1. `A` and `D` are identical (after alias resolution), or
+1. `A` and `D` are identical, or
 2. both are integer types and every value of `A` fits in `D`: same signedness
    with `width(D) ≥ width(A)`, or `A` unsigned, `D` signed and
    `width(D) > width(A)` (e.g. `u8`→`i16`, `i8`→`i32`; not `int`→`i8`, not
@@ -2133,33 +2596,52 @@ assignments, arguments, returns, composite elements, `+=` operands) if:
    `bf16` to `f32`, `float`, `f80` and `f128`, `f32` to `float`, `f80` and
    `f128`, `float` to `f80` and `f128`, and `f80` to `f128` (`f16` and `bf16`
    do not convert implicitly to each other), or
-4. `D` is `any`, or `D` is an interface `A` satisfies, or `A` is itself an
-   interface/`any` and `D` is an interface, or
-5. `A` is `null` and `D` (or its underlying type) is an interface, `any`,
-   `Optional<T>`, or union, or
+4. `D` is an empty method-only interface (including `any`), or `D` is a
+   non-empty method-only interface `A` satisfies (where a boxed type-list
+   source `A` satisfies `D` iff every expanded term of `A` is an exact non-`~`
+   term statically satisfying `D` in the converting package; this preserves
+   already-established implementations from `A`'s method-only interface terms
+   without a fresh runtime visibility check, §6.11), or `A` is itself a
+   method-only interface/`any` and `D` is a method-only interface (checked at
+   runtime if `A` does not statically widen to `D`, §6.11), or
+5. `A` is `null` and the underlying type of `D` is an interface
+   (including `any` and boxed type-list interfaces), or
 6. `D` is `*void` and `A` is a mutable pointer, mutable unsized buffer, or
    `extern func` type (§6.13); or `D` is `*const void` and `A` is any pointer
    (mutable or `const`), unsized buffer (mutable or `const`), or `extern func`
    type; or `A` is `*T` and `D` is `*const T`, or `A` is `buffer<T>` and `D` is
    `buffer<const T>` (§6.4), or
-7. `D` is a type list / type-set interface `A` belongs to (§7.3), or
-8. `D` is a generic family (bare generic struct name `Box`, `buffer`,
-   `buffer<T>`, `array<T>`) that `A` belongs to (§7.3; sized-to-unsized
-   `buffer<T, N>` / `buffer<T, n>` conversions remain subject to rule 11's
-   addressability and read-only restrictions), or
+7. `D` is a boxed type-list interface `A` belongs to (§7.3), or
+8. `D` is a generic family (e.g. `Box` with a required parameter, `buffer`,
+   `buffer<T>`, `array<T>`) that `A` belongs to (§7.3; `mixed []I` follows
+   rule 10; sized-to-unsized `buffer<T, N>` / `buffer<T, n>` conversions remain
+   subject to rule 11's addressability and read-only restrictions), or
 9. `A` and `D` are `string` and `[]i8` (either direction; copies), or
 10. buffers and fixed arrays of the same kind with identical element types and
     equal static lengths (or recursive length erasure to `array<…>` from fixed
     or runtime-sized dimensions, such as `[2][2]int` → `array<array<int>>`,
-    `[2][n]int` → `array<array<int>>`, and `[N]T` / `[n]T` → `array<any>`); or dynamic arrays where either the
-    element types are identical, `[]C` → `[]I` / `mixed []I` (when `C` satisfies
-    `I`), `[]I1` → `[]I2` (interface element types), or `[]I` → `mixed []I`.
-    (`[]i8` is **not** assignable to `[]i32`.)
+    `[2][n]int` → `array<array<int>>`, and `[N]T` / `[n]T` → `array<any>`); or dynamic arrays where either:
+    `[]C` → `[]I` / `mixed []I` (when `I` is any interface—method-only or
+    boxed type-list, including `any`—`C` is not an interface, and `C` is
+    assignable to `I` under rule 4 or §7.3); or `[]I1` / `mixed []I1` →
+    `[]I2` / `mixed []I2` when either (a) `I2` is a method-only interface
+    and `I1` is a method-only interface or a boxed type-list interface
+    assignable to `I2` under rule 4 (performing a per-element runtime
+    conformance check whenever `I1` is a method-only interface that does
+    not statically widen to `I2`, §6.11), or (b) `I2` is a boxed type-list
+    interface and `I1` (method-only or boxed type-list) belongs to `I2`
+    under §7.3 (direct membership for method-only `I1`, or set inclusion
+    for boxed type-list `I1`). Whenever a `mixed []I1` source converts to a
+    homogeneous `[]I2` destination, a runtime homogeneity check verifies
+    that all elements share one concrete dynamic type (trapping on
+    mismatch, §6.6, §13.4). (`[]i8` is **not** assignable to `[]i32`, and
+    `[]any` or `[]Big` does not convert to `[]Small` when `Small` is a
+    boxed type-list interface not covering its terms.)
 11. A fixed or runtime-sized array (`[N]T` or `[n]T`) is assignable to
     `array<T>` (including recursively across nested array dimensions). Any
     destination whose type has runtime array dimensions (including local
     variables, struct fields, pointer dereferences `*p`, indexed array
-    elements `cells[i]`, and expression destinations such as ternary
+    elements `cells[i]`, and expression destinations such as ternary/match
     branches) accepts the array shapes specified in §8, adopting the supplied
     length at each runtime dimension. An unsized-buffer destination (`buffer<T>`
     or `buffer<const T>`) accepts a sized buffer with identical element type `T`
@@ -2170,6 +2652,34 @@ assignments, arguments, returns, composite elements, `+=` operands) if:
     field, or enum payload, §6.4, §6.7, §6.10, §6.16) converts only to
     `buffer<const T>`; non-addressable fixed-buffer rvalues, map entries, and
     unaddressable packed fields are rejected (§6.7.4, §6.8, §6.9, §9.9).
+12. `D` is a built-in optional or a type parameter guaranteed to be one,
+    and the conversion is permitted by §7.2.1.
+
+**Type parameters.** When `A` or `D` contains a type parameter and rule 12
+does not apply, `A` is assignable to `D` iff every admitted substitution
+pair `(a, d)` — choosing one identical admitted type (including any
+admitted interface type) for occurrences of the
+same type parameter, and respecting `~T` so distinct defined types never
+satisfy an exact or mismatched underlying type — is assignable under rules
+1–11 (and §6.4 for adding `const` on pointers and buffers, with no optional
+conversion; for boxed type-list destinations—and for dynamic-array conversions
+under rule 10 into `[]I` or `mixed []I` where `I` is a boxed type-list
+interface—element conversion into the boxed type list uses §7.3's generic-body
+rule, selecting direct membership or one uniform widening target once in the
+generic body rather than choosing a different target per substitution; ordinary
+assignment to a method interface under rules 4 and 10 checks every
+admitted substitution, so `T E1 | E2` is assignable to `Error` when both
+`E1` and `E2` satisfy `Error`, even though `T` contributes no methods for
+direct calls, constraints or `try` propagation under §6.11). For
+example, with `T i8 | i16`, `T` is assignable to `int`
+(rule 2); with `U float | f128`, `float` is assignable to `U` (rules 1 and
+3); with `V i8`, `i8` is assignable to `V` (rule 1). A method-interface
+constraint term such as `any` or `Error` admits arbitrary implementing
+types rather than only the boxed interface type itself, so `float` is not
+assignable to `U f128 | any`. With `T ~int`, neither
+`T → int` nor `int → T` holds because `~int` admits defined types. A type
+parameter `D` admitting both optional and non-optional types rejects `null`
+(§7.2.1).
 
 Converting an already-typed `float` (`f64`) value to `f32` requires an
 explicit cast. A literal can take the destination type, as in
@@ -2180,19 +2690,108 @@ of a defined type. For example, given `type Count int;`, assigning
 `boxed: any = 5->Count;` stores a `Count` that can be recovered with
 `boxed.(Count)`.
 
-Integer **literal** values (an integer literal, optionally negated) are
-additionally assignable to any integer type whose range contains the value, and
-to any floating type (they become float literals). Literals out of range are an
-error ("integer literal is out of range"). An integer literal of any width
-becomes a float rounded once, to nearest-even, directly to the destination width.
-A literal too large for that width becomes infinity with a warning ("integer
-literal is out of range for `f16`/`bf16`/`f32`/`f64` and becomes infinity; cast it with
-`->f64` if that is intended"); this also applies to an explicit `->f32` cast.
-An explicit `->f64` (or `->float`) cast suppresses the warning. An untyped
-literal does not convert to a defined type.
+Integer and character **literal** values (including optionally negated
+integer literals) are additionally assignable to any built-in integer type
+whose range contains the value, to any built-in floating type (they become
+float literals), and to any built-in `complex<U>` type (converting to its
+floating part type `U` with a zero imaginary part, §6.2.2). Literals out
+of range for an integer type are an error ("integer literal is out of
+range"). An integer or character literal of any width becomes a float (or
+complex real part) rounded once, to nearest-even, directly to the
+destination floating width. A literal too large for that width becomes
+infinity with a warning ("integer literal is out of range for
+`f16`/`bf16`/`f32`/`f64` and becomes infinity; cast it with `->f64` if
+that is intended"); this also applies to an explicit `->f32` cast (or
+complex cast with non-`f64` part type). An explicit `->f64` (or `->float`
+or `->complex128`) cast suppresses the warning. An untyped literal does
+not convert to a defined type.
 
 An `any` value is **not** implicitly assignable to an array, dynamic array, or
 map destination; use an assertion.
+
+#### 7.2.1 Implicit optional wrapping
+
+Where a value must be assignable to `Optional<T>`, including a function
+result, apply the following rules in order.
+
+1. A literal `null` denotes `none`. An expression already of the destination
+   type retains its tag and payload. Resolve a leading dot or a bare
+   qualifier naming the built-in optional against that outer optional
+   only (§6.10.1). Check contextual ternaries and matches against the
+   destination (§9.11, §10.9.3) before considering a wrapper.
+2. Otherwise check the source as a single argument to
+   `Optional<T>.value`, using `T` for literal typing and ordinary implicit
+   conversions. For a bare generic qualifier naming a different enum,
+   take the specialization from `T` if it names that enum, otherwise
+   apply §6.15. The same rule applies to the qualifier retained by a
+   `use` binding. Look through at most this one optional layer. Disable
+   further implicit wrapping for that same argument.
+   Success constructs one present value, evaluating the source once.
+   Failure is a compile-time error. A typed null interface, for instance,
+   can be a present interface value.
+
+For an `Optional<Result<int>>` return type, `return Result.error("bad");`
+constructs a present `Result<int, string>` holding an error. So does
+`return error("bad");` after `use Result.error;`. A leading dot still
+selects from the outer optional, so `return .error("bad");` is invalid.
+The explicit form is `return .value(.error("bad"));`.
+
+Apply these rules independently at each destination, including each
+parameter, field and explicit payload slot. No wrapping is inferred in
+the absence of a destination. Only the selected branch or arm is converted
+at runtime. This rule does not unwrap or map an optional,
+change equality or constraint satisfaction, or insert a `Result` constructor.
+
+```ocean
+n: Optional<int> = 3;                  // value(3)
+a: Optional<int> = null;               // none
+b: Optional<Optional<int>> = a;        // value(none)
+c: Optional<Optional<int>> = null;     // none
+d: Optional<Optional<int>> = .value(3); // value(value(3))
+e: Optional<any> = .value(null);       // present null interface
+```
+
+In generic code (§6.15), select one rule for every admitted substitution.
+Preserve the tag by identity when the constraints guarantee the exact
+destination type, as in `func keep<T Optional<int>>(x T) Optional<int>
+{ return x; }`. Otherwise wrapping requires that the argument conversion
+to the payload type be valid for every substitution. If neither rule
+works uniformly, reject the assignment. In particular, a parameter of
+type `T` with `T Optional<int> | int` cannot be returned as `Optional<int>`.
+
+For **assignment to a type parameter** `D`, apply these optional rules
+only if every admitted `D` is a built-in optional after alias resolution.
+Check the same choice (identity, absence or one wrapper) against every
+admitted source and destination pair, respecting shared parameters.
+For wrapping, determine numeric literal typing once over the full
+set of possible payload types (§7.4), then check the conversion against
+each corresponding payload type. For example, returning `Optional<int>` as
+`D Optional<int> | Optional<Optional<int>>` is invalid. Identity alone
+cannot handle the second destination and wrapping cannot handle the
+first. If `D` also admits non-optionals, only ordinary rules that work
+uniformly without optional conversions apply, such as returning a value
+already of type `D`. In particular, converting `null` to `none` belongs
+only to rule 12 of §7.2. A parameter admitting both optional and
+non-optional types cannot accept `null` by combining rules 5 and 12.
+
+A type parameter supplies no enum lookup context (§6.10.1) or composite
+literal type (§9.6), even with a single exact optional constraint.
+Type `{…}` standalone before checking its conversion to `D`.
+For example, in `func makeOpt<D Optional<[]int>>() D`, returning
+`{1, 2}` fails because the inferred `[2]int` cannot supply `[]int`.
+Returning `[]int{1, 2}` succeeds. These assignment rules do not change
+the declared result signature used for `try` (§9.12).
+
+For `func wrap<T>(x T) Optional<any> { return x; }`, the constraint does
+not guarantee identity, but every `T` can be boxed in `any`. Thus
+`wrap<Optional<any>>(null)` returns a present value containing a boxed
+absent optional. The same wrapping occurs in
+`func put<U, D Optional<any>>(x U) D { return x; }` even when `U` and
+`D` are both instantiated with `Optional<any>`.
+
+Initializing `Optional<Optional<int>>` directly with `3` would require
+two implicit wrappers and is invalid. A bare `return;` never supplies a
+value for implicit wrapping (§10.10).
 
 ### 7.3 Constraints, type lists, and families
 
@@ -2205,17 +2804,27 @@ A constraint is a union of terms `T1 | T2 | ~T3`.
 - A term naming a type-list interface expands to its terms; a term naming a
   method interface requires satisfying that interface.
 - **Families** (directional; a family value does not satisfy a concrete type):
-  - A bare generic struct/enum name `Box` admits every specialization; `Box<int>`
-    admits only that one; `Box<Box>` admits `Box<Box<int>>` etc.
+  - A bare generic struct or enum name with required parameters admits
+    every specialization. For `Box<T>`, `Box<int>` admits only that one
+    specialization and `Box<Box>` admits `Box<Box<int>>`, etc. For
+    `Box<T = int>`, bare `Box` denotes `Box<int>` even in a constraint.
   - `buffer` admits any buffer; `buffer<T>` admits buffers of element `T` of any length.
   - `array<T>` admits arrays of `T` of any length; `array<any>` any array. Not
     dynamic arrays or buffers.
-  - `mixed []I` as a constraint admits `mixed []I`, homogeneous `[]I`, and `[]C`
-    where `C` satisfies `I`.
+  - `mixed []I` as a constraint admits `mixed []I`, homogeneous `[]I`, and
+    any dynamic array `[]E` or `mixed []E` whose element type `E` statically
+    satisfies `I` as a constraint (without runtime conformance checks,
+    boxed type-list rule-4 conversions into non-empty method-only `I`, or
+    numeric widening).
 - Type arguments do not undergo numeric conversion: `Box<i8>` does not satisfy `Box<int>`.
 - A type list may be used directly as a parameter or result type
   (`func f(x, y int | float) int | float`). Such a value is boxed; operations
-  dispatch on its runtime type. Comparisons have type `bool`. The static type
+  dispatch on its runtime type. These rules also govern binary operations
+  where one operand is a boxed type-list value and the other is or contains
+  a type parameter (§9.2), except that `+` and `+=` where either operand's
+  static type is a fixed or dynamic array (including parameterized array
+  types such as `[]T` or `[N]T`) or `string` always follow §9.3.3 without
+  falling through to runtime type-list dispatch. Comparisons have type `bool`. The static type
   of any other operation is the §9.2 result when that result is identical for
   every admitted pair of members (so
   for `a varuint(4) | varuint(8)` and `b varuint(16)`, `a + b` is `varuint(16)`);
@@ -2223,30 +2832,247 @@ A constraint is a union of terms `T1 | T2 | ~T3`.
   pair results, so every runtime value is one of its terms
   (`varuint(4) | varint(8)` plus `varuint(16)` has type `varuint(16)|varint(17)`:
   a `varuint(4)` operand gives a `varuint(16)`, a `varint(8)` operand a
-  `varint(17)`). A pair
-  result that cannot be written as a type-list term (for example a defined
-  type or an array) makes the result `any`. A narrower numeric argument is widened to the
-  first listed term it fits (e.g. an `i8` literal/value to `int`; `f32` to `float`).
-- A set fits another set only if every term of the first is covered by the second.
+  `varint(17)`). When the distinct pair results are unbounded (for example from
+  a `~T` or family term) or include a type that cannot appear as a type-list
+  term (such as a runtime-sized array `[n]T` or a parameter-dependent dynamic
+  array, §6.6), the result is `any`. When at least one operand is a
+  boxed type-list value and either operand's static type is or contains a
+  type parameter, check validity across all admitted substitutions (binding
+  every occurrence of the same type parameter to one identical admitted
+  type, including any admitted interface type) and choose the non-comparison
+  static result type in this order:
+  (1) one identical parameter-free concrete type if every admitted
+  substitution produces that concrete type; (2) the non-boxed operand's
+  declared static type if only one operand is a boxed type-list value and,
+  for every admitted substitution of the type parameters, every runtime
+  member of the boxed operand produces that same substituted type (yielding
+  unboxed `*T` for `p + n` with `p: *T`, `n: i32 | int`, and `T` for
+  `x + u` with `T i16 | i32`, `x: T`, `u: i8 | i16`); (3) otherwise, a
+  boxed type list of the distinct pair results across all admitted
+  substitutions, or `any` if that set is unbounded or includes a type that
+  cannot appear as a type-list term (such as a runtime-sized array `[n]T` or a
+  parameter-dependent dynamic array, §6.6). In either case, order the terms
+  of a synthesized boxed type list deterministically by iterating the left
+  operand's expanded terms in source order as the outer loop and the right
+  operand's expanded terms in source order as the inner loop (expanding
+  each type parameter by its declared constraint terms in source order and
+  skipping pairs with conflicting substitutions for the same type
+  parameter), keeping each distinct pair result at its first occurrence.
+  When assigning a typed value `A` that is not itself a boxed type-list
+  value to a boxed type-list destination `D` (expanding named type-list
+  interfaces in source order without expanding type parameters into
+  separate terms): (1) direct membership takes precedence over numeric
+  widening—if `A` (or every admitted type of `A`) is directly accepted by
+  `D`'s terms without numeric widening across all admitted substitutions
+  (respecting shared type parameters and `~T`), box `A` as its own concrete
+  type (so assigning `i8` to `int | i8` boxes `i8`); (2) otherwise, choose
+  numeric widening once in the generic body (§6.15) to the first exact
+  (non-`~`) listed term `U` of `D` (either a concrete built-in integer or
+  floating type, or a type parameter admitting only built-in integer or
+  floating types) such that every admitted substitution pair `(a, u)` is
+  either identical or widens between built-in integer types or between
+  built-in floating types (rules 1, 2 or 3 of §7.2; e.g. an `i8` value to
+  `int`; `f32` to `float`; `T f16 | f32` to `f32 | float` selects `f32`,
+  and `f32` to `T | f128` with `T f32 | float` selects `T`; `i8` to
+  `T | int` with `T u8 | i16` or `T i8 | string` widens to `int` even when
+  `T` is `i16` or `i8`, whereas `T i16 | i32` widens to `T`, and
+  `T i8 | f32` to `i16 | float` is rejected because no single term accepts
+  both). Assigning one boxed type-list value to another follows the
+  set-inclusion rule below without numeric widening, preserving its
+  runtime dynamic type (so `f16 | f32` is not implicitly assignable to
+  `f32 | float`). For untyped numeric and character literals see §7.4.
+- A set fits another set only if every term of the first is covered by the
+  second. This applies to boxed type-list assignability (§7.2 rule 7),
+  widening union conversions (§7.5) and one type parameter's constraint
+  satisfying another type parameter's constraint (§6.15); narrowing
+  `Union → Union` and numeric union conversions follow §7.5. A boxed
+  type-list interface value type itself cannot instantiate a type parameter
+  constrained by a type list, concrete type, `~T` term or family—it can
+  instantiate only an unconstrained type parameter (or empty method-only
+  interface constraint such as `any`, §6.11), or a constraint whose
+  expansion (recursively expanding type-list interfaces in the declared
+  constraint **before** substituting type arguments) yields a type-parameter
+  term `A` whose substituted type is that same boxed type-list interface
+  (§6.15).
 
 ### 7.4 Untyped literals and default types
 
 Integer literals and character literals are untyped: they take the type demanded
 by context when the value fits (§7.2), and otherwise default to `int` (or the
 `uint`, `varuint(k)`, or `varint(k)` type given in §2.5 when the value is
-outside the `int` range). In a binary operation with a typed integer operand, the
-literal takes the other operand's type if it fits. For example,
-`y: i8 = -2;` and `z: u32 = 531;` use the stated integer types.
+outside the `int` range). For example, `y: i8 = -2;` and `z: u32 = 531;` use
+the stated integer types. In a non-assigning binary operation with a typed
+built-in integer or floating operand (or a built-in `complex<U>` operand in
+`+`, `-`, `*` or `/`, §6.2.2), a direct integer or character literal takes
+the other operand's type if it fits (§7.2), and otherwise takes its default
+type (§2.5). When the other operand is a type parameter `T`, choose this
+rule once in the generic body (§6.15): `T` supplies `T` if every type
+admitted by `T` is a built-in integer or floating type (or also a built-in
+`complex<U>` type in `+`, `-`, `*` or `/`) accepting that literal (§6.2.2,
+§7.2); otherwise determine the literal's default type once before checking
+the binary operation for every admitted type of `T` (§9.2). Thus with
+`T i8 | i16` and `x: T`, `x + 10` types `10` as `T` (producing `T`),
+whereas `x + 128` defaults `128` to `int` once (producing `int` even when
+`T` is `i16`). With `T u8 | f32`, `x + 1` types `1` as `T`.
 
-A floating-point literal, optionally negated, takes type `f32` (or `f16`,
-`bf16`) in an initializer, assignment, compound assignment, argument, return,
-or composite element that expects that type; one out of its range is an
-error. Otherwise it defaults to `float`. String literals
-are `string`.
+For a **boxed type-list destination** (§7.3, including named type-list
+interfaces and `Optional<L>` payloads where `L` is a boxed type list,
+§7.2.1), inspect its expanded terms in source order (expanding named
+type-list interfaces without expanding a type parameter into its separate
+constraint terms):
+
+- An integer or character literal takes the first exact (non-`~`) listed
+  term that is a built-in integer, floating or `complex<U>` type accepting
+  that literal (§6.2.2, §7.2), or a type parameter `T` (or parameterized
+  `complex<V>`) whose every admitted type is a built-in integer,
+  floating or `complex<U>` type accepting that literal (using the selected
+  type at specialization). If no exact term matches, determine its default
+  type once (§2.5) and check §7.2/§7.3 assignability.
+- A floating literal takes the first exact (non-`~`) listed term that is a
+  built-in floating or `complex<U>` type (rounding and range-checking
+  directly at its precision, or `U` for `complex<U>`, §2.6, §6.2.2), or a
+  type parameter `T` (or parameterized `complex<V>`) whose every admitted
+  type is a built-in floating or `complex<U>` type (checking
+  range across all admitted types in the generic body and rounding at
+  specialization). If no exact term matches, default the literal to
+  `float` once and check §7.2/§7.3 assignability.
+- In non-assigning binary operations, compound assignments (§9.2) and
+  non-optional casts (§7.5), a boxed type-list target or operand does not
+  supply its term types to a direct numeric or character literal: the
+  literal takes its default type (§2.5 or `float`) before §7.3, §7.5 or
+  §9.2 checks the operation.
+
+When assigning a direct numeric literal to a type parameter `T` (including
+a compound assignment target, §9.2), use the set of all types admitted by
+`T` as the possible destinations. When assigning or casting a direct
+numeric literal to `Optional<T>` (where `T` is a type parameter) or to a
+type parameter guaranteed to be a built-in optional (§7.2.1, §7.5), use
+the set of all admitted payload types as the possible destinations. (For
+any other `Optional<U>` where `U` is not a bare type parameter—including
+concrete types, parameterized `complex<V>` and boxed type lists—apply the
+assignment rules for `U` directly, without further implicit wrapping,
+§7.2.1.)
+
+- An integer or character literal takes the selected destination type when
+  every possible destination is a built-in integer, floating or
+  `complex<U>` type accepting that literal (§6.2.2, §7.2). Otherwise
+  determine its default type once.
+- A floating literal takes the selected destination type when every
+  possible destination is a built-in floating or `complex<U>` type. Check
+  range for all of them (against `U` for `complex<U>`). Otherwise default
+  the literal to `float` once.
+- In either default case check the resulting typed value for ordinary
+  assignment to every possible destination (without further implicit
+  optional wrapping when checking optional payloads, §7.2.1). For
+  `T u8 | string`, assigning `100` to `T` or `Optional<T>` defaults `100`
+  to `int` and fails. For `Optional<complex<f128>>`, `0.1` rounds
+  directly to `f128` as the real part. For `D Optional<f32> | Optional<f128>`,
+  `0.1` uses the selected precision. For `D Optional<f128> | Optional<any>`,
+  it defaults to `float` and is widened or boxed. Replacing `f128` in the
+  latter constraint with `f32` makes the conversion invalid.
+
+For a floating-point literal, including an optionally negated literal
+inside parentheses, select the type before rounding or checking range.
+In every context below, including generic specialization, apply the
+selected type's rounding procedure (§2.6). Parentheses preserve these
+contexts.
+
+- In an assignment destination (§7.2), use the expected built-in floating
+  type (`f16`, `bf16`, `f32`, `float`, `f80` or `f128`, subject to §6.2),
+  the real part type `U` of a built-in `complex<U>` destination
+  (promoting with a zero imaginary part, §6.2.2, including when `U` is a
+  type parameter), or the first matching exact listed floating,
+  `complex<U>` or floating/complex-constrained type-parameter term of a
+  boxed type-list destination (§7.3).
+  This includes map keys, switch cases, match arms and optional payloads,
+  including the payload conversion in §7.5 case 3. Thus `m[0.1]` for
+  `map[f128]int` rounds the key directly to binary128, and `0.1` assigned
+  to `f16 | f32` rounds directly to `f16`. If a destination
+  type parameter admits only built-in floating or `complex<U>` types,
+  check range for all of them and use the selected type at specialization.
+  For example, returning `1.00048828125000000001` as `Optional<T>` with
+  `T f16 | f32` gives a present `1.0` for `f16`. The intermediate binary64
+  value is exactly halfway between adjacent binary16 values.
+  A defined floating or complex type still requires explicit conversion (§6.14).
+- As the direct operand of a cast to a concrete floating type or a
+  `complex<U>` type (where `U` is a concrete floating type or a type
+  parameter admitting only valid complex part types, §6.2.2), use the
+  precision of the target (or its real part type `U`, checking range for
+  every admitted type of `U` and rounding at specialization), following
+  aliases and definitions to the underlying type. For `type Wide f128;`,
+  `0.1 -> Wide` rounds directly to binary128, and for `T f16 | f32`,
+  `1.00048828125000000001 -> (complex<T>)` rounds directly to `f16` when
+  `T` is `f16`. Both `(-0.1) -> f128` and `-0.1 -> f128` give the same
+  result (§3.4). With `type Narrow f32;`, `1e300 -> Narrow` is out of
+  range.
+- A direct cast to a type parameter, as in `0.1 -> T`, follows the
+  optional cast rules (§7.5) if the parameter guarantees a built-in
+  optional. Otherwise it first types the literal as `float` and then
+  performs the cast, even if the constraint admits only floating types.
+  For `T f32 | f128`, the `f128` specialization therefore widens a
+  binary64 value. A direct return of
+  `0.1` to a result of type `T` uses the assignment rule above.
+- For a direct floating literal on the right of a compound assignment
+  (§9.2), apply the same literal typing, range and rounding rules as for
+  assignment to the target, except that a boxed type-list target does not
+  supply its term types (the literal defaults to `float`). This includes
+  type parameters admitting only built-in floating or `complex<U>` types.
+  For instance, `x += 0.5;` is valid for `x: T` with `T f32 | f128`.
+- In non-assigning numeric binary operations, including comparisons,
+  a typed built-in floating operand supplies its type to a direct
+  floating literal on the other side. In `+`, `-`, `*` and `/`, a
+  built-in `complex<U>` operand likewise supplies its real part type `U`
+  and promotes the literal with a zero imaginary part (§6.2.2). A type
+  parameter `T` supplies `T` if it admits only built-in floating types,
+  or only built-in floating and `complex<U>` types in `+`, `-`, `*` and
+  `/`. Choose this rule in the generic body, check range for every
+  admitted type and apply §2.6 at specialization (§6.15). Thus for `x: T`
+  with `T f32 | f128`, `x == 0.1` compares at the precision of `T`,
+  and `x + 1e400` fails the range check for `f32`. With `T f80 | f128`
+  on an x86 target, `x + 1e400` is valid.
+- In the absence of these contexts the literal defaults to `float`.
+
+String literals are `string`.
 
 ### 7.5 Explicit conversions (`x->T`)
 
-`x->T` is valid when any of the following hold:
+For a built-in optional destination, including a type parameter admitting
+only built-in optionals, use **Casts to an optional** below. Select one
+case for all possible destinations in the generic body (§6.15). For a
+parameter admitting both optional and non-optional types, require one
+ordinary rule valid uniformly without using optional wrapping or
+constructing `none`. Specialization cannot switch rules. For instance,
+given `type N Optional<any>;`, a cast from `N` to `D` with
+`D Optional<any>` preserves the tag by case 2. With
+`D Optional<any> | any` the cast is invalid. Representation conversion
+cannot handle every destination.
+
+For destinations outside **Casts to an optional**, first type a direct
+untyped numeric or character literal operand (preserving parentheses and
+unary `-`, §7.2, §7.4) by following aliases and definitions of `T` to its
+underlying type `U`:
+
+- an integer or character literal takes `U` when `U` is a concrete built-in
+  integer type accepting it (§7.2), converts directly to `U` when `U` is a
+  concrete built-in floating type (§7.2), or produces a value of type `U`
+  (`complex<V>`) with the literal converted directly to `V` as the real
+  part and zero imaginary part when `U` is a built-in `complex<V>` type
+  (§6.2.2, including when `V` is a type parameter);
+- a floating literal takes `U` directly when `U` is a concrete built-in
+  floating type, or produces a value of type `U` (`complex<V>`) with the
+  literal rounded directly to `V` as the real part (checking range across
+  all admitted types of `V`, §7.4) and zero imaginary part when `U` is a
+  built-in `complex<V>` type (including when `V` is a type parameter);
+- for every other non-optional target (including an integer target too
+  narrow for the literal such as `300 -> u8`, boxed type lists, interfaces
+  and `any`, non-optional type parameters, and pointers), default the
+  literal once (§2.5 or `float`) before checking convertibility below. For
+  example, `100 -> SmallInt` and `0.1 -> SmallFloat` fail for
+  `SmallInt { i8 | i16 }` and `SmallFloat { f16 | f32 }`, while
+  `100 -> SmallAny` (`i8 | any`) boxes `int` and `0.1 -> SmallFloatAny`
+  (`f16 | any`) boxes `float`.
+
+The ordinary rules allow `x->T` when any of the following hold:
 
 - `x` is assignable to `T` (excluding casts whose target has a runtime array
   length `[n]U` or runtime buffer length `buffer<U, n>`, and fixed-buffer
@@ -2262,18 +3088,21 @@ are `string`.
   arrays, or sized buffers) contains a `@private` field inaccessible to the
   converting package (converting directly between a defined type `type D S;`
   and its identical underlying type `S` remains allowed);
-- both are numeric or `bool`:
+- both are real numeric (integer or floating) or `bool`:
   - int → int: truncate or sign/zero-extend according to the **source** signedness;
   - float → int: truncate toward zero, **saturating** on `NaN` (yields `0`),
     `±Inf`, and out-of-range values to the destination type's minimum/maximum;
   - int → float: nearest representable value;
   - float → float: round to nearest;
-  - number → `bool`: `true` iff the value is nonzero;
-  - `bool` → number: 0 or 1;
+  - real → `bool`: `true` iff the value is nonzero;
+  - `bool` → real: 0 or 1;
+- real or complex → `complex<V>` (following definitions to the underlying
+  type, §6.2.2): part by part, or with a zero imaginary part (`complex<V>`
+  does not convert to real types or to/from `bool`);
 - both are raw pointers or buffers, where the destination is a raw pointer,
   unsized buffer (`buffer<U>` / `buffer<const U>`), or `extern func` type
   (sized buffer targets `buffer<U, N>` and `buffer<U, n>` are governed
-  exclusively by bullet 6 below):
+  exclusively by bullet 7 below):
   reinterpretation of address (except between any pointer or buffer whose
   pointee/element type, ignoring `const` and following defined types to their
   underlying type, is `string`—`*string`, `*const string`, `buffer<string>`,
@@ -2378,18 +3207,83 @@ are `string`.
   elements reinterpreted from `p`'s base address as `T` (unchecked as with raw
   buffer casts).
 
-For interfaces and unions:
+**Casts to an optional.** For a destination `Optional<U>`, keep a direct
+`null` or numeric literal untyped until case 3, including character
+literals and optionally negated numbers (§7.4). Parentheses preserve
+literal status. Type every other operand independently of the cast.
+In particular, type a ternary or match without an outer destination
+(§9.11, §10.9.3) and an untyped composite literal standalone (§9.6).
+The cast supplies no enum lookup context (§6.10.1), so
+`.none -> (Optional<int>)` is invalid. After resolving aliases, select
+the first applicable case.
+
+1. Identity preserves the tag and payload.
+2. If the source has the destination as its underlying type (following
+   all intervening definitions), convert the representation and preserve
+   the tag and payload. This case includes identity when checking a
+   constraint covering both the optional and types defined over it.
+3. A direct `null` gives `none`. Otherwise wrap the source as one
+   argument to `Optional<U>.value` (§7.2.1). For remaining literals use
+   §7.4 with the full set of possible payload types before defaulting
+   or rounding. Require an implicit
+   conversion to `U` valid for every admitted substitution, with no
+   further implicit wrapping. Keep an already typed operand's type
+   when determining that conversion.
+4. Otherwise the cast is a compile-time error.
+
+Thus `255 -> (Optional<u8>)` holds a present `u8` and
+`1e400 -> (Optional<f128>)` rounds directly to `f128`.
+`{1, 2} -> (Optional<[]int>)` fails because the standalone literal
+has type `[2]int`, which is not assignable to `[]int`.
+
+With `a: any`, `(c ? null : a) -> (Optional<any>)` wraps an `any`
+value even when `c` is true. The result then holds a present null
+interface. In `o: Optional<any> = c ? null : a;`, the destination
+applies to each branch, so the true branch produces `none`.
+
+For example, given `type N Optional<any>; x: N;`, assignment
+`o: Optional<any> = x;` wraps the boxed `N` as a present value.
+The cast `x->(Optional<any>)` preserves the absent tag of the zero value.
+
+For generic code, select the first case guaranteed for **all** admitted
+substitutions at the point of the cast (§6.15). Rechecking the selected
+conversion at instantiation does not repeat the choice. For example, in
+`func f<T>(x T) Optional<any> { return x->(Optional<any>); }` the cast
+wraps even when `T` is instantiated with `N` or `Optional<any>`. With
+`T ~Optional<any>` the constraint instead guarantees tag-preserving
+representation conversion, including identity for the optional itself.
+With `type M Optional<int>;` and `T M | int`, casting `x: T` to
+`Optional<int>` is invalid. The first alternative would require a
+representation conversion and the second wrapping. No case covers both.
+
+For interfaces and boxed type lists:
 - Unboxing an `any`/interface value to a concrete type (`int`, `float`, `bool`,
-  `string`, structs, etc.) must use type assertions `x.(T)` or type switches
-  `x.(type)` (§9.8, §10.8), **not** `->` casts (e.g. `x->int` is invalid).
-- `->` is permitted for boxing/widening (`concrete → Iface`, `narrow → Wide`),
-  **narrowing interface-to-interface casts (`wide → Narrow`, preserving `null`
-  pass-through and trapping if a non-null dynamic type does not satisfy
-  `Narrow`)**, narrowing `Union → Union` casts (runtime-checked), and numeric
-  union conversions (`(int | float) → numeric`).
+  `string`, structs, etc.)—or converting between a method-only interface and
+  a non-assignable boxed type-list interface (such as `any` to `Num` or
+  `Error | int` to `Error`)—must use type assertions `x.(T)` or type switches
+  `x.(type)` (§9.8, §10.8), **not** `->` casts (e.g. `x->int` and `a->Num`
+  are invalid).
+- `->` is permitted for boxing/widening (`x` assignable to `T` under §7.2
+  rules 4 or 7), **narrowing method-only interface casts (`wide → Narrow`,
+  both method-only interfaces, preserving `null` pass-through and trapping if
+  a non-null dynamic type does not satisfy `Narrow`)**, **boxed type-list
+  casts (`Union → Union`, both boxed type-list interfaces, preserving `null`
+  pass-through and trapping on narrowing if a non-null dynamic value is not a
+  member of the target list)**, and **numeric union conversions** (from a
+  boxed type-list interface whose every expanded term has an underlying
+  built-in integer, floating or `bool` type to a destination whose underlying
+  type is a concrete built-in integer, floating or `bool` type, converting
+  the runtime value under the real-numeric/`bool` rules above and trapping on
+  `null`; `complex<V>` is excluded).
 - Inside generic bodies, `x -> T` is valid only when convertibility holds for
-  all concrete types admitted by the type parameters' constraints (§9.2), and is
-  re-verified at instantiation.
+  all types admitted by the type parameters' constraints (including admitted
+  interface types, §9.2), and is re-verified at instantiation. When a generic
+  cast converts a non-boxed value into a boxed type-list interface `L`, or
+  converts a dynamic array (`[]E` or a parameter-dependent dynamic array, §6.6)
+  into `[]L` or `mixed []L`, element conversion into `L` uses §7.3's
+  generic-body rule (direct membership or one uniform widening target selected
+  once in the generic body, §6.15, §7.2) rather than selecting a different
+  target per substitution.
 
 ### 7.6 Zero values
 
@@ -2405,7 +3299,7 @@ For interfaces and unions:
 | pointer, `*void`, unsized `buffer<T>`, `extern func` | zero address (`0x0`) |
 | interface, `any` | `null` |
 | struct | every field (including value parameters) zero |
-| enum | variant 0 with zero payload (`Optional` → `none`) |
+| enum | variant 0 with zero payload (`Optional` → `none`), or the empty enum value (§6.10) |
 | function (`func`) | uninitialized (calling it panics) |
 
 `zero(T)` produces this value. In the zero value of a struct with value
@@ -2455,55 +3349,55 @@ lengths (`[N * 2 + 1]T`); it is a
 compile-time length (`[0]T` is allowed; `buffer<T, 0>` is an error). A type
 cannot contain its own size: `struct S { b buffer<u8, sizeof(S)>; }` is an
 error. A struct's value parameter is never constant, even when a `const`
-global has its name. Any other expression (including `sizeof` of a type
-parameter) must have integer type and (except when skipped in destination
-dimensions below or inside an unevaluated `sizeof` operand, §3.4, §9.10) is
-evaluated at runtime (once, in source order, for an uninitialized
+global has its name. An expression containing `try` is never a constant
+length, even inside `sizeof` (§9.12). Any other expression (including `sizeof`
+of a type parameter) must have integer type and (except when skipped in
+destination dimensions below or inside an unevaluated `sizeof` operand, §3.4,
+§9.10) is evaluated at runtime (once, in source order, for an uninitialized
 local variable's type, an omitted array field whose type has runtime dimensions
 at any depth in a struct literal after evaluating explicit entries including
 value parameters, the literal's own omitted elements at the outermost static
 dimension of an explicitly typed array literal with inner runtime dimensions
 after evaluating its explicit entries (§9.6; except as the top-level source
 literal of `.data` copy assignment, §10.3), an allocation including
-`new([n]T)`, or a cast after evaluating the source); in declared storage types,
-runtime lengths are permitted only as dimensions of an array type (possibly
-nested, such as `[n]T`, `[2][n]T`, or `[r][c]T`) or a local `buffer<T, n>`, and
-only for local variables and for array fields of structs with value parameters
-(§6.7). Globals, other struct fields, and type declarations require constant
-lengths. A runtime length can also occur as the outermost count of a dynamic-array
-allocation `[n]T` (§3.4, where `T` itself must not contain runtime lengths—use
-`new([n][m]T)` or a local `x: [n][m]T;` instead), as the size of
-`buffer<T, n>` inside a function body (§3.4, §13.2), as an array dimension in
-`new([n]T)` / `new([2][n]int)`
-(§9.10), as a dimension of an explicitly typed array literal (such as
-`[2][n]int{row}`, §9.6), as the outermost length of a buffer/pointer cast
-that supplies a length (`p->[n]T` or `p->buffer<T, n>`, where `p` must be a
-valid buffer or pointer source per §7.5 and `T` itself must not contain runtime
-lengths), or in a `sizeof` type operand (`sizeof([n]T)`, `sizeof([N][n]T)`, or
-`sizeof(buffer<T, n>)`, where length expressions are type-checked as integer
-expressions but never evaluated, §3.4, §6.5, §9.10). In written type syntax
-(declarations, fields, parameters, results, type arguments, `sizeof` type
-operands, and element/key/value/pointee positions), runtime lengths nested
-inside other compound types (such as `*[n]T`, `[][n]T`, `map[K][n]T`, or
-`func([n]T)`) are rejected (use `*array<T>`, `[]array<T>`, etc. instead);
-expressions such as `&x` (for `x: [n]T`) and `new([n]T)` still produce values of
-type `*[n]T` that may be bound with `:=`, dereferenced, or cast to `*array<T>`
-(§7.1, §7.5); `new([n]T)` results may also be passed to `free` (`free(&x)`
-remains a compile error, §9.10, §12).
-Negative constant counts are compile-time errors for arrays and buffers (including
-a bodyless `buffer<T, N>` with negative constant `N`, and constant `buffer<T, 0>`
-in a type or literal; a bodyless `buffer<T, 0>` expression inside a function
-body is runtime-sized and allowed, §3.4, §13.2). A negative runtime length stops the
-program with a runtime error naming the length; a runtime length of `0`
-produces a valid length-`0` array or buffer view (§6.8).
+`new([n]T)`, or a cast after evaluating the source; a failed `try` in a length
+skips the allocation/view creation and any remaining length or initializer
+expressions, §9.12); in declared storage types, runtime lengths are permitted
+only as dimensions of an array type (possibly nested, such as `[n]T`,
+`[2][n]T`, or `[r][c]T`) or a local `buffer<T, n>`, and only for local
+variables and for array fields of structs with value parameters (§6.7).
+Globals, other struct fields, type declarations, and the type form of `sizeof`
+(§3.4) require constant lengths. A runtime length can also occur as the
+outermost count of a dynamic-array allocation `[n]T` (§3.4, where `T` itself
+must not contain runtime lengths—use `new([n][m]T)` or a local `x: [n][m]T;`
+instead), as the size of `buffer<T, n>` inside a function body (§3.4, §13.2),
+as an array dimension in `new([n]T)` / `new([2][n]int)` (§9.10), as a
+dimension of an explicitly typed array literal (such as `[2][n]int{row}`,
+§9.6), or as the outermost length of a buffer/pointer cast that supplies a
+length (`p->[n]T` or `p->buffer<T, n>`, where `p` must be a valid buffer or
+pointer source per §7.5 and `T` itself must not contain runtime lengths). In
+written type syntax (declarations, fields, parameters, results, type arguments,
+`sizeof` type operands, and element/key/value/pointee positions), runtime
+lengths nested inside other compound types (such as `*[n]T`, `[][n]T`,
+`map[K][n]T`, or `func([n]T)`) are rejected (use `*array<T>`, `[]array<T>`,
+etc. instead); expressions such as `&x` (for `x: [n]T`) and `new([n]T)` still
+produce values of type `*[n]T` that may be bound with `:=`, dereferenced, or
+cast to `*array<T>` (§7.1, §7.5); `new([n]T)` results may also be passed to
+`free` (`free(&x)` remains a compile error, §9.10, §12).
+Negative constant counts are compile-time errors for arrays and buffers
+(including a bodyless `buffer<T, N>` with negative constant `N`, and constant
+`buffer<T, 0>` in a type or literal; a bodyless `buffer<T, 0>` expression inside
+a function body is runtime-sized and allowed, §3.4, §13.2). A negative runtime
+length stops the program with a runtime error naming the length; a runtime
+length of `0` produces a valid length-`0` array or buffer view (§6.8).
 
 For **any destination whose type has runtime array dimensions** (including
 initialized or reassigned local variables, struct fields, pointer dereferences
 `*p`, indexed array elements `cells[i]`, and expression destinations such as
-ternary branches), skip the declared runtime length expressions (so any side
-effects in a skipped runtime length do not execute at
-runtime, though the expression is still type-checked). Check each dimension
-from the outside in, recursively through nested array elements.
+ternary/match branches), skip the declared runtime length expressions (so any
+side effects in a skipped runtime length do not execute at runtime, though the
+expression is still type-checked). Check each dimension from the outside in,
+recursively through nested array elements.
 
 - A runtime dimension accepts a statically sized `[N]T`, runtime-sized
   `[m]T` or length-erased `array<T>` source, preserving the supplied
@@ -2539,30 +3433,64 @@ as a constant length.
 
 ### 9.1 Evaluation order
 
-- Operands of binary operators are evaluated left to right, each exactly once;
-  the left value is captured before evaluating the right.
-- `&&` and `||` short-circuit.
-- The callee (and method receiver, if any) is evaluated before any arguments;
-  calling an uninitialized function value (`func`), a zero-valued (`0x0`)
-  `extern func` value, or a `null` interface receiver panics during callee
-  evaluation (§13.4) before arguments run (for allowed deferred calls, this
-  check happens at defer registration, §11.3; `extern func` values cannot be
-  deferred, §6.13). Call arguments are evaluated left to right; array arguments
-  are copied as they are evaluated.
-- For an indexed read (including two-value reads, §9.4), the base is evaluated
-  before the index or key: for arrays, dynamic arrays, strings, and maps, the
-  base value is retained as a snapshot (as `for range` does, §10.6), so
-  mutating, reallocating, reassigning, or freeing the base while evaluating the
-  index/key cannot affect the read (bounds checks and lookups operate on that
-  snapshot); for unsized buffers, runtime-sized buffers, and fixed buffers in
-  stable storage (§11.3), the base address is retained (computing the storage
-  address of a stable fixed-buffer base directly—evaluating subexpressions left
-  to right and bounds-checking any statically sized fixed-array indices—without
-  snapshotting intermediate fixed arrays, so the read sees element writes made
-  while evaluating the index), while for unstable fixed buffers the contents are
-  retained before evaluating the index.
+- Evaluate binary operands once each, left to right, retaining the left
+  value before evaluating the right. Short-circuit operators can skip
+  their right operand. For assignment, apply §10.2's target and value
+  evaluation rules instead.
+- `&&` skips its right operand on false and `||` on true.
+- Evaluate and retain the callee once before evaluating any arguments.
+  For a method, capture the receiver as specified in §9.7 at this point.
+  For a function value, retain its environment (§11.8). Evaluate arguments left to
+  right, copying array arguments as they are evaluated. This order also
+  applies at defer registration (§11.3). A failure in the callee or receiver
+  skips every argument. For instance, `(try f)(i++);` leaves `i` unchanged
+  if `f` is an absent optional function. An uninitialized function value (`func`),
+  a zero-valued (`0x0`) `extern func` value, or a `null` interface receiver
+  causes a panic during callee evaluation (§13.4), before any arguments run.
+  For an allowed deferred call this check occurs at registration, and failure
+  registers nothing. A call through an `extern func` value cannot be
+  deferred (§6.13).
+- For an indexed read, including a two-value read (§9.4), evaluate and retain
+  the base value before evaluating the index or key: for arrays, dynamic
+  arrays, strings, and maps, the base value is retained as a snapshot (as `for
+  range` does, §10.6), so mutating, reallocating, reassigning, or freeing the
+  base while evaluating the index/key cannot affect the read (bounds checks and
+  lookups operate on that snapshot). For example, given `xs := []int{1, 2};`,
+  if `replace(&xs)` replaces `xs` and returns `1`, the read
+  `xs[replace(&xs)]` yields `2`. For storage locations see §9.7, §9.9 and §10.2.
+- For an indexed read of an unsized buffer, a runtime-sized buffer, or a fixed
+  buffer in stable storage (§11.3), retain the base address (computing the
+  storage address of a stable fixed-buffer base directly—evaluating
+  subexpressions left to right and bounds-checking any statically sized
+  fixed-array indices—without snapshotting intermediate fixed arrays, so the
+  read sees element writes made while evaluating the index). For any other
+  fixed buffer, retain its contents before evaluating the index. For example,
+  if `xs` is a dynamic array of fixed buffers, `xs[0][replace(&xs)]` reads from
+  the original buffer even if `replace` reallocates `xs`.
+- For a slice, evaluate the base, lower bound and upper bound in that order, skipping
+  omitted bounds. Evaluate each once and retain the base value (§12)
+  before evaluating the bounds. For a constant- or runtime-sized buffer,
+  retain its length and contents at that point. An unsized buffer retains
+  only its address. Apply §9.5 after evaluating the bounds. If `try`
+  returns while evaluating the lower bound, the upper bound and the
+  slice do not run.
+- For example, let `b: buffer<int, 2> = {1, 2};` and let `poke()` set
+  `b[1]` to `9` and return `1`. Starting each expression with the initial
+  contents, `b[poke()]` reads `9` and `b[poke():2]` produces `[]int{2}`.
+  In both cases `b[1]` is `9` afterwards.
+- Evaluate composite and variant initializers in source order, a map key
+  before its value. Field declaration order does not reorder expressions.
+- Complete each implicit conversion and retain the converted value as
+  part of evaluating that expression, before moving on to the next one.
+  For one call supplying several values, convert them in result order
+  after the call. This applies equally to arguments, initializers,
+  simultaneous assignment and return. Delaying the stores does not delay
+  conversion failures. Thus in `return a, try o;`, if converting `a` to the
+  first result type traps, `o` is never evaluated.
 - `sizeof(expr)` does not evaluate `expr`.
 - The ternary evaluates the condition, then exactly one branch.
+- A `match` evaluates its subject once and evaluates only the selected
+  arm, if any (§10.9).
 
 ### 9.2 Arithmetic and bitwise operators
 
@@ -2580,8 +3508,10 @@ as a constant length.
 
 **Result type of numeric binary operators** (non-assigning):
 
-- If either operand is floating: the result is the floating type (if both are
-  floating and differ, `float`). Integer operands are converted.
+- With one floating operand, convert the integer operand to the floating
+  type and use that result type. With two floating operands, use their
+  common type if identical or the wider type from §6.2, including `f32`
+  for the combination of `f16` and `bf16`.
 - Both integers of the identical type: that type (`varint(4) + varint(4)` is
   `varint(4)`).
 - Same signedness, different widths: the wider operand's type (`i32 + i16` is
@@ -2621,13 +3551,16 @@ Semantics:
   defined on floats).
 - `bool` supports only `!`, `&&`, `||`, `==`, `!=`.
 
-**Compound assignment** `x op= y` evaluates `x` once and is valid exactly when
+**Compound assignment** `x op= y` evaluates `x` once. First type a direct
+numeric literal `y` against the numeric target type when assignable
+(§7.2, §7.4; for a boxed type-list target, `y` defaults per §7.4 before
+checking `x op y`). Thus `x: u8; x += 1;` and `a: f32; a += 1.5;` are valid.
+Subject to the collection and pointer rules below, it is valid exactly when
 `x op y` is valid and its result type is assignable to `x`'s type (§7.2); the
 result is stored in `x`. So `x: i32` accepts `x += y` for `y: i16` (`i32 + i16`
 is `i32`), and `x: u16` accepts `x += y` for `y: u8`, but `x: u8` rejects
 `x += y` for `y: u16` (`u8 + u16` is `u16`), as does `x: varint(64)` with
-`y: varuint(64)` (the result is `varint(65)`) and `x: f32` with `y: float`. A
-literal operand takes `x`'s type when it fits, so `x: u8; x += 1` is valid.
+`y: varuint(64)` (the result is `varint(65)`) and `x: f32` with `y: float`.
 String, array, and pointer compound assignments follow §6.3, §9.3.3, and §6.4.
 
 **Increment/decrement** `x++`, `x--`, `++x`, `--x` require a writable numeric
@@ -2637,9 +3570,43 @@ value, and prefix forms yield the new value.
 **In generic/interface bodies**, an operator is permitted only if it is valid for
 every type the operands' constraints admit: `int | float` allows arithmetic and
 ordering; integer-only operators need integer-only lists; `any` allows only
-equality. Operands typed by the same type parameter share one concrete type;
-operands typed by an interface/type-list parameter may differ, so the operation
-must be valid for all pairs.
+equality. Every occurrence of the same type parameter across both operands
+(including inside compound types such as `complex<V>` and `*T`) shares one
+identical admitted type (including any admitted interface type); distinct
+type parameters and interface/type-list
+parameters may differ, so the operation must be valid for all admitted
+substitutions (and distinct operands involving a `~T` constraint cannot mix,
+because distinct defined types are incompatible).
+
+For a **non-comparison binary operation involving a type parameter** (where
+at least one operand's static type is or contains a type parameter, other
+than §9.3.3 array/string `+` where an operand's static type is a fixed or
+dynamic array or `string`, and where neither operand is a boxed type-list
+value, §7.3), all admitted substitutions
+must also determine one static result type in the generic body, chosen in
+this order:
+
+1. the shared static type when both operands have the same static type and
+   every admitted substitution produces that same substituted type;
+2. one identical parameter-free concrete type when every admitted substitution
+   produces that same concrete type;
+3. the left operand's declared static type when every admitted substitution
+   produces that substituted type;
+4. the right operand's declared static type when every admitted substitution
+   produces that substituted type.
+
+Otherwise the operation is a compile-time error. For example, with
+`T i8 | i16` and `x: T`, `x + 128` produces `int` (rule 2), and with
+`T i16 | i32` and `y: i8`, `x + y` produces `T` (rule 3); likewise
+`z * s` and `s * z` for `z: complex<V>`, `s: V` (`V f32 | f128`) produce
+`complex<V>`, and `p + n` for `p: *T`, `n: I` (`I i32 | int`) produces `*T`.
+With `T u8 | f32`, `x + -1` is an error because `u8 + int` yields `int`
+while `f32 + int` yields `f32`; with `T i8 | varint(128)`, `x + 128` is an
+error because `i8 + int` yields `int` while `varint(128) + int` yields
+`varint(128)`. Outside §9.3.3 array/string `+` where an operand's static
+type is a fixed or dynamic array or `string`, if either operand is a boxed
+type-list value—even when the other is or contains a type parameter—§7.3
+applies instead.
 
 ### 9.3 Comparison operators
 
@@ -2670,7 +3637,8 @@ parameters:
   buffers differing only in `const` compare by address, §6.4). Comparing a
   fixed buffer `buffer<T, N>` with an unsized or runtime-sized buffer of
   matching element type compares unequal.
-- enums: tag and payload; against a selector `E.V`: tag only.
+- enums: tag and payload for values, tag only against a bare variant
+  selector (§6.10). In `if`, classify binding tests first (§10.5.1).
 - maps: same set of entries.
 - Ocean function values (`func`): closure identity (`extern func` values
   compare by code address above).
@@ -2681,7 +3649,8 @@ parameters:
   equal to a boxed `u8` 255, although `i8` −1 `==` `u8` 255 is `true` for
   concrete operands (§9.2). This keeps boxed equality transitive and consistent
   with `map[any]` key hashing.
-- `null`: compared with interfaces, `any`, `Optional`, and unions.
+- `null`: compared with interfaces (including `any` and boxed type-list
+  interfaces) and `Optional`.
 - `*void` and `*const void` may be compared (by address equality) with any
   pointer (`*T`, `*const T`, `*void`, `*const void`), unsized buffer
   (`buffer<T>`, `buffer<const T>`), or `extern func` type.
@@ -2691,18 +3660,105 @@ unrelated struct is an error).
 
 #### 9.3.3 Array and string concatenation
 
-- `string + string` concatenates. A `string` may also be combined with one
-  compatible byte value: `s + 'd'`, `'z' + s`.
+- For a string result in `s + e`, `e + s` or `s += e`, require `s` to
+  have type `string` independently. Type `e` independently too, except
+  that a direct integer or character literal can take type `i8` (§7.4).
+  Concatenate if `e` has type `string` (or is a type parameter admitting
+  only `string`) or add one byte if its value is assignable to `i8` (§7.2).
+  Both operations yield `string`. These are the only choices for a string
+  target of `+=`. For binary `+`, if neither works, the string can still
+  be an operand of array addition below.
+- In particular, a string operand gives a ternary or match no assignment
+  destination. With `s: string` and `b: []i8`, `s + (c ? "x" : b)` works
+  because the ternary itself converts `b` to `string` (§9.11).
+  `s + 'a'` works, but `s + (c ? 'a' : 'b')` fails because the ternary
+  has type `int`.
 - `A + B` where both are dynamic arrays of the same type: new dynamic array of
   all elements of `A` followed by `B`.
-- `A + e` / `e + A` where `e` is compatible with the element type: append/prepend one element.
+- When `e` is selected as an element by the rules below, `A + e` appends
+  one element and `e + A` prepends one.
   For `[][]int + []int` the right side is one element.
-- Fixed arrays: `[N]T + [M]T` is `[N+M]T` (or `array<T>` if a length is not static).
+- For fixed arrays, `[N]T + [M]T` produces `[N+M]T`. Adding one element
+  to either end of `[N]T` produces `[N+1]T`. If a length is not static
+  the result is `array<T>` (§6.5).
 - For a writable dynamic array, `A += B` / `A += e` replaces `A` with the
   concatenation. `+=` cannot widen the element type to `any`. When `+` is used
   on fixed arrays, it constructs a bigger fixed array. Using `+=` on `[N]T`,
   `[n]T`, or `array<T>` is a compile error.
-- Operands are unchanged; elements are copied by value. Two raw buffers cannot be added.
+- Binary `+` leaves both operands unchanged. Elements are copied by value.
+  Two raw buffers cannot be added.
+
+**Choosing an array or an element.** Given a fixed or dynamic array
+`A` with element type `T`, select an interpretation for the other operand
+`e` in `A + e` or `e + A`. For `+=` only the dynamic array target can be
+`A`. For binary `+`, consider arrays that can be typed without the other
+operand. If both operands qualify, try as `A` the one that is not an
+untyped composite literal when exactly one is such a literal. In all
+other ties, try the left first. Try the other candidate only if the
+first permits no interpretation.
+
+A `string` is never the array `A`. When testing **concatenation**,
+neither `+` nor `+=` converts between `string` and `[]i8` implicitly.
+This restriction extends to branches and arms checked against a
+concatenation destination. It leaves conversions internal to an
+independently typed operand unchanged. Thus `b + (c ? b : s)` works,
+but `s + b`, `b + s`, `s += b` and `b += s` are errors. Use
+`s + (b -> string)` for a string result or `(s -> []i8) + b` for a
+mutable byte array. Adding **one element** uses all ordinary assignment
+conversions. For example, `[][]i8{} + s` appends a byte array and
+`[]string{} + b` appends a string.
+
+1. Concatenate if `e` independently has the same dynamic array type as
+   `A`, or both are fixed arrays with identical element types, regardless
+   of their lengths. This rule excludes an untyped composite literal
+   `e`, even if it could be typed standalone.
+2. Otherwise try these assignment destinations for `e`:
+   - **One element.** Use `T`, including for contextual variants,
+     implicit optional wrapping and numeric literals.
+   - **Concatenation.** For dynamic `A`, use the type of `A`. For fixed
+     `A`, this second rule permits concatenation only when `e` is an
+     untyped composite literal. Use `[M]T` where `M` is the literal's
+     own entry count, independent of the length of `A`.
+3. Prefer one element when `T` is a struct, C-style `union` (§6.7.2), array,
+   buffer or map, or one optional layer around such a type. Otherwise prefer
+   concatenation.
+   Use the first applicable destination for which the whole operand is
+   well-typed and assignable, including every ternary branch or match arm.
+   Make the choice at compile time. Only the chosen interpretation
+   contributes diagnostics or runtime evaluation. Reject the operation if
+   no interpretation works for either permitted choice of `A`.
+
+When either operand's static type in `+` or `+=` is a fixed or dynamic
+array (including parameterized array types such as `[]T` or `[N]T`) or
+`string` (as opposed to a type parameter or boxed type list), select the
+§9.3.3 interpretation (string concatenation, byte append, array
+concatenation or one-element append) **once** using the declared static
+types and §7.2 assignability (§6.15); specialization never switches
+between element append and concatenation (or between string concatenation
+and byte append), and these operations do not fall through to §9.2's
+type-parameter rules or §7.3's runtime type-list dispatch. For example, in
+`func push<T>(xs mixed []any, x T) mixed []any { return xs + x; }`, `T` is assignable
+to `any` but not `mixed []any`, so `push<[]any>(mixed []any{1}, []any{2, 3})` appends
+one element (`len == 2`), and likewise `xs + u` with `u: []any | int`
+appends one boxed element; `func pushT<T>(xs []T, x T) []T { return xs + x; }`
+appends one element and `[2]T + [3]T` produces `[5]T`;
+`func add<T []int | int>(xs []int, x T) []int { return xs + x; }`,
+`func cat<T string | i8>(s string, x T) string { return s + x; }`, and the
+same forms with boxed `[]int | int` or `string | i8` are compile-time
+errors. Only `+` where neither operand's static type is a fixed or dynamic
+array or `string` (such as `a + b` for `T string | []int` or boxed
+type-list operands) uses §9.2's type-parameter rules or §7.3's boxed
+type-list dispatch.
+
+For `colors: [2]Color`, `colors + .Red` appends one color. With
+`a: [2]Optional<int>`, both `a + 3` and `a + {3}` produce a
+`[3]Optional<int>` ending in a present `3`. Given a struct `P` with two
+`int` fields, `[1]Optional<P>{.none} + {1, 2}` appends one present `P`.
+
+For example, with `xs: []Optional<[]int>`, `xs += flag ? {} : {};`
+appends one present empty array. To concatenate zero elements write
+`xs += []Optional<[]int>{};`. With `ys: []int`, `ys += {1, 2};`
+concatenates two integers.
 
 ### 9.4 Indexing
 
@@ -2723,8 +3779,18 @@ unrelated struct is an error).
 buffers. Omitted `a` is 0; omitted `b` is the length. Bounds must satisfy
 `0 ≤ a ≤ b ≤ len` (runtime bounds error otherwise). The result is a **new**
 dynamic array (or a new string for strings, sliced by byte) owning copies of the
-selected elements; it never aliases the source. Slicing an unsized buffer
-requires an explicit end bound and is unchecked. Slicing maps is invalid.
+selected elements; it never aliases the source:
+- Slicing a dynamic array preserves its dynamic-array type (homogeneous `[]T`
+  yields `[]T`, `mixed []I` yields `mixed []I`, and a parameter-dependent
+  dynamic array yields the same parameter-dependent dynamic array, §6.6).
+- Slicing a fixed array `[N]E`, runtime-sized array `[n]E`, length-erased
+  `array<E>`, or typed buffer (`buffer<E, N>`, `buffer<E, n>`, `buffer<E>`,
+  `buffer<const E>`) yields `mixed []I` when `E` is an interface type `I`, a
+  parameter-dependent dynamic array (§6.6) when `E` is a type parameter whose
+  constraint admits interface types, and `[]E` otherwise.
+
+Slicing an unsized buffer requires an explicit end bound and is unchecked.
+Slicing maps is invalid.
 
 ### 9.6 Composite literals
 
@@ -2741,29 +3807,39 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 - A literal prefix must name an array, buffer (fixed `buffer<T, N>` or unsized
   `buffer<T>` / `buffer<const T>`; buffer literals with nonconstant sizes such
   as `buffer<T, n>{…}` are rejected—use a bodyless `buffer<T, n>` allocation
-  expression inside a function, §3.4, §6.8),
-  dynamic array, `string`, map, or struct type (`[]int{…}`, `[3]int{…}`,
-  `buffer<int, 4>{…}`, `buffer<int>{…}`, `Box<int>{…}`, `pkg.T{…}`). Enum record
-  construction uses `E.V{…}`.
+  expression inside a function, §3.4, §6.8), dynamic array, `string`, map, or
+  struct type (`[]int{…}`, `[3]int{…}`, `buffer<int, 4>{…}`, `buffer<int>{…}`,
+  `Box<int>{…}`, `pkg.T{…}`). Enum record construction uses `E.V{…}` or its
+  §6.10.1 shorthand.
 - **Untyped `{…}`** takes its type from the destination wherever one is known:
   variable declarations with an explicit type and assignments (`x: T = {…}`,
   `x = {…}`), fixed enum variants with an explicit type, elements and fields of
   another literal, `.data` sources, function, method, and variant arguments
   (`draw({1, 2})`, `ps.append({x: 1})`, `E.V({1, 2})`), `return` values,
   `switch` cases (`case {1, 2}:` against a struct), map keys (`m[{1, 2}]`,
-  `delete(m, {1, 2})`), and an operand whose other operand is typed
-  (`p == {1, 2}`, `cond ? p : {0, 0}`). Beside an array, `+` adds the literal as
-  an element when the elements are structs, arrays, or maps (as `+=` does), and
-  a literal beside a fixed array is a fixed array sized by its own entries
-  (`a + {3}`, `a == {1}`). The destination must be a struct,
-  union, fixed or runtime-sized array (§8; length-erased `array<T>` cannot
+  `delete(m, {1, 2})`), match arms with an assignment destination (§10.9.3),
+  ternary branches with an assignment destination (§9.11), and, absent
+  such a destination, an operand whose other operand is typed
+  (`p == {1, 2}`, `cond ? p : {0, 0}`). For array `+` and `+=`, first
+  choose the destination by §9.3.3. In an equality comparison with a
+  fixed array of `T`, the literal has element type `T` and is sized
+  by its own entries (`a == {1}`).
+- When the declared destination is `Optional<T>` after alias resolution,
+  type an untyped composite literal as the argument of
+  `Optional<T>.value` (§7.2.1). This does not apply when the destination
+  itself is a type parameter constrained to optionals. Use `T` as the
+  literal destination once, without peeling a second optional. Thus
+  `xs: Optional<[]int> = {1, 2};` holds a present dynamic array.
+  Comparing `xs == {1, 2}` does not provide this conversion.
+- The effective destination for `{…}` must be a struct, C-style `union`
+  (§6.7.2), fixed or runtime-sized array (§8; length-erased `array<T>` cannot
   construct values directly, §6.5), buffer (fixed `buffer<T, N>` or unsized
   `buffer<T>` / `buffer<const T>`, subject to §6.8 and §6.10; runtime-sized
-  `buffer<T, n>` destinations are rejected),
-  dynamic array, or map; with an interface or
-  generic destination, and in inferred declarations (`x := {…}`), it is typed
-  **standalone** as a fixed array `[n]E` (n = entry count, `E` = type of the
-  first entry) and then checked against the destination.
+  `buffer<T, n>` destinations are rejected), dynamic array, or map. With
+  an interface or type parameter as destination, or without a destination as in
+  `x := {…}`, type the literal **standalone** as a fixed array `[n]E`
+  (`n` is the entry count, `E` the inferred type of the first entry).
+  Then check it against the destination, if any.
 - `{}` cannot be typed standalone; `{null, …}` needs an explicit type unless
   a destination gives it one.
 - Keyed and positional entries cannot be mixed.
@@ -2791,12 +3867,15 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
   parameters and allocate zero-initialized elements (§8; unlike `zero(S)`,
   which gives length `0` without evaluating runtime lengths, §7.6);
   duplicate fields, unknown fields, and too many entries are errors; all value
-  parameters must be provided. Generic structs need concrete type arguments.
+  parameters must be provided. Generic structs need a concrete
+  specialization after default expansion.
 - **Maps:** every entry must be `key: value`.
 - Homogeneous interface arrays (`[]I`, not `mixed`) require every element to
   have the same concrete type.
 - Allocating a non-empty interface array by count (`[n]I`, where `I` is not
-  `any`) is an error; use a literal.
+  `any`) is an error when `I` is written directly as an interface type; use a
+  literal. For a type parameter `T`, `[n]T` is permitted and allocates `n`
+  elements initialized to `zero(T)` (§7.6).
 
 ### 9.7 Calls
 
@@ -2811,15 +3890,28 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
   given, the callee receives an independent copy; with preceding extra items, a
   fresh array of those items followed by the spread elements is built. A `...any`
   (or `...I` with interface `I`) parameter has type `mixed []any` (`mixed []I`).
-- **Method calls** `x.m(args)`: `x` may be a value or a pointer. For a pointer
-  receiver, a non-pointer `x` must be addressable (variable, field, element,
-  dereference) and mutable; its address is taken. For a value receiver, the
-  receiver is copied (also through a pointer). Generic methods need explicit
-  arguments: `x.m<int>(…)`.
+  When `T` is a type parameter whose constraint admits interface types, the
+  parameter has a parameter-dependent dynamic array type (§6.6).
+- **Method calls** `x.m(args)` allow a value or pointer `x`. Generic method
+  arguments follow §6.15. Capture a value receiver by copying it before
+  evaluating the arguments, dereferencing a pointer if necessary. For a
+  pointer receiver with a pointer operand, capture the pointer value.
+  Explicit pointers remain non-owning (§12).
+- **Implicit receiver address.** For a pointer receiver with a non-pointer
+  operand, require mutable, addressable storage. Capture the location
+  as for an assignment target (§10.2), evaluating bases, pointer values
+  and indices once. Additionally, resolve the location and check bounds
+  (§9.4) before evaluating the arguments.
+  At invocation, resolve the location in the current storage, rechecking
+  indexed bounds, and take its address. For example, in
+  `xs[i].bump(grow(&xs))`, if `grow` reallocates the array, `bump` receives
+  the element in the new storage at the original index. If that index is
+  now out of range, the bounds error occurs before the method body runs.
 - Bound method values (`f := x.m`) are unsupported.
 - Specialized generic functions (`f<int>`) may be used as function values
   (§6.13); generic methods can only be called directly.
-- **Extern calls** use `extern.name(args)` (§11.6).
+- **Extern calls** use `extern.name(args)` in the declaring package and
+  `pkg.name(args)` or a `use` binding in an importing package (§11.6).
 
 ### 9.8 Type assertions
 
@@ -2835,7 +3927,7 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
   (checks each element).
 - Defined types keep their identity in boxes; an alias matches its target.
 - On enums `x.(E.V)` extracts the variant payload and traps on a mismatch
-  (§6.10). Use `match` for conditional extraction.
+  (§6.10). Use `match` or a binding test (§10.5.1) for conditional extraction.
 
 ### 9.9 Address-of and dereference
 
@@ -2847,6 +3939,9 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
   casts of a fixed buffer inside an addressable struct's value-parameter field
   or an addressable enum payload record remain governed by §6.7/§6.10/§6.16),
   bitfields (§6.7.1), string elements.
+  Capture a location as in §10.2 and resolve it, including bounds checks,
+  when taking the address. The resulting pointer does not track later
+  replacements of the collection (§12).
 - `*p` requires a typed pointer; `*void` must be cast first.
 
 ### 9.10 Built-in functions and forms
@@ -2854,7 +3949,7 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 | Form | Meaning |
 |---|---|
 | `len(x)` | element count of array, dynamic array, string, map, or sized buffer expression (except calling `len` directly on a buffer parameter, §6.8); `int` |
-| `sizeof(T)` / `sizeof(expr)` | storage size in bytes (`int`), target layout with padding (bounded by `isize::MAX`; `[n]T` and `buffer<T, n>` have pointer-sized reference storage, §6.5); operand and any length expressions are not evaluated; `void` is an error |
+| `sizeof(T)` / `sizeof(expr)` | storage size in bytes (`int`), target layout with padding (bounded by `isize::MAX`). Use §3.4 for type selection and reference sizes. The operand and any length expressions are not evaluated. `void` is an error. |
 | `zero(T)` | zero value (§7.6) |
 | `new(T)` | allocate zeroed heap storage, initialize to the zero value of `T` (§7.6; for arrays with runtime dimensions at any depth such as `[n]T` or `[2][n]int`, evaluate runtime lengths once in source order per §8 and allocate/zero the elements; runtime lengths inside non-array compound types such as `new([][n]int)` are rejected per §8), return `*T` (released with `free(p)`); each call returns a distinct allocation; `void`, the literal types `array<T>` and unsized `buffer<T>` (a type parameter instantiated with `array<E>` or unsized `buffer<E>` allocates the §7.6 zero value: a length-`0` array or a `0x0` buffer), runtime-sized/bare buffers, `[...]T`, and bare generic families are rejected; allocation failure traps |
 | `make([]T)`, `make(map[K]V)` | empty dynamic array / map; other types rejected |
@@ -2867,13 +3962,175 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
 
 ### 9.11 Ternary
 
-`c ? a : b`: `c` must be `bool`. `b` must be assignable to `a`'s type (or, if
-one operand is `*void` and the other converts implicitly to `*void` per §6.4 /
-§7.2 rule 6, the result is `*void`; otherwise, if one operand is `*const void`
-(or `*void`) and both operands convert implicitly to `*const void` per §6.4 /
-§7.2 rule 6, the result is `*const void`; if `a` is `null`, `b` must have
-a nullable type — `Optional<T>`, interface, `any`, or union — and the result
-has `b`'s type).
+In `c ? a : b`, `c` must be `bool`. Check both branches, but evaluate
+only the selected branch. Each must supply one value.
+
+- With an assignment destination (§7.2), check each branch independently
+  for assignment to that type, just as for a match expression (§10.9.3).
+  The expression has the destination type. For example, both literals
+  in `xs: []int = c ? {1, 2} : {3};` denote dynamic arrays. In
+  `n: Optional<int> = c ? 3 : .none;`, only the first branch wraps a value.
+
+Without an outer assignment destination, use the first applicable rule
+below, applying any outer expected enum (§6.10.1) as a lookup type only
+where stated. A lookup type alone does not count as a destination. Type
+inference does not evaluate either branch.
+
+1. If `a` is the literal `null`, infer `b` independently of `a` (using any
+   outer lookup type). Its type must accept `null` and is the result type.
+   Two literal nulls are invalid.
+2. If one branch independently has void pointer type and both branches
+   independently convert implicitly to a common void pointer under §6.4,
+   the result is that void pointer (read-only if either branch requires it).
+3. If only `a` is an untyped composite literal and `b` has a type
+   determined independently of `a` (using any outer lookup type), use that
+   type as the assignment destination of `a` and as the result type. This
+   includes optional wrapping (§7.2.1). Two untyped composite literals
+   always proceed to rule 6, even when one or both could be typed
+   standalone (§9.6).
+4. If both `a` and `b` are direct untyped numeric or character literals
+   (preserving parentheses and unary `-` on numbers, §7.4), type both as
+   `float` if either is a floating literal; otherwise default each per §2.5
+   and use their identical type or §9.2 numeric result type (rejecting if
+   the result exceeds 8,388,608 bits), converting each defaulted branch to
+   that result type using §9.2's integer widening and mixed-signedness
+   bit-reinterpretation rules rather than §7.2 assignability. Thus
+   `false ? 1 : 18446744073709551615` has type `int` and value `-1`.
+5. If only `a` is a direct untyped numeric or character literal and `b`
+   independently has a built-in integer, floating or `complex<U>` type (or
+   a type parameter admitting only such types), use `b`'s type as the
+   assignment destination of `a` (§7.4) and as the result type.
+6. Otherwise infer `a` as for a variable initializer (§5.3), using any outer
+   lookup type or, when there is none, sibling enum lookup from `b`
+   (§6.10.1). Its type is the result type and becomes the assignment
+   destination of `b`—replacing any outer lookup type—**before** defaulting
+   bare generic enum qualifiers (including bare `use`-bound variants,
+   §4.4.1) or literals in `b` (including §7.2.1 optional wrapping). Reject
+   a branch that cannot be typed or converted.
+
+For example, given `f: f32` and `z: complex128`, both `c ? f : 1.5` and
+`c ? 1.5 : f` have type `f32`, `c ? 1.0 : z` has type `complex128`, and
+`c ? 1 : 2.5` has type `float`. Given `o: Optional<[]int>`, both
+`c ? o : {1, 2}` and `c ? {1, 2} : o` have type `Optional<[]int>`.
+Evaluating the literal branch constructs a present dynamic array. Given
+`r: Optional<Result<int>>`, `c ? r : Result.value(1)` checks
+`Result.value(1)` against destination `Optional<Result<int, string>>` and
+wraps it (§7.2.1). With no destination, `c ? {1, 2} : {3}` infers `[2]int` and pads the second branch
+with a zero. Reversing these branches is an error because two entries
+cannot fit in the inferred `[1]int`.
+
+### 9.12 `try`
+
+`try` is a prefix expression. Postfix operations bind more tightly:
+`try f().g()` applies to the result of `g`, while `(try f()).g()` calls
+`g` on the successful payload. `try f();` discards that payload on success.
+
+Check each `try` in the **innermost function body**, including a method or
+function literal. It is invalid outside a function body, in attributes
+and in enum declarations. In type syntax, allow `try` only in a runtime
+length (§8) of a local variable, an allocation (`[n]T` or `buffer<T, n>`)
+or a cast (`p -> [n]T` or `p -> buffer<T, n>`). Because any expression
+containing `try` is nonconstant (§8), lengths such as `sizeof(try o)` or
+`sizeof(p -> [try o]int)` are runtime lengths: valid in those three
+positions, and rejected wherever a constant length is required (such as
+`type`, `sizeof(Type)` or a composite literal). For example, with
+`n: Optional<int>` in a function with no results, `xs: [try n]int;`
+returns on absence before allocating `xs`. In a function returning
+`Optional<[]int>`, `return [try n]int;` returns `none` on absence and
+wraps the newly allocated dynamic array on success.
+
+The operand must independently yield one value of the built-in
+`Optional<T>` or `Result<V, E>` after alias resolution.
+A lookalike enum, a family, an interface containing a boxed result, and a
+multiple-result call are invalid. Never infer a wrapper from the expected
+payload type or insert one around the operand.
+
+Evaluate the operand once. On `value`, yield the payload by value (§12),
+of type `T` or `V` respectively. On failure, the following rules determine
+an ordinary early return from that function. Validate them statically even
+for a constant success, an unevaluated operand of `sizeof` or an unreachable
+branch. In generic code the rules must hold for every admitted substitution.
+
+#### 9.12.1 Optional absence
+
+For `none`, apply the first matching row. The optional's element type in
+the signature need not be the operand's element type. Use the signature
+as declared (§6.15). A single named result `(r T)` preserves `r` even
+when instantiated with `T = Optional<int>`. A declared `(r Optional<T>)`
+instead returns `.none`.
+
+| Enclosing results | Effect |
+|---|---|
+| Exactly one `Optional<U>`, named or unnamed | `return .none;`, replacing any current named value |
+| No results | `return;` |
+| All results named, any other signature | `return;`, preserving their current values |
+| Any remaining signature | Compile-time error |
+
+```ocean
+func positive(n Optional<int>) Optional<bool> {
+    return (try n) > 0;
+}
+
+func lookup(n Optional<int>) (value int, found bool) {
+    value = -1;
+    value = try n;
+    return value, true;
+}
+```
+
+On absence, `positive` returns `none` and `lookup` returns `-1, false`.
+Changing the latter signature to unnamed `(int, bool)` precludes `try n`.
+A single unnamed `int` or `Result` result also precludes it.
+
+#### 9.12.2 Result errors
+
+For `error(e)`, the enclosing function must have **exactly one** result,
+named or unnamed, of built-in type `Result<W, F>`. Require a statically
+safe implicit conversion from `E` to `F` (§7.2). Identity, boxing a
+satisfying concrete error into an interface, and widening an interface
+whose static method set guarantees satisfaction are valid. Widening
+retains the source interface's established methods (§6.11). Apply §6.11
+to the source and destination, including the rules for boxed type-list bounds.
+No conversion that needs a runtime conformance check, assertion or explicit
+cast qualifies. A destination type parameter must be valid for every
+substitution, even when both parameters have the same constraint.
+
+Return the equivalent of `return .error(e);` with that conversion. Preserve
+the dynamic error type on interface conversion. Do not call `String()`,
+manufacture a new message, convert a success payload to `W`, or propagate
+into a different wrapper. Named results confer no additional permission
+for `Result` propagation.
+
+```ocean
+enum ParseError { Invalid }
+func (e ParseError) String() string { return "invalid input"; }
+
+func checked(r Result<int, ParseError>) Result<bool, Error> {
+    n := try r;
+    return .value(n > 0);
+}
+```
+
+Here `ParseError` implements `Error`. Changing the return type to
+`Result<bool>` would require an implicit conversion to `string` and is
+invalid. The reverse direction from `Error` to `ParseError` would require
+an assertion and is also invalid.
+
+#### 9.12.3 Control flow
+
+Only an evaluated `try` can return (§9.1). Failure abandons the surrounding
+expression and statement. Earlier side effects remain, later operands are
+skipped, and no pending store, call or defer registration waiting on that
+value takes place. This includes failure in a target expression of a
+simultaneous assignment (§10.2). Return expressions and initializer lists
+evaluate and convert left to right (§9.1). Finish all explicit result
+expressions and their conversions before assigning any named result slots.
+
+Apply normal return-value copying, registered defers (including changes
+to named results), and scope cleanup (§10.10, §11.3, §12). The return is
+neither a panic nor a trap. It does not initiate unwinding via `panic` or
+activate `forward panic`. Reachability analysis retains a success path
+past `try` itself.
 
 ---
 
@@ -2891,9 +4148,37 @@ discard the results.
   a dereference, or `arr.data`. Immutable targets:
   value-parameter fields (also via `&`), enum payload fields, `.size`,
   `.length`, `.capacity`, string elements (`s[i]`).
-- **Simultaneous assignment** `a, b = e1, e2` evaluates all right-hand values
-  first, then assigns: `x, y = y, x` swaps. `_` discards. A single multi-result
-  call may supply all values. Counts must match.
+- **Single assignment.** First evaluate the target, including base,
+  pointer, index and map key expressions, once in source order. Retain
+  the target as described below. For compound assignment also read and
+  retain its old value. Then evaluate the right operand and perform the
+  store. This order also applies to `.data` copying (§10.3). In
+  `a[index()] = try o;`, `index()` runs even if `o` is absent. A failed
+  `try` in the target skips the right operand. Failure on either side skips
+  the store.
+- **Simultaneous assignment** `a, b = e1, e2` proceeds in three phases.
+  First evaluate, convert and retain the right-hand values left to right
+  (§9.1). A single multi-result call can supply them all. Counts must match. Then evaluate
+  the targets left to right, capturing each base, pointer, index and map
+  key expression once. Finally perform the stores left to right. `_`
+  discards its value. A failure of `try` in either of the first two phases
+  prevents every store of this assignment. Side effects of evaluations
+  already performed remain visible.
+- In both forms a captured variable designates its storage, a dereference uses its
+  captured pointer, and a field or indexed target uses its captured base
+  location and index or key. Capture alone does no collection lookup
+  or bounds check. An expression needed to compute a pointer, index or
+  key is still a read and follows §9.1. Resolve the location in the current
+  collection at each store, checking bounds and looking up intermediate
+  map entries then. A final map entry can be inserted (§6.9). Compound
+  assignment also resolves and checks the location when reading the old
+  value, before evaluating the right operand. A missing map entry on
+  that read panics.
+- For an empty dynamic array `xs`, `xs[0] = try o;` with an absent optional
+  returns without a bounds check. In `xs[0] += try o;` the old-value read
+  fails before reaching `try`. In `xs, xs[0] = []int{9}, 42;` the second
+  store uses the replacement array and succeeds. More generally, `x, y = y, x` swaps the values, `i, a[i] = 1, 2` uses the old
+  index, and `r, a[try o] = 1, 2` leaves `r` unchanged on absence.
 - Assignment is an expression whose value is the stored value, with the
   destination's type: with `x: varint(16)` and `y: varint(8)`, `z := (x = y)`
   makes `z` a `varint(16)`. A bitfield destination yields its truncated value
@@ -2952,9 +4237,86 @@ before `src`; its current storage and `len(arr)` are obtained after evaluating
 IfStmt = 'if' '(' [ SimpleStmtOrDecl ';' ] Expr ')' Statement [ 'else' Statement ] .
 ```
 
-Parentheses are required. The condition must be `bool`. The optional
-initializer's declarations are scoped to the whole `if`/`else`. `else` binds to
-the nearest `if`.
+Parentheses are required. The condition must be `bool` and may include
+binding tests (§10.5.1). The optional initializer's declarations are scoped
+to the whole `if`/`else`. `else` binds to the nearest `if`.
+
+#### 10.5.1 Binding enum payloads with `==`
+
+In an `if` condition, a positive equality test can introduce bindings
+using the same payload patterns as `match` (§10.9.1).
+
+```
+BindingTest = Expr '==' VariantRef PayloadPattern .
+```
+
+Here `Expr` is the left operand determined by the ordinary precedence
+and associativity of `==` (§3.4). This production classifies a comparison
+in the positions below. It introduces no new precedence level.
+
+```ocean
+enum WebEvent {
+    ClickEvent { x, y int },
+    Resize(int, int, int),
+    Key(int),
+    Close,
+}
+
+func horizontal(event WebEvent) int {
+    if (event == WebEvent.ClickEvent{cx = x, y}) {
+        return cx + y;
+    }
+    if (event == .Resize(width, height, scale) && height > 0) {
+        return width * scale;
+    }
+    if (event == .Key(code)) return code;
+    return 0;
+}
+```
+
+- Start at the condition root, stripping parentheses around whole tests
+  and recursively splitting top-level `&&` operands. In each resulting
+  term of the form `subject == rhs`, recognize a binding test when the
+  **entire unparenthesized right operand** fits the variant and payload
+  part of `BindingTest`. The reference must be a leading-dot variant, a
+  selector on an enum type (including a package-qualified type), or a
+  `use` binding for a variant. Ordinary function and method calls remain
+  expressions. `.ClickEvent{cx = x, y}` and the qualified pattern above
+  are equivalent. A record pattern can follow a fully qualified generic
+  selector, as in `if (b == lib.Box<int>.Full{val})`.
+- **Boolean operands.** If any positional entry in parentheses or braces
+  is the bare spelling `true` or `false`, classify the entire right operand
+  as an expression. This syntactic exception applies even if the name is
+  shadowed. Resolve it as an ordinary expression under §5.2. Thus
+  `if (o == .value(true))` compares the payload to `true` and does not
+  match `.value(false)` when the built-ins are in scope. To bind a record
+  field named `true` use `{flag = true}`. Only `if` admits a constructor
+  comparison here. A match arm must instead be a valid pattern (§10.9.1).
+- Recognize this syntax before checking payload names as expressions.
+  In a binding test, binding names declare locals even if an outer name
+  already exists. `cx = x` selects field `x` without reading a variable
+  or performing an assignment. A malformed pattern (wrong arity, repeated
+  name, unknown field or mismatched enum) is an error once recognized.
+  Never retry it as a constructor.
+- Evaluate the subject once, with no type inferred from the pattern. On
+  a matching tag, initialize the bindings and yield `true`. A different
+  tag yields `false` without extracting anything or trapping. The new
+  locals share a scope nested inside the implicit `if` scope. Each is
+  visible in subsequent `&&` terms and the true branch, never in its own
+  subject, the `else` branch or after the `if`. Duplicate names across
+  terms are errors. If a later term fails, leave the binding scope before
+  entering `else`. Normal short-circuit and block cleanup rules apply.
+- All other comparisons have their ordinary meaning (§9.3). In particular,
+  `!=`, negation of a test, tests under `||`, patterns on the left, and
+  comparisons outside an `if` condition introduce no bindings. A bare
+  selector (`event == .Key`) still tests only the tag.
+- To compare a constructed value containing an existing variable, put
+  parentheses **around the constructor**. In `if (event == (.Key(k)))`
+  the payload must equal the existing `k`. In `if ((event == .Key(k)))`
+  the test binds a new `k`. This distinction also applies to qualified
+  constructors in older programs. A literal argument (`.Key(13)`) or a
+  keyed initializer (`.ClickEvent{x: a, y: b}`) does not fit the pattern
+  grammar and remains a value comparison.
 
 ### 10.6 `for`
 
@@ -2988,8 +4350,8 @@ ForHeader = [ Init ] ';' [ 'defer' ] [ Expr ] ';' [ Expr ]     (* three-clause *
 - Variables declared in the loop body and range bindings are fresh per
   iteration (closures capture per-iteration storage); a variable declared in
   `Init` is shared across iterations.
-- `break` / `continue` apply to the innermost loop, or to the labeled loop
-  (`break L;`, `continue L;`).
+- `continue` applies to the innermost loop or the labeled loop.
+  A `break` may instead target a nested switch or match statement (§10.11).
 
 ### 10.7 `switch` (value and condition)
 
@@ -2998,8 +4360,11 @@ SwitchStmt = 'switch' [ '(' [ SimpleStmtOrDecl ';' ] [ Expr ] ')' ] '{' { Clause
 Clause     = ( 'case' Expr { ',' Expr } | 'default' ) ':' { Statement } .
 ```
 
-- With a value: each case expression must be assignable to the value's type;
-  cases are tested in source order with `==`; the first match runs.
+- With a value: each ordinary case expression must be assignable to the
+  value's type. Apply its conversion before comparison. Cases are tested
+  in source order with `==` and the first match runs.
+  A bare variant selector for an enum subject tests only its tag (§6.10),
+  without constructing a value or binding any names.
 - Without a value (`switch { … }` or `switch () {…}`/`switch (init;) {…}`), each
   case is a `bool` condition.
 - `default` (at most one) runs only if no case matches, wherever it appears.
@@ -3020,36 +4385,134 @@ switch ( [ Init ';' ] [ identifier ':' '=' ] Expr '.' '(' 'type' ')' ) {
 - `x.(type)` is only valid in a switch header.
 - Cases are type constraints (§7.3), tested in source order; the first that
   matches the dynamic type runs. `case any:` matches everything.
-- With a binding, in a case with a single type term `T` or `~T` the binding has
-  type `T`; with several types, a union, or `default`, the binding is `any`.
+- With a binding, in a case with a single type term `T` (including a named or
+  anonymous boxed type-list interface such as `Num` or `interface { i16 | i32 }`,
+  or a type parameter `T` across all instantiations) or a single `~T` term, the
+  binding has type `T`; with several comma-separated types (`A, B`), an inline
+  multi-term type list (`A | B`), or `default`, the binding is `any`.
 - `fallthrough` is not allowed. Enum subjects are rejected (use `match`).
 - A `case buffer<int>:` binding is an indexable view of the boxed snapshot.
 
 ### 10.9 `match`
 
 ```
-MatchStmt = 'match' '(' Expr ')' '{' { Pattern '=>' Statement [ ';' ] } '}' .
-Pattern   = EnumRef '.' identifier
-          | EnumRef '.' identifier '(' Binding { ',' Binding } ')'
-          | EnumRef '.' identifier '{' RecBinding { ',' RecBinding } '}'
-          | EnumRef .                                      (* default arm *)
-EnumRef   = identifier [ TypeArgs ] | qualified name .
-Binding   = identifier | '_' .
-RecBinding = identifier | identifier '=' identifier .     (* alias = field *)
+MatchStmt   = 'match' '(' Expr ')' '{' { ArmHead '=>' Statement [ ';' ] } '}' .
+MatchExpr   = 'match' '(' Expr ')' '{' ValueArm { ',' ValueArm } [ ',' ] '}' .
+ValueArm    = ArmHead '=>' AssignExpr .
+ArmHead     = Pattern { '|' Pattern } | '_' | EnumRef .
+Pattern     = VariantRef [ PayloadPattern ] .
+VariantRef  = [ EnumRef ] '.' identifier | identifier .
+EnumRef     = identifier [ '.' identifier ] [ TypeArgs ] .
+PayloadPattern = '(' Binding { ',' Binding } [ ',' ] ')'
+               | '{' RecBinding { ',' RecBinding } [ ',' ] '}' .
+Binding     = identifier | '_' .
+RecBinding  = identifier [ '=' identifier ] .   (* local name = field name *)
 ```
 
-- The subject must be an enum value; it is evaluated once.
-- Each arm matches by tag. A tuple pattern must list exactly as many bindings as
-  fields (`_` to skip); a fixed-value variant may also be bound with a
-  single-element tuple pattern `E.V(x)`. A record pattern binds named fields
-  (`field` or `alias = field`). A bare variant ignores the payload.
-- Bindings are scoped to the arm.
-- The bare enum name is the default arm (at most one; cannot bind).
-- Duplicate variants are errors. Patterns must be of the same enum (and
-  compatible type arguments). Missing variants with no default produce a
-  **warning**, not an error; if no arm matches at runtime, nothing runs.
-- There is no fallthrough between arms; `break` (including labeled `break L`)
-  exits the `match`.
+At the start of a statement, `match` introduces a statement. In operand
+position it introduces an expression (§3.4). Parenthesize a match expression
+to start an expression statement with it. Arm syntax follows this choice
+even for a single arm. In a value arm, `{…}` is a composite literal and
+an unparenthesized comma after the arm value separates arms.
+
+#### 10.9.1 Patterns and bindings
+
+The subject must have a statically known enum type, with type arguments
+fixed as in §6.10.1. Evaluate it once and retain its value until selection
+and binding finish. Resolve qualified, leading-dot and `use`-bound variant
+references against the same specialization. A lone identifier can denote
+a variant only via a variant binding (§4.4.1). Resolve a name that could
+also denote an enum type by ordinary name lookup. A reference to the
+subject's type alone denotes the legacy default, never a binding. A bare
+generic enum name there takes the subject's specialization, even when
+every parameter has a default. Explicit arguments after completion must
+match the subject exactly.
+For instance, `lib.Color =>` is a default when `lib` names a package
+and `Color` is the subject type, whereas `Color.Red =>` selects a variant
+when `Color` names the enum.
+
+- Match by tag. A variant without a payload pattern ignores all its fields.
+  A unit variant accepts no payload pattern. A tuple pattern must supply
+  one binding per position, including `_` for each discarded position.
+  A discard introduces no name and can occur more than once, as in
+  `.V(_, _)`. A fixed variant takes one binding for its stored value.
+- A record pattern selects a nonempty subset of fields, in any order.
+  `{cx = x, y}` binds `cx` to the field `x` and `y` to the field `y`.
+  Omit unwanted fields. A record pattern cannot contain a discard.
+  Unknown or repeated fields, repeated local names, an incorrect payload
+  form or arity, and nested patterns are errors.
+- The spellings `true` and `false` cannot be binding names in a payload
+  pattern, even when shadowed. Fields of those names require aliases.
+  In a match arm `.value(false)` is an error. Use `.value(flag)` and test
+  `flag` in the arm body. For comparisons in `if` see §10.5.1.
+- Each named binding is a fresh local initialized by copying the selected
+  payload component with its declared, specialized type (§12). Assigning
+  to a local does not write back to the payload. The arm's implicit scope
+  encloses just its body. Usual shadowing, capture, and cleanup rules apply.
+- `|` separates alternatives only in an arm head. All alternatives must
+  bind the same set of names with identical types (§7.1), independently of
+  position or field order. Discards do not participate. Initialize the
+  shared bindings only from the selected alternative. Thus
+  `.Down(x, y) | .Up(x, y)` is valid for identical coordinate types, but
+  `.Down(x, y) | .Leave` is invalid.
+
+#### 10.9.2 Selection and coverage
+
+Each tag may occur at most once in the entire match, including within
+one arm and across different spellings of the same variant. The default
+is `_ =>` or the existing `EnumRef =>` for the subject type. At most one
+default is allowed. It stands alone, binds nothing, and runs only if no
+variant matches, regardless of its position. A redundant default is allowed.
+
+A match is exhaustive if it has a default or covers every declared variant
+of a nonempty enum. Count inaccessible variants too (§4.5). Report
+missing inaccessible variants collectively, without listing their names.
+Check every arm even if unreachable.
+
+- **Statement.** Incomplete coverage produces a warning. An unmatched
+  value executes no arm. There is no fallthrough. A `break` targeting this
+  match exits it. For §10.10 an exhaustive statement cannot reach its end
+  if every selectable arm transfers control away and no reachable `break`
+  targets the match.
+- **Expression.** Incomplete coverage is a compile-time error. Exactly one
+  arm supplies the value on normal completion. A match expression introduces
+  no jump target. A statement block, a return statement, a void call or a
+  multi-value result cannot supply an arm value.
+
+#### 10.9.3 Type of a match expression
+
+With an assignment destination, check each arm independently for
+assignment to that type, including contextual variants, literals and
+optional wrapping. The expression has the destination type.
+
+Otherwise resolve any available variant lookup context (§6.10.1) in the
+first arm in source order, infer its type as for `x := expr;` (§5.3), then
+use that type as the assignment destination of all remaining arms. A
+first arm with an unresolved variant or untyped `null` is an error.
+There is no search for a common supertype. For `o: Optional<int>`,
+`o == match (o) { _ => .value(1) }` compares two optionals, while
+`o == match (o) { _ => 1 }` fails because the match has type `int`.
+
+The selected value undergoes the assignment conversion and copy before
+arm storage is released. The result is not a writable location.
+
+```ocean
+enum Input { Down(int, int), Up(int, int), Leave }
+
+func firstCoordinate(event Input) Optional<int> {
+    return match (event) {
+        .Down(x, _) | .Up(x, _) => x,
+        .Leave => .none,
+    };
+}
+
+func isDown(event Input) bool {
+    match (event) {
+        .Down => return true;
+        _ => return false;
+    }
+}
+```
 
 ### 10.10 `return`
 
@@ -3057,7 +4520,9 @@ RecBinding = identifier | identifier '=' identifier .     (* alias = field *)
   their current values).
 - `return e1, …, en;` with exactly one value per result (or one multi-result
   call).
-- Return expressions are evaluated (and copied) before deferred calls run.
+- Evaluate, convert and copy return values in §9.1 order before deferred
+  calls run.
+  A failure of `try` supplies its own return as specified in §9.12.
 - If a value-returning function can reach the end of its body, the compiler
   issues a **warning** and the function returns zero values (named results:
   their current values) on that path. Reachability analysis treats `return`,
@@ -3072,9 +4537,9 @@ RecBinding = identifier | identifier '=' identifier .     (* alias = field *)
   enclosing** block. It may not jump into a nested block, loop body, or other
   branch, and may not jump forward over a variable declaration that would be in
   scope at the label.
-- Labeled loops/switches are targets for `break L` / `continue L`.
-- `break` without a label requires an enclosing loop or switch; `continue`
-  requires an enclosing loop.
+- A labeled `break L` may target an enclosing loop, switch or match
+  statement. An unlabeled `break` exits the innermost such statement.
+  `continue` requires an enclosing loop and can target only a loop.
 
 ### 10.12 `panic`, `return panic`, `forward panic`, `defer`
 
@@ -3111,8 +4576,8 @@ Platform = 'linux' | 'macos' | 'windows' .
 ### 11.1 Declarations
 
 ```
-FuncDecl   = 'func' identifier [ TypeParams ] Params [ Results | Type ] Block .
-MethodDecl = 'func' '(' identifier Type ')' identifier [ TypeParams ] Params [ Results | Type ] Block .
+FuncDecl   = 'func' identifier [ TypeParams ] Params [ Results | Constraint ] Block .
+MethodDecl = 'func' '(' identifier Type ')' identifier [ TypeParams ] Params [ Results | Constraint ] Block .
 Params     = '(' [ ParamGroup { ',' ParamGroup } ] ')' .
 ParamGroup = identifier { ',' identifier } [ '...' ] Constraint   (* named: name(s) then type *)
            | [ '...' ] Constraint .                               (* unnamed *)
@@ -3161,11 +4626,13 @@ ResultGroup = identifier { ',' identifier } Constraint             (* named *)
 
 ### 11.3 `defer`
 
-`defer f(args);` — the operand must be a call expression. The callee and
-arguments are evaluated immediately (with ordinary copy semantics, except that
-a closure callee stays local and keeps sharing the function's variables,
-§11.8); the call
-runs when the enclosing **function** returns (not at block end), in reverse
+`defer f(args);` requires a call expression. Evaluate the callee and
+arguments immediately in §9.1 order. Retain a closure callee with its
+existing environment (§11.8). For an implicit receiver address, capture
+and resolve the location at registration, checking bounds before any
+argument runs. Resolve the captured location and check bounds again
+when the deferred call runs (§9.7), without reevaluating any index.
+The call runs when the enclosing **function** returns, in reverse
 registration order (including defers registered in loops). Deferred calls run
 after return values are evaluated and can modify named results (directly via a
 closure or through pointers). A deferred call to a method on an interface
@@ -3207,8 +4674,9 @@ statically by the expression used to reach it. Ignore parentheses.
 For a dynamic array `xs` of fixed buffers and `p := &xs[0];`, the expression
 `xs[0]` is unstable and `*p` is stable: `defer takeBuf(*p);` borrows `*p` and
 sees later writes through `xs[0]`, whereas `defer takeBuf(xs[0]);` copies at
-registration. The pointer must remain valid until the deferred call runs (§12).
-This classification does not extend the lifetime of the pointee.
+registration, and `(*p)[poke()]` sees an element write made by `poke()` through
+`xs[0]`. The pointer must remain valid until the access or deferred call runs
+(§12). This classification does not extend the lifetime of the pointee.
 
 ### 11.4 `panic` and `recover`
 
@@ -3244,7 +4712,7 @@ This classification does not extend the lifetime of the pointee.
   a `forward panic` block. Declarations inside a forwarded single statement
   remain visible in the enclosing scope.
 - The first non-forwarding caller runs its deferred calls and can `recover`.
-- The runtime releases owned arguments and receivers captured by skipped
+- The runtime releases callees, owned arguments and receivers retained by skipped
   deferred calls.
 
 ### 11.6 `extern` functions
@@ -3337,15 +4805,18 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   mirror matching).
 - **`@export extern`.** `@export` before `extern` makes the declaration a member
   of the package under its declared name, whatever its case: other packages call,
-  read, assign and address it as `pkg.name` exactly as the declaring package
-  uses `extern.name` (`clib.abs(-1)`, `clib.opterr = 0`, `&clib.qsort`).
+  read, assign and address it as `pkg.name` or via `use` (§4.4.1) exactly
+  as the declaring package uses `extern.name`. For example, after
+  `use clib.{abs, opterr, qsort as sort};`, `abs(-1)`, `opterr = 0` and
+  `&sort` denote `clib.abs(-1)`, `clib.opterr = 0` and `&clib.qsort`.
   An exported extern's name must not collide with another package-level
   declaration (§4.1). Inside its own package it is still only `extern.name`:
   it does not shadow anything, so `@export extern void free(*void p);` leaves
   the builtin `free` usable there. Without `@export`, externs are never visible
   to other packages.
-- They must be called as `extern.name(args)`; a bare `name(...)` is an error.
-  The same applies to `extern func` definitions (§11.9).
+- The declaring package must call an extern as `extern.name(args)`.
+  A bare identifier there cannot refer to that extern. The same rule
+  applies to `extern func` definitions (§11.9).
 - Types must match the C ABI by hand (C `int` is `i32`; Ocean `int` is 64-bit).
   Use `buffer<i8>` for `char *`, `*void` for `void *`, and their read-only
   forms (`buffer<const i8>`, `*const void`, `*const T`) for `const char *`,
@@ -3526,11 +4997,11 @@ library (`os`).
   copies it: passing it as an argument, returning it, storing it in a struct
   field, array, dynamic-array or map element, enum payload, global, or through
   a pointer (`*p = f`), boxing it in an interface, producing it from a
-  ternary, capturing it in an escaping closure, and assigning it from a nested
-  closure to a variable of an enclosing function. The copy owns a new
-  environment holding **deep copies** (§12) of the captured variables' current
-  values. Its writes affect only its own environment and persist across its
-  calls; the enclosing function does not see them, and the copy does not see
+  ternary or match expression, capturing it in an escaping closure, and
+  assigning it from a nested closure to a variable of an enclosing function.
+  The copy owns a new environment holding **deep copies** (§12) of the
+  captured variables' current values. Its writes affect only its own
+  environment and persist across its calls; the enclosing function does not see them, and the copy does not see
   the enclosing function's later writes. Copying an escaped closure copies its
   environment again.
 
@@ -3596,10 +5067,14 @@ library (`os`).
   released at the end of its block, as in a function without `defer`. Each
   execution of a declaration of a kept variable (for example, in each loop
   iteration) creates a new variable.
-- A call through a function value keeps its environment alive until the call
-  returns, even if the call overwrites the value it was called through
-  (`h.cb = func() { h.cb = other; use(captured); };`): the old environment is
-  released when that call finishes, or when a panic unwinds through it.
+- A call through a function value (including a call through `*F`) retains
+  the selected function and its environment from callee evaluation (§9.1)
+  until the call returns or unwinds. In `handler(reinstall())`, replacing
+  `handler` inside `reinstall` leaves the original callee alive for this
+  call. The same holds for replacement inside the call itself. If argument
+  evaluation abandons the call, including on a failed `try`, release the
+  retained callee. A registered defer retains it until the deferred call
+  finishes, unwinds or is skipped (§11.5).
 - When an escaping copy is made of a closure that captures itself (directly or
   through other captured closures), such as a recursive local closure
   `fib = func(n int) int { … fib(n - 1) … };`, the copy's self-references
@@ -3611,7 +5086,8 @@ library (`os`).
   (`*p = func() { … };`) copies the closure as an escape. A `*F` is callable
   without dereferencing: `p(args)` calls `*p`. Like any `new` allocation, the
   slot and the closure it holds are not released automatically: `free(p)`
-  releases the closure's environment and then the slot, and a heap closure
+  releases the slot's reference to the environment and then the slot. An
+  environment retained for a call survives this release. A heap closure
   that is never freed leaks. Copying `p` copies only the address.
 - A thread started with a closure (`threads.Spawn`) receives an escaping copy
   that is released when the thread finishes.
@@ -3650,12 +5126,11 @@ through a foreign ABI.
 
 - Only at file scope. It cannot be a method, generic, variadic, or marked
   `@test` (§14).
-- Because it uses a foreign calling convention, it is **called only as
-  `extern.name(args)`** (including in `defer`), like a declared extern
-  (§11.6), so every foreign-convention call is explicit. In its own package
-  `extern.name` resolves to it without an `extern` declaration. A bare
-  `name(...)` call or using `name` as a function value is an error; wrap it
-  in a function literal if an Ocean function value is needed.
+- In its own package call it as `extern.name(args)`, including in `defer`.
+  This requires no separate `extern` declaration. A bare call to that
+  definition in its own package is an error. In any package a reference
+  to the definition cannot serve directly as an Ocean function value.
+  Use a function literal to wrap the call or take a C function pointer.
 - **C function pointers.** `&extern.name` is the address of the C symbol, of
   the extern func type with its signature and calling convention (§6.13)—with
   any sized `buffer<T, N>` parameter of an `extern` declaration decayed to
@@ -3671,8 +5146,9 @@ through a foreign ABI.
   panic there.
 - It is a package-level declaration (§4.1) and shares the package namespace.
   It is **not exported to other packages** (§4.5), even when capitalized,
-  unless declared `@export extern func`; other packages then call it (and take
-  its function pointer) as `pkg.name`, with its calling convention.
+  unless declared `@export extern func`. Other packages may then use
+  `pkg.name(args)` and `&pkg.name`, or equivalently `f(args)` and `&f`
+  after `use pkg.name as f;`. The calling convention is unchanged.
 - At most one result. Each parameter and the result must be a C ABI scalar:
   `bool`, a float, an integer of 8, 16, 32, 64, or 128 bits (including `varint(n)`
   and `varuint(n)` of those widths), a pointer (including `*void`), an

@@ -3,24 +3,25 @@ import "github.com/ocean-foundation/ocean/compiler/ast";
 import "github.com/ocean-foundation/ocean/compiler/scanner";
 import "github.com/ocean-foundation/ocean/compiler/util";
 
-struct savedCtx { pkg *ast.Package; src *ast.Source; scope *ast.Scope; fn *FuncCtx; declSym *ast.Symbol; inDep bool; inFixed bool; }
+struct savedCtx { pkg *ast.Package; src *ast.Source; scope *ast.Scope; fn *FuncCtx; declSym *ast.Symbol; fileOrder int; blockOrder int; blockScope *ast.Scope; inDep bool; inFixed bool; }
 
 func enterSym(c *Checker, s *ast.Symbol) savedCtx {
     sv: savedCtx;
     sv.pkg = c.pkg; sv.src = c.src; sv.scope = c.scope; sv.fn = c.fn;
-    sv.declSym = c.curDeclSym; sv.inDep = c.inDeprecated; sv.inFixed = c.inFixedVariantPayload;
+    sv.declSym = c.curDeclSym; sv.fileOrder = c.curFileOrder; sv.blockOrder = c.curBlockOrder; sv.blockScope = c.curBlockScope; sv.inDep = c.inDeprecated; sv.inFixed = c.inFixedVariantPayload;
     if (!nilPkg(s.pkg)) c.pkg = s.pkg;
     if (!nilSrc(s.src)) c.src = s.src;
     if (s.local && !ast.NilScope(s.scope)) c.scope = s.scope;
     else if (!nilPkg(s.pkg)) c.scope = s.pkg.scope;
-    if (!s.local) { c.fn = zero(*FuncCtx); c.inFixedVariantPayload = false; }
+    if (!s.local) { c.fn = zero(*FuncCtx); c.inFixedVariantPayload = false; c.curFileOrder = s.useOrder; c.curBlockOrder = 0; c.curBlockScope = zero(*ast.Scope); }
+    else if (s.useOrder > 0) { c.curBlockOrder = s.useOrder; c.curBlockScope = s.scope; }
     c.curDeclSym = s;
     c.inDeprecated = s.deprecated;
     return sv;
 }
 func leave(c *Checker, sv savedCtx) {
     c.pkg = sv.pkg; c.src = sv.src; c.scope = sv.scope; c.fn = sv.fn;
-    c.curDeclSym = sv.declSym; c.inDeprecated = sv.inDep; c.inFixedVariantPayload = sv.inFixed;
+    c.curDeclSym = sv.declSym; c.curFileOrder = sv.fileOrder; c.curBlockOrder = sv.blockOrder; c.curBlockScope = sv.blockScope; c.inDeprecated = sv.inDep; c.inFixedVariantPayload = sv.inFixed;
 }
 
 // selfType returns the type a type symbol declares (generic: with its own parameters).
@@ -319,7 +320,8 @@ func fillInterface(c *Checker, t *ast.Type, n *ast.Node) {
                 t.tilde.append(i < len(u.tilde) ? u.tilde[i] : false);
             }
         } else if (u.kind == ast.TK.Interface) {
-            if (!nilS(u.sym) && u.sym.state == 1) {
+            seenCyc: map[int]bool;
+            if ((!nilS(u.sym) && u.sym.state == 1) || (!nilS(t.sym) && ifaceMentionsSym(u, t.sym, &seenCyc))) {
                 err(c, n, "cyclic interface declaration");
                 return;
             }
@@ -332,6 +334,8 @@ func fillInterface(c *Checker, t *ast.Type, n *ast.Node) {
     for (_, ms := range n.list) {
         m := new(ast.Method);
         m.name = ms.name;
+        m.pkg = c.pkg;
+        m.exported = scanner.IsExported(m.name);
         m.typeParams = declareTypeParams(c, ms.list3, zero(*ast.Symbol));
         withTypeParams(c, m.typeParams);
         resolveConstraints(c, m.typeParams);
@@ -343,6 +347,8 @@ func fillInterface(c *Checker, t *ast.Type, n *ast.Node) {
 
 // signature resolves parameter and result lists into a function type.
 func signature(c *Checker, params []*ast.Node, results []*ast.Node, variadic bool) *ast.Type {
+    prevCons := c.inConstraint; c.inConstraint = false;
+    defer func() { c.inConstraint = prevCons; }();
     ps := make([]*ast.Type);
     for (i, p := range params) {
         pt := resolveTypeOrUnion(c, p.a);
@@ -350,10 +356,10 @@ func signature(c *Checker, params []*ast.Node, results []*ast.Node, variadic boo
         if (hasInferredArray(pt)) err(c, p, "Inferred array length requires a literal body");
         checkLenNodes(c, pt);
         if (p.flag && i == len(params) - 1) {
-            if (IsInterface(pt) && len(pt.terms) == 0) pt = MixedOf(pt);
+            if (IsInterface(pt)) pt = MixedOf(pt);
             else {
                 d := DynOf(pt);
-                if (pt.kind == ast.TK.Param) d.autoMixed = true;
+                if (pt.kind == ast.TK.Param && paramAdmitsInterface(c, pt)) d.autoMixed = true;
                 pt = d;
             }
         }
@@ -882,6 +888,8 @@ func resolveTypeOrUnion(c *Checker, n *ast.Node) *ast.Type {
 }
 
 func resolveConstraint(c *Checker, n *ast.Node) *ast.Type {
+    prevInCons := c.inConstraint;
+    c.inConstraint = true;
     if (n.kind == ast.NK.TUnion || n.kind == ast.NK.TTilde) {
         u := ast.NewType(ast.TK.Union);
         items := make([]*ast.Node);
@@ -890,7 +898,7 @@ func resolveConstraint(c *Checker, n *ast.Node) *ast.Type {
             tilde := it.kind == ast.NK.TTilde;
             t := resolveTypeOrFamily(c, tilde ? it.a : it);
             if (hasRuntimeLength(t)) { err(c, it, "runtime lengths cannot appear inside union or constraint types"); t = tInvalid; }
-            if (!tilde && t.kind == ast.TK.Interface && len(t.terms) > 0 && len(t.methods) == 0) {
+            if (!tilde && t.kind == ast.TK.Interface && len(t.terms) > 0 && !isMethodOnlyInterface(c, t)) {
                 for (i, term := range t.terms) { u.terms.append(term); u.tilde.append(t.tilde[i]); }
                 continue;
             }
@@ -900,11 +908,13 @@ func resolveConstraint(c *Checker, n *ast.Node) *ast.Type {
             }
             u.terms.append(t); u.tilde.append(tilde);
         }
+        c.inConstraint = prevInCons;
         return u;
     }
-    t := resolveTypeOrFamily(c, n);
-    if (hasRuntimeLength(t)) { err(c, n, "runtime lengths cannot appear inside union or constraint types"); t = tInvalid; }
-    return t;
+    r := resolveTypeOrFamily(c, n);
+    c.inConstraint = prevInCons;
+    if (hasRuntimeLength(r)) { err(c, n, "runtime lengths cannot appear inside union or constraint types"); r = tInvalid; }
+    return r;
 }
 
 // resolveType resolves type syntax where a concrete type is required.
@@ -913,11 +923,26 @@ func resolveType(c *Checker, n *ast.Node) *ast.Type {
     return t;
 }
 
+func ifaceMentionsSym(t *ast.Type, target *ast.Symbol, seen *map[int]bool) bool {
+    if (nilT(t) || nilS(target)) return false;
+    if (t.sym == target) return true;
+    k := t -> int;
+    v, ok := (*seen)[k];
+    if (ok && v) return false;
+    (*seen)[k] = true;
+    if (t.kind == ast.TK.Interface || t.kind == ast.TK.Union) {
+        for (_, a := range t.args) { if (ifaceMentionsSym(a, target, seen)) return true; }
+        for (_, tm := range t.terms) { if (ifaceMentionsSym(tm, target, seen)) return true; }
+    }
+    return false;
+}
+
 func typeArgsOf(c *Checker, list []*ast.Node) []*ast.Type {
     out := make([]*ast.Type);
     for (_, a := range list) {
         t := resolveTypeOrUnion(c, a);
         if (t.kind == ast.TK.Void) { err(c, a, "void is not a valid type argument"); t = tInvalid; }
+        if (!c.inConstraint && hasIncompleteFamily(t)) { err(c, a, "incomplete generic type cannot be used as a type argument"); t = tInvalid; }
         if (hasInferredArray(t)) { err(c, a, "Inferred array length requires a literal body"); t = tInvalid; }
         if (hasRuntimeLength(t)) { err(c, a, "type arguments cannot contain runtime lengths"); t = tInvalid; }
         checkLenNodes(c, t);
@@ -938,13 +963,17 @@ func checkTypeArgConstraints(c *Checker, at *ast.Node, params []*ast.Symbol, arg
     env := makeEnv(params, args);
     for (i, a := range args) {
         cons := Subst(params[i].constraint, env);
-        if (!satisfies(c, a, cons)) { err(c, at, "type argument does not satisfy its constraint"); return false; }
+        if (!satisfies(c, a, cons) && !constraintAdmitsTypeParamTarget(c, params[i].constraint, env, a)) { err(c, at, "type argument does not satisfy its constraint"); return false; }
     }
     return true;
 }
 
 // instantiate applies type arguments to a generic type symbol.
 func instantiate(c *Checker, n *ast.Node, s *ast.Symbol, args []*ast.Type) *ast.Type {
+    if (s.kind != ast.SK.Alias && s.kind != ast.SK.Struct && s.kind != ast.SK.Enum && s.kind != ast.SK.Interface && s.kind != ast.SK.BuiltinType && s.kind != ast.SK.TypeDef && s.kind != ast.SK.TypeParam) {
+        err(c, n, s.name + " is not a type");
+        return tInvalid;
+    }
     resolveSymType(c, s);
     if (s.kind == ast.SK.Alias) {
         target := s.ty;
@@ -956,7 +985,9 @@ func instantiate(c *Checker, n *ast.Node, s *ast.Symbol, args []*ast.Type) *ast.
         err(c, n, "this type does not accept type arguments");
         return tInvalid;
     }
-    if (len(args) != len(s.typeParams)) { err(c, n, "type argument count mismatch"); return tInvalid; }
+    fullArgs, ok := completeTypeArgs(c, n, s.typeParams, args);
+    if (!ok) return tInvalid;
+    args = fullArgs;
     k := ast.TK.Struct;
     if (s.kind == ast.SK.Enum) k = ast.TK.Enum;
     if (s.kind == ast.SK.Interface) k = ast.TK.Interface;
@@ -996,6 +1027,9 @@ func symToType(c *Checker, n *ast.Node, s *ast.Symbol) *ast.Type {
     case ast.SK.Struct, ast.SK.Enum, ast.SK.Interface:
         resolveSymType(c, s);
         if (len(s.typeParams) > 0 || (!nilN(s.node) && len(s.node.list3) > 0)) {
+            if (len(s.typeParams) > 0 && allParamsDefaulted(s.typeParams)) {
+                return instantiate(c, n, s, make([]*ast.Type));
+            }
             f := ast.NewType(ast.TK.Family);
             f.sym = s;
             return f;
@@ -1040,6 +1074,7 @@ func resolveTypeOrFamily(c *Checker, n *ast.Node) *ast.Type {
         if (n.a.kind == ast.NK.Ident) {
             base = lookup(c, n.a.name);
             if (nilS(base)) { err(c, n.a, "unresolved type: " + n.a.name); return tInvalid; }
+            refSym(c, n.a, n.a.line, n.a.col, base, zero(*ast.Type));
         } else if (n.a.kind == ast.NK.Member) {
             base = qualifiedSym(c, n.a);
             if (nilS(base)) return tInvalid;
@@ -1104,15 +1139,19 @@ func resolveTypeOrFamily(c *Checker, n *ast.Node) *ast.Type {
         t.lenNode = n.b;
         return t;
     case ast.NK.TMap:
+        prevCons := c.inConstraint; c.inConstraint = false;
         k := resolveTypeOrUnion(c, n.a);
         v := resolveTypeOrUnion(c, n.b);
+        c.inConstraint = prevCons;
         if (k.kind == ast.TK.Void || v.kind == ast.TK.Void) err(c, n, "void is not a map storage type");
         if (hasInferredArray(k) || hasInferredArray(v)) { err(c, n, "Inferred array length requires a literal body"); return tInvalid; }
         return MapOf(k, v);
     case ast.NK.TFunc:
+        prevCons := c.inConstraint; c.inConstraint = false;
         push(c);
         t := signature(c, n.list, n.list2, n.flag);
         pop(c);
+        c.inConstraint = prevCons;
         if (n.flag2) return cFuncType(c, n, t);
         return t;
     case ast.NK.TBuffer:
@@ -1160,7 +1199,11 @@ func resolveTypeOrFamily(c *Checker, n *ast.Node) *ast.Type {
         fillInterface(c, t, n);
         if (len(t.methods) == 0 && len(t.terms) == 0) return tAny;
         return t;
-    case ast.NK.TStruct: return anonStruct(c, n);
+    case ast.NK.TStruct:
+        prevCons := c.inConstraint; c.inConstraint = false;
+        r := anonStruct(c, n);
+        c.inConstraint = prevCons;
+        return r;
     case ast.NK.TUnion, ast.NK.TTilde: return resolveConstraint(c, n);
     case ast.NK.Null: err(c, n, "null is not a primitive, addressable value, or storage type"); return tInvalid;
     }
@@ -1467,6 +1510,7 @@ func constLength(c *Checker, n *ast.Node, depth int) (int, bool) {
         if (nilS(s) || !s.exported) return 0, false;
         return constGlobalValue(c, s, depth);
     case ast.NK.Sizeof:
+        if (containsTry(n)) return 0, false;
         return sizeofLength(c, n);
     case ast.NK.Cast:
         // an integer cast of a constant (2 -> I) wraps at the target type; a

@@ -197,6 +197,12 @@ func genSlice(g *Gen, n *ast.Node, t *ast.Type) V {
         data = base.r;
         length = u.len > 0 || u.len == -1 ? collectionLen(g, base) : "9223372036854775807";
         if (u.len == -2) checked = "0";
+        if (u.len == -1 && ((!nilN(n.b) && !pureExpr(n.b)) || (!nilN(n.c) && !pureExpr(n.c)))) {
+            snap := tmp(g);
+            emit(g, snap + " = call ptr @oc_slice(ptr " + data + ", i64 " + length + ", i64 0, i64 " + length + ", ptr " + desc(g, elem) + ", i64 1, i64 " + itoa(site(g, n)) + ")");
+            snapV := freshV(g, snap, check.DynOf(elem));
+            data = arrayDataPtr(g, snapV);
+        }
     } else { data = arrayDataPtr(g, base); length = collectionLen(g, base); }
     lo := "0";
     if (!nilN(n.b)) lo = genI64Index(g, n.b).r;
@@ -371,11 +377,7 @@ func resolveLPath(g *Gen, lp *LPath) string {
     bt := typeOf(g, lp.node.a);
     u := under(bt);
     if (lp.isMap) {
-        r := tmp(g);
-        ms := rtSlot(g, slot, u);   // a map in a packed field
-        emit(g, r + " = call ptr @oc_map_slot(ptr " + ms + ", ptr " + lp.keySlot + ", ptr " + desc(g, u.key) + ", ptr " + desc(g, u.elem) + ")");
-        rtFlush(g);
-        return r;
+        return mapGetOrPanic(g, lp, lp.node);
     }
     bv := load(g, bt, slot);
     if (u.kind == ast.TK.Ptr) {
@@ -405,6 +407,23 @@ func dropLPath(g *Gen, lp *LPath) {
     if (!nilLPath(lp.parent)) dropLPath(g, lp.parent);
 }
 
+func mapGetOrPanic(g *Gen, lp *LPath, target *ast.Node) string {
+    mapSlot := lp.fixedPtr != "" ? lp.fixedPtr : resolveLPath(g, lp.parent);
+    mt := under(typeOf(g, target.a));
+    mv := load(g, mt, mapSlot);
+    found := tmp(g);
+    emit(g, found + " = call ptr @oc_map_get(ptr " + mv.r + ", ptr " + lp.keySlot + ", ptr " + desc(g, mt.key) + ")");
+    missing := tmp(g);
+    emit(g, missing + " = icmp eq ptr " + found + ", null");
+    bad := newLabel(g, "mapmiss"); ok := newLabel(g, "maphit");
+    condBr(g, missing, bad, ok);
+    label(g, bad);
+    emit(g, "call void @oc_panic(ptr " + strConst(g, "map key does not exist") + ", i64 " + itoa(site(g, target)) + ")");
+    term(g, "unreachable");
+    label(g, ok);
+    return found;
+}
+
 func genAssign(g *Gen, n *ast.Node) V {
     target := n.a;
     tt := typeOf(g, target);
@@ -413,6 +432,56 @@ func genAssign(g *Gen, n *ast.Node) V {
         if (target.kind == ast.NK.Index) {
             bu := under(typeOf(g, target.a));
             if (bu.kind == ast.TK.Array || bu.kind == ast.TK.Dyn) return genIndexStore(g, target, n.b, tt);
+            if (bu.kind == ast.TK.Map) {
+                // Map index: capture map and key BEFORE evaluating RHS (§10.2), then call @oc_map_set.
+                lp := captureLPath(g, target.a);
+                k := genAs(g, target.b, bu.key);
+                val := genAs(g, n.b, bu.elem);
+                slot := rtSlot(g, resolveLPath(g, lp), bu);
+                emit(g, "call void @oc_map_set(ptr " + slot + ", ptr " + spill(g, k) + ", ptr " + spill(g, val) + ", ptr " + desc(g, bu.key) + ", ptr " + desc(g, bu.elem) + ")");
+                rtFlush(g);
+                dropLPath(g, lp);
+                return val;
+            }
+            // Buffer/pointer index: capture target/index BEFORE evaluating RHS (§10.2).
+            lp := captureLPath(g, target);
+            v := genAs(g, n.b, tt);
+            p := resolveLPath(g, lp);
+            storeReplace(g, tt, p, v);
+            dropLPath(g, lp);
+            return stored(v);
+        }
+        if (target.kind == ast.NK.Unary && target.op == scanner.Kind.Star) {
+            // Pointer dereference target: evaluate pointer BEFORE RHS (§10.2).
+            lp := captureLPath(g, target);
+            v := genAs(g, n.b, tt);
+            p := resolveLPath(g, lp);
+            storeReplace(g, tt, p, v);
+            dropLPath(g, lp);
+            return stored(v);
+        }
+        if (target.kind == ast.NK.Member && (target.sem == ast.Sem.Field || target.sem == ast.Sem.BitField)) {
+            // Field/bitfield target: evaluate base/pointer/index BEFORE RHS (§10.2).
+            lp := captureLPath(g, target);
+            v := genAs(g, n.b, tt);
+            p := resolveLPath(g, lp);
+            if (lp.isBit) {
+                res := writeBitfield(g, p, fieldPlace(g, lp.bitSt, target.ival), tt, v);
+                dropLPath(g, lp);
+                return res;
+            }
+            storeReplace(g, tt, p, v);
+            dropLPath(g, lp);
+            return stored(v);
+        }
+        if (target.kind == ast.NK.Cast && target.flag2 && isSizedBuffer(tt)) {
+            // Aliasing fixed-buffer cast target: evaluate pointer/base BEFORE RHS (§10.2).
+            lp := captureLPath(g, target);
+            v := genAs(g, n.b, tt);
+            p := resolveLPath(g, lp);
+            storeReplace(g, tt, p, v);
+            dropLPath(g, lp);
+            return stored(v);
         }
         v: V;
         if (target.kind == ast.NK.Ident && target.sem == ast.Sem.LocalVar && ownLocalSym(g, target.sym)) v = genLocalValue(g, n.b, tt, symDepth(g, target.sym));
@@ -426,18 +495,30 @@ func genAssign(g *Gen, n *ast.Node) V {
         // a packed field's slot may be misaligned: the runtime and these loads
         // and stores reach it through an aligned slot (rtSlot), written back
         lp := captureLPath(g, target);
-        slot := resolveLPath(g, lp);
+        slot := lp.isMap ? mapGetOrPanic(g, lp, target) : resolveLPath(g, lp);
         if (mayMutate(g, n.b, rootSym(g, target)) || target.kind != ast.NK.Ident) {
             cur := tmp(g); emit(g, cur + " = load ptr, ptr " + rtView(g, slot, tt));
             cp := tmp(g); emit(g, cp + " = call ptr @oc_arr_copy(ptr " + cur + ", ptr " + desc(g, u.elem) + ")");
             snap := alloca(g, check.TVoidPtr());
             emit(g, "store ptr " + cp + ", ptr " + snap);
             snapUnwind := registerUnwindSlot(g, snap, tt);
-            arrSide := isArraySide(g, typeOf(g, n.b), tt);
-            bv := arrSide ? copyV(g, genExpr(g, n.b)) : genForConv(g, n.b, u.elem);
-            appendSide(g, snap, bv, arrSide, u.elem);
+            arrSide := n.ival == 1 ? true : (n.ival == 2 ? false : isArraySide(g, typeOf(g, n.b), tt));
+            wt := !nilT(n.b.widenTarget) ? sub(g, n.b.widenTarget) : zero(*ast.Type);
+            bv := arrSide ? copyV(g, genExpr(g, n.b)) : convOptWiden(g, genForConv(g, n.b, u.elem), u.elem, n.b.optWrap, n.b.widenTarget);
+            appendSideWiden(g, snap, bv, arrSide, u.elem, arrSide ? wt : zero(*ast.Type));
             homCheckSlot(g, tt, snap, "0", "9223372036854775807");
             nv := tmp(g); emit(g, nv + " = load ptr, ptr " + snap);
+            if (lp.isMap) {
+                mapSlot := !nilLPath(lp.parent) ? resolveLPath(g, lp.parent) : lp.fixedPtr;
+                mt := under(typeOf(g, target.a));
+                ms := rtSlot(g, mapSlot, mt);
+                emit(g, "call void @oc_map_set(ptr " + ms + ", ptr " + lp.keySlot + ", ptr " + snap + ", ptr " + desc(g, mt.key) + ", ptr " + desc(g, mt.elem) + ")");
+                clearUnwindSlot(g, snapUnwind);
+                res := mkV(nv, tt);
+                rtFlush(g);
+                dropLPath(g, lp);
+                return res;
+            }
             dst := rtSlot(g, resolveLPath(g, lp), tt);
             if (g.trackTemps) emit(g, "call void @oc_drop(ptr " + dst + ", ptr " + desc(g, tt) + ")");
             emit(g, "store ptr " + nv + ", ptr " + dst);
@@ -447,10 +528,11 @@ func genAssign(g *Gen, n *ast.Node) V {
             dropLPath(g, lp);
             return res;
         }
-        arrSide := isArraySide(g, typeOf(g, n.b), tt);
-        bv := arrSide ? copyV(g, genExpr(g, n.b)) : genForConv(g, n.b, u.elem);
+        arrSide := n.ival == 1 ? true : (n.ival == 2 ? false : isArraySide(g, typeOf(g, n.b), tt));
+        wt := !nilT(n.b.widenTarget) ? sub(g, n.b.widenTarget) : zero(*ast.Type);
+        bv := arrSide ? copyV(g, genExpr(g, n.b)) : convOptWiden(g, genForConv(g, n.b, u.elem), u.elem, n.b.optWrap, n.b.widenTarget);
         slot = rtSlot(g, slot, tt);
-        appendSide(g, slot, bv, arrSide, u.elem);
+        appendSideWiden(g, slot, bv, arrSide, u.elem, arrSide ? wt : zero(*ast.Type));
         homCheckSlot(g, tt, slot, "0", "9223372036854775807");
         res := load(g, tt, slot);
         rtFlush(g);
@@ -470,25 +552,21 @@ func genAssign(g *Gen, n *ast.Node) V {
         return res;
     }
     lp := captureLPath(g, target);
-    p1 := "";
-    if (lp.isMap) {
-        // A missing entry supplies zero. Insertion happens once, after the RHS.
-        mapSlot := lp.fixedPtr != "" ? lp.fixedPtr : resolveLPath(g, lp.parent);
-        mt := under(typeOf(g, target.a));
-        mv := load(g, mt, mapSlot);
-        found := tmp(g);
-        emit(g, found + " = call ptr @oc_map_get(ptr " + mv.r + ", ptr " + lp.keySlot + ", ptr " + desc(g, mt.key) + ")");
-        missing := tmp(g);
-        emit(g, missing + " = icmp eq ptr " + found + ", null");
-        empty := spill(g, zeroV(g, tt));
-        p1 = tmp(g);
-        emit(g, p1 + " = select i1 " + missing + ", ptr " + empty + ", ptr " + found);
-    } else p1 = resolveLPath(g, lp);
+    p1 := lp.isMap ? mapGetOrPanic(g, lp, target) : resolveLPath(g, lp);
     old := load(g, tt, p1);
     if (isAgg(tt) || owned(g, tt)) old = copyV(g, old);
     b := genExpr(g, n.b);
     r := binaryValues(g, n, op, old, b, binaryResult(g, op, old.t, b.t, tt));
     val := copyV(g, conv(g, r, tt));
+    if (lp.isMap) {
+        mapSlot := !nilLPath(lp.parent) ? resolveLPath(g, lp.parent) : lp.fixedPtr;
+        mt := under(typeOf(g, target.a));
+        ms := rtSlot(g, mapSlot, mt);
+        emit(g, "call void @oc_map_set(ptr " + ms + ", ptr " + lp.keySlot + ", ptr " + spill(g, val) + ", ptr " + desc(g, mt.key) + ", ptr " + desc(g, mt.elem) + ")");
+        rtFlush(g);
+        dropLPath(g, lp);
+        return stored(val);
+    }
     p2 := resolveLPath(g, lp);
     storeReplace(g, tt, p2, val);
     dropLPath(g, lp);
@@ -511,7 +589,6 @@ func genIndexStore(g *Gen, target *ast.Node, value *ast.Node, tt *ast.Type) V {
     bt := typeOf(g, target.a);
     u := under(bt);
     lp := captureLPath(g, target);
-    resolveLPath(g, lp);
     v := genAs(g, value, tt);
     slot := lp.fixedPtr != "" ? lp.fixedPtr : resolveLPath(g, lp.parent);
     bv := load(g, bt, slot);
@@ -536,7 +613,17 @@ func genMultiAssign(g *Gen, n *ast.Node) {
     if (len(values) == 1 && len(targets) > 1) {
         tv := genExpr(g, values[0]);
         rts := under(tv.t).results;
-        for (i, rt := range rts) vals.append(copyV(g, load(g, rt, gep(g, tv.r, tupleOffset(g, rts, i)))));
+        for (i, rt := range rts) {
+            v := copyV(g, load(g, rt, gep(g, tv.r, tupleOffset(g, rts, i))));
+            if (targets[i].kind != ast.NK.Blank) {
+                tt := typeOf(g, targets[i]);
+                wrap := i < len(n.optWraps) && n.optWraps[i];
+                wt := i < len(n.widenTargets) ? n.widenTargets[i] : zero(*ast.Type);
+                v = convOptWiden(g, v, tt, wrap, wt);
+                if (isAgg(v.t)) v = copyIntoTemp(g, v);
+            }
+            vals.append(v);
+        }
     } else {
         for (i, v := range values) {
             tt := targets[i].kind == ast.NK.Blank ? typeOf(g, v) : typeOf(g, targets[i]);
@@ -786,10 +873,11 @@ func genComposite(g *Gen, n *ast.Node, t *ast.Type) V {
 
 func genCast(g *Gen, n *ast.Node, t *ast.Type) V {
     ut := under(t);
+    utInner := (check.IsOptional(ut) && len(ut.args) == 1) ? under(ut.args[0]) : ut;
     at := typeOf(g, n.a);
     aliasingBuf := isSizedBuffer(t) && n.flag2;
     takeAddr := isSizedBuffer(at) && isLvalue(g, n.a) &&
-        (ut.kind == ast.TK.Ptr || (ut.kind == ast.TK.Buffer && !nilT(ut.elem) && ut.len < 0) || aliasingBuf || ut.kind == ast.TK.Int);
+        (utInner.kind == ast.TK.Ptr || (utInner.kind == ast.TK.Buffer && !nilT(utInner.elem) && utInner.len < 0) || aliasingBuf || ut.kind == ast.TK.Int);
     if (ut.kind == ast.TK.Buffer && ut.len == -1 && !nilN(t.lenNode)) {
         v: V;
         cnt: V;
@@ -819,6 +907,11 @@ func genCast(g *Gen, n *ast.Node, t *ast.Type) V {
         return res;
     }
     v := takeAddr ? mkV(addrOf(g, n.a), at) : genExpr(g, n.a);
+    if (!nilT(n.castWidenTarget)) {
+        nv, done := applyWidenTarget(g, v, t, n.castWidenTarget);
+        if (done) return nv;
+        v = nv;
+    }
     st := v.t;
     us := under(st);
     if (ut.kind == ast.TK.Buffer && ut.len > 0 && !aliasingBuf) {
@@ -826,8 +919,17 @@ func genCast(g *Gen, n *ast.Node, t *ast.Type) V {
         v2.t = t;
         return v2;
     }
-    if (check.Identical(st, t)) return v;
+    if (!n.castOptWrap && check.Identical(st, t)) return v;
     if (check.IsComplex(t)) return complexConv(g, v, t);
+    if (check.IsOptional(t)) {
+        // Case 2 (§7.5): representation conversion from defined type over Optional<U> preserves tag & payload.
+        if (!n.castOptWrap && check.Identical(us, t)) {
+            v2 := copyV(g, v);
+            v2.t = t;
+            return v2;
+        }
+        return convOpt(g, v, t, n.castOptWrap);
+    }
     if ((us.kind == ast.TK.Int || us.kind == ast.TK.Float || us.kind == ast.TK.Bool) && (ut.kind == ast.TK.Int || ut.kind == ast.TK.Float || ut.kind == ast.TK.Bool)) {
         return mkV(numConv(g, v.r, us, ut), t);
     }

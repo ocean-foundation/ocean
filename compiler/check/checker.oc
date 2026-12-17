@@ -36,8 +36,8 @@ struct PendingDeclCheck {
     ty *ast.Type;
 }
 
-struct PendingConstraint { at *ast.Node; params []*ast.Symbol; args []*ast.Type; }
-struct DeferredMethod { pkg *ast.Package; src *ast.Source; decl *ast.Node; recv *ast.Node; base *ast.Node; alias *ast.Symbol; ptr bool; }
+struct PendingConstraint { at *ast.Node; params []*ast.Symbol; args []*ast.Type; startIdx int; }
+struct DeferredMethod { pkg *ast.Package; src *ast.Source; decl *ast.Node; recv *ast.Node; base *ast.Node; alias *ast.Symbol; ptr bool; declOrder int; }
 
 struct Checker {
     ptrSize int;
@@ -58,6 +58,7 @@ struct Checker {
     errors int;
     resultSym *ast.Symbol;
     optionalSym *ast.Symbol;
+    errorSym *ast.Symbol;
     complexSym *ast.Symbol;           // the builtin complex<T>
     globals []*ast.Symbol;
     funcs []*ast.Symbol;       // all function and method symbols
@@ -92,6 +93,12 @@ struct Checker {
     pendingDeclChecks []PendingDeclCheck;
     deferredMethods []DeferredMethod;
     curDeclSym *ast.Symbol;
+    curFileOrder int;
+    curBlockOrder int;
+    curBlockScope *ast.Scope;
+    lookupOnly bool;
+    noStrByteConcat bool;
+    inConstraint bool;
     inDeprecated bool;
     depWarned map[string]bool;
     inFixedVariantPayload bool;
@@ -153,17 +160,25 @@ func declare(c *Checker, sym *ast.Symbol, at *ast.Node) {
 }
 func nilF(f *FuncCtx) bool { return (f -> int) == 0; }
 
-// lookup resolves a name through local scopes, file imports, the package,
-// dot imports, and the universe.
-func lookup(c *Checker, name string) *ast.Symbol {
+// lookupRaw resolves a name through local scopes, file imports, file use
+// bindings (visible after their declaration), the package, dot imports, and
+// the universe, without unwrapping SK.UseAlias.
+func lookupRaw(c *Checker, name string) *ast.Symbol {
     pkgScope := nilPkg(c.pkg) ? zero(*ast.Scope) : c.pkg.scope;
     for (sc := c.scope; !ast.NilScope(sc) && sc != c.universe && sc != pkgScope; sc = sc.parent) {
         s := sc.LookupLocal(name);
-        if (!nilS(s)) return s;
+        if (!nilS(s)) {
+            if ((s.kind == ast.SK.UseAlias || s.kind == ast.SK.UseVariant) && s.useOrder > 0) {
+                if (s.scope != c.curBlockScope || c.curBlockOrder == 0 || s.useOrder >= c.curBlockOrder) continue;
+            }
+            return s;
+        }
     }
     if (!nilSrc(c.src)) {
         imp, ok := c.src.imports[name];
         if (ok) return imp;
+        u, uok := c.src.uses[name];
+        if (uok && (c.curFileOrder == 0 || u.useOrder < c.curFileOrder)) return u;
     }
     if (!nilPkg(c.pkg)) {
         ps := c.pkg.scope.LookupLocal(name);
@@ -183,13 +198,26 @@ func lookup(c *Checker, name string) *ast.Symbol {
     return c.universe.LookupLocal(name);
 }
 
+// lookup resolves a name and unwraps non-extern SK.UseAlias bindings.
+func lookup(c *Checker, name string) *ast.Symbol {
+    s := lookupRaw(c, name);
+    if (!nilS(s) && s.kind == ast.SK.UseAlias && !nilS(s.useTarget)) {
+        t := s.useTarget;
+        if (t.kind != ast.SK.Extern && !(t.kind == ast.SK.Func && t.cexport)) return t;
+    }
+    return s;
+}
+
 // ---- universe ----
 
-func builtinType(c *Checker, name string, t *ast.Type) {
+func builtinType(c *Checker, name string, t *ast.Type) *ast.Symbol {
     s := newSym(c, ast.SK.BuiltinType, name, zero(*ast.Node));
     s.ty = t;
+    s.self = t;
+    s.state = 2;
     s.exported = true;
     c.universe.Insert(s);
+    return s;
 }
 
 func initUniverse(c *Checker) {
@@ -199,7 +227,8 @@ func initUniverse(c *Checker) {
     builtinType(c, "i16", tI16); builtinType(c, "i32", tI32); builtinType(c, "uint", tUint);
     builtinType(c, "u64", tUint); builtinType(c, "u8", tU8); builtinType(c, "u16", tU16);
     builtinType(c, "u32", tU32); builtinType(c, "float", tFloat); builtinType(c, "f64", tFloat);
-    builtinType(c, "f32", tF32); builtinType(c, "f16", tF16); builtinType(c, "bf16", tBF16); builtinType(c, "f80", tF80); builtinType(c, "f128", tF128); builtinType(c, "bool", tBool); builtinType(c, "string", tString);
+    builtinType(c, "f32", tF32); builtinType(c, "f16", tF16); builtinType(c, "bf16", tBF16); builtinType(c, "f80", tF80); builtinType(c, "f128", tF128); builtinType(c, "bool", tBool);
+    tString.sym = builtinType(c, "string", tString);
     builtinType(c, "any", tAny); builtinType(c, "void", tVoid);
     names := []string{"len", "free", "delete", "recover", "true", "false", "real", "imag"};
     for (_, n := range names) {
@@ -213,15 +242,17 @@ func BuiltinSource() string {
     // complex<T> is a pair of floats; f80 exists only on x86
     floats := util.BuildTarget().arch == "x86_64" ? "f16 | f32 | float | f80 | f128" : "f16 | f32 | float | f128";
     return "package builtin;\n" +
+        "interface Error { String() string; }\n" +
+        "func (s string) String() string { return s; }\n" +
         "struct complex<T " + floats + "> { re T; im T; }\n" +
         "type complex64 = complex<f32>;\n" +
         "type complex128 = complex<float>;\n" +
-        "enum Result<T> { value(T), error(string) }\n" +
-        "func (r Result<T>) hasError() bool { return r == Result<T>.error; }\n" +
-        "func (r Result<T>) error() string { match (r) { Result<T>.error(m) => return m; Result => {} } return panic \"Result.error() called on a value result\"; }\n" +
-        "func (r Result<T>) unwrap() T { match (r) { Result<T>.value(v) => return v; Result<T>.error(m) => return panic m; } return zero(T); }\n" +
-        "func (r Result<T>) unwrapOrElse(fallback T) T { match (r) { Result<T>.value(v) => return v; Result => {} } return fallback; }\n" +
-        "func (r Result<T>) unwrapOrZero() T { match (r) { Result<T>.value(v) => return v; Result => {} } return zero(T); }\n" +
+        "enum Result<V, E Error = string> { value(V), error(E) }\n" +
+        "func (r Result<V, E>) hasError() bool { return r == Result<V, E>.error; }\n" +
+        "func (r Result<V, E>) error() E { match (r) { Result<V, E>.error(e) => return e; Result => {} } return panic \"Result.error() called on a value result\"; }\n" +
+        "func (r Result<V, E>) unwrap() V { match (r) { Result<V, E>.value(v) => return v; Result<V, E>.error(e) => return panic e.String(); } return zero(V); }\n" +
+        "func (r Result<V, E>) unwrapOrElse(fallback V) V { match (r) { Result<V, E>.value(v) => return v; Result => {} } return fallback; }\n" +
+        "func (r Result<V, E>) unwrapOrZero() V { match (r) { Result<V, E>.value(v) => return v; Result => {} } return zero(V); }\n" +
         "enum Optional<T> { none, value(T) }\n" +
         "func (o Optional<T>) hasValue() bool { return o != Optional<T>.none; }\n" +
         "func (o Optional<T>) unwrap() T { match (o) { Optional<T>.value(v) => return v; Optional => {} } return panic \"Optional.unwrap() called on none\"; }\n";
@@ -269,7 +300,11 @@ func collectPackage(c *Checker, p *ast.Package) {
     for (_, src := range p.files) {
         c.src = src;
         if (nilN(src.file)) continue;
-        for (_, d := range src.file.list) {
+        for (declIdx, d := range src.file.list) {
+            if (d.kind == ast.NK.Use) {
+                src.useDecls.append(d);
+                continue;
+            }
             if (d.kind == ast.NK.Extern) {
                 // extern declarations are package-wide; the same C name may be
                 // declared again (in any file) if it agrees (checked in resolveDecls)
@@ -284,6 +319,7 @@ func collectPackage(c *Checker, p *ast.Package) {
                 }
                 s := newSym(c, ast.SK.Extern, d.name, d);
                 s.global = true;
+                s.useOrder = declIdx + 1;
                 applyExternAttrs(c, s, d);
                 p.externs[d.name] = s;
                 d.sym = s;
@@ -298,6 +334,7 @@ func collectPackage(c *Checker, p *ast.Package) {
                 for (_, id := range d.list) {
                     s := newSym(c, ast.SK.Var, id.name, id);
                     s.node = id; s.decl = d;
+                    s.useOrder = declIdx + 1;
                     applyCommonDeclAttrs(c, s, d.attrs, scanner.IsExported(s.name));
                     id.sym = s;
                     declRef(c, src, id.line, id.col, s, zero(*ast.Type));
@@ -308,6 +345,7 @@ func collectPackage(c *Checker, p *ast.Package) {
             }
             if (d.kind == ast.NK.Func && !nilN(d.a)) continue; // methods later
             s := newSym(c, declKind(c, d), d.name, d);
+            s.useOrder = declIdx + 1;
             d.sym = s;
             if (p == c.builtinPkg) { s.builtin = true; s.exported = true; }
             if (d.kind == ast.NK.Func) {
@@ -335,7 +373,8 @@ func collectPackage(c *Checker, p *ast.Package) {
 
 func attachMethod(c *Checker, p *ast.Package, src *ast.Source, d *ast.Node, owner *ast.Symbol, base *ast.Node, refSymNode *ast.Symbol, ptr bool) {
     recv := d.a;
-    if (owner.kind != ast.SK.Struct && owner.kind != ast.SK.Enum && owner.kind != ast.SK.TypeDef) {
+    if (owner.kind != ast.SK.Struct && owner.kind != ast.SK.Enum && owner.kind != ast.SK.TypeDef &&
+        !(p == c.builtinPkg && owner.kind == ast.SK.BuiltinType && owner.name == "string")) {
         err(c, recv, "method receiver must name a struct, enum, or defined type");
         return;
     }
@@ -385,6 +424,7 @@ func attachDeferredMethods(c *Checker, p *ast.Package) {
         }
         if (!nilS(t.sym) && (t.kind == ast.TK.Struct || t.kind == ast.TK.Enum || t.kind == ast.TK.Named || t.kind == ast.TK.Family)) {
             attachMethod(c, p, dm.src, dm.decl, t.sym, dm.base, dm.alias, dm.ptr);
+            if (!nilS(dm.decl.sym)) dm.decl.sym.useOrder = dm.declOrder;
         } else {
             err(c, dm.recv, "method receiver must name a struct, enum, or defined type");
         }
@@ -449,16 +489,19 @@ func collectMethods(c *Checker, p *ast.Package) {
     for (_, src := range p.files) {
         c.src = src;
         if (nilN(src.file)) continue;
-        for (_, d := range src.file.list) {
+        for (declIdx, d := range src.file.list) {
             if (d.kind != ast.NK.Func || nilN(d.a)) continue;
             recv := d.a;
             base := recv.a;
             ptr := false;
             if (base.kind == ast.NK.TPtr) { ptr = true; base = base.a; }
             owner := p.scope.LookupLocal(base.name);
+            if (p == c.builtinPkg && nilS(owner) && base.name == "string") {
+                owner = c.universe.LookupLocal("string");
+            }
             if (!nilS(owner) && owner.kind == ast.SK.Alias) {
                 dm: DeferredMethod;
-                dm.pkg = p; dm.src = src; dm.decl = d; dm.recv = recv; dm.base = base; dm.alias = owner; dm.ptr = ptr;
+                dm.pkg = p; dm.src = src; dm.decl = d; dm.recv = recv; dm.base = base; dm.alias = owner; dm.ptr = ptr; dm.declOrder = declIdx + 1;
                 c.deferredMethods.append(dm);
                 continue;
             }
@@ -476,6 +519,7 @@ func collectMethods(c *Checker, p *ast.Package) {
                 continue;
             }
             attachMethod(c, p, src, d, owner, base, owner, ptr);
+            if (!nilS(d.sym)) d.sym.useOrder = declIdx + 1;
         }
     }
 }
@@ -523,10 +567,11 @@ func (c *Checker) Check(order []*ast.Package, stdRoot string) int {
     c.packages = all;
     for (_, p := range all) collectPackage(c, p);
     if (!nilPkg(c.builtinPkg)) {
+        e := c.builtinPkg.scope.LookupLocal("Error");
         r := c.builtinPkg.scope.LookupLocal("Result");
         o := c.builtinPkg.scope.LookupLocal("Optional");
-        c.resultSym = r; c.optionalSym = o;
-        c.universe.Insert(r); c.universe.Insert(o);
+        c.errorSym = e; c.resultSym = r; c.optionalSym = o;
+        c.universe.Insert(e); c.universe.Insert(r); c.universe.Insert(o);
         cx := c.builtinPkg.scope.LookupLocal("complex");
         c.complexSym = cx;
         c.universe.Insert(cx);
@@ -572,6 +617,7 @@ func (c *Checker) OsSetArgs() *ast.Symbol { return c.osSetArgs; }
 func resolveDecls(c *Checker, p *ast.Package) {
     c.pkg = p;
     c.resolvingDecls = true;
+    resolveTopUses(c, p);
     for (_, s := range p.syms) {
         if (s.kind != ast.SK.Alias) continue;
         c.src = s.src;
@@ -591,6 +637,9 @@ func resolveDecls(c *Checker, p *ast.Package) {
             for (_, m := range s.methodList) { c.src = m.src; resolveFuncSig(c, m); }
             checkMethodNames(c, s);
         }
+    }
+    if (p == c.builtinPkg && !nilS(tString.sym)) {
+        for (_, m := range tString.sym.methodList) { c.src = m.src; resolveFuncSig(c, m); }
     }
     c.resolvingDecls = false;
     flushPendingDeclChecks(c);
@@ -621,7 +670,18 @@ func flushPendingConstraints(c *Checker) {
     c.pendingConstraints = make([]PendingConstraint);
     for (_, pc := range checks) {
         c.src = pc.at.src;
-        checkTypeArgConstraints(c, pc.at, pc.params, pc.args);
+        if (pc.startIdx > 0) {
+            env := makeEnv(pc.params, pc.args);
+            for (j := pc.startIdx - 1; j < len(pc.params); j++) {
+                cons := Subst(pc.params[j].constraint, env);
+                if (!satisfies(c, pc.args[j], cons) && !constraintAdmitsTypeParamTarget(c, pc.params[j].constraint, env, pc.args[j])) {
+                    err(c, pc.params[j].defaultNode, "default type argument for " + pc.params[j].name + " does not satisfy its constraint");
+                    break;
+                }
+            }
+        } else {
+            checkTypeArgConstraints(c, pc.at, pc.params, pc.args);
+        }
     }
 }
 
@@ -701,10 +761,12 @@ func checkBodies(c *Checker, p *ast.Package) {
     for (_, src := range p.files) {
         c.src = src;
         if (nilN(src.file)) continue;
-        for (_, d := range src.file.list) {
+        for (declIdx, d := range src.file.list) {
+            c.curFileOrder = declIdx + 1;
             if (d.kind == ast.NK.Func) checkFunc(c, d);
             else if (d.kind == ast.NK.VarDecl) checkGlobal(c, d);
         }
+        c.curFileOrder = 0;
     }
     if (p.name == "main" && !p.test && p == c.packages[len(c.packages) - 1]) checkMain(c, p);
 }
@@ -738,6 +800,7 @@ func declareTypeParams(c *Checker, nodes []*ast.Node, owner *ast.Symbol) []*ast.
         }
         s := newSym(c, ast.SK.TypeParam, n.name, n);
         s.ty = ParamType(s);
+        s.defaultNode = n.b;
         n.sym = s;
         out.append(s);
     }
@@ -776,6 +839,76 @@ func constraintReaches(t *ast.Type, active *map[int]bool, seenType *map[int]bool
     return false;
 }
 
+func typeMentionsParamFrom(t *ast.Type, params []*ast.Symbol, start int) bool {
+    if (nilT(t)) return false;
+    switch (t.kind) {
+    case ast.TK.Param:
+        for (i := start; i < len(params); i++) { if (t.sym == params[i]) return true; }
+        return false;
+    case ast.TK.Ptr, ast.TK.Dyn, ast.TK.Array, ast.TK.Buffer:
+        return typeMentionsParamFrom(t.elem, params, start);
+    case ast.TK.Map:
+        return typeMentionsParamFrom(t.key, params, start) || typeMentionsParamFrom(t.elem, params, start);
+    case ast.TK.Func, ast.TK.Tuple:
+        for (_, p := range t.params) { if (typeMentionsParamFrom(p, params, start)) return true; }
+        for (_, r := range t.results) { if (typeMentionsParamFrom(r, params, start)) return true; }
+        return false;
+    case ast.TK.Struct, ast.TK.Enum:
+        for (_, a := range t.args) { if (typeMentionsParamFrom(a, params, start)) return true; }
+        return false;
+    case ast.TK.Interface:
+        for (_, a := range t.args) { if (typeMentionsParamFrom(a, params, start)) return true; }
+        if (nilS(t.sym)) {
+            for (_, m := range t.methods) {
+                if (typeMentionsParamFrom(m.ty, params, start)) return true;
+                for (_, mp := range m.typeParams) {
+                    if (typeMentionsParamFrom(mp.constraint, params, start)) return true;
+                    if (typeMentionsParamFrom(mp.defaultType, params, start)) return true;
+                }
+            }
+            for (_, term := range t.terms) { if (typeMentionsParamFrom(term, params, start)) return true; }
+        }
+        return false;
+    case ast.TK.Union:
+        for (_, term := range t.terms) { if (typeMentionsParamFrom(term, params, start)) return true; }
+        return false;
+    }
+    return false;
+}
+
+func allParamsDefaulted(params []*ast.Symbol) bool {
+    if (len(params) == 0) return false;
+    for (_, p := range params) {
+        if (nilN(p.defaultNode) && nilT(p.defaultType)) return false;
+    }
+    return true;
+}
+
+func completeTypeArgs(c *Checker, at *ast.Node, params []*ast.Symbol, supplied []*ast.Type) ([]*ast.Type, bool) {
+    if (len(supplied) > len(params)) {
+        err(c, at, "type argument count mismatch");
+        return supplied, false;
+    }
+    if (len(supplied) == len(params)) return supplied, true;
+    resolveConstraints(c, params);
+    out := make([]*ast.Type);
+    for (_, a := range supplied) out.append(a);
+    for (i := len(supplied); i < len(params); i++) {
+        p := params[i];
+        if (nilT(p.defaultType)) {
+            err(c, at, "type argument count mismatch");
+            return out, false;
+        }
+        if (p.defaultType.kind == ast.TK.Invalid) {
+            out.append(tInvalid);
+            continue;
+        }
+        env := makeEnv(params[0:i], out);
+        out.append(Subst(p.defaultType, env));
+    }
+    return out, true;
+}
+
 func resolveConstraints(c *Checker, params []*ast.Symbol) {
     for (_, s := range params) {
         if (!nilT(s.constraint) || s.state == 1) continue;
@@ -795,6 +928,97 @@ func resolveConstraints(c *Checker, params []*ast.Symbol) {
             s.constraint = tAny;
         }
     }
+    firstDef := -1;
+    anyNew := false;
+    for (i, s := range params) {
+        if (nilN(s.defaultNode)) continue;
+        if (firstDef < 0) firstDef = i;
+        if (s.defaultState == 2) continue;
+        anyNew = true;
+        if (s.defaultState == 1) {
+            err(c, s.defaultNode, "cyclic type parameter default: " + s.name);
+            s.defaultType = tInvalid;
+            s.defaultState = 2;
+            continue;
+        }
+        s.defaultState = 1;
+        dt := resolveType(c, s.defaultNode);
+        if (dt.kind == ast.TK.Void) { err(c, s.defaultNode, "void is not a valid type argument"); dt = tInvalid; }
+        if (hasIncompleteFamily(dt)) { err(c, s.defaultNode, "incomplete generic type cannot be a default type argument"); dt = tInvalid; }
+        declRuntimeSize(c, s.defaultNode, dt);
+        if (hasInferredArray(dt)) { err(c, s.defaultNode, "Inferred array length requires a literal body"); dt = tInvalid; }
+        if (dt.kind != ast.TK.Invalid && typeMentionsParamFrom(dt, params, i)) {
+            err(c, s.defaultNode, "type parameter default cannot reference itself or a later type parameter: " + s.name);
+            dt = tInvalid;
+        }
+        s.defaultType = dt;
+        s.defaultState = 2;
+    }
+    if (firstDef >= 0 && anyNew) {
+        // Validate every possible cut k in [firstDef, len(params)-1] (§6.15).
+        for (k := firstDef; k < len(params); k++) {
+            completed := make([]*ast.Type);
+            for (i := 0; i < k; i++) completed.append(params[i].ty);
+            ok := true;
+            for (j := k; j < len(params); j++) {
+                dt := params[j].defaultType;
+                if (nilT(dt) || dt.kind == ast.TK.Invalid) { ok = false; break; }
+                env := makeEnv(params[0:j], completed);
+                completed.append(Subst(dt, env));
+            }
+            if (!ok) continue;
+            if (c.resolvingDecls) {
+                pc: PendingConstraint;
+                pc.at = params[k].defaultNode; pc.params = params; pc.args = completed; pc.startIdx = k == 0 ? 0 : k;
+                if (k == 0) {
+                    // Use startIdx = -1 sentinel or check in flushPendingConstraints? Actually check k==0 via startIdx:
+                    // Even for k==0, all params[0..] are defaulted, so validate [0..len) via startIdx = 0 only if we distinguish!
+                    // Simply validate [k..len) always when pc.isDefaultCut is true -> reuse startIdx = k + 1 (1-based)!
+                    pc.startIdx = 1;
+                } else {
+                    pc.startIdx = k + 1;
+                }
+                c.pendingConstraints.append(pc);
+            } else {
+                env := makeEnv(params, completed);
+                for (j := k; j < len(params); j++) {
+                    cons := Subst(params[j].constraint, env);
+                    if (!satisfies(c, completed[j], cons) && !constraintAdmitsTypeParamTarget(c, params[j].constraint, env, completed[j])) {
+                        err(c, params[j].defaultNode, "default type argument for " + params[j].name + " does not satisfy its constraint");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// hasIncompleteFamily reports whether t is an unspecialized generic family or contains TK.Family.
+func hasIncompleteFamily(t *ast.Type) bool {
+    if (nilT(t)) return false;
+    if (t.kind == ast.TK.Array && t.len == -2) return true;
+    if (t.kind == ast.TK.Buffer && nilT(t.elem)) return true;
+    return hasIncompleteFamilyInner(t);
+}
+
+func hasIncompleteFamilyInner(t *ast.Type) bool {
+    if (nilT(t)) return false;
+    switch (t.kind) {
+    case ast.TK.Family: return true;
+    case ast.TK.Array: return hasIncompleteFamilyInner(t.elem);
+    case ast.TK.Buffer: return nilT(t.elem) || hasIncompleteFamilyInner(t.elem);
+    case ast.TK.Ptr, ast.TK.Dyn: return hasIncompleteFamilyInner(t.elem);
+    case ast.TK.Map: return hasIncompleteFamilyInner(t.key) || hasIncompleteFamilyInner(t.elem);
+    case ast.TK.Func, ast.TK.Tuple:
+        for (_, p := range t.params) { if (hasIncompleteFamilyInner(p)) return true; }
+        for (_, r := range t.results) { if (hasIncompleteFamilyInner(r)) return true; }
+    case ast.TK.Struct, ast.TK.Enum, ast.TK.Interface:
+        for (_, a := range t.args) { if (hasIncompleteFamilyInner(a)) return true; }
+        for (_, tm := range t.terms) { if (hasIncompleteFamilyInner(tm)) return true; }
+    case ast.TK.Union:
+        for (_, tm := range t.terms) { if (hasIncompleteFamilyInner(tm)) return true; }
+    }
+    return false;
 }
 
 func itoa(n int) string { return strconv.Itoa(n); }

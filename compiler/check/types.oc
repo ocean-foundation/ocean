@@ -165,7 +165,13 @@ func IsInteger(t *ast.Type) bool { return Underlying(t).kind == ast.TK.Int; }
 func IsFloating(t *ast.Type) bool { return Underlying(t).kind == ast.TK.Float; }
 func IsNumeric(t *ast.Type) bool { k := Underlying(t).kind; return k == ast.TK.Int || k == ast.TK.Float; }
 func IsInterface(t *ast.Type) bool { return t.kind == ast.TK.Interface; }
-func IsAny(t *ast.Type) bool { return t.kind == ast.TK.Interface && nilS(t.sym) && len(t.methods) == 0 && len(t.terms) == 0; }
+func currentChecker() *Checker { return !nilC(activeChecker) ? activeChecker : anonChecker; }
+
+func IsAny(t *ast.Type) bool {
+    if (t.kind != ast.TK.Interface || !nilS(t.sym) || len(t.methods) != 0) return false;
+    if (len(t.terms) == 0) return true;
+    return len(t.terms) == 1 && (len(t.tilde) == 0 || !t.tilde[0]) && IsAny(t.terms[0]);
+}
 // IsCFunc reports an extern func type: a pointer to a C-convention function.
 func IsCFunc(t *ast.Type) bool { return !nilT(t) && t.kind == ast.TK.Ptr && !nilT(t.elem) && t.elem.kind == ast.TK.Func && t.elem.cconv; }
 
@@ -197,10 +203,36 @@ func IsVoidPtr(t *ast.Type) bool { return t.kind == ast.TK.Ptr && t.elem.kind ==
 func IsOptional(t *ast.Type) bool { return t.kind == ast.TK.Enum && t.sym.builtin && t.sym.name == "Optional"; }
 func IsResult(t *ast.Type) bool { return t.kind == ast.TK.Enum && t.sym.builtin && t.sym.name == "Result"; }
 
+func isAnonTypeList(t *ast.Type) bool {
+    ck := currentChecker();
+    return t.kind == ast.TK.Union || (t.kind == ast.TK.Interface && nilS(t.sym) && len(t.methods) == 0 && len(t.terms) > 0 && (nilC(ck) || !isMethodOnlyInterface(ck, t)));
+}
+
+func sameExpandedTypeList(a *ast.Type, b *ast.Type) bool {
+    ck := currentChecker();
+    if (nilC(ck)) {
+        if (len(a.terms) != len(b.terms)) return false;
+        for (i := 0; i < len(a.terms); i++) {
+            at := i < len(a.tilde) && a.tilde[i];
+            bt := i < len(b.tilde) && b.tilde[i];
+            if (at != bt || !Identical(a.terms[i], b.terms[i])) return false;
+        }
+        return true;
+    }
+    ta := typeListOwnTerms(ck, a);
+    tb := typeListOwnTerms(ck, b);
+    if (len(ta) == 0 || len(ta) != len(tb)) return false;
+    for (i := 0; i < len(ta); i++) {
+        if (ta[i].tilde != tb[i].tilde || !Identical(ta[i].ty, tb[i].ty)) return false;
+    }
+    return true;
+}
+
 // Identical reports type identity (aliases are already resolved).
 func Identical(a *ast.Type, b *ast.Type) bool {
     if (a == b) return true;
     if (nilT(a) || nilT(b)) return false;
+    if (isAnonTypeList(a) && isAnonTypeList(b)) return sameExpandedTypeList(a, b);
     if (a.kind != b.kind) return false;
     switch (a.kind) {
     case ast.TK.Invalid, ast.TK.Void, ast.TK.Bool, ast.TK.String, ast.TK.Null, ast.TK.UntypedInt, ast.TK.UntypedFloat: return true;
@@ -208,7 +240,7 @@ func Identical(a *ast.Type, b *ast.Type) bool {
     case ast.TK.Float: return a.bits == b.bits && a.bfloat == b.bfloat;
     case ast.TK.Ptr: return a.ro == b.ro && Identical(a.elem, b.elem);
     case ast.TK.Array: return a.len == b.len && Identical(a.elem, b.elem);
-    case ast.TK.Dyn: return a.isMixed == b.isMixed && Identical(a.elem, b.elem);
+    case ast.TK.Dyn: return a.isMixed == b.isMixed && a.autoMixed == b.autoMixed && Identical(a.elem, b.elem);
     case ast.TK.Buffer:
         if (nilT(a.elem) || nilT(b.elem)) return nilT(a.elem) && nilT(b.elem);
         return a.len == b.len && a.ro == b.ro && Identical(a.elem, b.elem);
@@ -235,18 +267,59 @@ func Identical(a *ast.Type, b *ast.Type) bool {
         return true;
     case ast.TK.Named, ast.TK.Param: return a.sym == b.sym;
     case ast.TK.Union:
-        if (len(a.terms) != len(b.terms)) return false;
-        for (i := 0; i < len(a.terms); i++) { if (a.tilde[i] != b.tilde[i] || !Identical(a.terms[i], b.terms[i])) return false; }
-        return true;
+        return sameExpandedTypeList(a, b);
     }
     return false;
 }
 
 func sameMethods(a *ast.Type, b *ast.Type) bool {
+    ck := currentChecker();
+    if (!nilC(ck) && isMethodOnlyInterface(ck, a) && isMethodOnlyInterface(ck, b)) {
+        maList := methodsOf(ck, a);
+        mbList := methodsOf(ck, b);
+        if (len(maList) != len(mbList)) return false;
+        for (i := 0; i < len(maList); i++) {
+            ma := maList[i];
+            mb := zero(*ast.Method);
+            for (_, cand := range mbList) {
+                if (cand.name == ma.name) { mb = cand; break; }
+            }
+            if ((mb -> int) == 0) return false;
+            if (ma.exported != mb.exported || (!ma.exported && ma.pkg != mb.pkg) || !sameMethodSpec(ck, ma.ty, ma.typeParams, mb)) return false;
+            if (len(ma.typeParams) == len(mb.typeParams)) {
+                bargs := make([]*ast.Type);
+                for (j := 0; j < len(mb.typeParams); j++) bargs.append(mb.typeParams[j].ty);
+                env := makeEnv(ma.typeParams, bargs);
+                for (j := 0; j < len(ma.typeParams); j++) {
+                    da := ma.typeParams[j].defaultType; db := mb.typeParams[j].defaultType;
+                    if (nilT(da) != nilT(db)) return false;
+                    if (!nilT(da) && !Identical(Subst(da, env), db)) return false;
+                }
+            }
+        }
+        return true;
+    }
+    if (len(a.methods) == 0 && len(b.methods) == 0 && len(a.terms) > 0 && len(b.terms) > 0) return sameExpandedTypeList(a, b);
     if (len(a.methods) != len(b.methods) || len(a.terms) != len(b.terms)) return false;
     for (i := 0; i < len(a.methods); i++) {
-        ma := a.methods[i]; mb := b.methods[i];
-        if (ma.name != mb.name || !sameMethodSpec(activeChecker, ma.ty, ma.typeParams, mb)) return false;
+        ma := a.methods[i];
+        mb := zero(*ast.Method);
+        for (_, cand := range b.methods) {
+            if (cand.name == ma.name) { mb = cand; break; }
+        }
+        if ((mb -> int) == 0) return false;
+        if (ma.exported != mb.exported || (!ma.exported && ma.pkg != mb.pkg) || !sameMethodSpec(ck, ma.ty, ma.typeParams, mb)) return false;
+        // Anonymous interface identity requires identical method type-parameter defaults after positional renaming (§7.1).
+        if (len(ma.typeParams) == len(mb.typeParams)) {
+            bargs := make([]*ast.Type);
+            for (j := 0; j < len(mb.typeParams); j++) bargs.append(mb.typeParams[j].ty);
+            env := makeEnv(ma.typeParams, bargs);
+            for (j := 0; j < len(ma.typeParams); j++) {
+                da := ma.typeParams[j].defaultType; db := mb.typeParams[j].defaultType;
+                if (nilT(da) != nilT(db)) return false;
+                if (!nilT(da) && !Identical(Subst(da, env), db)) return false;
+            }
+        }
     }
     for (i := 0; i < len(a.terms); i++) {
         if (a.tilde[i] != b.tilde[i] || !Identical(a.terms[i], b.terms[i])) return false;
@@ -354,10 +427,81 @@ func TypeString(t *ast.Type) string {
     return "?";
 }
 
+func sortStrings(xs *[]string) {
+    for (i := 1; i < len(*xs); i++) {
+        cur := (*xs)[i];
+        j := i - 1;
+        for (j >= 0 && (*xs)[j] > cur) {
+            (*xs)[j + 1] = (*xs)[j];
+            j--;
+        }
+        (*xs)[j + 1] = cur;
+    }
+}
+
+func constraintKey(cons *ast.Type, pm map[int]int) string {
+    if (nilT(cons) || IsAny(cons)) return "any";
+    if (cons.kind == ast.TK.Union || (cons.kind == ast.TK.Interface && len(cons.terms) > 0 && len(cons.methods) == 0)) {
+        ft := flatTerms(cons);
+        if (len(ft.terms) > 0) {
+            tks := make([]string);
+            for (i, term := range ft.terms) {
+                tks.append((i < len(ft.tilde) && ft.tilde[i] ? "~" : "") + typeKeyWithParams(term, pm));
+            }
+            sortStrings(&tks);
+            uniq := make([]string);
+            for (i, tk := range tks) {
+                if (i == 0 || tk != tks[i - 1]) uniq.append(tk);
+            }
+            if (len(uniq) == 1 && (len(uniq[0]) == 0 || uniq[0][0] != '~')) return uniq[0];
+            k := "C(";
+            for (_, tk := range uniq) k += tk + "|";
+            k += ")";
+            return k;
+        }
+    }
+    return typeKeyWithParams(cons, pm);
+}
+
+func formatMethodKeys(ms []*ast.Method, paramMap map[int]int) string {
+    mks := make([]string);
+    for (_, m := range ms) {
+        mk := (!m.exported && (m.pkg -> int) != 0 ? strconv.Itoa(m.pkg.id) + "." : "") + m.name;
+        if (len(m.typeParams) > 0) {
+            pm := make(map[int]int);
+            for (pk, pv := range paramMap) pm[pk] = pv;
+            base := len(paramMap);
+            for (j, tp := range m.typeParams) pm[tp.id] = base + j;
+            mk += "<";
+            for (_, tp := range m.typeParams) {
+                mk += constraintKey(tp.constraint, pm);
+                if (!nilT(tp.defaultType)) mk += "=" + typeKeyWithParams(tp.defaultType, pm);
+                mk += ",";
+            }
+            mk += ">:" + typeKeyWithParams(m.ty, pm) + ";";
+        } else {
+            mk += ":" + typeKeyWithParams(m.ty, paramMap) + ";";
+        }
+        mks.append(mk);
+    }
+    sortStrings(&mks);
+    out := "";
+    for (_, mk := range mks) out += mk;
+    return out;
+}
+
 // TypeKey is a canonical identity key (distinct from the display text).
 func TypeKey(t *ast.Type) string {
     if (nilT(t)) return "nil";
     if (t.key2 != "") return t.key2;
+    k := typeKeyWithParams(t, make(map[int]int));
+    t.key2 = k;
+    return k;
+}
+
+func typeKeyWithParams(t *ast.Type, paramMap map[int]int) string {
+    if (nilT(t)) return "nil";
+    if (len(paramMap) == 0 && t.key2 != "") return t.key2;
     k := "";
     switch (t.kind) {
     case ast.TK.Int: k = (t.varw ? "w" : "") + (t.signed ? "i" : "u") + strconv.Itoa(t.bits);
@@ -366,40 +510,65 @@ func TypeKey(t *ast.Type) string {
     case ast.TK.String: k = "s";
     case ast.TK.Void: k = "v";
     case ast.TK.Null: k = "null";
-    case ast.TK.Ptr: k = (t.ro ? "R" : "P") + TypeKey(t.elem);
-    case ast.TK.Array: k = "A" + strconv.Itoa(t.len) + "_" + TypeKey(t.elem);
-    case ast.TK.Dyn: k = (t.isMixed ? "X" : "D") + TypeKey(t.elem);
-    case ast.TK.Buffer: k = nilT(t.elem) ? "Bfam" : "B" + strconv.Itoa(t.len) + (t.ro ? "c" : "") + "_" + TypeKey(t.elem);
-    case ast.TK.Map: k = "M" + TypeKey(t.key) + "_" + TypeKey(t.elem);
+    case ast.TK.Ptr: k = (t.ro ? "R" : "P") + typeKeyWithParams(t.elem, paramMap);
+    case ast.TK.Array: k = "A" + strconv.Itoa(t.len) + "_" + typeKeyWithParams(t.elem, paramMap);
+    case ast.TK.Dyn: k = (t.isMixed ? "X" : "D") + typeKeyWithParams(t.elem, paramMap);
+    case ast.TK.Buffer: k = nilT(t.elem) ? "Bfam" : "B" + strconv.Itoa(t.len) + (t.ro ? "c" : "") + "_" + typeKeyWithParams(t.elem, paramMap);
+    case ast.TK.Map: k = "M" + typeKeyWithParams(t.key, paramMap) + "_" + typeKeyWithParams(t.elem, paramMap);
     case ast.TK.Func, ast.TK.Tuple:
         k = t.kind == ast.TK.Func ? (t.cconv ? "C_" + normCallConv(t.callconv) + "(" : "F(") : "T(";
-        for (_, p := range t.params) k += TypeKey(p) + ",";
+        for (_, p := range t.params) k += typeKeyWithParams(p, paramMap) + ",";
         k += t.variadic ? "...)" : ")";
-        for (_, r := range t.results) k += TypeKey(r) + ",";
+        for (_, r := range t.results) k += typeKeyWithParams(r, paramMap) + ",";
         k += ";";
-    case ast.TK.Struct, ast.TK.Enum, ast.TK.Named, ast.TK.Param, ast.TK.Family:
+    case ast.TK.Param:
+        if (!nilS(t.sym)) {
+            idx, ok := paramMap[t.sym.id];
+            if (ok) return "TP" + strconv.Itoa(idx);
+        }
         k = "N" + strconv.Itoa(t.sym.id) + t.sym.name;
-        if (len(t.args) > 0) { k += "<"; for (_, a := range t.args) k += TypeKey(a) + ","; k += ">"; }
+    case ast.TK.Struct, ast.TK.Enum, ast.TK.Named, ast.TK.Family:
+        k = "N" + strconv.Itoa(t.sym.id) + t.sym.name;
+        if (len(t.args) > 0) { k += "<"; for (_, a := range t.args) k += typeKeyWithParams(a, paramMap) + ","; k += ">"; }
     case ast.TK.Interface:
         if (nilS(t.sym)) {
+            ck := currentChecker();
             if (len(t.methods) == 0 && len(t.terms) == 0) k = "any";
-            else {
-                k = "I{";
-                for (_, m := range t.methods) k += m.name + ":" + TypeKey(m.ty) + ";";
-                for (i, term := range t.terms) k += (t.tilde[i] ? "~" : "") + TypeKey(term) + "|";
+            else if (!nilC(ck) && isMethodOnlyInterface(ck, t)) {
+                ms := methodsOf(ck, t);
+                if (len(ms) == 0) k = "any";
+                else k = "I{" + formatMethodKeys(ms, paramMap) + "}";
+            } else if (len(t.methods) == 0 && len(t.terms) > 0) {
+                k = "U(";
+                expanded := !nilC(ck) ? typeListOwnTerms(ck, t) : make([]TermInfo);
+                if (len(expanded) > 0) {
+                    for (_, ti := range expanded) k += (ti.tilde ? "~" : "") + typeKeyWithParams(ti.ty, paramMap) + "|";
+                } else {
+                    for (i, term := range t.terms) k += (t.tilde[i] ? "~" : "") + typeKeyWithParams(term, paramMap) + "|";
+                }
+                k += ")";
+            } else {
+                k = "I{" + formatMethodKeys(t.methods, paramMap);
+                for (i, term := range t.terms) k += (t.tilde[i] ? "~" : "") + typeKeyWithParams(term, paramMap) + "|";
                 k += "}";
             }
         } else {
             k = "N" + strconv.Itoa(t.sym.id) + t.sym.name;
-            if (len(t.args) > 0) { k += "<"; for (_, a := range t.args) k += TypeKey(a) + ","; k += ">"; }
+            if (len(t.args) > 0) { k += "<"; for (_, a := range t.args) k += typeKeyWithParams(a, paramMap) + ","; k += ">"; }
         }
     case ast.TK.Union:
+        ck := currentChecker();
         k = "U(";
-        for (i, term := range t.terms) k += (t.tilde[i] ? "~" : "") + TypeKey(term) + "|";
+        expanded := !nilC(ck) ? typeListOwnTerms(ck, t) : make([]TermInfo);
+        if (len(expanded) > 0) {
+            for (_, ti := range expanded) k += (ti.tilde ? "~" : "") + typeKeyWithParams(ti.ty, paramMap) + "|";
+        } else {
+            for (i, term := range t.terms) k += (t.tilde[i] ? "~" : "") + typeKeyWithParams(term, paramMap) + "|";
+        }
         k += ")";
     default: k = "?";
     }
-    t.key2 = k;
+    if (len(paramMap) == 0) t.key2 = k;
     return k;
 }
 

@@ -81,23 +81,34 @@ func extract(g *Gen, v string, i int) string {
 }
 
 // conv applies implicit assignment conversion of v to dest.
-func conv(g *Gen, v V, dest0 *ast.Type) V {
+func conv(g *Gen, v V, dest0 *ast.Type) V { return convOpt(g, v, dest0, false); }
+
+func convOpt(g *Gen, v V, dest0 *ast.Type, forceWrap bool) V {
     dest := sub(g, dest0);
     t := v.t;
     if (nilT(t) || nilT(dest)) return v;
-    if (check.Identical(t, dest)) return v;
+    if (!forceWrap && check.Identical(t, dest)) return v;
     ud := under(dest); ut := under(t);
     // a real number stored in a complex is its real part
     if (check.IsComplex(dest) && !check.IsComplex(t) && (ut.kind == ast.TK.Float || ut.kind == ast.TK.Int)) return complexConv(g, v, dest);
-    if (t.kind == ast.TK.Null) {
+    if (!forceWrap && t.kind == ast.TK.Null) {
         if (isPair(ud)) return mkV("zeroinitializer", dest);
         return zeroV(g, dest);
+    }
+    if (check.IsOptional(dest) && len(dest.args) == 1) {
+        inner := dest.args[0];
+        cv := conv(g, v, inner);
+        if (owned(g, inner) && !cv.fresh) cv = copyV(g, cv);
+        p := alloca(g, dest);
+        setTag(g, dest, p, 1);
+        store(g, inner, gep(g, p, g.c.EnumPayloadOffset(under(dest))), cv);
+        return freshV(g, p, dest);
     }
     if (isBoxed(ud)) {
         if (isBoxed(ut)) {
             // interface or union narrowing (or cross-interface visibility check §6.11):
-            // check the dynamic type in the current package
-            needCheck := (ud.kind == ast.TK.Interface && !check.IsAny(ud) && (!g.c.ImplementsIn(ut, ud, curPkg(g)) || len(g.c.MethodsOf(ud)) > 0)) ||
+            // static interface widening preserves established dispatch without a fresh visibility check.
+            needCheck := (ud.kind == ast.TK.Interface && !check.IsAny(ud) && !g.c.StaticWidensTo(ut, ud, curPkg(g))) ||
                 (ud.kind == ast.TK.Union && !g.c.Assignable(ut, ud));
             if (needCheck) {
                 d := extract(g, v.r, 0);
@@ -201,12 +212,15 @@ func conv(g *Gen, v V, dest0 *ast.Type) V {
         return v2;
     }
     if (ud.kind == ast.TK.Buffer) { v.t = dest; return v; }
-    if (ud.kind == ast.TK.Dyn && ut.kind == ast.TK.Dyn && under(ud.elem).kind == ast.TK.Interface && under(ut.elem).kind == ast.TK.Interface) {
+    if (ud.kind == ast.TK.Dyn && ut.kind == ast.TK.Dyn && isBoxed(ud.elem) && isBoxed(ut.elem)) {
         hom := !ud.isMixed;
         de := under(ud.elem);
-        needs := hom && ut.isMixed || (!check.IsAny(de) && (!g.c.ImplementsIn(under(ut.elem), de, curPkg(g)) || (!check.Identical(under(ut.elem), de) && len(g.c.MethodsOf(de)) > 0)));
-        if (needs) {
-            m := check.IsAny(de) ? "null" : matcherFor(g, de);
+        ue := under(ut.elem);
+        needHom := hom && ut.isMixed;
+        needMatch := (de.kind == ast.TK.Interface && !check.IsAny(de) && !g.c.StaticWidensTo(ue, de, curPkg(g))) ||
+            (de.kind == ast.TK.Union && !g.c.Assignable(ue, de));
+        if (needHom || needMatch) {
+            m := needMatch ? matcherFor(g, de) : "null";
             emit(g, "call void @oc_iface_elems_check(ptr " + v.r + ", ptr " + m + ", i64 " + (hom ? "1" : "0") + ")");
         }
         v.t = dest; return v;
@@ -229,6 +243,7 @@ func conv(g *Gen, v V, dest0 *ast.Type) V {
 func genForConv(g *Gen, n *ast.Node, dest *ast.Type) V {
     if (!nilT(dest) && isSizedBuffer(typeOf(g, n)) && isLvalue(g, n)) {
         ud := under(sub(g, dest));
+        if (check.IsOptional(ud) && len(ud.args) == 1) ud = under(sub(g, ud.args[0]));
         if (!nilT(ud) && (ud.kind == ast.TK.Ptr || (ud.kind == ast.TK.Buffer && !nilT(ud.elem) && ud.len < 0))) {
             return mkV(addrOf(g, n), typeOf(g, n));
         }
@@ -236,9 +251,65 @@ func genForConv(g *Gen, n *ast.Node, dest *ast.Type) V {
     return genExpr(g, n);
 }
 
+func resolveWidenForDest(g *Gen, dest *ast.Type, widen *ast.Type) *ast.Type {
+    if (nilT(widen)) return zero(*ast.Type);
+    if (widen.kind == ast.TK.Tuple) {
+        for (i, td := range widen.params) {
+            st := sub(g, td);
+            if (check.Identical(st, dest) ||
+                (check.IsOptional(dest) && len(dest.args) == 1 && check.Identical(st, dest.args[0])) ||
+                (typeList(under(st)) && typeList(under(dest)) && check.Identical(under(st), under(dest)))) {
+                wi := widen.results[i];
+                if (nilT(wi)) return zero(*ast.Type);
+                return resolveWidenForDest(g, dest, wi);
+            }
+        }
+        return zero(*ast.Type);
+    }
+    return sub(g, widen);
+}
+
+func applyWidenTarget(g *Gen, v V, dest *ast.Type, widen *ast.Type) (V, bool) {
+    wt := resolveWidenForDest(g, dest, widen);
+    if (nilT(wt)) return v, false;
+    ud := under(dest);
+    ut := under(v.t);
+    if (ud.kind == ast.TK.Dyn && (ut.kind == ast.TK.Dyn || ut.kind == ast.TK.Array) && !check.Identical(ud.elem, ut.elem) && isBoxed(ud.elem) && !isBoxed(ut.elem)) {
+        slot := alloca(g, dest);
+        emit(g, "store ptr null, ptr " + slot);
+        appendSideWiden(g, slot, v, true, ud.elem, wt);
+        r := tmp(g); emit(g, r + " = load ptr, ptr " + slot);
+        return freshV(g, r, dest), true;
+    }
+    if (check.IsOptional(dest) && len(dest.args) == 1) {
+        inner := dest.args[0];
+        ui := under(inner);
+        if (ui.kind == ast.TK.Dyn && (ut.kind == ast.TK.Dyn || ut.kind == ast.TK.Array) && !check.Identical(ui.elem, ut.elem) && isBoxed(ui.elem) && !isBoxed(ut.elem)) {
+            slot := alloca(g, inner);
+            emit(g, "store ptr null, ptr " + slot);
+            appendSideWiden(g, slot, v, true, ui.elem, wt);
+            r := tmp(g); emit(g, r + " = load ptr, ptr " + slot);
+            return freshV(g, r, inner), false;
+        }
+    }
+    if (typeList(ud) || (check.IsOptional(dest) && len(dest.args) == 1 && typeList(under(dest.args[0])))) {
+        return conv(g, v, wt), false;
+    }
+    return v, false;
+}
+
+func convOptWiden(g *Gen, v V, dest *ast.Type, wrap bool, wt *ast.Type) V {
+    if (!nilT(wt)) {
+        nv, done := applyWidenTarget(g, v, dest, wt);
+        if (done) return nv;
+        v = nv;
+    }
+    return convOpt(g, v, dest, wrap);
+}
+
 func genAs(g *Gen, n *ast.Node, dest *ast.Type) V {
     v := genForConv(g, n, dest);
-    v = conv(g, v, dest);
+    v = convOptWiden(g, v, dest, n.optWrap, n.widenTarget);
     return copyV(g, v);
 }
 
@@ -407,6 +478,8 @@ func floatConst(g *Gen, text string, t *ast.Type) string {
 
 func intLitV(g *Gen, n *ast.Node, t *ast.Type) V {
     if (nilT(t)) t = check.TInt();
+    if (check.IsOptional(t) && len(t.args) == 1) t = t.args[0];
+    if (check.IsComplex(t)) t = check.ComplexElem(t);
     u := under(t);
     if (u.kind == ast.TK.Int) return mkV(g.c.LiteralLLVM(n, u.bits), t);
     dec := g.c.LiteralDecimal(n);
@@ -432,10 +505,15 @@ func genExpr(g *Gen, n *ast.Node) V {
     t := typeOf(g, n);
     switch (n.kind) {
     case ast.NK.IntLit: return intLitV(g, n, t);
-    case ast.NK.FloatLit: return mkV(floatConst(g, n.text, t), t);
+    case ast.NK.FloatLit:
+        ft := t;
+        if (check.IsOptional(ft) && len(ft.args) == 1) ft = ft.args[0];
+        if (check.IsComplex(ft)) ft = check.ComplexElem(ft);
+        return mkV(floatConst(g, n.text, ft), ft);
     case ast.NK.StrLit: return mkV(strConst(g, n.text), t);
     case ast.NK.Null: return zeroV(g, t);
     case ast.NK.Ident: return genIdent(g, n, t);
+    case ast.NK.DotVariant: return genIdent(g, n, t);
     case ast.NK.ExternRef:
         if (n.sem == ast.Sem.ExternGlobal) return load(g, t, externVarRef(g, n.sym));
     case ast.NK.Member: return genMember(g, n, t);
@@ -463,16 +541,23 @@ func genExpr(g *Gen, n *ast.Node) V {
     case ast.NK.Cast: return genCast(g, n, t);
     case ast.NK.FuncLit: return genFuncLit(g, n, t);
     case ast.NK.Zero: return zeroV(g, t);
+    case ast.NK.Try: return genTry(g, n, t);
+    case ast.NK.MatchExpr: return genMatchExpr(g, n, t);
     case ast.NK.New:
         et := sub(g, n.tyAlt);
+        ue := under(et);
+        if (ue.kind == ast.TK.Array && ue.len == -1 && !nilN(et.lenNode)) {
+            // Evaluate runtime length BEFORE allocating the outer pointer cell (§8, §9.12.3).
+            arrV := newRuntimeArrayV(g, et);
+            r := tmp(g);
+            emitAlloc(g, r, sizeOf(g, et), alignOf(g, et));
+            store(g, et, r, arrV);
+            return freshV(g, r, t);
+        }
         r := tmp(g);
         emitAlloc(g, r, sizeOf(g, et), alignOf(g, et));
-        ue := under(et);
-        if (ue.kind == ast.TK.Array && ue.len == -1 && !nilN(et.lenNode)) store(g, et, r, newRuntimeArrayV(g, et));
-        else {
-            if (needsInit(g, et)) emit(g, "call void @oc_zero(ptr " + r + ", ptr " + desc(g, et) + ")");
-            if (hasRuntimeElems(et)) initRuntimeElems(g, et, r);
-        }
+        if (needsInit(g, et)) emit(g, "call void @oc_zero(ptr " + r + ", ptr " + desc(g, et) + ")");
+        if (hasRuntimeElems(et)) initRuntimeElems(g, et, r);
         return freshV(g, r, t);
     case ast.NK.Make: return freshV(g, "null", t);
     case ast.NK.Sizeof:
@@ -513,10 +598,27 @@ func genIdent(g *Gen, n *ast.Node, t *ast.Type) V {
         v := load(g, t, storageOf(g, n.sym, n));
         if (n.sem == ast.Sem.LocalVar) v.bufLen = getBufLen(g, n.sym);
         return v;
-    case ast.Sem.FuncValue: return funcValue(g, n.sym, make([]*ast.Type), t);
+    case ast.Sem.FuncValue: return funcValue(g, n.sym, n.targs, t);
     case ast.Sem.BuiltinName:
         if (n.name == "true") return mkV("true", t);
         return mkV("false", t);
+    case ast.Sem.EnumUnit, ast.Sem.EnumSelector:
+        et := t;
+        p := alloca(g, et);
+        setTag(g, et, p, n.ival);
+        return freshV(g, p, et);
+    case ast.Sem.EnumFixed:
+        et := t;
+        p := alloca(g, et);
+        setTag(g, et, p, n.ival);
+        vs := g.c.VariantsOf(under(et));
+        v := vs[n.ival];
+        savedEnv := g.env;
+        if (len(under(et).sym.typeParams) > 0) g.env = check.MakeEnv(under(et).sym.typeParams, under(et).args);
+        val := genAs(g, v.fixedValue, v.fixedType);
+        g.env = savedEnv;
+        store(g, v.fixedType, gep(g, p, g.c.EnumPayloadOffset(under(et))), val);
+        return freshV(g, p, et);
     }
     fail(g, n, "unsupported identifier " + n.name);
     if (nilT(t)) t = check.TInt();
@@ -763,7 +865,7 @@ func genMember(g *Gen, n *ast.Node, t *ast.Type) V {
     switch (n.sem) {
     case ast.Sem.PkgMember:
         if (n.sym.kind == ast.SK.Var) return load(g, t, globalRef(g, n.sym));
-        if (n.sym.kind == ast.SK.Func) return funcValue(g, n.sym, make([]*ast.Type), t);
+        if (n.sym.kind == ast.SK.Func) return funcValue(g, n.sym, n.targs, t);
     case ast.Sem.Field:
         p, st := structBaseMode(g, n.a, true);
         return load(g, t, fieldAddr(g, p, fieldPlace(g, st, n.ival)));
@@ -849,6 +951,7 @@ func genUnary(g *Gen, n *ast.Node, t *ast.Type) V {
     switch (n.op) {
     case scanner.Kind.Minus:
         if (g.c.IsIntLiteral(n)) return intLitV(g, n, t);
+        if (check.IsOptional(t) && len(t.args) == 1) t = t.args[0];
         if (typeList(under(t))) return unionUnary(g, genExpr(g, n.a), t, 0);
         if (check.IsComplex(t)) return complexNeg(g, conv(g, genExpr(g, n.a), t), t);
         v := conv(g, genExpr(g, n.a), t);

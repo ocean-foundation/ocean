@@ -10,7 +10,7 @@ func checkArgs(c *Checker, n *ast.Node, ft *ast.Type, args []*ast.Node, spread b
     prechecked := false;
     if (len(args) == 1 && args[0].kind == ast.NK.Call && !spread) {
         hint := zero(*ast.Type);
-        if (len(params) >= 1 && !(ft.variadic && len(params) == 1)) hint = params[0];
+        if (len(params) >= 1) hint = (ft.variadic && len(params) == 1) ? params[0].elem : params[0];
         t := expr(c, args[0], hint);
         prechecked = true;
         if (t.kind == ast.TK.Tuple) {
@@ -25,11 +25,15 @@ func checkArgs(c *Checker, n *ast.Node, ft *ast.Type, args []*ast.Node, spread b
                 err(c, callSite(n), "argument count mismatch: Expected " + itoa(fixedN) + " args, but got " + itoa(len(t.results)) + ".");
                 return;
             }
+            n.optWraps = make([]bool);
+            n.widenTargets = make([]*ast.Type);
             for (i, r := range t.results) {
                 pt := zero(*ast.Type);
                 if (ft.variadic && i >= len(params) - 1) pt = params[len(params) - 1].elem; else pt = params[i];
-                if (bufferAsPointer(r, pt)) err(c, args[0], "cannot use a non-addressable fixed buffer as a pointer or unsized buffer");
+                if (bufferAsPointerOpt(r, pt)) err(c, args[0], "cannot use a non-addressable fixed buffer as a pointer or unsized buffer");
                 else if (!c.Assignable(r, pt)) mismatch(c, args[0], pt, r);
+                n.optWraps.append(!assignableNoOptWrap(c, r, pt) && c.Assignable(r, pt));
+                n.widenTargets.append(computeWidenTarget(c, r, pt));
             }
             n.flag2 = true;
             return;
@@ -61,6 +65,7 @@ func checkArgs(c *Checker, n *ast.Node, ft *ast.Type, args []*ast.Node, spread b
             if (t.kind != ast.TK.Dyn && t.kind != ast.TK.Array) { err(c, a, "expanded argument must be an array"); continue; }
             ve := params[len(params) - 1].elem;
             if (!Identical(t.elem, ve) && !(IsInterface(ve) && c.Assignable(t.elem, ve))) mismatch(c, a, params[len(params) - 1], t);
+            else recordWidenTarget(c, a, t, params[len(params) - 1]);
             continue;
         }
         argCheckOne(c, a, ft, i, isExtern, prechecked, n);
@@ -206,11 +211,15 @@ func callExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     // builtins
     if (f.kind == ast.NK.Ident) {
         s := lookup(c, f.name);
-        if (!nilS(s) && s.kind == ast.SK.BuiltinFunc && f.name != "true" && f.name != "false") return builtinCall(c, n, f.name);
+        if (!nilS(s) && s.kind == ast.SK.BuiltinFunc && f.name != "true" && f.name != "false") {
+            refSym(c, f, f.line, f.col, s, zero(*ast.Type));
+            return builtinCall(c, n, f.name);
+        }
         if (!nilS(s) && s == c.complexSym) return complexCall(c, n, expected);
         if (nilS(s) && (f.name == "compilerReflectFields" || f.name == "compilerReflectIsStruct" || f.name == "compilerReflectIsEnum" || f.name == "compilerReflectEnumVariant" || f.name == "compilerReflectVarInteger" || f.name == "compilerThreadSpawn" || f.name == "compilerThreadReturn")) return intrinsicCall(c, n, f.name);
     }
     if (f.kind == ast.NK.Member) pkgExternRef(c, f);
+    if (f.kind == ast.NK.Ident) useExternRef(c, f);
     if (f.kind == ast.NK.ExternRef) {
         ex := externTarget(c, f);
         if (nilS(ex)) { for (_, a := range n.list) valueExpr(c, a); return tInvalid; }
@@ -228,6 +237,11 @@ func callExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     }
     if (f.kind == ast.NK.Ident) {
         s := lookup(c, f.name);
+        if (!nilS(s) && s.kind == ast.SK.UseVariant) {
+            et := useVariantEnumType(c, f, s, expected);
+            if (et.kind == ast.TK.Invalid) { for (_, a := range n.list) valueExpr(c, a); return tInvalid; }
+            return enumConstructNamed(c, n, f, et, s.useVariant.name, expected);
+        }
         if (!nilS(s) && s.kind == ast.SK.Extern) { err(c, f, "extern functions must be called with extern.name(...)"); return tInvalid; }
         if (!nilS(s) && s.kind == ast.SK.Func && s.cexport) {
             err(c, f, cexportMisuse(c, s, f.name));
@@ -235,12 +249,23 @@ func callExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
             return tInvalid;
         }
     }
+    if (f.kind == ast.NK.DotVariant) {
+        if (nilT(expected) || expected.kind != ast.TK.Enum) {
+            err(c, f, "leading-dot variant requires an expected enum type");
+            for (_, a := range n.list) valueExpr(c, a);
+            return tInvalid;
+        }
+        return enumConstructNamed(c, n, f, expected, f.name, expected);
+    }
     // method or collection call
     if (f.kind == ast.NK.Member || (f.kind == ast.NK.Inst && f.a.kind == ast.NK.Member)) {
         mem := f.kind == ast.NK.Inst ? f.a : f;
         // tuple enum construction E.V(...)
-        et, isType := typeOfExpr(c, mem.a);
-        if (isType && (et.kind == ast.TK.Enum || et.kind == ast.TK.Family)) return enumConstruct(c, n, mem, et, expected);
+        et, isType := enumQualifierType(c, mem.a);
+        if (isType && (et.kind == ast.TK.Enum || et.kind == ast.TK.Family)) {
+            if (f.kind == ast.NK.Inst) { err(c, f, "enum variants do not take type arguments"); return tInvalid; }
+            return enumConstruct(c, n, mem, et, expected);
+        }
         if (!isType || !nilS(pkgOf(c, mem.a))) {
             c.genericCallee = f.kind == ast.NK.Inst;
             ft := expr(c, mem, zero(*ast.Type));
@@ -252,7 +277,10 @@ func callExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
                 n.sem = ast.Sem.CallFunc; n.sym = mem.sym;
                 if (!nilS(mem.sym) && mem.sym.intrinsic != "") n.sem = ast.Sem.CallIntrinsic;
                 if (f.kind == ast.NK.Inst) return genericCall(c, n, f, mem.sym);
-                if (len(mem.sym.typeParams) > 0) return tInvalid;
+                if (len(mem.sym.typeParams) > 0) {
+                    if (allParamsDefaulted(mem.sym.typeParams)) return genericCallWithArgs(c, n, mem, mem.sym, make([]*ast.Type));
+                    return tInvalid;
+                }
                 checkArgs(c, n, mem.sym.ty, n.list, n.flag, false);
                 return resultType(c, mem.sym.ty);
             }
@@ -275,6 +303,7 @@ func callExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     ft := expr(c, f, zero(*ast.Type));
     if (f.kind == ast.NK.Ident && f.sem == ast.Sem.FuncValue && !nilS(f.sym)) {
         n.sem = ast.Sem.CallFunc; n.sym = f.sym;
+        n.targs = f.targs;
         if (f.sym.intrinsic != "") n.sem = ast.Sem.CallIntrinsic;
         checkArgs(c, n, ft, n.list, n.flag, false);
         return resultType(c, ft);
@@ -308,18 +337,23 @@ func valueCall(c *Checker, n *ast.Node, ft *ast.Type) *ast.Type {
 }
 
 func genericCall(c *Checker, n *ast.Node, inst *ast.Node, s *ast.Symbol) *ast.Type {
-    args := typeArgsOf(c, inst.list);
-    if (!checkTypeArgConstraints(c, inst, s.typeParams, args)) return tInvalid;
+    return genericCallWithArgs(c, n, inst, s, typeArgsOf(c, inst.list));
+}
+
+func genericCallWithArgs(c *Checker, n *ast.Node, at *ast.Node, s *ast.Symbol, supplied []*ast.Type) *ast.Type {
+    args, ok := completeTypeArgs(c, at, s.typeParams, supplied);
+    if (!ok) return tInvalid;
+    if (!checkTypeArgConstraints(c, at, s.typeParams, args)) return tInvalid;
     for (_, a := range args) {
-        c.CheckLayoutSize(inst, a);
-        checkInstanceBitfields(c, inst, a);
+        c.CheckLayoutSize(at, a);
+        checkInstanceBitfields(c, at, a);
     }
     n.targs = args;
-    inst.targs = args;
+    at.targs = args;
     ft := Subst(s.ty, makeEnv(s.typeParams, args));
     c.CheckLayoutSize(n, ft);
     checkInstanceBitfields(c, n, ft);
-    inst.ty = ft;
+    at.ty = ft;
     checkArgs(c, n, ft, n.list, n.flag, false);
     return resultType(c, ft);
 }
@@ -384,25 +418,34 @@ func methodCall(c *Checker, n *ast.Node, f *ast.Node, mem *ast.Node, ft *ast.Typ
     n.sem = ast.Sem.CallMethod; n.sym = m;
     receiverOK(c, mem.a, m);
     if (len(m.typeParams) > 0) {
-        if (f.kind != ast.NK.Inst) { err(c, n, "generic method requires explicit method type arguments"); return tInvalid; }
-        args := typeArgsOf(c, f.list);
-        if (len(args) != len(m.typeParams)) { err(c, f, "type argument count mismatch"); return tInvalid; }
-        resolveConstraints(c, m.typeParams);
-        env := makeEnv(m.typeParams, args);
         base := mem.a.ty;
         for (!nilT(base) && Underlying(base).kind == ast.TK.Ptr) base = Underlying(base).elem;
+        recvEnv := zero(*Env);
+        hasRecvEnv := false;
         if (!nilT(base) && len(m.recvParams) > 0 && len(m.recvParams) == len(base.args)) {
-            allParams := make([]*ast.Symbol);
-            allArgs := make([]*ast.Type);
-            for (_, p := range m.recvParams) allParams.append(p);
-            for (_, p := range m.typeParams) allParams.append(p);
-            for (_, a := range base.args) allArgs.append(a);
-            for (_, a := range args) allArgs.append(a);
-            env = makeEnv(allParams, allArgs);
+            recvEnv = makeEnv(m.recvParams, base.args);
+            hasRecvEnv = true;
         }
+        supplied := make([]*ast.Type);
+        if (f.kind == ast.NK.Inst) supplied = typeArgsOf(c, f.list);
+        else if (!allParamsDefaulted(m.typeParams)) { err(c, n, "generic method requires explicit method type arguments"); return tInvalid; }
+        // Complete method type arguments, substituting receiver type params and earlier method type params (§6.15).
+        args := make([]*ast.Type);
+        for (_, s := range supplied) args.append(s);
+        if (len(args) > len(m.typeParams)) { err(c, f, "type argument count mismatch"); return tInvalid; }
+        for (j := len(args); j < len(m.typeParams); j++) {
+            dt := m.typeParams[j].defaultType;
+            if (nilT(dt)) { err(c, f, "type argument count mismatch"); return tInvalid; }
+            curEnv := makeEnv(m.typeParams[0:j], args);
+            if (hasRecvEnv) curEnv = recvEnv.Extend(m.typeParams[0:j], args);
+            args.append(Subst(dt, curEnv));
+        }
+        resolveConstraints(c, m.typeParams);
+        env := makeEnv(m.typeParams, args);
+        if (hasRecvEnv) env = recvEnv.Extend(m.typeParams, args);
         for (i, a := range args) {
             cons := Subst(m.typeParams[i].constraint, env);
-            if (!satisfies(c, a, cons)) { err(c, f, "type argument does not satisfy its constraint"); return tInvalid; }
+            if (!satisfies(c, a, cons) && !constraintAdmitsTypeParamTarget(c, m.typeParams[i].constraint, env, a)) { err(c, f, "type argument does not satisfy its constraint"); return tInvalid; }
             c.CheckLayoutSize(f, a);
             checkInstanceBitfields(c, f, a);
         }
@@ -416,6 +459,30 @@ func methodCall(c *Checker, n *ast.Node, f *ast.Node, mem *ast.Node, ft *ast.Typ
     return resultType(c, ft);
 }
 
+func rawIfaceMethod(c *Checker, t *ast.Type, name string) (*ast.Method, *Env) {
+    seen: map[int]bool;
+    for (!nilT(t) && t.kind == ast.TK.Interface) {
+        k := t -> int;
+        v, ok := seen[k];
+        if (ok && v) break;
+        seen[k] = true;
+        if (!nilS(t.sym)) {
+            resolveSymType(c, t.sym);
+            if (len(t.args) > 0 && len(t.sym.self.methods) > 0) {
+                for (_, rm := range t.sym.self.methods) {
+                    if (rm.name == name) return rm, makeEnv(t.sym.typeParams, t.args);
+                }
+            }
+        }
+        if (len(t.terms) == 1 && (len(t.tilde) == 0 || !t.tilde[0]) && t.terms[0].kind == ast.TK.Interface) {
+            t = t.terms[0];
+            continue;
+        }
+        break;
+    }
+    return zero(*ast.Method), zero(*Env);
+}
+
 func ifaceCall(c *Checker, n *ast.Node, f *ast.Node, mem *ast.Node, ft *ast.Type) *ast.Type {
     n.sem = ast.Sem.CallIface;
     base := mem.a.ty;
@@ -423,13 +490,45 @@ func ifaceCall(c *Checker, n *ast.Node, f *ast.Node, mem *ast.Node, ft *ast.Type
     if (!nilT(base) && base.kind == ast.TK.Param) n.sem = ast.Sem.CallParamMethod;
     // locate method type parameters
     iface := base;
-    if (!nilT(base) && base.kind == ast.TK.Param) iface = base.sym.constraint;
+    if (!nilT(base) && base.kind == ast.TK.Param) iface = unwrapParamConstraint(base);
     meth := zero(*ast.Method);
     for (_, m := range methodsOf(c, iface)) { if (m.name == mem.text) meth = m; }
     if ((meth -> int) != 0 && len(meth.typeParams) > 0) {
-        if (f.kind != ast.NK.Inst) { err(c, n, "generic method requires explicit method type arguments"); return tInvalid; }
-        args := typeArgsOf(c, f.list);
-        if (!checkTypeArgConstraints(c, f, meth.typeParams, args)) return tInvalid;
+        supplied := make([]*ast.Type);
+        if (f.kind == ast.NK.Inst) supplied = typeArgsOf(c, f.list);
+        else if (!allParamsDefaulted(meth.typeParams)) { err(c, n, "generic method requires explicit method type arguments"); return tInvalid; }
+        args, ok := completeTypeArgs(c, f, meth.typeParams, supplied);
+        if (!ok) return tInvalid;
+        if (len(meth.rawTypeParams) == len(meth.typeParams) && len(meth.envParams) > 0) {
+            resolveConstraints(c, meth.typeParams);
+            resolveConstraints(c, meth.rawTypeParams);
+            env := makeEnv(meth.typeParams, args);
+            fullEnv := makeEnv(meth.envParams, meth.envArgs).Extend(meth.rawTypeParams, args);
+            for (i, a := range args) {
+                cons := Subst(meth.typeParams[i].constraint, env);
+                if (!satisfies(c, a, cons) && !constraintAdmitsTypeParamTarget(c, meth.rawTypeParams[i].constraint, fullEnv, a)) {
+                    err(c, f, "type argument does not satisfy its constraint");
+                    return tInvalid;
+                }
+            }
+        } else {
+            rawMeth, ifaceEnv := rawIfaceMethod(c, iface, mem.text);
+            if ((rawMeth -> int) != 0 && len(rawMeth.typeParams) == len(meth.typeParams) && !nilE(ifaceEnv)) {
+                resolveConstraints(c, meth.typeParams);
+                resolveConstraints(c, rawMeth.typeParams);
+                env := makeEnv(meth.typeParams, args);
+                fullEnv := ifaceEnv.Extend(rawMeth.typeParams, args);
+                for (i, a := range args) {
+                    cons := Subst(meth.typeParams[i].constraint, env);
+                    if (!satisfies(c, a, cons) && !constraintAdmitsTypeParamTarget(c, rawMeth.typeParams[i].constraint, fullEnv, a)) {
+                        err(c, f, "type argument does not satisfy its constraint");
+                        return tInvalid;
+                    }
+                }
+            } else if (!checkTypeArgConstraints(c, f, meth.typeParams, args)) {
+                return tInvalid;
+            }
+        }
         for (_, a := range args) {
             c.CheckLayoutSize(f, a);
             checkInstanceBitfields(c, f, a);
@@ -464,7 +563,7 @@ func collectionMethod(c *Checker, n *ast.Node, mem *ast.Node) *ast.Type {
         if (IsInterface(selected)) return MixedOf(selected);
         r := DynOf(selected);
         // a type parameter may be instantiated with an interface (see Subst)
-        if (selected.kind == ast.TK.Param) r.autoMixed = true;
+        if (selected.kind == ast.TK.Param && paramAdmitsInterface(c, selected)) r.autoMixed = true;
         return r;
     }
     if (u.kind == ast.TK.String) {
@@ -517,7 +616,9 @@ func collectionMethod(c *Checker, n *ast.Node, mem *ast.Node) *ast.Type {
             at := valueExpr(c, a);
             if (at.kind == ast.TK.String && Identical(elem, tI8)) continue;
             if (at.kind != ast.TK.Dyn && at.kind != ast.TK.Array) { err(c, a, "expanded dynamic array argument must be a collection"); continue; }
+            if (at.kind == ast.TK.Dyn && at.autoMixed && !u.isMixed && !u.autoMixed) { err(c, a, "cannot spread parameter-dependent array into homogeneous array"); continue; }
             if (!Identical(at.elem, elem) && !(IsInterface(elem) && c.Assignable(at.elem, elem))) mismatch(c, a, DynOf(elem), at);
+            else recordWidenTarget(c, a, at, DynOf(elem));
             continue;
         }
         expr(c, a, elem);
@@ -668,14 +769,24 @@ func intrinsicCall(c *Checker, n *ast.Node, name string) *ast.Type {
 // ---- enum construction ----
 
 func enumConstruct(c *Checker, n *ast.Node, mem *ast.Node, et *ast.Type, expected *ast.Type) *ast.Type {
+    return enumConstructNamed(c, n, mem, et, mem.name, expected);
+}
+
+func enumConstructNamed(c *Checker, n *ast.Node, mem *ast.Node, et *ast.Type, vname string, expected *ast.Type) *ast.Type {
     if (et.kind == ast.TK.Family) {
-        if (!nilT(expected) && expected.kind == ast.TK.Enum && expected.sym == et.sym) et = expected;
-        else { err(c, n, "generic enum constructor requires explicit type arguments"); for (_, a := range n.list) valueExpr(c, a); return tInvalid; }
+        ctxT := matchExpectedEnum(c, et.sym, expected);
+        if (!nilT(ctxT)) et = ctxT;
+        else if (allParamsDefaulted(et.sym.typeParams)) {
+            args, ok := completeTypeArgs(c, n, et.sym.typeParams, make([]*ast.Type));
+            if (!ok || !checkTypeArgConstraints(c, n, et.sym.typeParams, args)) { for (_, a := range n.list) valueExpr(c, a); return tInvalid; }
+            et = instantiate(c, n, et.sym, args);
+        } else { err(c, n, "generic enum constructor requires explicit type arguments"); for (_, a := range n.list) valueExpr(c, a); return tInvalid; }
     }
-    v := variantOf(c, et, mem.name);
-    if (nilV(v)) { err(c, mem, "unknown enum variant: " + mem.name); return tInvalid; }
+    v := variantOf(c, et, vname);
+    if (nilV(v)) { err(c, mem, "unknown enum variant: " + vname); return tInvalid; }
     checkVariantExport(c, mem, et, v);
     warnDeprecatedVariant(c, mem, et.sym, v);
+    refVariantNode(c, mem, et, v);
     mem.sem = ast.Sem.EnumSelector; mem.ival = v.index; mem.tyAlt = et; mem.ty = et;
     if (v.vkind != 1) { err(c, n, "only tuple enum variants use call construction"); return et; }
     if (n.flag) err(c, n, "enum constructor argument count mismatch");
@@ -743,14 +854,23 @@ func sliceExpr(c *Checker, n *ast.Node) *ast.Type {
     u := Underlying(t);
     if (u.kind == ast.TK.String) return tString;
     if (u.kind == ast.TK.Dyn && u.isMixed) return MixedOf(u.elem);
-    if (u.kind == ast.TK.Array || u.kind == ast.TK.Dyn) {
+    if (u.kind == ast.TK.Dyn) {
         r := DynOf(u.elem);
         r.autoMixed = u.autoMixed;
         return r;
     }
+    if (u.kind == ast.TK.Array) {
+        if (IsInterface(u.elem)) return MixedOf(u.elem);
+        r := DynOf(u.elem);
+        if (u.elem.kind == ast.TK.Param && paramAdmitsInterface(c, u.elem)) r.autoMixed = true;
+        return r;
+    }
     if (u.kind == ast.TK.Buffer && !nilT(u.elem)) {
         if (u.len == -2 && nilN(n.c)) err(c, n, "slicing an unsized buffer requires an explicit end bound");
-        return DynOf(u.elem);
+        if (IsInterface(u.elem)) return MixedOf(u.elem);
+        r := DynOf(u.elem);
+        if (u.elem.kind == ast.TK.Param && paramAdmitsInterface(c, u.elem)) r.autoMixed = true;
+        return r;
     }
     err(c, n, "slicing requires an array, dynamic array, string, or typed buffer");
     return tInvalid;
@@ -806,11 +926,34 @@ func assignExpr(c *Checker, n *ast.Node) *ast.Type {
             return tt;
         }
         if (n.op == scanner.Kind.PlusEq && u.kind == ast.TK.Dyn) {
-            exp := untypedLiteral(n.b) ? literalOperand(scanner.Kind.Plus, tt, n.b) : u.elem;
-            vt := expr(c, n.b, exp);
+            vt, ok := probeArrayAddOperand(c, tt, n.b);
+            if (!ok) {
+                exp := untypedLiteral(n.b) ? literalOperand(scanner.Kind.Plus, tt, n.b) : zero(*ast.Type);
+                prevNoStr := c.noStrByteConcat;
+                if (Identical(exp, tt) && Identical(u.elem, tI8)) c.noStrByteConcat = true;
+                vt = expr(c, n.b, exp);
+                c.noStrByteConcat = prevNoStr;
+            }
             if (isUntyped(vt)) { coerce(c, n.b, u.elem, n.b); vt = n.b.ty; }
-            if (!Identical(vt, tt) && c.Assignable(vt, u.elem)) checkBufferToPointer(c, n.b, vt, u.elem, n.b);
-            else if (!Identical(vt, tt) && !(vt.kind == ast.TK.Array && Identical(vt.elem, u.elem)) && !(vt.kind == ast.TK.Dyn && Identical(vt.elem, u.elem))) {
+            if (vt.kind == ast.TK.String && Identical(u.elem, tI8)) {
+                err(c, n, "array addition does not implicitly convert string to []i8");
+                return tt;
+            }
+            if (vt.kind == ast.TK.Dyn && !tt.autoMixed && !tt.isMixed && vt.autoMixed &&
+                (Identical(vt.elem, u.elem) || (IsInterface(u.elem) && c.Assignable(vt.elem, u.elem)))) {
+                err(c, n, "cannot append parameter-dependent array to homogeneous array");
+            } else if (Identical(vt, tt) || isDynConcatOperand(c, vt, tt)) {
+                recordWidenTarget(c, n.b, vt, tt);
+                n.ival = 1;
+            } else if (c.Assignable(vt, u.elem)) {
+                if (!assignableNoOptWrap(c, vt, u.elem)) {
+                    n.b.optWrap = true;
+                    if (IsOptional(u.elem) && len(u.elem.args) == 1) checkBufferToPointer(c, n.b, vt, u.elem.args[0], n.b);
+                }
+                checkBufferToPointer(c, n.b, vt, u.elem, n.b);
+                recordWidenTarget(c, n.b, vt, u.elem);
+                n.ival = 2;
+            } else {
                 err(c, n, "array addition requires matching arrays or a compatible element");
             }
             return tt;
@@ -892,6 +1035,7 @@ func dataAssign(c *Checker, n *ast.Node, target *ast.Node) *ast.Type {
                 err(c, v, "array data literal type must be an array or buffer");
             } else {
                 checkLenNodes(c, lt);
+                if (typeContainsTry(lt)) { err(c, v, "try is not allowed in composite literal length"); return tVoid; }
                 checkNestedRuntimeLen(c, v, lt);
                 badPrefix := lt.kind == ast.TK.Named ||
                     (lt.kind != ast.TK.Array && lt.kind != ast.TK.Dyn && lt.kind != ast.TK.Buffer) ||
@@ -948,10 +1092,14 @@ func multiAssign(c *Checker, n *ast.Node) {
     if (len(values) == 1 && len(targets) > 1) {
         vt := multiValue(c, n, values[0], len(targets));
         if (vt.kind != ast.TK.Tuple) return;
+        n.optWraps = make([]bool);
+        n.widenTargets = make([]*ast.Type);
         for (i, r := range vt.results) {
-            if (nilT(tts[i])) continue;
-            if (bufferAsPointer(r, tts[i])) err(c, n, "cannot use a non-addressable fixed buffer as a pointer or unsized buffer");
+            if (nilT(tts[i])) { n.optWraps.append(false); n.widenTargets.append(zero(*ast.Type)); continue; }
+            if (bufferAsPointerOpt(r, tts[i])) err(c, n, "cannot use a non-addressable fixed buffer as a pointer or unsized buffer");
             else if (!c.Assignable(r, tts[i])) mismatch(c, n, tts[i], r);
+            n.optWraps.append(!assignableNoOptWrap(c, r, tts[i]) && c.Assignable(r, tts[i]));
+            n.widenTargets.append(computeWidenTarget(c, r, tts[i]));
         }
         for (_, t := range targets) freedReassign(c, t);
         return;
@@ -1012,6 +1160,7 @@ func pkgExternRef(c *Checker, n *ast.Node) bool {
 // another package's exported extern.
 func externSpell(n *ast.Node) string {
     if (!nilN(n.a) && n.a.kind == ast.NK.Ident) return n.a.name + "." + n.name;
+    if (n.flag2 && nilN(n.a)) return n.name;
     return "extern." + n.name;
 }
 
@@ -1027,7 +1176,7 @@ func cexportMisuse(c *Checker, s *ast.Symbol, name string) string {
 
 func externTarget(c *Checker, f *ast.Node) *ast.Symbol {
     ex := zero(*ast.Symbol);
-    if (!nilN(f.a) && !nilS(f.sym)) return f.sym;   // pkg.name, rewritten by pkgExternRef
+    if (!nilS(f.sym)) return f.sym;   // pkg.name or use-bound extern, rewritten by pkgExternRef/useExternRef
     if (!nilPkg(c.pkg)) { e, ok := c.pkg.externs[f.name]; if (ok) ex = e; }
     if (nilS(ex) && !nilPkg(c.pkg) && !ast.NilScope(c.pkg.scope)) {
         s := c.pkg.scope.LookupLocal(f.name);

@@ -16,16 +16,23 @@ func argValues(g *Gen, n *ast.Node, ft *ast.Type) []V {
         vals := make([]V);
         for (i, rt := range rts) vals.append(load(g, rt, gep(g, tv.r, tupleOffset(g, rts, i))));
         for (i := 0; i < fixed; i++) {
+            wrap := i < len(n.optWraps) && n.optWraps[i];
+            wt := i < len(n.widenTargets) ? n.widenTargets[i] : zero(*ast.Type);
             if (isSizedBuffer(params[i])) {
-                v := conv(g, vals[i], params[i]);
+                v := convOptWiden(g, vals[i], params[i], wrap, wt);
                 v.borrowed = true;
                 out.append(v);
-            } else out.append(copyV(g, conv(g, vals[i], params[i])));
+            } else out.append(copyV(g, convOptWiden(g, vals[i], params[i], wrap, wt)));
         }
         if (ft.variadic) {
+            vt := params[len(params) - 1];
             extra := make([]V);
-            for (i := fixed; i < len(vals); i++) extra.append(vals[i]);
-            out.append(packVariadic(g, params[len(params) - 1], extra, zero(*ast.Node)));
+            for (i := fixed; i < len(vals); i++) {
+                wrap := i < len(n.optWraps) && n.optWraps[i];
+                wt := i < len(n.widenTargets) ? n.widenTargets[i] : zero(*ast.Type);
+                extra.append(convOptWiden(g, vals[i], under(vt).elem, wrap, wt));
+            }
+            out.append(packVariadic(g, vt, extra, zero(*ast.Node)));
         }
         return out;
     }
@@ -188,10 +195,11 @@ func packVariadic(g *Gen, vt *ast.Type, items []V, spread *ast.Node) V {
     sd := arrayDataPtr(g, sv);
     sn := collectionLen(g, sv);
     se := su.elem;
-    if (check.Identical(se, elem)) {
+    spWiden := !nilT(spread.widenTarget) ? sub(g, spread.widenTarget) : zero(*ast.Type);
+    if (check.Identical(se, elem) && nilT(spWiden)) {
         emit(g, "call void @oc_arr_insert_from(ptr " + slot + ", i64 " + itoa(len(items)) + ", ptr " + sd + ", i64 " + sn + ", ptr " + desc(g, elem) + ", i64 0)");
     } else {
-        packVariadicConverted(g, slot, sd, sn, se, elem);
+        packVariadicConverted(g, slot, sd, sn, se, elem, spWiden);
     }
     v := freshNoTemp(load(g, vt, slot).r, vt);
     v.tmp = temp;
@@ -199,7 +207,7 @@ func packVariadic(g *Gen, vt *ast.Type, items []V, spread *ast.Node) V {
 }
 
 // Spread of concrete elements into an interface parameter: box each.
-func packVariadicConverted(g *Gen, slot string, data string, count string, source *ast.Type, elem *ast.Type) {
+func packVariadicConverted(g *Gen, slot string, data string, count string, source *ast.Type, elem *ast.Type, elemWiden *ast.Type) {
     idx := alloca(g, check.TInt());
     emit(g, "store i64 0, ptr " + idx);
     head := newLabel(g, "spread"); body := newLabel(g, "spreadbody"); done := newLabel(g, "spreaddone");
@@ -210,7 +218,9 @@ func packVariadicConverted(g *Gen, slot string, data string, count string, sourc
     condBr(g, c, body, done);
     label(g, body);
     ep := gepDyn(g, data, i, sizeOf(g, source));
-    ev := copyV(g, conv(g, load(g, source, ep), elem));
+    rawEv := load(g, source, ep);
+    if (!nilT(elemWiden)) rawEv = conv(g, rawEv, elemWiden);
+    ev := copyV(g, conv(g, rawEv, elem));
     dst := tmp(g);
     emitArrPush(g, dst, slot, elem);
     store(g, elem, dst, ev);
@@ -362,6 +372,18 @@ func genMethodCall(g *Gen, n *ast.Node, t *ast.Type) V {
     name := methodRef(g, m, base, n.targs);
     env := check.MakeEnv(m.recvParams, base.args).Extend(m.typeParams, n.targs);
     ft := check.Subst(m.ty, env);
+    if (m.recvPtr && rt.kind != ast.TK.Ptr) {
+        // §9.7: implicit receiver address captures location and checks bounds before args, then re-resolves after args.
+        lp := captureLPath(g, mem.a);
+        _ = resolveLPath(g, lp);
+        callArgs := argValues(g, n, ft);
+        recvPtr := resolveLPath(g, lp);
+        args := []V{mkV(recvPtr, check.PtrTo(rt))};
+        args.append(callArgs...);
+        res := emitCall(g, n, name, ft, "null", "", args, t);
+        dropLPath(g, lp);
+        return res;
+    }
     args := []V{receiverArg(g, mem.a, m)};
     args.append(argValues(g, n, ft)...);
     return emitCall(g, n, name, ft, "null", "", args, t);
@@ -404,6 +426,18 @@ func genParamMethodCall(g *Gen, n *ast.Node, t *ast.Type) V {
     name := methodRef(g, m, base, n.targs);
     env := check.MakeEnv(m.recvParams, base.args).Extend(m.typeParams, n.targs);
     ft := check.Subst(m.ty, env);
+    if (m.recvPtr && rt.kind != ast.TK.Ptr) {
+        // §9.7: implicit receiver address captures location and checks bounds before args, then re-resolves after args.
+        lp := captureLPath(g, mem.a);
+        _ = resolveLPath(g, lp);
+        callArgs := argValues(g, n, ft);
+        recvPtr := resolveLPath(g, lp);
+        args := []V{mkV(recvPtr, check.PtrTo(rt))};
+        args.append(callArgs...);
+        res := emitCall(g, n, name, ft, "null", "", args, t);
+        dropLPath(g, lp);
+        return res;
+    }
     args := []V{receiverArg(g, mem.a, m)};
     args.append(argValues(g, n, ft)...);
     return emitCall(g, n, name, ft, "null", "", args, t);
@@ -1036,16 +1070,20 @@ func genBuiltin0(g *Gen, n *ast.Node, t *ast.Type) V {
         if (homogeneous(rt)) homCheckSlot(g, rt, slot, index, itoa(len(vals)));
         if (hasSpread) { ni := tmp(g); emit(g, ni + " = add i64 " + index + ", " + itoa(len(vals))); index = ni; }
     }
-    if (hasSpread) insertArraySpread(g, rt, slot, index, spread, itoa(site(g, n)));
+    if (hasSpread) {
+        spNode := n.list[len(n.list) - 1];
+        spW := !nilT(spNode.widenTarget) ? sub(g, spNode.widenTarget) : zero(*ast.Type);
+        insertArraySpread(g, rt, slot, index, spread, itoa(site(g, n)), spW);
+    }
     if (snap != "") writeBack(g, recv, snap, snapUnwind, snapPtr, snapLP, rt);
     return mkV("", t);
 }
 
-func insertArraySpread(g *Gen, rt *ast.Type, slot string, index string, spread V, siteID string) {
+func insertArraySpread(g *Gen, rt *ast.Type, slot string, index string, spread V, siteID string, elemWiden *ast.Type) {
     elem := rt.elem;
     source := under(spread.t);
     sourceElem := source.kind == ast.TK.String ? check.TI8() : source.elem;
-    same := check.Identical(sourceElem, elem);
+    same := check.Identical(sourceElem, elem) && nilT(elemWiden);
     if (!same && !spread.fresh) spread = copyV(g, spread);
     data := arrayDataPtr(g, spread);
     count := collectionLen(g, spread);
@@ -1065,7 +1103,9 @@ func insertArraySpread(g *Gen, rt *ast.Type, slot string, index string, spread V
         condBr(g, more, body, done);
         label(g, body);
         src := gepDyn(g, data, iv, sizeOf(g, sourceElem));
-        value := copyV(g, conv(g, load(g, sourceElem, src), elem));
+        rawVal := load(g, sourceElem, src);
+        if (!nilT(elemWiden)) rawVal = conv(g, rawVal, elemWiden);
+        value := copyV(g, conv(g, rawVal, elem));
         store(g, elem, gepDyn(g, dest, iv, elemSize), value);
         next := tmp(g); emit(g, next + " = add i64 " + iv + ", 1");
         emit(g, "store i64 " + next + ", ptr " + idx);
