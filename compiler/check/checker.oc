@@ -93,6 +93,7 @@ struct Checker {
     pendingDeclChecks []PendingDeclCheck;
     deferredMethods []DeferredMethod;
     curDeclSym *ast.Symbol;
+    curDeclOrder int;
     inDeprecated bool;
     depWarned map[string]bool;
     inFixedVariantPayload bool;
@@ -154,9 +155,10 @@ func declare(c *Checker, sym *ast.Symbol, at *ast.Node) {
 }
 func nilF(f *FuncCtx) bool { return (f -> int) == 0; }
 
-// lookup resolves a name through local scopes, file imports, the package,
-// dot imports, and the universe.
-func lookup(c *Checker, name string) *ast.Symbol {
+// lookupRaw resolves a name through local scopes, file imports, file use
+// bindings (visible after their declaration), the package, dot imports, and
+// the universe, without unwrapping SK.UseAlias.
+func lookupRaw(c *Checker, name string) *ast.Symbol {
     pkgScope := nilPkg(c.pkg) ? zero(*ast.Scope) : c.pkg.scope;
     for (sc := c.scope; !ast.NilScope(sc) && sc != c.universe && sc != pkgScope; sc = sc.parent) {
         s := sc.LookupLocal(name);
@@ -165,6 +167,8 @@ func lookup(c *Checker, name string) *ast.Symbol {
     if (!nilSrc(c.src)) {
         imp, ok := c.src.imports[name];
         if (ok) return imp;
+        u, uok := c.src.uses[name];
+        if (uok && (c.curDeclOrder == 0 || u.useOrder < c.curDeclOrder)) return u;
     }
     if (!nilPkg(c.pkg)) {
         ps := c.pkg.scope.LookupLocal(name);
@@ -182,6 +186,16 @@ func lookup(c *Checker, name string) *ast.Symbol {
         }
     }
     return c.universe.LookupLocal(name);
+}
+
+// lookup resolves a name and unwraps non-extern SK.UseAlias bindings.
+func lookup(c *Checker, name string) *ast.Symbol {
+    s := lookupRaw(c, name);
+    if (!nilS(s) && s.kind == ast.SK.UseAlias && !nilS(s.useTarget)) {
+        t := s.useTarget;
+        if (t.kind != ast.SK.Extern && !(t.kind == ast.SK.Func && t.cexport)) return t;
+    }
+    return s;
 }
 
 // ---- universe ----
@@ -276,7 +290,11 @@ func collectPackage(c *Checker, p *ast.Package) {
     for (_, src := range p.files) {
         c.src = src;
         if (nilN(src.file)) continue;
-        for (_, d := range src.file.list) {
+        for (declIdx, d := range src.file.list) {
+            if (d.kind == ast.NK.Use) {
+                src.useDecls.append(d);
+                continue;
+            }
             if (d.kind == ast.NK.Extern) {
                 // extern declarations are package-wide; the same C name may be
                 // declared again (in any file) if it agrees (checked in resolveDecls)
@@ -291,6 +309,7 @@ func collectPackage(c *Checker, p *ast.Package) {
                 }
                 s := newSym(c, ast.SK.Extern, d.name, d);
                 s.global = true;
+                s.useOrder = declIdx + 1;
                 applyExternAttrs(c, s, d);
                 p.externs[d.name] = s;
                 d.sym = s;
@@ -305,6 +324,7 @@ func collectPackage(c *Checker, p *ast.Package) {
                 for (_, id := range d.list) {
                     s := newSym(c, ast.SK.Var, id.name, id);
                     s.node = id; s.decl = d;
+                    s.useOrder = declIdx + 1;
                     applyCommonDeclAttrs(c, s, d.attrs, scanner.IsExported(s.name));
                     id.sym = s;
                     declRef(c, src, id.line, id.col, s, zero(*ast.Type));
@@ -315,6 +335,7 @@ func collectPackage(c *Checker, p *ast.Package) {
             }
             if (d.kind == ast.NK.Func && !nilN(d.a)) continue; // methods later
             s := newSym(c, declKind(c, d), d.name, d);
+            s.useOrder = declIdx + 1;
             d.sym = s;
             if (p == c.builtinPkg) { s.builtin = true; s.exported = true; }
             if (d.kind == ast.NK.Func) {
@@ -457,7 +478,7 @@ func collectMethods(c *Checker, p *ast.Package) {
     for (_, src := range p.files) {
         c.src = src;
         if (nilN(src.file)) continue;
-        for (_, d := range src.file.list) {
+        for (declIdx, d := range src.file.list) {
             if (d.kind != ast.NK.Func || nilN(d.a)) continue;
             recv := d.a;
             base := recv.a;
@@ -487,6 +508,7 @@ func collectMethods(c *Checker, p *ast.Package) {
                 continue;
             }
             attachMethod(c, p, src, d, owner, base, owner, ptr);
+            if (!nilS(d.sym)) d.sym.useOrder = declIdx + 1;
         }
     }
 }
@@ -584,6 +606,7 @@ func (c *Checker) OsSetArgs() *ast.Symbol { return c.osSetArgs; }
 func resolveDecls(c *Checker, p *ast.Package) {
     c.pkg = p;
     c.resolvingDecls = true;
+    resolveTopUses(c, p);
     for (_, s := range p.syms) {
         if (s.kind != ast.SK.Alias) continue;
         c.src = s.src;
