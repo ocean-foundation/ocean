@@ -318,6 +318,13 @@ func stackBufferScope(c *Checker, n *ast.Node) *ast.Scope {
         right := stackBufferScope(c, n.c);
         if (ast.NilScope(left) || scopeContains(left, right)) return right;
         return left;
+    case ast.NK.MatchExpr:
+        best := none;
+        for (_, arm := range n.list) {
+            sc := stackBufferScope(c, arm.b);
+            if (!ast.NilScope(sc) && (ast.NilScope(best) || scopeContains(best, sc))) best = sc;
+        }
+        return best;
     }
     return none;
 }
@@ -624,6 +631,7 @@ func checkMatchArmHead(c *Checker, arm *ast.Node, t *ast.Type, vs []*ast.Variant
     pats.append(arm.a);
     pats.append(arm.list...);
     sharedSyms := make(map[string]*ast.Symbol);
+    sharedList := make([]*ast.Symbol);
     firstCount := 0;
     for (pi, pat := range pats) {
         if (pat.ival == 3 || (!nilN(pat.a) && pat.a.kind == ast.NK.Blank)) {
@@ -657,8 +665,17 @@ func checkMatchArmHead(c *Checker, arm *ast.Node, t *ast.Type, vs []*ast.Variant
                         altSeen[b.name] = true;
                         altCount++;
                         if (pi == 0) {
-                            declareLocal(c, b, types[i]);
-                            if (!nilS(b.sym)) { sharedSyms[b.name] = b.sym; firstCount++; }
+                            sym := newSym(c, ast.SK.Var, b.name, b);
+                            sym.local = true;
+                            sym.ty = types[i];
+                            sym.state = 2;
+                            b.sym = sym; b.ty = sym.ty;
+                            c.CheckLayoutSize(b, sym.ty);
+                            checkInstanceBitfields(c, b, sym.ty);
+                            declRef(c, b.src, b.line, b.col, sym, sym.ty);
+                            sharedSyms[b.name] = sym;
+                            sharedList.append(sym);
+                            firstCount++;
                         } else {
                             sh, ok := sharedSyms[b.name];
                             if (!ok) { err(c, b, "alternative pattern binding mismatch: " + b.name); continue; }
@@ -671,6 +688,8 @@ func checkMatchArmHead(c *Checker, arm *ast.Node, t *ast.Type, vs []*ast.Variant
         } else if (pat.ival == 2) {
             if (v.vkind != 2) {
                 err(c, pat, "enum pattern does not match variant payload form");
+            } else if (len(pat.list) == 0) {
+                err(c, pat, "record pattern requires at least one field binding");
             } else {
                 usedField := make(map[string]bool);
                 for (_, b := range pat.list) {
@@ -687,11 +706,17 @@ func checkMatchArmHead(c *Checker, arm *ast.Node, t *ast.Type, vs []*ast.Variant
                     altCount++;
                     b.ival = idx;
                     if (pi == 0) {
-                        id := new(ast.Node);
-                        id.kind = ast.NK.Ident; id.src = b.src; id.line = b.line; id.col = b.col; id.name = b.name;
-                        declareLocal(c, id, v.fields[idx].ty);
-                        b.sym = id.sym;
-                        if (!nilS(b.sym)) { sharedSyms[b.name] = b.sym; firstCount++; }
+                        sym := newSym(c, ast.SK.Var, b.name, b);
+                        sym.local = true;
+                        sym.ty = v.fields[idx].ty;
+                        sym.state = 2;
+                        b.sym = sym;
+                        c.CheckLayoutSize(b, sym.ty);
+                        checkInstanceBitfields(c, b, sym.ty);
+                        declRef(c, b.src, b.line, b.col, sym, sym.ty);
+                        sharedSyms[b.name] = sym;
+                        sharedList.append(sym);
+                        firstCount++;
                     } else {
                         sh, ok := sharedSyms[b.name];
                         if (!ok) { err(c, b, "alternative pattern binding mismatch: " + b.name); continue; }
@@ -705,6 +730,8 @@ func checkMatchArmHead(c *Checker, arm *ast.Node, t *ast.Type, vs []*ast.Variant
             err(c, pat, "alternative patterns in a match arm must bind the same set of names");
         }
     }
+    // Insert arm bindings ONLY after all alternatives in the head are resolved (§10.9.1).
+    for (_, sym := range sharedList) declare(c, sym, sym.node);
     return false;
 }
 
@@ -743,14 +770,19 @@ func matchStmt(c *Checker, n *ast.Node) {
     hasDefault := false;
     c.fn.switchDepth++;
     c.fn.branchTargets.append(n);
+    defaultArm := zero(*ast.Node);
     for (_, arm := range n.list) {
         push(c);
-        checkMatchArmHead(c, arm, t, vs, &seen, &hasDefault);
+        isDef := checkMatchArmHead(c, arm, t, vs, &seen, &hasDefault);
+        if (isDef) defaultArm = arm;
         stmtScoped(c, arm.b);
         pop(c);
     }
     c.fn.branchTargets.pop();
     c.fn.switchDepth--;
+    allCovered := len(vs) > 0;
+    for (_, s := range seen) { if (!s) allCovered = false; }
+    if (!nilN(defaultArm) && allCovered) defaultArm.flag2 = true; // unselectable redundant default
     n.flag = checkMatchCoverage(c, n, t, vs, seen, hasDefault, false);
 }
 
@@ -783,7 +815,9 @@ func matchExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         } else {
             // First arm without assignment destination (§10.9.3): may use lookupOnly context.
             firstExp := lookupOnly ? expected : zero(*ast.Type);
+            c.lookupOnly = lookupOnly;
             bt := expr(c, arm.b, firstExp);
+            c.lookupOnly = false;
             if (!checkValue(c, arm.b)) {
                 resT = tInvalid;
             } else if (bt.kind == ast.TK.Void) {
@@ -998,7 +1032,7 @@ func terminates(c *Checker, n *ast.Node) bool {
             exhaustive = count == len(c.VariantsOf(n.a.ty));
         }
         if (!exhaustive) return false;
-        for (_, arm := range n.list) { if (!terminates(c, arm.b)) return false; }
+        for (_, arm := range n.list) { if (!arm.flag2 && !terminates(c, arm.b)) return false; }
         return len(n.list) > 0;
     }
     return false;
