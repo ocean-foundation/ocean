@@ -89,7 +89,7 @@ func assignableNoOptWrap(c *Checker, a *ast.Type, d *ast.Type) bool {
             }
             return true;
         }
-        return inTerms(c, a, d) || !nilT(c.TypeListWidenTarget(a, d));
+        return directInTypeList(c, a, d) || !nilT(c.TypeListWidenTarget(a, d));
     }
     if (d.kind == ast.TK.Interface) {
         if (IsAny(d)) return a.kind != ast.TK.Void && a.kind != ast.TK.Tuple;
@@ -254,6 +254,24 @@ func (c *Checker) TypeListWidenTarget(a *ast.Type, d *ast.Type) *ast.Type {
     return zero(*ast.Type);
 }
 
+func directInTypeList(c *Checker, a *ast.Type, d *ast.Type) bool {
+    if (inTerms(c, a, d)) return true;
+    if (a.kind == ast.TK.Param) {
+        terms := constraintTermInfos(c, a);
+        if (len(terms) == 0) return false;
+        seen: map[string]bool;
+        for (_, ti := range terms) {
+            if (ti.tilde) {
+                if (!satisfiesTilde(c, ti.ty, d, &seen)) return false;
+            } else if (!directInTypeList(c, ti.ty, d)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
 func paramDynWidenTarget(c *Checker, src *ast.Type, dst *ast.Type) (*ast.Type, bool) {
     if (nilT(src) || src.kind != ast.TK.Param || nilT(dst) || dst.kind != ast.TK.Dyn || !isTypeList(dst.elem)) return zero(*ast.Type), false;
     terms := constraintTermInfos(c, src);
@@ -264,13 +282,24 @@ func paramDynWidenTarget(c *Checker, src *ast.Type, dst *ast.Type) (*ast.Type, b
         if (ti.tilde) return zero(*ast.Type), false;
         if (ti.ty.kind != ast.TK.Dyn) return zero(*ast.Type), false;
         if (ti.ty.autoMixed && !dst.autoMixed && !dst.isMixed) return zero(*ast.Type), false;
-        if (ti.ty.isMixed && !dst.isMixed) return zero(*ast.Type), false;
         elems.append(ti.ty.elem);
-        if (!inTerms(c, ti.ty.elem, dst.elem) && !(isTypeList(ti.ty.elem) && assignableNoOptWrap(c, ti.ty.elem, dst.elem))) allDirect = false;
+        if (!directInTypeList(c, ti.ty.elem, dst.elem) && !(isTypeList(ti.ty.elem) && assignableNoOptWrap(c, ti.ty.elem, dst.elem))) allDirect = false;
     }
     if (allDirect) return zero(*ast.Type), true;
+    numElems := make([]*ast.Type);
     for (_, e := range elems) {
-        if (e.kind != ast.TK.Int && e.kind != ast.TK.Float) return zero(*ast.Type), false;
+        if (e.kind == ast.TK.Param) {
+            eInfos := constraintTermInfos(c, e);
+            if (len(eInfos) == 0) return zero(*ast.Type), false;
+            for (_, ei := range eInfos) {
+                if (ei.tilde || (ei.ty.kind != ast.TK.Int && ei.ty.kind != ast.TK.Float)) return zero(*ast.Type), false;
+                numElems.append(ei.ty);
+            }
+        } else if (e.kind == ast.TK.Int || e.kind == ast.TK.Float) {
+            numElems.append(e);
+        } else {
+            return zero(*ast.Type), false;
+        }
     }
     for (_, dt := range typeListOwnTerms(c, dst.elem)) {
         if (dt.tilde) continue;
@@ -290,7 +319,7 @@ func paramDynWidenTarget(c *Checker, src *ast.Type, dst *ast.Type) (*ast.Type, b
             tTargets.append(t);
         }
         ok := true;
-        for (_, e := range elems) {
+        for (_, e := range numElems) {
             for (_, tt := range tTargets) {
                 if (!numericWidensPair(e, tt)) { ok = false; break; }
             }
@@ -302,8 +331,15 @@ func paramDynWidenTarget(c *Checker, src *ast.Type, dst *ast.Type) (*ast.Type, b
 }
 
 func computeWidenTarget(c *Checker, src *ast.Type, dst *ast.Type) *ast.Type {
+    return computeWidenTargetOpt(c, src, dst, false);
+}
+
+func computeWidenTargetOpt(c *Checker, src *ast.Type, dst *ast.Type, forCast bool) *ast.Type {
     if (nilT(src) || nilT(dst)) return zero(*ast.Type);
-    if (isTypeList(dst) && !isTypeList(src) && !inTerms(c, src, dst)) {
+    if (forCast && dst.kind == ast.TK.Named && isTypeList(Underlying(dst))) {
+        return computeWidenTargetOpt(c, src, Underlying(dst), true);
+    }
+    if (isTypeList(dst) && !isTypeList(src) && !directInTypeList(c, src, dst)) {
         return c.TypeListWidenTarget(src, dst);
     }
     if (dst.kind == ast.TK.Dyn && isTypeList(dst.elem)) {
@@ -312,12 +348,12 @@ func computeWidenTarget(c *Checker, src *ast.Type, dst *ast.Type) *ast.Type {
             if (ok) return w;
             return zero(*ast.Type);
         }
-        if ((src.kind == ast.TK.Dyn || src.kind == ast.TK.Array) && !isTypeList(src.elem) && !inTerms(c, src.elem, dst.elem)) {
+        if ((src.kind == ast.TK.Dyn || src.kind == ast.TK.Array) && !isTypeList(src.elem) && !directInTypeList(c, src.elem, dst.elem)) {
             return c.TypeListWidenTarget(src.elem, dst.elem);
         }
     }
     if (IsOptional(dst) && len(dst.args) == 1) {
-        return computeWidenTarget(c, src, dst.args[0]);
+        return computeWidenTargetOpt(c, src, dst.args[0], forCast);
     }
     if (dst.kind == ast.TK.Param) {
         terms := constraintTermInfos(c, dst);
@@ -325,8 +361,16 @@ func computeWidenTarget(c *Checker, src *ast.Type, dst *ast.Type) *ast.Type {
         anyWiden := false;
         m := ast.NewType(ast.TK.Tuple);
         for (_, ti := range terms) {
-            if (ti.tilde) continue;
-            w := computeWidenTarget(c, src, ti.ty);
+            if (ti.tilde) {
+                if (forCast && isTypeList(Underlying(ti.ty))) {
+                    w := computeWidenTargetOpt(c, src, Underlying(ti.ty), true);
+                    if (!nilT(w)) anyWiden = true;
+                    m.params.append(ti.ty);
+                    m.results.append(w);
+                }
+                continue;
+            }
+            w := computeWidenTargetOpt(c, src, ti.ty, forCast);
             if (!nilT(w)) anyWiden = true;
             m.params.append(ti.ty);
             m.results.append(w);
@@ -345,7 +389,7 @@ func recordWidenTarget(c *Checker, n *ast.Node, src *ast.Type, dst *ast.Type) {
 
 func recordCastWidenTarget(c *Checker, n *ast.Node, src *ast.Type, dst *ast.Type) {
     if (nilN(n) || !nilT(n.castWidenTarget)) return;
-    w := computeWidenTarget(c, src, dst);
+    w := computeWidenTargetOpt(c, src, dst, true);
     if (!nilT(w)) n.castWidenTarget = w;
 }
 
@@ -921,8 +965,9 @@ func (c *Checker) Convertible(a *ast.Type, d *ast.Type) bool {
         }
         if (ua.kind == ast.TK.Param) {
             for (_, td := range tdList) {
-                if (!td.tilde && isTypeList(td.ty)) {
-                    if (!assignableNoOptWrap(c, ua, td.ty)) {
+                udt := Underlying(td.ty);
+                if (isTypeList(udt)) {
+                    if (!assignableNoOptWrap(c, ua, udt)) {
                         allBoxed := true;
                         for (_, ta := range taList) {
                             if (ta.tilde || !guaranteedBoxedTypeList(c, Underlying(ta.ty))) { allBoxed = false; break; }
