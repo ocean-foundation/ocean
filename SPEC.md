@@ -1124,8 +1124,9 @@ other paths may still change it, and reads see the current value.
   §7.5), and cannot be passed directly to any Ocean or C parameter of
   sized `buffer<U, N>` type or as a C variadic argument (§11.6), since either
   passes a mutable pointer to the caller's storage (§6.8); copy it to a mutable
-  local first (or pass a read-only pointer/buffer such as `b -> buffer<const U>`
-  or `&b` to a C variadic).
+  local first (or pass `b -> buffer<const U>` to a C variadic; `&b` is allowed
+  only for `const` and `*const` storage, not value-parameter or enum-payload
+  fields, §11.6).
 - `*T` converts implicitly to `*const T`, `buffer<T>` (or an addressable sized
   buffer, including a fixed buffer in an addressable struct's value-parameter
   field or enum payload, §6.7, §6.10, an aliasing `p->buffer<T, N>` cast view,
