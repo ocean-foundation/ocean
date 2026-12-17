@@ -3737,8 +3737,8 @@ types and §7.2 assignability (§6.15); specialization never switches
 between element append and concatenation (or between string concatenation
 and byte append), and these operations do not fall through to §9.2's
 type-parameter rules or §7.3's runtime type-list dispatch. For example, in
-`func push<T>(xs []any, x T) []any { return xs + x; }`, `T` is assignable
-to `any` but not `[]any`, so `push<[]any>([]any{1}, []any{2, 3})` appends
+`func push<T>(xs mixed []any, x T) mixed []any { return xs + x; }`, `T` is assignable
+to `any` but not `mixed []any`, so `push<[]any>(mixed []any{1}, []any{2, 3})` appends
 one element (`len == 2`), and likewise `xs + u` with `u: []any | int`
 appends one boxed element; `func pushT<T>(xs []T, x T) []T { return xs + x; }`
 appends one element and `[2]T + [3]T` produces `[5]T`;
