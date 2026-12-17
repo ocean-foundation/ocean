@@ -1,0 +1,106 @@
+@target(native)
+package backend;
+
+import "testing";
+
+type SpecMyBuf buffer<i32, 4>;
+
+interface SpecRunner {
+    run(x int) int;
+}
+
+func specMutBuf(b buffer<i32, 4>) {
+    b[0] = 99;
+    b[3] = 77;
+}
+
+func specMutMyBuf(m SpecMyBuf) int {
+    m[0] = 88;
+    return len(m);
+}
+
+func specMakeBuf() buffer<i32, 4> {
+    return {10, 20, 30, 40};
+}
+
+func specCallGeneric<T>(p *const T, f func(T)) {
+    f(*p);
+}
+
+func specMutGeneric<T>(x T) {}
+
+@test
+func TestSpecBuffersFfiRuntime(t *testing.T) {
+    // 1. Nested runtime array conversion & single evaluation of runtime dims
+    dimCalls := 0;
+    nextDim := func() int { dimCalls++; return 3; };
+    rtZero: [2][nextDim()]int;
+    if (dimCalls != 1) t.Error("nested runtime dim evaluated more than once: ", dimCalls);
+    if (len(rtZero[0]) != 3 || len(rtZero[1]) != 3) t.Error("nested runtime dim length wrong");
+    src := [2][3]int{{1, 2, 3}, {4, 5, 6}};
+    rt: [2][3]int = src;
+    n3 := 3;
+    rt2: [2][n3]int = rt;
+    erased: [2]array<int> = rt2;
+    if (len(erased[0]) != 3 || erased[0][2] != 3 || erased[1][1] != 5) t.Error("nested runtime array conv bad");
+
+    // 2. Identity cast vs aliasing cast on fixed buffer
+    b: buffer<i32, 4> = {1, 2, 3, 4};
+    cp := b -> buffer<i32, 4>;
+    b[0] = 10;
+    if (cp[0] != 1) t.Error("same-type fixed-buffer cast aliased source: ", cp[0]);
+
+    ((&b[0]) -> buffer<i32, 4>)[1] = 22;
+    if (b[1] != 22) t.Error("aliasing fixed-buffer cast index write did not alias source: ", b[1]);
+    specMutBuf((&b[0]) -> buffer<i32, 4>);
+    if (b[0] != 99 || b[3] != 77) t.Error("aliasing fixed-buffer cast arg did not alias source: ", b[0], b[3]);
+    copied := (&b[0]) -> buffer<i32, 4>;
+    copied[2] = 123;
+    if (b[2] != 3) t.Error("storing aliasing view into local did not copy: ", b[2]);
+
+    // 3. MyBuf passes by value copy and allows len(m)
+    mb: SpecMyBuf = {5, 6, 7, 8};
+    if (specMutMyBuf(mb) != 4) t.Error("len(MyBuf) param wrong");
+    if (mb[0] != 5) t.Error("MyBuf parameter mutated caller: ", mb[0]);
+
+    // 4. Non-addressable rvalue and map entry copy into temp for buffer<T, N> param
+    mp := map[string]buffer<i32, 4>{"k": {1, 2, 3, 4}};
+    specMutBuf(specMakeBuf());
+    specMutBuf(b -> buffer<i32, 4>);
+    specMutBuf(mp["k"]);
+    if (mp["k"][0] != 1 || mp["k"][3] != 4) t.Error("map entry mutated through buffer<T, N> param");
+
+    // 5. Generic *const T -> T copies on buffer<i32, 4> specialization without mutating *p
+    cb: buffer<i32, 4> = {3, 4, 5, 6};
+    cpPtr: *const buffer<i32, 4> = &cb;
+    specCallGeneric<buffer<i32, 4>>(cpPtr, specMutBuf);
+    if (cb[0] != 3 || cb[3] != 6) t.Error("generic *const T mutated through buffer<i32, 4> specialization");
+
+    // 6. §9.1 indexed reads: unstable fixed buffer snapshots before index, stable sees mutation
+    xs := []buffer<i32, 4>{{100, 200, 300, 400}};
+    uVal := xs[0][func() int { xs[0][0] = 999; return 0; }()];
+    if (uVal != 100) t.Error("unstable fixed buffer did not snapshot before index: ", uVal);
+
+    sb: buffer<i32, 4> = {100, 200, 300, 400};
+    sVal := sb[func() int { sb[0] = 555; return 0; }()];
+    if (sVal != 555) t.Error("stable fixed buffer did not see mutation during index: ", sVal);
+
+    // 7. §11.3 defer callee null checks happen BEFORE evaluating arguments
+    argRan := false;
+    side := func() int { argRan = true; return 1; };
+    varFn := zero(func(int) int);
+    if (!mustPanic(func() { defer varFn(side()); })) t.Error("defer nil func did not panic");
+    if (argRan) t.Error("defer nil func evaluated arguments before panicking");
+
+    argRan = false;
+    varIf := zero(SpecRunner);
+    if (!mustPanic(func() { defer varIf.run(side()); })) t.Error("defer nil interface did not panic");
+    if (argRan) t.Error("defer nil interface evaluated arguments before panicking");
+
+    // 8. §11.3 defer stability for aliasing cast from stable storage
+    db: buffer<i32, 4> = {1, 2, 3, 4};
+    func() {
+        defer specMutBuf((&db[0]) -> buffer<i32, 4>);
+    }();
+    if (db[0] != 99 || db[3] != 77) t.Error("deferred aliasing view from stable storage did not borrow: ", db[0], db[3]);
+}

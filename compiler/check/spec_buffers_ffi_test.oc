@@ -1,0 +1,151 @@
+package check;
+import "testing";
+
+@test
+func TestSpecBuffersFfiRuntimeLengthsAndLiterals(t *testing.T) {
+    ok := []string{
+        // sizeof([n]T) and sizeof(buffer<T, n>) are valid constant lengths
+        "func f(n int) int { a: [sizeof([n]int)]u8; b: [sizeof(buffer<int, n>)]u8; return len(a) + len(b); }",
+        // untyped {} allowed for [n]T and buffer<T> / buffer<const T>
+        "func f(n int) { a: [n]int = {1, 2}; b: buffer<int> = {1, 2}; c: buffer<const int> = {1, 2}; _ = a; _ = b; _ = c; }",
+        // nested runtime-array assignability
+        "func f(n int) { a := [2][3]int{{1, 2, 3}, {4, 5, 6}}; b: [2][n]int = a; c: [2]array<int> = b; _ = c; }",
+    };
+    for (_, src := range ok) {
+        d := checkFixture(t, "package p; " + src);
+        if (d.errors != 0) t.Error("rejected valid code: ", src, " -> ", d.items[0].message);
+    }
+
+    bad := []string{
+        // nested runtime lengths banned in compound types
+        "func f(n int) { var_x: *[n]int; _ = var_x; }", "runtime",
+        "func f(n int) { var_x: [][n]int; _ = var_x; }", "runtime",
+        "func f(n int) { var_x: map[int][n]int; _ = var_x; }", "runtime",
+        // zero() rejects nested runtime lengths
+        "func f(n int) { _ = zero([2][n]int); }", "runtime",
+        // negative constant buffer length rejected
+        "func f() { _ = buffer<int, -1>; }", "must not be negative",
+        // bodyless buffer<T, n> and unsized buffer literals rejected in enum fixed-variant payloads
+        "enum E { A = buffer<int>{1, 2} }", "enum",
+        "func f(n int) { enum E { A = buffer<int, n> } _ = E.A; }", "buffer",
+    };
+    for (i := 0; i < len(bad); i += 2) {
+        if (!hasError(t, "package p; " + bad[i], bad[i + 1])) t.Error("accepted or wrong error: ", bad[i]);
+    }
+}
+
+@test
+func TestSpecBuffersFfiReadOnlyAndCasts(t *testing.T) {
+    base := "package p; " +
+        "type MyBuf buffer<u8, 4>; " +
+        "enum Tag { A, B } " +
+        "enum Rec { R { buf buffer<i32, 2>; } } " +
+        "struct Cfg(buf buffer<i32, 2>) {} " +
+        "func makeBuf() buffer<i32, 2> { return {1, 2}; } " +
+        "func takeBuf(b buffer<i32, 2>) {} " +
+        "func takeMyBuf(m MyBuf) int { return len(m); } ";
+
+    ok := []string{
+        // value-param and enum-payload fixed buffers: read-only casts & uint & [N]T allowed
+        "func f(c Cfg) { p := c.buf -> (*const i32); u := c.buf -> uint; a := c.buf -> ([2]i32); _ = p; _ = u; _ = a; }",
+        "func f(e Rec) { r := e.(Rec.R); p := r.buf -> (*const i32); _ = p; }",
+        // *string <-> *void / *const void allowed
+        "func f(p *string) { v := p -> (*void); q := v -> (*string); cv := p -> (*const void); _ = q; _ = cv; }",
+        // MyBuf value conversions and len(m) on MyBuf param
+        "func f(m MyBuf) int { b := m -> buffer<u8, 4>; m2 := b -> MyBuf; return takeMyBuf(m2); }",
+        // same-type identity cast and map entry passed to buffer<T, N> param (copied to temp)
+        "func f(m map[int]buffer<i32, 2>) { b := makeBuf(); takeBuf(makeBuf()); takeBuf(b -> buffer<i32, 2>); takeBuf(m[0]); }",
+        // generic ~buffer<u8, 4> -> buffer<u8, 4> (bullet 1) and buffer<u8, 4> | *u8 -> buffer<u8, 4> (bullet 6)
+        "func g1<T ~buffer<u8, 4>>(x T) buffer<u8, 4> { return x -> buffer<u8, 4>; }",
+        "func g2<T buffer<u8, 4> | *u8>(x T) { y := x -> buffer<u8, 4>; _ = y; }",
+        // generic call-site classification: T -> U allows *const T (copies on buffer<E, N>)
+        "func sink<U>(x U) {} func callG<T>(p *const T) { sink<T>(*p); }",
+        // integer -> unsized buffer allowed
+        "func f(a uint) buffer<u8> { return a -> buffer<u8>; }",
+    };
+    for (_, src := range ok) {
+        d := checkFixture(t, base + src);
+        if (d.errors != 0) t.Error("rejected valid code: ", src, " -> ", d.items[0].message);
+    }
+
+    bad := []string{
+        // value-param fixed buffer: mutable borrow / write / cast rejected
+        "func f(c Cfg) { c.buf[0] = 1; }", "immutable",
+        "func f(c Cfg) { _ = &c.buf; }", "immutable",
+        "func f(c Cfg) { _ = c.buf -> (*i32); }", "cannot convert",
+        "func f(c Cfg) { takeBuf(c.buf); }", "cannot pass",
+        // *string / buffer<string> <-> non-void pointer/buffer rejected
+        "func f(p *string) { _ = p -> (*i8); }", "immutable strings",
+        "func f(p *const i8) { _ = p -> buffer<string, 1>; }", "immutable strings",
+        "func f(b buffer<string, 2>) { _ = b -> buffer<i8, 2>; }", "immutable strings",
+        // int -> sized buffer rejected
+        "func f(a uint) { _ = a -> buffer<u8, 4>; }", "invalid conversion",
+        "func f(a uint, n int) { _ = a -> buffer<u8, n>; }", "invalid conversion",
+        // [N]T -> [n]T and array<T> -> array<U> and enum [N]Tag -> [N]i32 rejected
+        "func f(n int) { a := [2]int{1, 2}; _ = a -> ([n]int); }", "invalid conversion",
+        "func f(a array<i32>) { _ = a -> (array<u32>); }", "invalid conversion",
+        "func f(a [2]Tag) { _ = a -> ([2]i32); }", "invalid conversion",
+        // MyBuf not a pointer/buffer in bullets 3, 5, 6, 7
+        "func f(m MyBuf) { _ = m -> (*u8); }", "invalid conversion",
+        "func f(m MyBuf) { _ = m -> uint; }", "invalid conversion",
+        "func f(p *u8) { _ = p -> MyBuf; }", "invalid conversion",
+        "func f(m MyBuf) { _ = m -> ([4]u8); }", "invalid conversion",
+        // mixed generic constraint MyBuf | *u8 -> buffer<u8, 4> rejected
+        "func g<T MyBuf | *u8>(x T) { _ = x -> buffer<u8, 4>; }", "invalid conversion",
+        // non-addressable fixed-buffer rvalue and map entry rejected for casts and decay
+        "func f() { _ = makeBuf() -> (*const i32); }", "non-addressable",
+        "func f() { _ = makeBuf() -> uint; }", "non-addressable",
+        "func f(m map[int]buffer<i32, 2>) { _ = m[0] -> (*const i32); }", "non-addressable",
+        "func f() { v: buffer<const i32> = makeBuf(); _ = v; }", "non-addressable",
+        "func f(m map[int]buffer<i32, 2>) { v: buffer<const i32> = m[0]; _ = v; }", "non-addressable",
+        // generic body calling concrete buffer<i32, 4> param with *const T rejected
+        "func g<T buffer<i32, 2>>(p *const T) { takeBuf(*p); }", "cannot pass",
+    };
+    for (i := 0; i < len(bad); i += 2) {
+        if (!hasError(t, base + bad[i], bad[i + 1])) t.Error("accepted or wrong error: ", bad[i]);
+    }
+}
+
+@test
+func TestSpecBuffersFfiDataAssignAndExtern(t *testing.T) {
+    base := "package p; " +
+        "type MyBuf buffer<i32, 2>; " +
+        "CBUF: const buffer<i32, 2> = {7, 8}; " +
+        "func makeBuf() buffer<i32, 2> { return {1, 2}; } ";
+
+    ok := []string{
+        // .data copy from const fixed buffer and aliasing view
+        "func f(p *i32) { a := [2]i32{0, 0}; a.data = CBUF; a.data = (p -> buffer<i32, 2>); }",
+        // extern agreement between buffer<i32, 4> and *i32 in param position, and &extern decay
+        "extern void cf(buffer<i32, 4> b); func f() { fp: extern func(buffer<i32>) = &extern.cf; _ = fp; }",
+    };
+    for (_, src := range ok) {
+        d := checkFixture(t, base + src);
+        if (d.errors != 0) t.Error("rejected valid code: ", src, " -> ", d.items[0].message);
+    }
+
+    bad := []string{
+        // .data literal prefix rejections
+        "func f() { a := [2]i32{0, 0}; a.data = MyBuf{1, 2}; }", "array data literal type",
+        "func f() { a := [2]i32{0, 0}; a.data = array<i32>{1, 2}; }", "array data literal type",
+        "func f(n int) { a := [2]i32{0, 0}; a.data = buffer<i32, n>{1, 2}; }", "array data literal type",
+        // .data non-literal rejections
+        "func f(m MyBuf) { a := [2]i32{0, 0}; a.data = m; }", "array.data assignment",
+        "func f() { a := [2]i32{0, 0}; a.data = makeBuf(); }", "non-addressable",
+        "func f(m map[int]buffer<i32, 2>) { a := [2]i32{0, 0}; a.data = m[0]; }", "non-addressable",
+        // extern rejections: buffer<T, N> return, MyBuf param/result, MyBuf C variadic
+        "extern buffer<i32, 4> badRet();", "return type",
+        "extern void badMyBufParam(MyBuf m);", "defined types over fixed buffers",
+        "extern MyBuf badMyBufRet();", "defined types over fixed buffers",
+        "extern i32 cv(buffer<const i8>, ...); func f(m MyBuf) { _ = extern.cv(\"x\".data, m); }", "defined types over fixed buffers",
+    };
+    for (i := 0; i < len(bad); i += 2) {
+        if (!hasError(t, base + bad[i], bad[i + 1])) t.Error("accepted or wrong error: ", bad[i]);
+    }
+
+    // Stack-escape warnings: no warning for returning buffer<i32, 2> by value; warning for assigning stack view to global
+    dNoWarn := checkFixture(t, "package p; func f() buffer<i32, 2> { b: buffer<i32, 2> = {1, 2}; return b; }");
+    if (dNoWarn.errors != 0 || dNoWarn.warnings != 0) t.Error("unexpected diagnostic returning fixed buffer by value");
+    dGlobalWarn := checkFixture(t, "package p; g: buffer<i32> = zero(buffer<i32>); func f() { b: buffer<i32, 2> = {1, 2}; g = b; }");
+    if (dGlobalWarn.errors != 0 || dGlobalWarn.warnings == 0) t.Error("expected warning assigning stack buffer view to global");
+}
