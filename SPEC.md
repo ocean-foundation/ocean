@@ -3339,10 +3339,11 @@ Array dimensions in types are `TernaryExpr` expressions and buffer sizes are
 literal (excluding character literals), a `const` global of integer type
 whose initializer is a constant length (`N`, or `pkg.N` from another
 package), `sizeof(T)` or `sizeof(expr)` of a type with a fixed layout and no
-type parameters (`buffer<u8, sizeof(Header)>`; including `sizeof([n]T)`,
-`sizeof([N][n]T)`, and `sizeof(buffer<T, n>)`, which have fixed pointer-based
-storage size and do not evaluate `n`, §6.5, §9.10, usable wherever `n` is in
-scope), a cast of a constant length
+type parameters (`buffer<u8, sizeof(Header)>`; including `sizeof(x)` for a
+runtime-sized array or buffer variable `x`, which has fixed pointer-based
+storage size and does not evaluate `x`, §3.4, §6.5, §9.10; runtime-length type
+operands such as `sizeof([n]T)` and `sizeof(buffer<T, n>)` are errors, §3.4), a
+cast of a constant length
 to an integer type, which wraps to that type (`[2 -> I]T`; `(300 -> u8)` is
 44), or unary `-`/`~` and binary `+ - * / % << >> & | ^` on constant
 lengths (`[N * 2 + 1]T`); it is a
