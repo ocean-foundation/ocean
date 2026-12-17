@@ -36,8 +36,8 @@ struct PendingDeclCheck {
     ty *ast.Type;
 }
 
-struct PendingConstraint { at *ast.Node; params []*ast.Symbol; args []*ast.Type; }
-struct DeferredMethod { pkg *ast.Package; src *ast.Source; decl *ast.Node; recv *ast.Node; base *ast.Node; alias *ast.Symbol; ptr bool; }
+struct PendingConstraint { at *ast.Node; params []*ast.Symbol; args []*ast.Type; startIdx int; }
+struct DeferredMethod { pkg *ast.Package; src *ast.Source; decl *ast.Node; recv *ast.Node; base *ast.Node; alias *ast.Symbol; ptr bool; declOrder int; }
 
 struct Checker {
     ptrSize int;
@@ -415,6 +415,7 @@ func attachDeferredMethods(c *Checker, p *ast.Package) {
         }
         if (!nilS(t.sym) && (t.kind == ast.TK.Struct || t.kind == ast.TK.Enum || t.kind == ast.TK.Named || t.kind == ast.TK.Family)) {
             attachMethod(c, p, dm.src, dm.decl, t.sym, dm.base, dm.alias, dm.ptr);
+            if (!nilS(dm.decl.sym)) dm.decl.sym.useOrder = dm.declOrder;
         } else {
             err(c, dm.recv, "method receiver must name a struct, enum, or defined type");
         }
@@ -491,7 +492,7 @@ func collectMethods(c *Checker, p *ast.Package) {
             }
             if (!nilS(owner) && owner.kind == ast.SK.Alias) {
                 dm: DeferredMethod;
-                dm.pkg = p; dm.src = src; dm.decl = d; dm.recv = recv; dm.base = base; dm.alias = owner; dm.ptr = ptr;
+                dm.pkg = p; dm.src = src; dm.decl = d; dm.recv = recv; dm.base = base; dm.alias = owner; dm.ptr = ptr; dm.declOrder = declIdx + 1;
                 c.deferredMethods.append(dm);
                 continue;
             }
@@ -660,7 +661,18 @@ func flushPendingConstraints(c *Checker) {
     c.pendingConstraints = make([]PendingConstraint);
     for (_, pc := range checks) {
         c.src = pc.at.src;
-        checkTypeArgConstraints(c, pc.at, pc.params, pc.args);
+        if (pc.startIdx > 0) {
+            env := makeEnv(pc.params, pc.args);
+            for (j := pc.startIdx - 1; j < len(pc.params); j++) {
+                cons := Subst(pc.params[j].constraint, env);
+                if (!satisfies(c, pc.args[j], cons)) {
+                    err(c, pc.params[j].defaultNode, "default type argument for " + pc.params[j].name + " does not satisfy its constraint");
+                    break;
+                }
+            }
+        } else {
+            checkTypeArgConstraints(c, pc.at, pc.params, pc.args);
+        }
     }
 }
 
@@ -740,10 +752,12 @@ func checkBodies(c *Checker, p *ast.Package) {
     for (_, src := range p.files) {
         c.src = src;
         if (nilN(src.file)) continue;
-        for (_, d := range src.file.list) {
+        for (declIdx, d := range src.file.list) {
+            c.curDeclOrder = declIdx + 1;
             if (d.kind == ast.NK.Func) checkFunc(c, d);
             else if (d.kind == ast.NK.VarDecl) checkGlobal(c, d);
         }
+        c.curDeclOrder = 0;
     }
     if (p.name == "main" && !p.test && p == c.packages[len(c.packages) - 1]) checkMain(c, p);
 }
@@ -900,10 +914,12 @@ func resolveConstraints(c *Checker, params []*ast.Symbol) {
         }
     }
     firstDef := -1;
+    anyNew := false;
     for (i, s := range params) {
         if (nilN(s.defaultNode)) continue;
         if (firstDef < 0) firstDef = i;
         if (s.defaultState == 2) continue;
+        anyNew = true;
         if (s.defaultState == 1) {
             err(c, s.defaultNode, "cyclic type parameter default: " + s.name);
             s.defaultType = tInvalid;
@@ -913,7 +929,7 @@ func resolveConstraints(c *Checker, params []*ast.Symbol) {
         s.defaultState = 1;
         dt := resolveType(c, s.defaultNode);
         if (dt.kind == ast.TK.Void) { err(c, s.defaultNode, "void is not a valid type argument"); dt = tInvalid; }
-        if (dt.kind == ast.TK.Family) { err(c, s.defaultNode, "incomplete generic type cannot be a default type argument"); dt = tInvalid; }
+        if (hasIncompleteFamily(dt)) { err(c, s.defaultNode, "incomplete generic type cannot be a default type argument"); dt = tInvalid; }
         declRuntimeSize(c, s.defaultNode, dt);
         if (hasInferredArray(dt)) { err(c, s.defaultNode, "Inferred array length requires a literal body"); dt = tInvalid; }
         if (dt.kind != ast.TK.Invalid && typeMentionsParamFrom(dt, params, i)) {
@@ -923,7 +939,7 @@ func resolveConstraints(c *Checker, params []*ast.Symbol) {
         s.defaultType = dt;
         s.defaultState = 2;
     }
-    if (firstDef >= 0) {
+    if (firstDef >= 0 && anyNew) {
         // Validate every possible cut k in [firstDef, len(params)-1] (§6.15).
         for (k := firstDef; k < len(params); k++) {
             completed := make([]*ast.Type);
@@ -938,7 +954,15 @@ func resolveConstraints(c *Checker, params []*ast.Symbol) {
             if (!ok) continue;
             if (c.resolvingDecls) {
                 pc: PendingConstraint;
-                pc.at = params[k].defaultNode; pc.params = params; pc.args = completed;
+                pc.at = params[k].defaultNode; pc.params = params; pc.args = completed; pc.startIdx = k == 0 ? 0 : k;
+                if (k == 0) {
+                    // Use startIdx = -1 sentinel or check in flushPendingConstraints? Actually check k==0 via startIdx:
+                    // Even for k==0, all params[0..] are defaulted, so validate [0..len) via startIdx = 0 only if we distinguish!
+                    // Simply validate [k..len) always when pc.isDefaultCut is true -> reuse startIdx = k + 1 (1-based)!
+                    pc.startIdx = 1;
+                } else {
+                    pc.startIdx = k + 1;
+                }
                 c.pendingConstraints.append(pc);
             } else {
                 env := makeEnv(params, completed);
@@ -952,6 +976,25 @@ func resolveConstraints(c *Checker, params []*ast.Symbol) {
             }
         }
     }
+}
+
+// hasIncompleteFamily reports whether t is or contains an unspecialized generic family
+// (TK.Family, array<T> with len == -2, or bare buffer with elem == nil).
+func hasIncompleteFamily(t *ast.Type) bool {
+    if (nilT(t)) return false;
+    switch (t.kind) {
+    case ast.TK.Family: return true;
+    case ast.TK.Array: return t.len == -2 || hasIncompleteFamily(t.elem);
+    case ast.TK.Buffer: return nilT(t.elem) || hasIncompleteFamily(t.elem);
+    case ast.TK.Ptr, ast.TK.Dyn: return hasIncompleteFamily(t.elem);
+    case ast.TK.Map: return hasIncompleteFamily(t.key) || hasIncompleteFamily(t.elem);
+    case ast.TK.Func, ast.TK.Tuple:
+        for (_, p := range t.params) { if (hasIncompleteFamily(p)) return true; }
+        for (_, r := range t.results) { if (hasIncompleteFamily(r)) return true; }
+    case ast.TK.Struct, ast.TK.Enum, ast.TK.Interface:
+        for (_, a := range t.args) { if (hasIncompleteFamily(a)) return true; }
+    }
+    return false;
 }
 
 func itoa(n int) string { return strconv.Itoa(n); }
