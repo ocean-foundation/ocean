@@ -140,6 +140,18 @@ func conv(g *Gen, v V, dest0 *ast.Type) V {
         if (!check.Identical(ut.elem, ud.elem) && ut.len >= 0 && ud.len >= 0) {
             p := alloca(g, dest);
             zeroInto(g, dest, p);
+            if (ut.len == ud.len && g.c.Assignable(ut.elem, ud.elem)) {
+                srcData := gep(g, v.r, g.c.ArrayDataOffset(ut.elem));
+                dstData := gep(g, p, g.c.ArrayDataOffset(ud.elem));
+                ss := sizeOf(g, ut.elem);
+                ds := sizeOf(g, ud.elem);
+                for (i := 0; i < ud.len; i++) {
+                    ev := load(g, ut.elem, gep(g, srcData, i * ss));
+                    cv := copyV(g, conv(g, ev, ud.elem));
+                    store(g, ud.elem, gep(g, dstData, i * ds), cv);
+                }
+                return freshV(g, p, dest);
+            }
             bytes := ud.len * sizeOf(g, ud.elem);
             memcpy(g, gep(g, p, g.c.ArrayDataOffset(ud.elem)), gep(g, v.r, g.c.ArrayDataOffset(ut.elem)), bytes);
             return freshV(g, p, dest);
@@ -934,7 +946,18 @@ func convertBlock(g *Gen, v V, dest *ast.Type) V {
     return res;
 }
 
-func initBlockRuntimeElems(g *Gen, elem *ast.Type, out string, cnt string) {
+func evalRuntimeDims(g *Gen, t *ast.Type, dims *[]string) {
+    u := under(t);
+    if (u.kind != ast.TK.Array) return;
+    if (u.len == -1 && !nilN(t.lenNode)) {
+        cnt := genI64Index(g, t.lenNode);
+        lengthCheck(g, t.lenNode, cnt.r);
+        dims.append(cnt.r);
+    }
+    evalRuntimeDims(g, u.elem, dims);
+}
+
+func initBlockRuntimeElemsDims(g *Gen, elem *ast.Type, out string, cnt string, dims []string, pos int) {
     e := under(elem);
     isRt := e.kind == ast.TK.Array && e.len == -1 && !nilN(elem.lenNode);
     if (!isRt && !hasRuntimeElems(elem)) return;
@@ -948,10 +971,10 @@ func initBlockRuntimeElems(g *Gen, elem *ast.Type, out string, cnt string) {
     condBr(g, c, body, done);
     label(g, body);
     if (isRt) {
-        store(g, elem, gepDyn(g, out, i, g.c.PtrSize()), newRuntimeArrayV(g, elem));
+        store(g, elem, gepDyn(g, out, i, g.c.PtrSize()), newRuntimeArrayDims(g, elem, dims, pos));
     } else {
         slot := gepDyn(g, out, i, sizeOf(g, elem));
-        initRuntimeElems(g, elem, slot);
+        initRuntimeElemsFromDims(g, elem, slot, 0, dims, pos);
     }
     i2 := tmp(g); emit(g, i2 + " = add i64 " + i + ", 1");
     emit(g, "store i64 " + i2 + ", ptr " + idx);
@@ -959,23 +982,34 @@ func initBlockRuntimeElems(g *Gen, elem *ast.Type, out string, cnt string) {
     label(g, done);
 }
 
-// newRuntimeArrayV allocates a runtime-sized array, registering the block for
-// unwind cleanup before recursively initializing nested elements.
-func newRuntimeArrayV(g *Gen, t *ast.Type) V {
+func initBlockRuntimeElems(g *Gen, elem *ast.Type, out string, cnt string) {
+    dims := make([]string);
+    evalRuntimeDims(g, elem, &dims);
+    initBlockRuntimeElemsDims(g, elem, out, cnt, dims, 0);
+}
+
+func newRuntimeArrayDims(g *Gen, t *ast.Type, dims []string, pos int) V {
     u := under(t);
-    cnt := genI64Index(g, t.lenNode);
-    lengthCheck(g, t.lenNode, cnt.r);
+    cnt := dims[pos];
     blk := tmp(g);
-    emit(g, blk + " = call ptr @oc_block_new(i64 " + cnt.r + ", ptr " + desc(g, u.elem) + ")");
+    emit(g, blk + " = call ptr @oc_block_new(i64 " + cnt + ", ptr " + desc(g, u.elem) + ")");
     res := freshV(g, blk, t);
     e := under(u.elem);
     if (e.kind == ast.TK.Array && e.len == -1 && !nilN(u.elem.lenNode)) {
-        initBlockRuntimeElems(g, u.elem, gep(g, blk, g.c.ArrayDataOffset(u.elem)), cnt.r);
+        initBlockRuntimeElemsDims(g, u.elem, gep(g, blk, g.c.ArrayDataOffset(u.elem)), cnt, dims, pos + 1);
     } else {
         if (needsInit(g, u.elem)) emit(g, "call void @oc_init_block(ptr " + blk + ", ptr " + desc(g, u.elem) + ")");
-        if (hasRuntimeElems(u.elem)) initBlockRuntimeElems(g, u.elem, gep(g, blk, g.c.ArrayDataOffset(u.elem)), cnt.r);
+        if (hasRuntimeElems(u.elem)) initBlockRuntimeElemsDims(g, u.elem, gep(g, blk, g.c.ArrayDataOffset(u.elem)), cnt, dims, pos + 1);
     }
     return res;
+}
+
+// newRuntimeArrayV allocates a runtime-sized array, pre-evaluating all nested
+// runtime dimensions once in outer-to-inner source order before allocating.
+func newRuntimeArrayV(g *Gen, t *ast.Type) V {
+    dims := make([]string);
+    evalRuntimeDims(g, t, &dims);
+    return newRuntimeArrayDims(g, t, dims, 0);
 }
 
 // runtimeBuffer allocates n elements preceded by a hidden element count, and
@@ -1004,17 +1038,26 @@ func hasRuntimeElems(t *ast.Type) bool {
 // initRuntimeElems allocates the runtime-sized arrays inside a zeroed fixed array at p.
 func initRuntimeElems(g *Gen, t *ast.Type, p string) { initRuntimeElemsFrom(g, t, p, 0); }
 
-// initRuntimeElemsFrom initializes runtime-sized elements starting at element index start.
-func initRuntimeElemsFrom(g *Gen, t *ast.Type, p string, start int) {
+func initRuntimeElemsFromDims(g *Gen, t *ast.Type, p string, start int, dims []string, pos int) {
     u := under(t);
     data := gep(g, p, g.c.ArrayDataOffset(u.elem));
     es := sizeOf(g, u.elem);
     e := under(u.elem);
     for (i := start; i < u.len; i++) {
         slot := gep(g, data, i * es);
-        if (e.kind == ast.TK.Array && e.len == -1) store(g, u.elem, slot, newRuntimeArrayV(g, u.elem));
-        else initRuntimeElems(g, u.elem, slot);
+        if (e.kind == ast.TK.Array && e.len == -1) store(g, u.elem, slot, newRuntimeArrayDims(g, u.elem, dims, pos));
+        else initRuntimeElemsFromDims(g, u.elem, slot, 0, dims, pos);
     }
+}
+
+// initRuntimeElemsFrom initializes runtime-sized elements starting at element index start,
+// evaluating inner runtime dimensions once in source order.
+func initRuntimeElemsFrom(g *Gen, t *ast.Type, p string, start int) {
+    u := under(t);
+    if (start >= u.len) return;
+    dims := make([]string);
+    evalRuntimeDims(g, u.elem, &dims);
+    initRuntimeElemsFromDims(g, t, p, start, dims, 0);
 }
 
 // unionUnary applies -x (op 0), x+1 (1), x-1 (2), or ~x (3) to a boxed type-list value
