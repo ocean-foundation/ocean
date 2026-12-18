@@ -45,7 +45,7 @@ def previous_release(releases, main_tags, tag):
     return max(candidates, key=lambda release: release["published_at"], default=None)
 
 
-def build_matrix():
+def build_matrix(*, use_selfhost_runner=False):
     manifest = json.loads(Path("release-deps.json").read_text(encoding="utf-8"))
     matrix = []
     for target in manifest["targets"]:
@@ -55,13 +55,19 @@ def build_matrix():
         packages = [profile["packages"]]
         if target["system"] == "windows":
             packages.extend(f"{target['prefix']}-{name}" for name in profile["native_packages"])
-        matrix.append(dict(target, packages=" ".join(packages), toolchain=profile.get("toolchain", "")))
+        entry = dict(target, packages=" ".join(packages), toolchain=profile.get("toolchain", ""))
+        if use_selfhost_runner and entry.get("selfhost_runner"):
+            entry["runner"] = entry["selfhost_runner"]
+            entry.pop("image", None)
+            entry["native_selfhost"] = True
+        matrix.append(entry)
     return {"include": matrix}
 
 
 def write_matrix(args):
+    matrix = build_matrix(use_selfhost_runner=args.use_selfhost_runner)
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
-        print(f"matrix={json.dumps(build_matrix(), separators=(',', ':'))}", file=stream)
+        print(f"matrix={json.dumps(matrix, separators=(',', ':'))}", file=stream)
 
 
 def prepare(args):
@@ -209,6 +215,8 @@ def main():
             command.add_argument("--tag", required=True)
         if name not in ("prepare", "matrix"):
             command.add_argument("--target", required=True)
+        if name == "matrix":
+            command.add_argument("--use-selfhost-runner", action="store_true")
         if name == "selfhost":
             command.add_argument("--stdlib", required=True)
         command.set_defaults(handler=handler)
