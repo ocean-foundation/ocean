@@ -34,6 +34,85 @@ func optLevel() string {
     return "-O1";
 }
 
+customClangFlags: []string;
+
+func splitShellWords(flags string) ([]string, bool) {
+    out := make([]string);
+    i := 0;
+    for (i < len(flags)) {
+        for (i < len(flags) && (flags[i] == ' ' || flags[i] == '\t' || flags[i] == '\n' || flags[i] == '\r')) i++;
+        if (i >= len(flags)) break;
+        b: util.Buf;
+        quote: i8 = 0;
+        for (i < len(flags)) {
+            c := flags[i];
+            if (quote != 0) { if (c == quote) quote = 0; else b.Addc(c); i++; continue; }
+            if (c == '\'' || c == '"') { quote = c; i++; continue; }
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') break;
+            b.Addc(c); i++;
+        }
+        if (quote != 0) return make([]string), false;
+        out.append(b.String());
+    }
+    return out, true;
+}
+
+func safeClangValue(v string) bool {
+    if (len(v) == 0) return false;
+    for (i := 0; i < len(v); i++) {
+        c := v[i];
+        ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '_' || c == '-' || c == '.' || c == '+' || c == ',';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+func allowedClangFlag(w string) bool {
+    if (w == "-O0" || w == "-O1" || w == "-O2" || w == "-O3" || w == "-Os" || w == "-Oz" || w == "-Ofast") return true;
+    if (w == "-flto" || w == "-flto=thin" || w == "-flto=full") return true;
+    if (w == "-ffast-math" || w == "-fno-fast-math" ||
+        w == "-ffp-contract=off" || w == "-ffp-contract=on" || w == "-ffp-contract=fast" ||
+        w == "-funroll-loops" || w == "-fno-unroll-loops" ||
+        w == "-fvectorize" || w == "-fno-vectorize" ||
+        w == "-fslp-vectorize" || w == "-fno-slp-vectorize" ||
+        w == "-fomit-frame-pointer" || w == "-fno-omit-frame-pointer" ||
+        w == "-fstrict-aliasing" || w == "-fno-strict-aliasing" ||
+        w == "-fPIC" || w == "-fPIE" || w == "-fno-PIC" || w == "-fno-PIE" ||
+        w == "-g" || w == "-g0" || w == "-g1" || w == "-g2" || w == "-g3") return true;
+    if (strings.HasPrefix(w, "-march=") && safeClangValue(w[7:])) return true;
+    if (strings.HasPrefix(w, "-mcpu=") && safeClangValue(w[6:])) return true;
+    if (strings.HasPrefix(w, "-mtune=") && safeClangValue(w[7:])) return true;
+    if (strings.HasPrefix(w, "-mfpu=") && safeClangValue(w[6:])) return true;
+    if (strings.HasPrefix(w, "-mfloat-abi=") && safeClangValue(w[12:])) return true;
+    if (strings.HasPrefix(w, "-m") && len(w) > 2 && strings.IndexByte(w, '=') < 0 && safeClangValue(w[2:])) {
+        // Reject -mllvm or similar two-token flags.
+        if (w == "-mllvm") return false;
+        return true;
+    }
+    return false;
+}
+
+// AddClangFlags parses and appends allowed custom optimization/codegen flags for Clang.
+func AddClangFlags(flags string) bool {
+    words, ok := splitShellWords(flags);
+    if (!ok) return false;
+    for (_, w := range words) {
+        if (!allowedClangFlag(w)) return false;
+    }
+    customClangFlags.append(words...);
+    return true;
+}
+
+func resetClangFlags() { customClangFlags = make([]string); }
+
+func hasLTOFlag() bool {
+    for (_, f := range customClangFlags) {
+        if (f == "-flto" || strings.HasPrefix(f, "-flto=")) return true;
+    }
+    return false;
+}
+
 // softFloatTarget reports a target whose C runtime lacks compiler-rt's
 // binary128 routines (__addtf3 and the rest), which LLVM calls for fp128:
 // Apple's, and LLVM-MinGW's for ARM64, where long double is double.
@@ -239,7 +318,7 @@ func compileProgram(p *Program, ir string, output string, staticLink bool) bool 
     target := util.BuildTarget();
     clang, _ := util.Getenv("OCEAN_CLANG");
     sysroot, _ := util.Getenv("OCEAN_SYSROOT");
-    if (target.explicit || clang != "" || sysroot != "") return compileUncached(p, ir, output, staticLink);
+    if (target.explicit || clang != "" || sysroot != "" || hasLTOFlag()) return compileUncached(p, ir, output, staticLink);
     root := cacheRoot();
     if (p.isLibrary) {
         key := cacheKey(p, ir, staticLink);
@@ -266,6 +345,7 @@ func compileProgram(p *Program, ir string, output string, staticLink bool) bool 
         for (i, f := range all) {
             o := dir + "/part" + strconv.Itoa(i) + ".o";
             cargs := clangArgs([]string{optLevel(), "-w", "-Wno-override-module", "-c"});
+            cargs.append(customClangFlags...);
             if (strings.HasSuffix(f, ".ll")) cargs.append("-x", "ir"); else cargs.append("-x", "c");
             cargs.append(f, "-o", o);
             if (!clangRun(p, cargs)) { util.RemoveAll(dir); return false; }
@@ -282,6 +362,7 @@ func compileProgram(p *Program, ir string, output string, staticLink bool) bool 
     staged, sok := util.CreateStagingPath(output, 493, target.ExeSuffix());
     if (!sok) { util.Stderr("could not create output: " + util.OutputError(output, false) + "\n"); util.RemoveAll(dir); return false; }
     args := clangArgs([]string{obj, "-o", staged});
+    args.append(customClangFlags...);
     if (!appendLinkFlags(p, dir, &args, staticLink)) { util.RemoveAll(dir); util.Remove(staged); return false; }
     ok2 := clangRun(p, args);
     util.RemoveAll(dir);
@@ -443,6 +524,7 @@ func compileUncachedChecked(p *Program, ir string, output string, staticLink boo
         args.append(wasmCompileFlags(dir)...);
         if (!p.isLibrary) args.append("-nostdlib", "-Wl,--no-entry", "-Wl,--export=main", "-Wl,--allow-undefined", "-Wl,--gc-sections");
     }
+    args.append(customClangFlags...);
     cacheable := true;
     if (p.isLibrary && privateLibrary(p, dir, irPath, rts, staged, target)) {
         // one object whose only global symbols are the extern funcs
@@ -456,6 +538,7 @@ func compileUncachedChecked(p *Program, ir string, output string, staticLink boo
             obj := dir + "/part" + strconv.Itoa(i) + ".o";
             cargs := clangArgs([]string{optLevel(), "-w", "-Wno-override-module", "-ffunction-sections", "-fdata-sections", "-DOC_LIBRARY", "-c"});
             if (targetWasm()) cargs.append(wasmCompileFlags(dir)...);
+            cargs.append(customClangFlags...);
             if (strings.HasSuffix(f, ".ll")) cargs.append("-x", "ir");
             else cargs.append("-x", "c");
             cargs.append(f, "-o", obj);
@@ -762,6 +845,7 @@ func privateLibrary(p *Program, dir string, ir string, rts []string, staged stri
         }
         cargs := clangArgs([]string{optLevel(), "-w", "-Wno-override-module", "-DOC_LIBRARY", "-c", "-emit-llvm"});
         if (targetWasm()) cargs.append(wasmCompileFlags(dir)...);
+        cargs.append(customClangFlags...);
         if (strings.HasSuffix(f, ".ll")) cargs.append("-x", "ir"); else cargs.append("-x", "c");
         // ffi.h may need libffi's include flags, as clangRun adds them
         if (strings.HasSuffix(f, "/ocean_ffi.c")) cargs.append(ffiCompileFlags(target)...);
@@ -785,6 +869,7 @@ func privateLibrary(p *Program, dir string, ir string, rts []string, staged stri
     obj := archive ? dir + "/library.o" : staged;
     cargs := clangArgs([]string{optLevel(), "-w", "-ffunction-sections", "-fdata-sections", "-c", "-x", "ir", private, "-o", obj});
     if (targetWasm()) cargs.append(wasmCompileFlags(dir)...);
+    cargs.append(customClangFlags...);
     if (!clangQuiet(cargs)) return false;
     if (!archive) return true;
     if (!util.WriteFileAtomic(staged, "!<arch>\n", 420)) return false;
