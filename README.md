@@ -31,7 +31,7 @@ Read about the repository layout and more at [ocean-lang.dev/docs/contribute/com
 | | `use` declarations | $\color{#2ea043}\text{Stable}$ |
 | | Modules (`ocean.mod`, `ocean.sum`, `link`) | $\color{#d29922}\text{Subject to change}$ |
 | | Visibility (`@export`, `@private`, capitalization defaults) | $\color{#2ea043}\text{Stable}$ |
-| | Conditional compilation (`@target`) | $\color{#d29922}\text{Subject to change}$ |
+| | Conditional compilation (`@target`) | $\color{#2ea043}\text{Stable}$ |
 | **Declarations, Variables & Constants** | Variables (`name: T`, `:=` inference, multi-assignment) | $\color{#2ea043}\text{Stable}$ |
 | | `const` globals & read-only pointers/buffers (`*const T`, `buffer<const T>`) | $\color{#2ea043}\text{Stable}$ |
 | | Type declarations (`type Name T;` and aliases `type Alias = T;`) | $\color{#2ea043}\text{Stable}$ |
