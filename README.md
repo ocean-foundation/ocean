@@ -19,6 +19,60 @@ Use separate commits for each change rather than bundling a lot of changes in on
 
 Read about the repository layout and more at [ocean-lang.dev/docs/contribute/compiler](https://ocean-lang.dev/docs/contribute/compiler).
 
+## Language Feature Stability
+
+- ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) — Fully stable
+- ![Tentative](https://img.shields.io/badge/Tentative-d29922?style=flat-square) — Possibly subject to future change
+- ![Changing](https://img.shields.io/badge/Changing-da3633?style=flat-square) — Already planned to be changed
+
+| Category | Feature | Status |
+| --- | --- | --- |
+| **Packages, Modules & Visibility** | Packages & `import` (aliases, dot/blank imports) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | `use` declarations | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Modules (`ocean.mod`, `ocean.sum`, `link`) | ![Tentative](https://img.shields.io/badge/Tentative-d29922?style=flat-square) |
+| | Visibility (`@export`, `@private`, capitalization defaults) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Conditional compilation (`@target`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| **Declarations, Variables & Constants** | Variables (`name: T`, `:=` inference, multi-assignment) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | `const` globals & read-only pointers/buffers (`*const T`, `buffer<const T>`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Type declarations (`type Name T;` and aliases `type Alias = T;`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| **Primitive & Numeric Types** | Standard numeric types (`int`/`i64`–`i8`, `uint`/`u64`–`u8`, `float`/`f64`, `f32`, `f16`, `bf16`, `f80`, `f128`, `bool`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Parameterized integers (`varint(n)`, `varuint(n)`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Complex numbers (`complex<T>`, `complex64`, `complex128`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Strings (`string`, indexing, slicing, concatenation) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Explicit casts (`x -> T`) & implicit numeric conversions | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| **Compound & Collection Types** | Pointers (`*T`, `new`, `free`, `&`, `*`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Fixed arrays (`[N]T`, `[n]T`, `array<T>`, `[...]T{...}`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Dynamic arrays (`[]T`, slicing, concatenation) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Maps (`map[K]V`, `make`, `delete`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Raw buffers (`buffer<T>`, `buffer<T, N>`, `.data` copy assignment) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Structs (named structs, composite literals, blank fields) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Bitfields (`name T : size;`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Unions (`union`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Anonymous structs & unions | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Layout & ABI attributes (`@pack`, `@align`, `@abi`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| **Enums, Interfaces & Generics** | Enums & tagged payloads (including contextual variants) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Enum unpacking (`if (e == Variant(x))` payload binding) | ![Tentative](https://img.shields.io/badge/Tentative-d29922?style=flat-square) |
+| | `match` expressions & statements | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Interfaces & `any` (`mixed []I`, type assertions, type switches) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Generics (type parameters, value parameters, constraints / type lists) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Built-in `Optional<T>`, `Result<T>`, and `Error` (including implicit optional wrapping) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| **Control Flow & Expressions** | `if` / `else` statements | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | `for` loops (C-style, while-style, `defer` do-while/do-for, `range`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | `switch` statements (value & condition) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | `goto` and labels | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Ternary operator (`cond ? a : b`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | `try` operator (`Optional` & `Result` propagation) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Built-in functions (`len`, `sizeof`, `zero`, `new`, `make`, `free`, `delete`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| **Functions, Closures & Error Handling** | Functions (declarations, multiple/named returns, variadics) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Methods (value & pointer receivers) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Function types, function literals & closures | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | `defer` statements | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | `panic`, `recover`, `return panic`, `forward panic` | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| **Attributes, FFI & Low-Level** | Attributes (`@...` syntax, `@inline`, `@deprecated`, etc.) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | C FFI (`extern`, `extern func`, `@symbol`, `@callconv`, `@thread_local`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Inline assembly (`asm`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Built-in testing (`*_test.oc`, `@test`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+
 ## Examples
 Note: before running an Ocean program, you need an ocean.mod file in your directory next to your source files. Run `ocean mod init` to create one.
 

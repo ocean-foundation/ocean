@@ -1,6 +1,7 @@
 package backend;
 import "github.com/ocean-foundation/ocean/compiler/ast";
 import "github.com/ocean-foundation/ocean/compiler/check";
+import "github.com/ocean-foundation/ocean/compiler/util";
 import "github.com/ocean-foundation/ocean/compiler/scanner";
 
 // argValues evaluates call arguments (packing variadics) as individual values.
@@ -270,6 +271,33 @@ func emitCall(g *Gen, n *ast.Node, callee string, ft *ast.Type, lead string, rec
     return res;
 }
 
+func isF64(t *ast.Type) bool {
+    if (nilT(t)) return false;
+    u := under(t);
+    return u.kind == ast.TK.Float && u.bits == 64;
+}
+
+func tryMathIntrinsic(g *Gen, n *ast.Node, s *ast.Symbol, ft *ast.Type, t *ast.Type) (V, bool) {
+    if ((s.pkg -> int) == 0 || !s.pkg.std || s.pkg.path != "math") return mkV("", t), false;
+    if (len(n.targs) != 0 || !isF64(t)) return mkV("", t), false;
+    if ((s.name == "Sqrt" || s.name == "Abs") && len(ft.params) == 1 && isF64(ft.params[0])) {
+        args := argValues(g, n, ft);
+        intr := s.name == "Sqrt" ? "@llvm.sqrt.f64" : "@llvm.fabs.f64";
+        declare(g, intr, "declare double " + intr + "(double)");
+        r := tmp(g);
+        emit(g, r + " = call double " + intr + "(double " + args[0].r + ")");
+        return mkV(r, t), true;
+    }
+    if (s.name == "Copysign" && len(ft.params) == 2 && isF64(ft.params[0]) && isF64(ft.params[1])) {
+        args := argValues(g, n, ft);
+        declare(g, "@llvm.copysign.f64", "declare double @llvm.copysign.f64(double, double)");
+        r := tmp(g);
+        emit(g, r + " = call double @llvm.copysign.f64(double " + args[0].r + ", double " + args[1].r + ")");
+        return mkV(r, t), true;
+    }
+    return mkV("", t), false;
+}
+
 func genCall(g *Gen, n *ast.Node, t *ast.Type) V {
     switch (n.sem) {
     case ast.Sem.CallFunc, ast.Sem.CallIntrinsic:
@@ -278,6 +306,7 @@ func genCall(g *Gen, n *ast.Node, t *ast.Type) V {
         ft := s.ty;
         targs := n.targs;
         if (len(targs) > 0) ft = check.Subst(ft, check.MakeEnv(s.typeParams, targs));
+        if (iv, ok := tryMathIntrinsic(g, n, s, ft, t); ok) return iv;
         name := funcRef(g, s, targs);
         args := argValues(g, n, ft);
         return emitCall(g, n, name, ft, "null", "", args, t);
@@ -859,13 +888,34 @@ func genFFICall(g *Gen, n *ast.Node, t *ast.Type) V {
     return result;
 }
 
+func externAllocAttrs(s *ast.Symbol, sig *CSig) (string, string) {
+    if (cRetText(sig) != "ptr" || sig.variadic) return "", "";
+    cname := s.cname != "" ? s.cname : s.name;
+    // Strip leading underscore used by @symbol on Mach-O targets.
+    if (s.cname != "" && util.BuildTarget().system == "macos" && len(cname) > 1 && cname[0] == '_') {
+        cname = cname[1:];
+    }
+    n := len(s.ty.params);
+    if (cname == "malloc" && n == 1 && under(s.ty.params[0]).kind == ast.TK.Int) {
+        return "noalias ", " allocsize(0)";
+    }
+    if (cname == "calloc" && n == 2 && under(s.ty.params[0]).kind == ast.TK.Int && under(s.ty.params[1]).kind == ast.TK.Int) {
+        return "noalias ", " allocsize(0, 1)";
+    }
+    if ((cname == "realloc" || cname == "aligned_alloc") && n == 2 && under(s.ty.params[1]).kind == ast.TK.Int) {
+        return "noalias ", " allocsize(1)";
+    }
+    return "", "";
+}
+
 func declareExtern(g *Gen, s *ast.Symbol) {
     _, defined := g.cexports[check.CSymbolKey(s)];
     if (defined) return; // defined in this module by an extern func, under this interned IR name
     if (len(s.name) >= 5 && s.name[0:5] == "curl_") g.usesCurl = true;
     sig := cSigOf(g, s.ty);
     sym := cSymRef(g, s);
-    declare(g, sym, "declare " + cRetText(sig) + " " + sym + "(" + cDeclParams(sig, true) + ")");
+    retAttr, fnAttr := externAllocAttrs(s, sig);
+    declare(g, sym, "declare " + retAttr + cRetText(sig) + " " + sym + "(" + cDeclParams(sig, true) + ")" + fnAttr);
 }
 
 func promoteVariadic(g *Gen, v V) V {
