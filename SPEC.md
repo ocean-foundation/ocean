@@ -5587,8 +5587,8 @@ executable. File paths are relative to the compiler's working directory.
 
 ## 15. Compilation targets and tools (informative)
 
-- `ocean build [--check|--emit-llvm|--static|-s] [-ldflags flags] [-o out] [--header|-h out.h] [location]`,
-  `ocean run [--static|-s] [-ldflags flags] [location] [args…] [-- literal args]`,
+- `ocean build [--check|--emit-llvm|--static|-s] [-ldflags flags] [-clangflags flags] [-o out] [--header|-h out.h] [location]`,
+  `ocean run [--static|-s] [-ldflags flags] [-clangflags flags] [location] [args…] [-- literal args]`,
   `ocean check [--all-targets] [location]`, `ocean check --lsp`,
   `ocean test [locations…] [--json] [--outfile|-o path] [--jsonfile path] [--include-passed|-v] [--timeout dur] [-t n] [--single-threaded] [--notty]`,
   `ocean cgen [options] header...` (§11.10),
@@ -5602,6 +5602,12 @@ executable. File paths are relative to the compiler's working directory.
   `-ldflags "-lname -Ldir"` (also `-l name`, `-L dir`) adds C libraries and
   library search directories to the final link of an executable, after the
   modules' `link` inputs (§4.2).
+  `-clangflags "flags"` (also `--clangflags`) passes allowed optimization and
+  code-generation flags to Clang during native compilation and linking
+  (`-O0`–`-O3`/`-Os`/`-Oz`/`-Ofast`, `-march=`/`-mcpu=`/`-mtune=`/`-mfpu=`/`-mfloat-abi=`/`-m<feature>`,
+  `-flto[=thin|full]`, `-ffp-contract=`, `-ffast-math`, `-f[no-]vectorize`,
+  `-f[no-]slp-vectorize`, `-f[no-]unroll-loops`, `-f[no-]omit-frame-pointer`,
+  `-f[no-]strict-aliasing`, `-f[no-]PIC`/`-f[no-]PIE`, and `-g[0-3]`).
 - `ocean build --header out.h` (also `-h out.h`, `--header=out.h`) also writes
   a C header declaring the `extern func`s (§11.9) of the program's
   non-standard packages, with `<stdint.h>` and `<stdbool.h>` types (and
