@@ -21,57 +21,57 @@ Read about the repository layout and more at [ocean-lang.dev/docs/contribute/com
 
 ## Language Feature Stability
 
-- <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> — Fully stable
-- <span style="color: #d29922; font-family: monospace;"><code>Subject to change</code></span> — Possibly subject to future change
-- <span style="color: #da3633; font-family: monospace;"><code>Planned to change</code></span> — Already planned to be changed
+- ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) — Fully stable
+- ![Subject to change](https://img.shields.io/badge/Subject_to_change-d29922?style=flat-square) — Possibly subject to future change
+- ![Planned to change](https://img.shields.io/badge/Planned_to_change-da3633?style=flat-square) — Already planned to be changed
 
 | Category | Feature | Status |
 | --- | --- | --- |
-| **Packages, Modules & Visibility** | Packages & `import` (aliases, dot/blank imports) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | `use` declarations | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | Modules (`ocean.mod`, `ocean.sum`, `link`) | <span style="color: #d29922; font-family: monospace;"><code>Subject to change</code></span> |
-| | Visibility (`@export`, `@private`, capitalization defaults) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | Conditional compilation (`@target`) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| **Declarations, Variables & Constants** | Variables (`name: T`, `:=` inference, multi-assignment) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | `const` globals & read-only pointers/buffers (`*const T`, `buffer<const T>`) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | Type declarations (`type Name T;` and aliases `type Alias = T;`) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| **Primitive & Numeric Types** | Standard numeric types (`int`/`i64`–`i8`, `uint`/`u64`–`u8`, `float`/`f64`, `f32`, `f16`, `bf16`, `f80`, `f128`, `bool`) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | Parameterized integers (`varint(n)`, `varuint(n)`) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | Complex numbers (`complex<T>`, `complex64`, `complex128`) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | Strings (`string`, indexing, slicing, concatenation) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | Explicit casts (`x -> T`) & implicit numeric conversions | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| **Compound & Collection Types** | Pointers (`*T`, `new`, `free`, `&`, `*`) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | Fixed arrays (`[N]T`, `[n]T`, `array<T>`, `[...]T{...}`) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | Dynamic arrays (`[]T`, slicing, concatenation) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | Maps (`map[K]V`, `make`, `delete`) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | Raw buffers (`buffer<T>`, `buffer<T, N>`, `.data` copy assignment) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | Structs (named structs, composite literals, blank fields) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | Bitfields (`name T : size;`) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | Unions (`union`) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | Anonymous structs & unions | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | Layout & ABI attributes (`@pack`, `@align`, `@abi`) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| **Enums, Interfaces & Generics** | Enums & tagged payloads (including contextual variants) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | Enum unpacking (`if (e == Variant(x))` payload binding) | <span style="color: #d29922; font-family: monospace;"><code>Subject to change</code></span> |
-| | `match` expressions & statements | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | Interfaces & `any` (`mixed []I`, type assertions, type switches) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | Generics (type parameters, value parameters, constraints / type lists) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | Built-in `Optional<T>`, `Result<T>`, and `Error` (including implicit optional wrapping) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| **Control Flow & Expressions** | `if` / `else` statements | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | `for` loops (C-style, while-style, `defer` do-while/do-for, `range`) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | `switch` statements (value & condition) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | `goto` and labels | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | Ternary operator (`cond ? a : b`) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | `try` operator (`Optional` & `Result` propagation) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | Built-in functions (`len`, `sizeof`, `zero`, `new`, `make`, `free`, `delete`) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| **Functions, Closures & Error Handling** | Functions (declarations, multiple/named returns, variadics) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | Methods (value & pointer receivers) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | Function types, function literals & closures | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | `defer` statements | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | `panic`, `recover`, `return panic`, `forward panic` | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| **Attributes, FFI & Low-Level** | Attributes (`@...` syntax, `@inline`, `@deprecated`, etc.) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | C FFI (`extern`, `extern func`, `@symbol`, `@callconv`, `@thread_local`) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | Inline assembly (`asm`) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
-| | Built-in testing (`*_test.oc`, `@test`) | <span style="color: #2ea043; font-family: monospace;"><code>Stable</code></span> |
+| **Packages, Modules & Visibility** | Packages & `import` (aliases, dot/blank imports) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | `use` declarations | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Modules (`ocean.mod`, `ocean.sum`, `link`) | ![Subject to change](https://img.shields.io/badge/Subject_to_change-d29922?style=flat-square) |
+| | Visibility (`@export`, `@private`, capitalization defaults) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Conditional compilation (`@target`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| **Declarations, Variables & Constants** | Variables (`name: T`, `:=` inference, multi-assignment) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | `const` globals & read-only pointers/buffers (`*const T`, `buffer<const T>`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Type declarations (`type Name T;` and aliases `type Alias = T;`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| **Primitive & Numeric Types** | Standard numeric types (`int`/`i64`–`i8`, `uint`/`u64`–`u8`, `float`/`f64`, `f32`, `f16`, `bf16`, `f80`, `f128`, `bool`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Parameterized integers (`varint(n)`, `varuint(n)`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Complex numbers (`complex<T>`, `complex64`, `complex128`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Strings (`string`, indexing, slicing, concatenation) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Explicit casts (`x -> T`) & implicit numeric conversions | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| **Compound & Collection Types** | Pointers (`*T`, `new`, `free`, `&`, `*`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Fixed arrays (`[N]T`, `[n]T`, `array<T>`, `[...]T{...}`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Dynamic arrays (`[]T`, slicing, concatenation) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Maps (`map[K]V`, `make`, `delete`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Raw buffers (`buffer<T>`, `buffer<T, N>`, `.data` copy assignment) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Structs (named structs, composite literals, blank fields) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Bitfields (`name T : size;`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Unions (`union`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Anonymous structs & unions | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Layout & ABI attributes (`@pack`, `@align`, `@abi`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| **Enums, Interfaces & Generics** | Enums & tagged payloads (including contextual variants) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Enum unpacking (`if (e == Variant(x))` payload binding) | ![Subject to change](https://img.shields.io/badge/Subject_to_change-d29922?style=flat-square) |
+| | `match` expressions & statements | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Interfaces & `any` (`mixed []I`, type assertions, type switches) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Generics (type parameters, value parameters, constraints / type lists) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Built-in `Optional<T>`, `Result<T>`, and `Error` (including implicit optional wrapping) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| **Control Flow & Expressions** | `if` / `else` statements | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | `for` loops (C-style, while-style, `defer` do-while/do-for, `range`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | `switch` statements (value & condition) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | `goto` and labels | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Ternary operator (`cond ? a : b`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | `try` operator (`Optional` & `Result` propagation) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Built-in functions (`len`, `sizeof`, `zero`, `new`, `make`, `free`, `delete`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| **Functions, Closures & Error Handling** | Functions (declarations, multiple/named returns, variadics) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Methods (value & pointer receivers) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Function types, function literals & closures | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | `defer` statements | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | `panic`, `recover`, `return panic`, `forward panic` | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| **Attributes, FFI & Low-Level** | Attributes (`@...` syntax, `@inline`, `@deprecated`, etc.) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | C FFI (`extern`, `extern func`, `@symbol`, `@callconv`, `@thread_local`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Inline assembly (`asm`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | Built-in testing (`*_test.oc`, `@test`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
 
 ## Examples
 Note: before running an Ocean program, you need an ocean.mod file in your directory next to your source files. Run `ocean mod init` to create one.
