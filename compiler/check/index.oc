@@ -12,6 +12,10 @@ struct Ref {
     key string;          // identity shared by a declaration and its uses
     ty *ast.Type;        // value or declared type
     decl bool;
+    alias bool;          // reached via a `use ... as alias` spelling
+    shorthand string;    // original field name for shorthand record pattern binding `{x}`
+    patternBind bool;    // declared/bound in an enum payload pattern (cannot be true/false)
+    boolGuard bool;      // bare true/false in an if == enum payload that prevents binding-test classification
     sym *ast.Symbol;     // symbol, when the reference names one
     owner *ast.Symbol;   // struct symbol for fields, enum symbol for variants
     kind int;            // 1 var, 2 func, 3 type, 4 field, 5 method, 6 variant, 7 package
@@ -19,7 +23,7 @@ struct Ref {
 
 struct ScopeSpan { src *ast.Source; start int; end int; scope *ast.Scope; fn *FuncCtx; pkg *ast.Package; }
 
-struct Index { refs []*Ref; spans []*ScopeSpan; decls map[string]*Ref; }
+struct Index { refs []*Ref; spans []*ScopeSpan; decls map[string]*Ref; seen map[string]*Ref; }
 
 func (c *Checker) EnableIndex() { c.index = new(Index); }
 func (c *Checker) Index() *Index { return c.index; }
@@ -38,23 +42,56 @@ func symKey(s *ast.Symbol) string { return "s" + itoa(s.id); }
 
 func addRef(c *Checker, src *ast.Source, line int, col int, name string, key string, ty *ast.Type, decl bool, sym *ast.Symbol, kind int) *Ref {
     if (nilIndex(c.index) || nilSrc(src) || line <= 0 || name == "") return zero(*Ref);
+    sk := itoa(src -> int) + ":" + itoa(line) + ":" + itoa(col) + ":" + key;
+    prev, dup := c.index.seen[sk];
+    if (dup) {
+        if (decl) { prev.decl = true; c.index.decls[key] = prev; }
+        return prev;
+    }
     r := new(Ref);
     r.src = src; r.line = line; r.col = col; r.name = name; r.key = key; r.ty = ty; r.decl = decl; r.sym = sym; r.kind = kind;
     c.index.refs.append(r);
+    c.index.seen[sk] = r;
     if (decl) c.index.decls[key] = r;
     return r;
 }
 
 // refSym records a use of a symbol at node n (or its name position).
-func refSym(c *Checker, n *ast.Node, line int, col int, s *ast.Symbol, ty *ast.Type) {
-    if (nilIndex(c.index) || nilS(s)) return;
-    addRef(c, n.src, line, col, s.name, symKey(s), ty, false, s, symKind(s));
+func refSym(c *Checker, n *ast.Node, line int, col int, s *ast.Symbol, ty *ast.Type) *Ref {
+    if (nilIndex(c.index) || nilS(s)) return zero(*Ref);
+    if (s.kind == ast.SK.UseVariant) return zero(*Ref);
+    isAlias := s.kind == ast.SK.UseAlias && s.useExplicitAlias;
+    if (s.kind == ast.SK.UseAlias && !nilS(s.useTarget)) s = s.useTarget;
+    name := s.name;
+    if (!nilN(n) && n.kind == ast.NK.Ident && n.name != "") {
+        if (n.name != s.name) {
+            name = n.name;
+            isAlias = true;
+        } else if (!isAlias) {
+            raw := lookupRaw(c, n.name);
+            if (!nilS(raw) && raw.kind == ast.SK.UseAlias && raw.useExplicitAlias && raw.useTarget == s) isAlias = true;
+        }
+    }
+    r := addRef(c, n.src, line, col, name, symKey(s), ty, false, s, symKind(s));
+    if ((r -> int) != 0) r.alias = isAlias;
+    return r;
 }
 
 // declRef records the declaration of s at the given position.
-func declRef(c *Checker, src *ast.Source, line int, col int, s *ast.Symbol, ty *ast.Type) {
-    if (nilIndex(c.index) || nilS(s)) return;
-    addRef(c, src, line, col, s.name, symKey(s), ty, true, s, symKind(s));
+func declRef(c *Checker, src *ast.Source, line int, col int, s *ast.Symbol, ty *ast.Type) *Ref {
+    if (nilIndex(c.index) || nilS(s)) return zero(*Ref);
+    return addRef(c, src, line, col, s.name, symKey(s), ty, true, s, symKind(s));
+}
+
+func markBoolGuard(c *Checker, n *ast.Node) {
+    if (nilIndex(c.index) || nilN(n)) return;
+    for (i := len(c.index.refs) - 1; i >= 0; i--) {
+        r := c.index.refs[i];
+        if (!r.decl && r.src == n.src && r.line == n.line && r.col == n.col && r.name == n.name) {
+            r.boolGuard = true;
+            return;
+        }
+    }
 }
 
 func fieldKey(owner *ast.Symbol, name string) string { return "f" + itoa(owner.id) + "." + name; }
@@ -67,9 +104,26 @@ func refField(c *Checker, src *ast.Source, line int, col int, owner *ast.Symbol,
 }
 
 func refVariant(c *Checker, src *ast.Source, line int, col int, owner *ast.Symbol, name string, ty *ast.Type, decl bool) {
+    refVariantNamed(c, src, line, col, owner, name, name, ty, decl, false);
+}
+
+func refVariantNamed(c *Checker, src *ast.Source, line int, col int, owner *ast.Symbol, targetName string, refName string, ty *ast.Type, decl bool, isAlias bool) {
     if (nilIndex(c.index) || nilS(owner)) return;
-    r := addRef(c, src, line, col, name, variantKey(owner, name), ty, decl, zero(*ast.Symbol), 6);
-    if ((r -> int) != 0) r.owner = owner;
+    r := addRef(c, src, line, col, refName, variantKey(owner, targetName), ty, decl, zero(*ast.Symbol), 6);
+    if ((r -> int) != 0) { r.owner = owner; r.alias = isAlias; }
+}
+
+func refVariantNode(c *Checker, ref *ast.Node, et *ast.Type, v *ast.VariantInfo) {
+    if (nilN(ref) || nilT(et) || nilS(et.sym) || nilV(v)) return;
+    if (ref.kind == ast.NK.Ident) {
+        raw := lookupRaw(c, ref.name);
+        isAlias := ref.name != v.name || (!nilS(raw) && raw.kind == ast.SK.UseVariant && raw.useExplicitAlias);
+        refVariantNamed(c, ref.src, ref.line, ref.col, et.sym, v.name, ref.name, et, false, isAlias);
+    } else {
+        rl := ref.nameLine > 0 ? ref.nameLine : ref.line;
+        rc := ref.nameCol > 0 ? ref.nameCol : ref.col;
+        refVariant(c, ref.src, rl, rc, et.sym, v.name, et, false);
+    }
 }
 
 // span records the scope of a syntactic region for completion.
@@ -91,8 +145,11 @@ func (c *Checker) TypeAt(src *ast.Source, off int, e *ast.Node) *ast.Type {
     if ((sp -> int) != 0) { c.scope = sp.scope; c.fn = sp.fn; } else { c.scope = src.pkg.scope; c.fn = zero(*FuncCtx); }
     if (nilF(c.fn)) { f := new(FuncCtx); f.node = new(ast.Node); f.level = 1000; c.fn = f; }
     savedIndex := c.index;
+    savedHasOff := c.hasQueryOff; savedOff := c.queryOff;
     c.index = zero(*Index);
+    c.hasQueryOff = true; c.queryOff = off;
     t := expr(c, e, zero(*ast.Type));
+    c.hasQueryOff = savedHasOff; c.queryOff = savedOff;
     c.index = savedIndex;
     c.scope = saved; c.pkg = savedPkg; c.src = savedSrc; c.fn = savedFn;
     return t;
@@ -112,9 +169,12 @@ func (c *Checker) SpanAt(src *ast.Source, off int) *ScopeSpan {
 func (c *Checker) LookupAt(src *ast.Source, off int, name string) *ast.Symbol {
     sp := c.SpanAt(src, off);
     saved := c.scope; savedPkg := c.pkg; savedSrc := c.src;
+    savedHasOff := c.hasQueryOff; savedOff := c.queryOff;
     c.src = src; c.pkg = src.pkg;
     c.scope = (sp -> int) != 0 ? sp.scope : src.pkg.scope;
+    c.hasQueryOff = true; c.queryOff = off;
     s := lookup(c, name);
+    c.hasQueryOff = savedHasOff; c.queryOff = savedOff;
     c.scope = saved; c.pkg = savedPkg; c.src = savedSrc;
     return s;
 }

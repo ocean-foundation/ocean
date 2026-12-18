@@ -54,7 +54,7 @@ func genWithInit(g *Gen, n *ast.Node) {
 func genStmt1(g *Gen, n *ast.Node) {
     switch (n.kind) {
     case ast.NK.Block: genBlock(g, n);
-    case ast.NK.Empty, ast.NK.Struct, ast.NK.Enum, ast.NK.Interface, ast.NK.TypeDecl:
+    case ast.NK.Empty, ast.NK.Struct, ast.NK.Enum, ast.NK.Interface, ast.NK.TypeDecl, ast.NK.Use:
     case ast.NK.VarDecl: genVarDecl(g, n);
     case ast.NK.ExprStmt: genExpr(g, n.a);
     case ast.NK.If, ast.NK.For, ast.NK.Switch, ast.NK.TypeSwitch: genWithInit(g, n);
@@ -122,7 +122,7 @@ func collectLabelDepths(f *Fn, n *ast.Node, depth int) {
         collectLabelDepths(f, n.a, depth);
     case ast.NK.If:
         d := nilN(n.a) ? depth : depth + 1;
-        collectLabelDepths(f, n.c, d);
+        collectLabelDepths(f, n.c, n.flag2 ? d + 1 : d);
         collectLabelDepths(f, n.d, d);
     case ast.NK.For:
         d := nilN(n.a) ? depth : depth + 1;
@@ -181,7 +181,9 @@ func genVarDecl(g *Gen, n *ast.Node) {
         for (i, id := range names) {
             if (nilS(id.sym)) continue;
             vt := sub(g, id.sym.ty);
-            v := copyV(g, conv(g, load(g, rts[i], gep(g, tv.r, tupleOffset(g, rts, i))), vt));
+            wrap := i < len(n.optWraps) && n.optWraps[i];
+            wt := i < len(n.widenTargets) ? n.widenTargets[i] : zero(*ast.Type);
+            v := copyV(g, convOptWiden(g, load(g, rts[i], gep(g, tv.r, tupleOffset(g, rts, i))), vt, wrap, wt));
             p := ownedLocal(g, id.sym, vt);
             storeReplace(g, vt, p, v);
             if (under(vt).kind == ast.TK.Buffer && under(vt).len == -1 && v.bufLen != "") setBufLen(g, id.sym, v.bufLen);
@@ -230,8 +232,54 @@ func genVarDecl(g *Gen, n *ast.Node) {
     }
 }
 
+func preallocBindingTests(g *Gen, n *ast.Node) {
+    if (nilN(n)) return;
+    if (n.kind == ast.NK.Binary && n.op == scanner.Kind.AndAnd) {
+        preallocBindingTests(g, n.a);
+        preallocBindingTests(g, n.b);
+        return;
+    }
+    if (n.sem != ast.Sem.BindingTest) return;
+    et := sub(g, n.tyAlt);
+    vs := g.c.VariantsOf(under(et));
+    v := vs[n.ival];
+    fs := g.c.VariantFields(v);
+    rhs := n.b;
+    if (rhs.ival == 1) {
+        for (i, b := range rhs.list) {
+            if (nilS(b.sym)) continue;
+            ownedLocal(g, b.sym, fs[i].ty);
+        }
+    } else if (rhs.ival == 2) {
+        for (_, e := range rhs.list) {
+            if (nilS(e.sym)) continue;
+            ownedLocal(g, e.sym, fs[e.ival].ty);
+        }
+    }
+}
+
 func genIf(g *Gen, n *ast.Node) {
     if (!nilN(n.a)) genStmt(g, n.a);
+    if (n.flag2) {
+        pushScope(g);
+        preallocBindingTests(g, n.b);
+        c := genCond(g, n.b);
+        yes := newLabel(g, "if"); failClean := newLabel(g, "ifclean"); no := newLabel(g, "else"); done := newLabel(g, "fi");
+        condBr(g, c.r, yes, failClean);
+        label(g, yes);
+        genStmt(g, n.c);
+        if (!g.fn.terminated) dropScope(g, len(g.fn.scopes) - 1);
+        br(g, done);
+        label(g, failClean);
+        if (!g.fn.terminated) dropScope(g, len(g.fn.scopes) - 1);
+        br(g, nilN(n.d) ? done : no);
+        g.fn.scopes.pop();
+        if (len(g.fn.scopeBufs) > 0) g.fn.scopeBufs.pop();
+        if (len(g.fn.scopeCells) > 0) g.fn.scopeCells.pop();
+        if (!nilN(n.d)) { label(g, no); genStmt(g, n.d); br(g, done); }
+        label(g, done);
+        return;
+    }
     c := genCond(g, n.b);
     yes := newLabel(g, "if"); no := newLabel(g, "else"); done := newLabel(g, "fi");
     condBr(g, c.r, yes, nilN(n.d) ? done : no);
@@ -240,6 +288,52 @@ func genIf(g *Gen, n *ast.Node) {
     br(g, done);
     if (!nilN(n.d)) { label(g, no); genStmt(g, n.d); br(g, done); }
     label(g, done);
+}
+
+func genBindingTest(g *Gen, n *ast.Node) V {
+    sv := genExpr(g, n.a);
+    if (!sv.fresh) sv = copyV(g, sv);
+    et := sv.t;
+    tag := tagOf(g, sv);
+    okLbl := newLabel(g, "bindok");
+    noLbl := newLabel(g, "bindno");
+    doneLbl := newLabel(g, "binddone");
+    c := tmp(g);
+    emit(g, c + " = icmp eq i64 " + tag + ", " + itoa(n.ival));
+    condBr(g, c, okLbl, noLbl);
+    label(g, okLbl);
+    vs := g.c.VariantsOf(under(et));
+    v := vs[n.ival];
+    fs := g.c.VariantFields(v);
+    l := g.c.VariantLayout(under(et), n.ival);
+    base := gep(g, sv.r, g.c.EnumPayloadOffset(under(et)));
+    rhs := n.b;
+    if (rhs.ival == 1) {
+        for (i, b := range rhs.list) {
+            if (nilS(b.sym)) continue;
+            ft := fs[i].ty;
+            slot, ok := g.fn.locals[b.sym.id];
+            if (!ok) slot = ownedLocal(g, b.sym, ft);
+            storeReplace(g, ft, slot, copyV(g, load(g, ft, gep(g, base, l.places[i].offset))));
+        }
+    } else if (rhs.ival == 2) {
+        for (_, e := range rhs.list) {
+            if (nilS(e.sym)) continue;
+            ft := fs[e.ival].ty;
+            slot, ok := g.fn.locals[e.sym.id];
+            if (!ok) slot = ownedLocal(g, e.sym, ft);
+            storeReplace(g, ft, slot, copyV(g, load(g, ft, gep(g, base, l.places[e.ival].offset))));
+        }
+    }
+    okEnd := g.fn.cur;
+    br(g, doneLbl);
+    label(g, noLbl);
+    noEnd := g.fn.cur;
+    br(g, doneLbl);
+    label(g, doneLbl);
+    res := tmp(g);
+    emit(g, res + " = phi i1 [ true, %" + okEnd + " ], [ false, %" + noEnd + " ]");
+    return mkV(res, check.TBool());
 }
 
 func genFor(g *Gen, n *ast.Node) {
@@ -343,8 +437,14 @@ func genSwitch(g *Gen, n *ast.Node) {
             if (hasTag) {
                 if (isFamilySelector(g, e)) {
                     c = familyTagEq(g, tag, e.ival, zero(*ast.Type), false);
+                } else if (under(tag.t).kind == ast.TK.Family && isSelectorNode(e)) {
+                    et := typeOf(g, e);
+                    c = familyTagEq(g, tag, e.ival, under(et).kind == ast.TK.Enum ? et : zero(*ast.Type), false);
+                } else if (under(tag.t).kind == ast.TK.Enum && isSelectorNode(e) && !e.optWrap && under(typeOf(g, e)).sym == under(tag.t).sym) {
+                    tg := tagOf(g, tag);
+                    c = tmp(g); emit(g, c + " = icmp eq i64 " + tg + ", " + itoa(e.ival));
                 } else {
-                    ev := conv(g, genExpr(g, e), tag.t);
+                    ev := (e.optWrap || !nilT(e.widenTarget) || g.c.Assignable(typeOf(g, e), tag.t)) ? convOptWiden(g, genForConv(g, e, tag.t), tag.t, e.optWrap, e.widenTarget) : genExpr(g, e);
                     fake := new(ast.Node);
                     fake.kind = ast.NK.Binary; fake.op = scanner.Kind.EqEq; fake.a = n.b; fake.b = e;
                     c = equality(g, fake, tag, ev);
@@ -415,6 +515,56 @@ func genTypeSwitch(g *Gen, n *ast.Node) {
     label(g, done);
 }
 
+func preallocPatternLocals(g *Gen, p *ast.Node, et *ast.Type, vs []*ast.VariantInfo) {
+    v := vs[p.labelId];
+    fs := g.c.VariantFields(v);
+    if (p.ival == 1) {
+        for (i, b := range p.list) {
+            if (nilS(b.sym)) continue;
+            ownedLocal(g, b.sym, fs[i].ty);
+        }
+    } else if (p.ival == 2) {
+        for (_, b := range p.list) {
+            if (nilS(b.sym)) continue;
+            ownedLocal(g, b.sym, fs[b.ival].ty);
+        }
+    }
+}
+
+func emitPatternExtract(g *Gen, p *ast.Node, sv V, et *ast.Type, vs []*ast.VariantInfo) {
+    v := vs[p.labelId];
+    fs := g.c.VariantFields(v);
+    l := g.c.VariantLayout(under(et), p.labelId);
+    base := gep(g, sv.r, g.c.EnumPayloadOffset(under(et)));
+    if (p.ival == 1) {
+        for (i, b := range p.list) {
+            if (nilS(b.sym)) continue;
+            ft := fs[i].ty;
+            slot, ok := g.fn.locals[b.sym.id];
+            if (!ok) slot = ownedLocal(g, b.sym, ft);
+            storeReplace(g, ft, slot, copyV(g, load(g, ft, gep(g, base, l.places[i].offset))));
+        }
+    } else if (p.ival == 2) {
+        for (_, b := range p.list) {
+            if (nilS(b.sym)) continue;
+            ft := fs[b.ival].ty;
+            slot, ok := g.fn.locals[b.sym.id];
+            if (!ok) slot = ownedLocal(g, b.sym, ft);
+            storeReplace(g, ft, slot, copyV(g, load(g, ft, gep(g, base, l.places[b.ival].offset))));
+        }
+    }
+}
+
+func emitArmTagTest(g *Gen, tag string, pats []*ast.Node) string {
+    matched := "";
+    for (pi, p := range pats) {
+        c := tmp(g); emit(g, c + " = icmp eq i64 " + tag + ", " + itoa(p.labelId));
+        if (pi == 0) matched = c;
+        else { o := tmp(g); emit(g, o + " = or i1 " + matched + ", " + c); matched = o; }
+    }
+    return matched;
+}
+
 func genMatch(g *Gen, n *ast.Node) {
     sv := genExpr(g, n.a);
     if (!sv.fresh) sv = copyV(g, sv);
@@ -425,42 +575,128 @@ func genMatch(g *Gen, n *ast.Node) {
     pushLoop(g, n, done, "");
     defaultArm := zero(*ast.Node);
     for (_, arm := range n.list) {
-        p := arm.a;
-        if (p.name == "") { defaultArm = arm; continue; }
-        yes := newLabel(g, "arm"); next := newLabel(g, "narm");
-        c := tmp(g); emit(g, c + " = icmp eq i64 " + tag + ", " + itoa(p.labelId));
-        condBr(g, c, yes, next);
-        label(g, yes);
-        v := vs[p.labelId];
-        fs := g.c.VariantFields(v);
-        l := g.c.VariantLayout(under(et), p.labelId);
-        base := gep(g, sv.r, g.c.EnumPayloadOffset(under(et)));
-        // each arm, with its bindings, has its own scope, as in the checker (§11.8)
+        if (arm.a.name == "") { defaultArm = arm; continue; }
+        armEnter := newLabel(g, "armenter");
+        bodyLbl := newLabel(g, "armbody");
+        nextArm := newLabel(g, "narm");
+        pats := make([]*ast.Node);
+        pats.append(arm.a);
+        pats.append(arm.list...);
+        condBr(g, emitArmTagTest(g, tag, pats), armEnter, nextArm);
+        label(g, armEnter);
         pushScope(g);
-        if (p.ival == 1) {
-            for (i, b := range p.list) {
-                if (nilS(b.sym)) continue;
-                ft := fs[i].ty;
-                slot := ownedLocal(g, b.sym, ft);
-                storeReplace(g, ft, slot, copyV(g, load(g, ft, gep(g, base, l.places[i].offset))));
-            }
-        } else if (p.ival == 2) {
-            for (_, b := range p.list) {
-                if (nilS(b.sym)) continue;
-                ft := fs[b.ival].ty;
-                slot := ownedLocal(g, b.sym, ft);
-                storeReplace(g, ft, slot, copyV(g, load(g, ft, gep(g, base, l.places[b.ival].offset))));
+        preallocPatternLocals(g, arm.a, et, vs);
+        if (len(pats) == 1) {
+            emitPatternExtract(g, pats[0], sv, et, vs);
+            br(g, bodyLbl);
+        } else {
+            for (pi, p := range pats) {
+                extLbl := newLabel(g, "armext");
+                if (pi == len(pats) - 1) {
+                    br(g, extLbl);
+                    label(g, extLbl);
+                    emitPatternExtract(g, p, sv, et, vs);
+                    br(g, bodyLbl);
+                } else {
+                    nxt := newLabel(g, "armalt");
+                    c := tmp(g); emit(g, c + " = icmp eq i64 " + tag + ", " + itoa(p.labelId));
+                    condBr(g, c, extLbl, nxt);
+                    label(g, extLbl);
+                    emitPatternExtract(g, p, sv, et, vs);
+                    br(g, bodyLbl);
+                    label(g, nxt);
+                }
             }
         }
+        label(g, bodyLbl);
         genStmt(g, arm.b);
         popScope(g);
         br(g, done);
-        label(g, next);
+        label(g, nextArm);
     }
     if (!nilN(defaultArm)) genStmt(g, defaultArm.b);
     br(g, done);
     popLoop(g);
     label(g, done);
+}
+
+func genMatchExpr(g *Gen, n *ast.Node, t *ast.Type) V {
+    sv := genExpr(g, n.a);
+    if (!sv.fresh) sv = copyV(g, sv);
+    et := sv.t;
+    tag := tagOf(g, sv);
+    done := newLabel(g, "endmatchexpr");
+    vs := g.c.VariantsOf(under(et));
+    resSlot := alloca(g, t);
+    zeroInto(g, t, resSlot);
+    isRtBuf := under(t).kind == ast.TK.Buffer && under(t).len == -1;
+    lenSlot := isRtBuf ? alloca(g, check.TInt()) : "";
+    defaultArm := zero(*ast.Node);
+    for (_, arm := range n.list) {
+        if (arm.a.name == "") { defaultArm = arm; continue; }
+        armEnter := newLabel(g, "meenter");
+        bodyLbl := newLabel(g, "mearm");
+        nextArm := newLabel(g, "menarm");
+        pats := make([]*ast.Node);
+        pats.append(arm.a);
+        pats.append(arm.list...);
+        condBr(g, emitArmTagTest(g, tag, pats), armEnter, nextArm);
+        label(g, armEnter);
+        pushScope(g);
+        preallocPatternLocals(g, arm.a, et, vs);
+        if (len(pats) == 1) {
+            emitPatternExtract(g, pats[0], sv, et, vs);
+            br(g, bodyLbl);
+        } else {
+            for (pi, p := range pats) {
+                extLbl := newLabel(g, "meext");
+                if (pi == len(pats) - 1) {
+                    br(g, extLbl);
+                    label(g, extLbl);
+                    emitPatternExtract(g, p, sv, et, vs);
+                    br(g, bodyLbl);
+                } else {
+                    nxt := newLabel(g, "mealt");
+                    c := tmp(g); emit(g, c + " = icmp eq i64 " + tag + ", " + itoa(p.labelId));
+                    condBr(g, c, extLbl, nxt);
+                    label(g, extLbl);
+                    emitPatternExtract(g, p, sv, et, vs);
+                    br(g, bodyLbl);
+                    label(g, nxt);
+                }
+            }
+        }
+        label(g, bodyLbl);
+        val := genAs(g, arm.b, t);
+        if (isRtBuf) {
+            bl := val.bufLen != "" ? val.bufLen : collectionLen(g, val);
+            emit(g, "store i64 " + bl + ", ptr " + lenSlot);
+        }
+        store(g, t, resSlot, val);
+        popScope(g);
+        br(g, done);
+        label(g, nextArm);
+    }
+    if (!nilN(defaultArm)) {
+        val := genAs(g, defaultArm.b, t);
+        if (isRtBuf) {
+            bl := val.bufLen != "" ? val.bufLen : collectionLen(g, val);
+            emit(g, "store i64 " + bl + ", ptr " + lenSlot);
+        }
+        store(g, t, resSlot, val);
+        br(g, done);
+    } else {
+        term(g, "unreachable");
+    }
+    label(g, done);
+    if (isAgg(t)) return freshV(g, resSlot, t);
+    v := load(g, t, resSlot);
+    if (isRtBuf) {
+        lr := tmp(g); emit(g, lr + " = load i64, ptr " + lenSlot);
+        v.bufLen = lr;
+    }
+    if (owned(g, t)) { r := freshV(g, v.r, t); r.bufLen = v.bufLen; return r; }
+    return v;
 }
 
 func clearForwardSite(g *Gen, n *ast.Node) {
@@ -475,7 +711,11 @@ func genReturn(g *Gen, n *ast.Node) {
     if (n.flag2) {
         tv := genExpr(g, n.list[0]);
         trs := under(tv.t).results;
-        for (i, rt := range trs) vals.append(copyV(g, conv(g, load(g, rt, gep(g, tv.r, tupleOffset(g, trs, i))), rts[i])));
+        for (i, rt := range trs) {
+            wrap := i < len(n.optWraps) && n.optWraps[i];
+            wt := i < len(n.widenTargets) ? n.widenTargets[i] : zero(*ast.Type);
+            vals.append(copyV(g, convOptWiden(g, load(g, rt, gep(g, tv.r, tupleOffset(g, trs, i))), rts[i], wrap, wt)));
+        }
     } else {
         for (i, v := range n.list) {
             x := genAs(g, v, rts[i]);
@@ -495,6 +735,57 @@ func genReturn(g *Gen, n *ast.Node) {
     clearForwardSite(g, n);
     dropTemps(g, 0, false);
     br(g, "exit");
+}
+
+func genTry(g *Gen, n *ast.Node, t *ast.Type) V {
+    ov := genExpr(g, n.a);
+    if (!ov.fresh) ov = copyV(g, ov);
+    isOpt := n.ival == 1 || n.ival == 2;
+    okTag := isOpt ? 1 : 0; // Optional.value=1, Result.value=0
+    tag := tagOf(g, ov);
+    isOk := tmp(g);
+    emit(g, isOk + " = icmp eq i64 " + tag + ", " + itoa(okTag));
+    okLbl := newLabel(g, "tryok");
+    failLbl := newLabel(g, "tryfail");
+    condBr(g, isOk, okLbl, failLbl);
+
+    label(g, failLbl);
+    f := g.fn;
+    if (n.ival == 1) {
+        retT := f.resultTypes[0];
+        zv := zeroV(g, retT);
+        if (f.hasDefer) {
+            if (g.trackTemps && owned(g, retT)) emit(g, "call void @oc_drop(ptr " + f.resultSlots[0] + ", ptr " + desc(g, retT) + ")");
+            storeVolatile(g, retT, f.resultSlots[0], zv);
+        } else {
+            storeReplace(g, retT, f.resultSlots[0], zv);
+        }
+    } else if (n.ival == 3) {
+        retT := f.resultTypes[0];
+        srcErrT := under(ov.t).args[1];
+        dstErrT := under(retT).args[1];
+        errVal := copyV(g, load(g, srcErrT, gep(g, ov.r, g.c.EnumPayloadOffset(under(ov.t)))));
+        cv := conv(g, errVal, dstErrT);
+        if (owned(g, dstErrT) && !cv.fresh) cv = copyV(g, cv);
+        p := alloca(g, retT);
+        setTag(g, retT, p, 1); // Result.error=1
+        store(g, dstErrT, gep(g, p, g.c.EnumPayloadOffset(under(retT))), cv);
+        resVal := freshV(g, p, retT);
+        if (f.hasDefer) {
+            if (g.trackTemps && owned(g, retT)) emit(g, "call void @oc_drop(ptr " + f.resultSlots[0] + ", ptr " + desc(g, retT) + ")");
+            storeVolatile(g, retT, f.resultSlots[0], resVal);
+        } else {
+            storeReplace(g, retT, f.resultSlots[0], resVal);
+        }
+    }
+    clearForwardSite(g, n);
+    dropActiveUnwinds(g);
+    dropTemps(g, 0, false);
+    br(g, "exit");
+
+    label(g, okLbl);
+    payload := load(g, t, gep(g, ov.r, g.c.EnumPayloadOffset(under(ov.t))));
+    return copyV(g, payload);
 }
 
 // ---- defer ----
@@ -583,6 +874,15 @@ func genDefer(g *Gen, n *ast.Node) {
         kind = 1;
         // the deferred closure stays local: it shares the function's variables
         fv := genLocalCallee(g, c.a, true);
+        fnPtr := extract(g, fv.r, 0);
+        nf := tmp(g); emit(g, nf + " = icmp eq ptr " + fnPtr + ", null");
+        badFn := newLabel(g, "defer.nofn"); okFn := newLabel(g, "defer.fn");
+        condBr(g, nf, badFn, okFn);
+        label(g, badFn);
+        setSite(g, c);
+        emit(g, "call void @oc_uninit_func(i64 " + itoa(site(g, c)) + ")");
+        term(g, "unreachable");
+        label(g, okFn);
         items.append(fv);
         ft = under(fv.t);
     case ast.Sem.CallMethod, ast.Sem.CallParamMethod:
@@ -629,6 +929,9 @@ func genDefer(g *Gen, n *ast.Node) {
         ft = sub(g, mem.ty);
         if (c.a.kind == ast.NK.Inst && !nilT(c.a.ty)) ft = sub(g, c.a.ty);
         callee = recordGenericIfaceCall(g, ifaceT, mem.text, c, ft);
+        d := extract(g, iv.r, 0);
+        setSite(g, c);
+        emit(g, "call ptr @oc_method(ptr " + d + ", ptr " + methodName(g, callee) + ", i64 " + itoa(site(g, c)) + ")");
     }
     if (kind == 6) {
         captured, _ := ffiCapture(g, c, true);
@@ -672,7 +975,7 @@ func genDefer(g *Gen, n *ast.Node) {
             }
         }
     }
-    else if (kind == 7 && c.text == "free" && isLvalue(c.list[0]) &&
+    else if (kind == 7 && c.text == "free" && isLvalue(g, c.list[0]) &&
         (under(typeOf(g, c.list[0])).kind == ast.TK.Dyn || under(typeOf(g, c.list[0])).kind == ast.TK.String)) {
         // deferred free of a variable: release (and empty) the variable itself
         kind = 9;
@@ -681,7 +984,7 @@ func genDefer(g *Gen, n *ast.Node) {
     else if (kind == 7) {
         // free/delete: for lvalue maps, track the variable slot so map growth stays visible
         for (i, a := range c.list) {
-            if (c.text == "delete" && i == 0 && isLvalue(a)) { items.append(mkV(lvalueAddr(g, a), check.PtrTo(typeOf(g, a)))); continue; }
+            if (c.text == "delete" && i == 0 && isLvalue(g, a)) { items.append(mkV(lvalueAddr(g, a), check.PtrTo(typeOf(g, a)))); continue; }
             if (c.text == "delete" && i == 1) { items.append(genAs(g, a, under(typeOf(g, c.list[0])).key)); continue; }
             v := genExpr(g, a);
             if (!v.fresh) v = copyV(g, v);
@@ -699,8 +1002,8 @@ func genDefer(g *Gen, n *ast.Node) {
                 continue;
             }
             if (i < len(c.sym.ty.params) && isSizedBuffer(c.sym.ty.params[i])) { items.append(deferredSizedArg(g, a, c.sym.ty.params[i])); continue; }
-            v := genExpr(g, a);
-            if (i < len(c.sym.ty.params)) v = conv(g, v, c.sym.ty.params[i]);
+            if (i >= len(c.sym.ty.params) && isSizedBuffer(typeOf(g, a))) { items.append(deferredSizedArg(g, a, typeOf(g, a))); continue; }
+            v := i < len(c.sym.ty.params) ? conv(g, genForConv(g, a, c.sym.ty.params[i]), c.sym.ty.params[i]) : genExpr(g, a);
             v = copyV(g, v);
             items.append(v);
         }
@@ -842,7 +1145,8 @@ func deferThunk(g *Gen, site0 *ast.Node, c *ast.Node, kind int, callee string, f
                 v := vals[i];
                 if (c.flag && i == len(vals) - 1) {
                     // The defer already owns a snapshot of the source.
-                    insertArraySpread(g, rt, slot, index, freshNoTemp(v.r, v.t), st);
+                    wt := len(c.list) > 0 && !nilT(c.list[len(c.list) - 1].widenTarget) ? sub(g, c.list[len(c.list) - 1].widenTarget) : zero(*ast.Type);
+                    insertArraySpread(g, rt, slot, index, freshNoTemp(v.r, v.t), st, wt);
                     continue;
                 }
                 p := tmp(g);
