@@ -146,8 +146,9 @@ def selfhost(args):
     subprocess.run([str(bootstrap_binary.resolve()), "--version"], check=True)
     subprocess.run(["make", "selfhost", f"OCEAN={native_path(bootstrap_binary.resolve())}"], env=env, check=True)
     stage2 = Path("build") / ("ocean-stage2" + suffix)
+    timeout_args = ["--timeout", "30m"] if os.environ.get("OCEAN_SLOW_RUNNER") else []
     subprocess.run([str(stage2.resolve()), "test", "./...", "--notty", "-t", TEST_THREADS,
-                    "--outfile", "build/stage2-report.txt"], env=env, check=True)
+                    *timeout_args, "--outfile", "build/stage2-report.txt"], env=env, check=True)
 
 
 def package(args):
@@ -166,8 +167,9 @@ def package(args):
     version = subprocess.check_output([str(binary.resolve()), "--version"], env=env, text=True)
     if f"Ocean compiler (ocean) {args.tag}\n" not in version:
         raise RuntimeError(f"Unexpected version from {binary}")
-    subprocess.run([str(binary.resolve()), "test", "./...", "--notty", "-t", TEST_THREADS],
-                   env=env, check=True)
+    timeout_args = ["--timeout", "30m"] if os.environ.get("OCEAN_SLOW_RUNNER") else []
+    subprocess.run([str(binary.resolve()), "test", "./...", "--notty", "-t", TEST_THREADS,
+                    *timeout_args], env=env, check=True)
 
     output = Path("dist")
     output.mkdir(exist_ok=True)

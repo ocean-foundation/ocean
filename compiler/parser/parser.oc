@@ -3,7 +3,6 @@ import "github.com/ocean-foundation/ocean/compiler/ast";
 import "github.com/ocean-foundation/ocean/compiler/diag";
 import "github.com/ocean-foundation/ocean/compiler/scanner";
 import "github.com/ocean-foundation/ocean/compiler/legacy";
-import "github.com/ocean-foundation/ocean/compiler/util";
 
 struct Parser {
     src *ast.Source;
@@ -17,20 +16,8 @@ struct Parser {
     funcDepth int;
     depth int;
     recover bool;
-    packageName string;
-    sawPackage bool;
     fix bool;
-    migrate bool;
-    inactiveTarget int;
-    targetMask int;
     rewrites []*FixRewrite;
-    migrateImports []*ast.Node;
-    migrateImportMasks []int;
-    migrateAliases []*ast.Node;
-    migrateAliasMasks []int;
-    migrateTests []*ast.Node;
-    migrateTestOffs []int;
-    migrateTestMasks []int;
     known map[string]bool;
     typeParamNames []string;
     shadows []map[string]bool;
@@ -131,146 +118,6 @@ func ParseForFix(src *ast.Source, diags *diag.List, known map[string]bool) []*Fi
     return p.rewrites;
 }
 
-// ParseForMigrate collects v0.6.0 attribute migration rewrites in a file.
-func ParseForMigrate(src *ast.Source, diags *diag.List) []*FixRewrite {
-    return ParseForMigrateWithContext(src, make([]*ast.Source), diags);
-}
-
-func runMigrateParse(src *ast.Source, diags *diag.List) *Parser {
-    p := new(Parser);
-    p.src = src; p.toks = src.tokens; p.diags = diags; p.recover = true; p.migrate = true;
-    p.targetMask = allTargetsMask();
-    pkgStart := tok(p).off;
-    pkgAttrs := parseAttributes(p);
-    if (p.failed) { p.failed = false; return p; }
-    if (!is(p, scanner.Kind.KwPackage)) return p;
-    // Migrate legacy _native / _wasm file suffix when no @target is on package.
-    if (ast.Nil(findAttrIn(pkgAttrs, "target"))) {
-        suffix := legacyFileTarget(src.path);
-        if (suffix != "") {
-            recordSpan(p, pkgStart, pkgStart, "@target(" + suffix + ")\n");
-            knowns := util.KnownTargets();
-            m := 0;
-            for (ti := 0; ti < len(knowns); ti++) {
-                if (matchTargetTerm(knowns[ti], suffix, "")) m |= (1 << ti);
-            }
-            p.targetMask = m;
-        }
-    } else {
-        p.targetMask = targetAttrsMask(pkgAttrs);
-    }
-    next(p);
-    if (tk(p) == scanner.Kind.Ident) { p.packageName = tok(p).text; next(p); }
-    accept(p, scanner.Kind.Semi);
-    pushShadow(p);
-    seedFileShadows(p);
-    f := node(p, ast.NK.File);
-    for (!is(p, scanner.Kind.EOF)) {
-        start := p.pos;
-        topLevel(p, f);
-        if (p.failed) { p.failed = false; recoverTop(p, start); }
-    }
-    popShadow(p);
-    return p;
-}
-
-struct migrateAliasEntry { rhs *ast.Node; fileIdx int; }
-
-// ParseForMigrateWithContext collects v0.6.0 attribute migration rewrites in src,
-// using same-package sibling sources to resolve cross-file type aliases on legacy tests.
-func ParseForMigrateWithContext(src *ast.Source, siblings []*ast.Source, diags *diag.List) []*FixRewrite {
-    p := runMigrateParse(src, diags);
-    if (src.test && len(p.migrateTests) > 0) {
-        files := make([]*Parser);
-        files.append(p);
-        for (_, sib := range siblings) {
-            if (sib.path == src.path) continue;
-            sp := runMigrateParse(sib, diags);
-            if (p.packageName != "" && sp.packageName == p.packageName) files.append(sp);
-        }
-        ntargets := len(util.KnownTargets());
-        for (i, d := range p.migrateTests) {
-            cmask := p.migrateTestMasks[i];
-            matched := false;
-            for (ti := 0; ti < ntargets && !matched; ti++) {
-                bit := 1 << ti;
-                if ((cmask & bit) == 0) continue;
-                fileTesting := make([]map[string]bool);
-                fileDot := make([]bool);
-                aliases := make(map[string]migrateAliasEntry);
-                for (fi, fp := range files) {
-                    tnames: map[string]bool;
-                    dot := false;
-                    for (j, imp := range fp.migrateImports) {
-                        if ((fp.migrateImportMasks[j] & bit) == 0) continue;
-                        if (imp.kind != ast.NK.Import || imp.text != "testing") continue;
-                        if (imp.name == ".") dot = true;
-                        else if (imp.name == "") tnames["testing"] = true;
-                        else if (imp.name != "_") tnames[imp.name] = true;
-                    }
-                    fileTesting.append(tnames);
-                    fileDot.append(dot);
-                    for (j, ad := range fp.migrateAliases) {
-                        if ((fp.migrateAliasMasks[j] & bit) == 0) continue;
-                        aliases[ad.name] = migrateAliasEntry{rhs: ad.a, fileIdx: fi};
-                    }
-                }
-                if (isLegacyTestingParam(d.list[0].a, 0, aliases, fileTesting, fileDot)) matched = true;
-            }
-            if (matched) {
-                off := p.migrateTestOffs[i];
-                indent := lineIndentAt(p.src.text, off);
-                recordSpan(p, off, off, "@test\n" + indent);
-            }
-        }
-    }
-    return p.rewrites;
-}
-
-func resolveMigrateAlias(n *ast.Node, fileIdx int, aliases map[string]migrateAliasEntry) (*ast.Node, int) {
-    cur := n;
-    fi := fileIdx;
-    seen := make(map[string]bool);
-    for (!ast.Nil(cur) && cur.kind == ast.NK.Ident) {
-        if (_, loop := seen[cur.name]; loop) break;
-        entry, ok := aliases[cur.name];
-        if (!ok) break;
-        seen[cur.name] = true;
-        cur = entry.rhs;
-        fi = entry.fileIdx;
-    }
-    return cur, fi;
-}
-
-func isLegacyTestingParam(pt *ast.Node, fileIdx int, aliases map[string]migrateAliasEntry, fileTesting []map[string]bool, fileDot []bool) bool {
-    t, fi := resolveMigrateAlias(pt, fileIdx, aliases);
-    if (ast.Nil(t) || t.kind != ast.NK.TPtr || ast.Nil(t.a)) return false;
-    inner, ifi := resolveMigrateAlias(t.a, fi, aliases);
-    if (ast.Nil(inner) || inner.kind == ast.NK.TConst) return false;
-    if (inner.kind == ast.NK.Member && inner.name == "T" && !ast.Nil(inner.a) && inner.a.kind == ast.NK.Ident) {
-        _, ok := fileTesting[ifi][inner.a.name];
-        return ok;
-    }
-    if (fileDot[ifi] && inner.kind == ast.NK.Ident && inner.name == "T") return true;
-    return false;
-}
-
-func legacyFileTarget(path string) string {
-    // Extract basename
-    base := path;
-    for (i := len(path) - 1; i >= 0; i--) {
-        if (path[i] == '/' || path[i] == '\\') { base = path[i + 1:]; break; }
-    }
-    n := len(base);
-    if (n < 3) return "";
-    if (n >= 8 && base[n - 8:] == "_test.oc") n -= 8;
-    else if (base[n - 3:] == ".oc") n -= 3;
-    else return "";
-    if (n >= 7 && base[n - 7:n] == "_native") return "native";
-    if (n >= 5 && base[n - 5:n] == "_wasm") return "wasm";
-    return "";
-}
-
 func tok(p *Parser) *scanner.Token { return p.toks[p.pos]; }
 
 // k returns the effective current token kind, accounting for a partially
@@ -311,7 +158,7 @@ func accept(p *Parser, k scanner.Kind) bool {
 func errTok(p *Parser, t *scanner.Token, col int, msg string) {
     if (p.failed) return;
     p.failed = true;
-    if (p.trial > 0 || p.fix || p.migrate) return;
+    if (p.trial > 0 || p.fix) return;
     p.anyError = true;
     p.diags.Error(p.src.path, t.line, col, "syntax", msg);
 }
@@ -319,7 +166,7 @@ func err(p *Parser, msg string) { t := tok(p); errTok(p, t, t.col + p.split, msg
 func errNode(p *Parser, n *ast.Node, msg string) {
     if (p.failed) return;
     p.failed = true;
-    if (p.trial > 0 || p.fix || p.migrate) return;
+    if (p.trial > 0 || p.fix) return;
     p.anyError = true;
     p.diags.Error(p.src.path, n.line, n.col, "syntax", msg);
 }
@@ -395,7 +242,6 @@ func ParseFile(src *ast.Source, diags *diag.List, recover bool) (*ast.Node, bool
     if (!validateAttrs(p, pkgAttrs, "package")) return f, false;
     f.attrs = pkgAttrs;
     f.flag = !targetAttrsMatch(pkgAttrs);
-    if (f.flag) p.inactiveTarget++;
     next(p);
     if (tk(p) != scanner.Kind.Ident) {
         if (is(p, scanner.Kind.Str)) err(p, "Expected unquoted package name"); else err(p, "Expected identifier");
@@ -415,7 +261,6 @@ func ParseFile(src *ast.Source, diags *diag.List, recover bool) (*ast.Node, bool
             recoverTop(p, start);
         }
     }
-    if (f.flag) p.inactiveTarget--;
     return f, !p.anyError && !p.failed;
 }
 
@@ -457,48 +302,29 @@ func recoverInBlock(p *Parser, start int) {
     }
 }
 
-func parseTopLevelTargetBody(p *Parser, f *ast.Node, active bool, blockMask int) {
+func parseTopLevelTargetBody(p *Parser, f *ast.Node, active bool) {
     p.depth++;
     if (p.depth > 400) { err(p, "Parser nesting limit exceeded"); p.depth--; return; }
     dest := active ? f : node(p, ast.NK.File);
-    prevMask := p.targetMask;
-    p.targetMask = prevMask & blockMask;
-    if (!active) p.inactiveTarget++;
+    if (!active) pushShadow(p);
     for (!is(p, scanner.Kind.RBrace) && !is(p, scanner.Kind.EOF)) {
         start := p.pos;
         topLevel(p, dest);
         if (p.failed) {
-            if (!p.recover) { if (!active) p.inactiveTarget--; p.targetMask = prevMask; p.depth--; return; }
+            if (!p.recover) { if (!active) popShadow(p); p.depth--; return; }
             p.anyError = true;
             p.failed = false;
             recoverInBlock(p, start);
         }
     }
-    if (!active) p.inactiveTarget--;
-    p.targetMask = prevMask;
+    if (!active) popShadow(p);
     p.depth--;
     if (!accept(p, scanner.Kind.RBrace)) { err(p, "Expected '}' to close target block"); return; }
     accept(p, scanner.Kind.Semi);
 }
 
-func recordMigrateImports(p *Parser, dest *ast.Node, before int, mask int) {
-    if (!p.migrate) return;
-    for (i := before; i < len(dest.list2); i++) {
-        p.migrateImports.append(dest.list2[i]);
-        p.migrateImportMasks.append(mask);
-    }
-}
-
-func recordMigrateDecl(p *Parser, d *ast.Node, mask int) {
-    if (p.migrate && !ast.Nil(d) && d.kind == ast.NK.TypeDecl && d.flag && !ast.Nil(d.a)) {
-        p.migrateAliases.append(d);
-        p.migrateAliasMasks.append(mask);
-    }
-}
-
 func topLevel(p *Parser, f *ast.Node) {
     if (is(p, scanner.Kind.At)) {
-        attrsStart := tok(p).off;
         attrs := parseAttributes(p);
         if (p.failed) return;
         k := tk(p);
@@ -509,7 +335,7 @@ func topLevel(p *Parser, f *ast.Node) {
         if (k == scanner.Kind.LBrace) {
             if (len(attrs) == 1 && attrs[0].name == "target") {
                 next(p);
-                parseTopLevelTargetBody(p, f, attrs[0].flag, attrs[0].ival);
+                parseTopLevelTargetBody(p, f, attrs[0].flag);
                 return;
             }
             err(p, "Only a lone '@target(...)' attribute may prefix a '{ ... }' block");
@@ -518,24 +344,25 @@ func topLevel(p *Parser, f *ast.Node) {
         if (k == scanner.Kind.KwImport) {
             if (!validateAttrs(p, attrs, "import")) return;
             active := targetAttrsMatch(attrs);
-            effMask := p.targetMask & targetAttrsMask(attrs);
             dest := active ? f : node(p, ast.NK.File);
-            before := len(dest.list2);
             importDecl(p, dest, attrs);
-            recordMigrateImports(p, dest, before, effMask);
+            return;
+        }
+        if (isIdent(p, "use") && peek(p, 1) == scanner.Kind.Ident) {
+            if (!validateAttrs(p, attrs, "use")) return;
+            active := targetAttrsMatch(attrs);
+            if (!active) pushShadow(p);
+            u := useDecl(p, attrs);
+            if (!active) popShadow(p);
+            if (!p.failed && active) f.list.append(u);
             return;
         }
         if (k == scanner.Kind.KwPackage) { err(p, "Duplicate package declaration"); return; }
         active := targetAttrsMatch(attrs);
-        effMask := p.targetMask & targetAttrsMask(attrs);
-        savedMask := p.targetMask;
-        p.targetMask = effMask;
-        if (!active) p.inactiveTarget++;
-        d := declarationWithAttrs(p, true, attrs, attrsStart);
-        if (!active) p.inactiveTarget--;
-        p.targetMask = savedMask;
+        if (!active) pushShadow(p);
+        d := declarationWithAttrs(p, true, attrs);
+        if (!active) popShadow(p);
         if (!ast.Nil(d)) {
-            recordMigrateDecl(p, d, effMask);
             if (active) f.list.append(d);
             return;
         }
@@ -545,9 +372,12 @@ func topLevel(p *Parser, f *ast.Node) {
     }
     k := tk(p);
     if (k == scanner.Kind.KwImport) {
-        before := len(f.list2);
         importDecl(p, f, make([]*ast.Node));
-        recordMigrateImports(p, f, before, p.targetMask);
+        return;
+    }
+    if (isIdent(p, "use") && peek(p, 1) == scanner.Kind.Ident) {
+        u := useDecl(p, make([]*ast.Node));
+        if (!p.failed) f.list.append(u);
         return;
     }
     if (k == scanner.Kind.KwPackage) { err(p, "Duplicate package declaration"); return; }
@@ -560,15 +390,9 @@ func topLevel(p *Parser, f *ast.Node) {
     }
     if (k == scanner.Kind.KwAsm) { err(p, "asm blocks are only allowed inside functions"); return; }
     if (k == scanner.Kind.KwConst) { err(p, "const qualifies a type: declare an immutable global as name: const T = value;"); return; }
-    if (isTargetBlock(p)) {
-        active, blockMask := targetHeaderMask(p);
-        if (p.failed) return;
-        parseTopLevelTargetBody(p, f, active, blockMask);
-        return;
-    }
     if (isIdent(p, "forward") && peek(p, 1) == scanner.Kind.KwPanic) { err(p, "Forward panic is only allowed inside a function"); return; }
-    d := declarationWithAttrs(p, true, make([]*ast.Node), tok(p).off);
-    if (!ast.Nil(d)) { recordMigrateDecl(p, d, p.targetMask); f.list.append(d); return; }
+    d := declarationWithAttrs(p, true, make([]*ast.Node));
+    if (!ast.Nil(d)) { f.list.append(d); return; }
     if (p.failed) return;
     // Any other statement at file scope.
     s := statement(p);
@@ -577,37 +401,10 @@ func topLevel(p *Parser, f *ast.Node) {
 
 // declaration parses a type/function/extern/var declaration, or returns nil.
 func declaration(p *Parser, top bool) *ast.Node {
-    return declarationWithAttrs(p, top, make([]*ast.Node), tok(p).off);
+    return declarationWithAttrs(p, top, make([]*ast.Node));
 }
 
-func lineIndentAt(src string, off int) string {
-    i := off;
-    for (i > 0 && src[i - 1] != '\n') i--;
-    j := i;
-    for (j < off && (src[j] == ' ' || src[j] == '\t')) j++;
-    return src[i:j];
-}
-
-func trimPrecedingSpace(text string, off int) int {
-    i := off;
-    for (i > 0 && (text[i - 1] == ' ' || text[i - 1] == '\t')) i--;
-    return i;
-}
-
-func trimFollowingSpace(text string, off int) int {
-    i := off;
-    for (i < len(text) && (text[i] == ' ' || text[i] == '\t')) i++;
-    return i;
-}
-
-func looksLikeLegacyTestCandidate(d *ast.Node) bool {
-    if (d.kind != ast.NK.Func || d.flag2 || !ast.Nil(d.a)) return false;
-    if (len(d.name) < 4 || d.name[:4] != "Test") return false;
-    if (d.flag || len(d.list3) > 0 || len(d.list) != 1 || len(d.list2) > 0) return false;
-    return !ast.Nil(d.list[0].a);
-}
-
-func declarationWithAttrs(p *Parser, top bool, attrs []*ast.Node, attrsStart int) *ast.Node {
+func declarationWithAttrs(p *Parser, top bool, attrs []*ast.Node) *ast.Node {
     k := tk(p);
     if (k == scanner.Kind.KwFunc) {
         if (!top && peek(p, 1) != scanner.Kind.Ident) {
@@ -619,25 +416,6 @@ func declarationWithAttrs(p *Parser, top bool, attrs []*ast.Node, attrsStart int
         subj := !top ? "local_func" : (!ast.Nil(d.a) ? "method" : "func");
         if (!validateAttrs(p, attrs, subj)) return d;
         d.attrs = attrs;
-        if (p.migrate && top && p.src.test && looksLikeLegacyTestCandidate(d) &&
-            ast.Nil(findAttrIn(attrs, "test")) && ast.Nil(findAttrIn(attrs, "private"))) {
-            p.migrateTests.append(d);
-            p.migrateTestOffs.append(attrsStart);
-            p.migrateTestMasks.append(p.targetMask);
-        }
-        return d;
-    }
-    if (isIdent(p, "export") && peek(p, 1) == scanner.Kind.KwExtern && peek(p, 2) != scanner.Kind.Dot) {
-        // legacy `export extern` (deprecated in v0.6.0, removed in v0.6.1)
-        if (!top) { err(p, "Extern declarations are only allowed at file scope"); return zero(*ast.Node); }
-        expTok := tok(p);
-        warnLegacy(p, expTok, "'export extern' is deprecated; use '@export extern' (run 'ocean migrate v0.6.0')");
-        attrs = mergeAttrs(p, attrs, []*ast.Node{makeLegacyAttr(p, expTok, "export")});
-        if (p.failed) return zero(*ast.Node);
-        if (p.migrate) recordSpan(p, expTok.off, expTok.end, "@export");
-        next(p);
-        d := peek(p, 1) == scanner.Kind.KwFunc ? externFuncDeclWithAttrs(p, attrs) : externDeclWithAttrs(p, attrs);
-        if (len(attrs) == 1) { d.line = expTok.line; d.col = expTok.col; d.off = expTok.off; }
         return d;
     }
     if (k == scanner.Kind.KwExtern) {
@@ -656,23 +434,6 @@ func declarationWithAttrs(p *Parser, top bool, attrs []*ast.Node, attrsStart int
         if (!validateAttrs(p, attrs, subj)) return d;
         d.attrs = attrs;
         d.flag2 = !ast.Nil(findAttrIn(attrs, "pack"));
-        return d;
-    }
-    if (packStruct(p) && peek(p, 2) != scanner.Kind.LBrace) {
-        start := tok(p);
-        kw := peekTok(p, 1).text;
-        warnLegacy(p, start, "'pack " + kw + "' is deprecated; use '@pack " + kw + "' (run 'ocean migrate v0.6.0')");
-        attrs = mergeAttrs(p, attrs, []*ast.Node{makeLegacyAttr(p, start, "pack")});
-        if (p.failed) return zero(*ast.Node);
-        if (p.migrate) recordSpan(p, start.off, start.end, "@pack");
-        next(p);
-        d := structDecl(p);
-        if (p.failed) return d;
-        subj := d.flag ? (top ? "union" : "local_union") : (top ? "struct" : "local_struct");
-        if (!validateAttrs(p, attrs, subj)) return d;
-        d.attrs = attrs;
-        d.flag2 = true;
-        if (len(attrs) == 1) { d.line = start.line; d.col = start.col; d.off = start.off; }
         return d;
     }
     if (k == scanner.Kind.KwEnum) {
@@ -753,6 +514,135 @@ func importSpec(p *Parser, f *ast.Node, attrs []*ast.Node) {
     f.list2.append(n);
 }
 
+// useDecl parses:
+//   UseDecl   = 'use' UseSource '.' ( UseItem | '{' UseItem { ',' UseItem } [ ',' ] '}' | '*' ) ';' .
+//   UseSource = identifier [ '.' identifier ] [ TypeArgs ] .
+//   UseItem   = identifier [ 'as' identifier ] .
+func useDecl(p *Parser, attrs []*ast.Node) *ast.Node {
+    n := node(p, ast.NK.Use);
+    n.attrs = attrs;
+    next(p); // 'use'
+    if (!is(p, scanner.Kind.Ident)) { err(p, "Expected source identifier after use"); return n; }
+    id1 := node(p, ast.NK.Ident);
+    id1.name = tok(p).text;
+    next(p);
+    finish(p, id1);
+    src := id1;
+    if (is(p, scanner.Kind.Lt)) {
+        args := typeArgs(p);
+        if (p.failed) return n;
+        inst := nodeAt(p, ast.NK.Inst, src);
+        inst.a = src;
+        inst.list = args;
+        src = finish(p, inst);
+        if (!accept(p, scanner.Kind.Dot)) { err(p, "Expected '.' after use source"); return n; }
+        parseUseTarget(p, n, src);
+    } else if (accept(p, scanner.Kind.Dot)) {
+        if (is(p, scanner.Kind.Star) || is(p, scanner.Kind.LBrace)) {
+            parseUseTarget(p, n, src);
+        } else if (is(p, scanner.Kind.Ident)) {
+            id2 := node(p, ast.NK.Ident);
+            id2.name = tok(p).text;
+            id2.nameLine = tok(p).line;
+            id2.nameCol = tok(p).col;
+            next(p);
+            finish(p, id2);
+            if (is(p, scanner.Kind.Lt)) {
+                m := nodeAt(p, ast.NK.Member, src);
+                m.a = src; m.name = id2.name; m.nameLine = id2.nameLine; m.nameCol = id2.nameCol;
+                m = finish(p, m);
+                args := typeArgs(p);
+                if (p.failed) return n;
+                inst := nodeAt(p, ast.NK.Inst, m);
+                inst.a = m;
+                inst.list = args;
+                src = finish(p, inst);
+                if (!accept(p, scanner.Kind.Dot)) { err(p, "Expected '.' after use source"); return n; }
+                parseUseTarget(p, n, src);
+            } else if (accept(p, scanner.Kind.Dot)) {
+                m := nodeAt(p, ast.NK.Member, src);
+                m.a = src; m.name = id2.name; m.nameLine = id2.nameLine; m.nameCol = id2.nameCol;
+                src = finish(p, m);
+                parseUseTarget(p, n, src);
+            } else {
+                // Single item: use src.id2 [as alias];
+                n.a = src;
+                item := nodeAt(p, ast.NK.UseItem, id2);
+                item.name = id2.name;
+                item.nameLine = id2.nameLine;
+                item.nameCol = id2.nameCol;
+                if (accept(p, scanner.Kind.KwAs)) {
+                    if (!is(p, scanner.Kind.Ident)) { err(p, "Expected alias identifier after as"); return n; }
+                    item.text = tok(p).text;
+                    item.nameLine = tok(p).line;
+                    item.nameCol = tok(p).col;
+                    next(p);
+                }
+                finish(p, item);
+                n.list.append(item);
+                addShadow(p, item.text != "" ? item.text : item.name);
+            }
+        } else {
+            err(p, "Expected identifier, '{', or '*' after '.' in use declaration");
+            return n;
+        }
+    } else {
+        err(p, "Expected '.' after use source");
+        return n;
+    }
+    if (!p.failed) semi(p, "Expected semicolon after use declaration");
+    return finish(p, n);
+}
+
+func parseUseTarget(p *Parser, n *ast.Node, src *ast.Node) {
+    n.a = src;
+    if (accept(p, scanner.Kind.Star)) {
+        n.flag = true;
+        return;
+    }
+    if (accept(p, scanner.Kind.LBrace)) {
+        n.flag2 = true;
+        if (is(p, scanner.Kind.RBrace)) { err(p, "Empty use group"); return; }
+        for (!is(p, scanner.Kind.RBrace) && !is(p, scanner.Kind.EOF)) {
+            if (!is(p, scanner.Kind.Ident)) { err(p, "Expected identifier in use group"); return; }
+            item := node(p, ast.NK.UseItem);
+            item.name = tok(p).text;
+            item.nameLine = tok(p).line;
+            item.nameCol = tok(p).col;
+            next(p);
+            if (accept(p, scanner.Kind.KwAs)) {
+                if (!is(p, scanner.Kind.Ident)) { err(p, "Expected alias identifier after as"); return; }
+                item.text = tok(p).text;
+                item.nameLine = tok(p).line;
+                item.nameCol = tok(p).col;
+                next(p);
+            }
+            finish(p, item);
+            n.list.append(item);
+            addShadow(p, item.text != "" ? item.text : item.name);
+            if (!accept(p, scanner.Kind.Comma)) break;
+        }
+        if (!accept(p, scanner.Kind.RBrace)) err(p, "Expected '}' to close use group");
+        return;
+    }
+    if (!is(p, scanner.Kind.Ident)) { err(p, "Expected identifier, '{', or '*' after '.' in use declaration"); return; }
+    item := node(p, ast.NK.UseItem);
+    item.name = tok(p).text;
+    item.nameLine = tok(p).line;
+    item.nameCol = tok(p).col;
+    next(p);
+    if (accept(p, scanner.Kind.KwAs)) {
+        if (!is(p, scanner.Kind.Ident)) { err(p, "Expected alias identifier after as"); return; }
+        item.text = tok(p).text;
+        item.nameLine = tok(p).line;
+        item.nameCol = tok(p).col;
+        next(p);
+    }
+    finish(p, item);
+    n.list.append(item);
+    addShadow(p, item.text != "" ? item.text : item.name);
+}
+
 // ---- type parameters, parameters, results ----
 
 func typeParams(p *Parser, enumDecl bool) []*ast.Node {
@@ -774,7 +664,7 @@ func typeParams(p *Parser, enumDecl bool) []*ast.Node {
 }
 
 func typeParamList(p *Parser, out *[]*ast.Node, close scanner.Kind) {
-    pending := make([]*ast.Node);
+    sawDefault := false;
     for (!is(p, close) && !is(p, scanner.Kind.EOF)) {
         if (close == scanner.Kind.Gt && (is(p, scanner.Kind.Shr) || is(p, scanner.Kind.GtEq) || is(p, scanner.Kind.ShrEq))) break;
         if (!is(p, scanner.Kind.Ident)) { err(p, "Expected type parameter name"); return; }
@@ -785,13 +675,21 @@ func typeParamList(p *Parser, out *[]*ast.Node, close scanner.Kind) {
             if (prev.name == n.name) { err(p, "Duplicate type parameter: " + n.name); return; }
         }
         next(p);
-        pending.append(n);
-        (*out).append(n);
-        if (!is(p, scanner.Kind.Comma) && !is(p, close) && !(close == scanner.Kind.Gt && (is(p, scanner.Kind.Shr) || is(p, scanner.Kind.GtEq) || is(p, scanner.Kind.ShrEq)))) {
-            c := constraintChecked(p);
-            for (_, q := range pending) q.a = c;
-            pending = make([]*ast.Node);
+        atClose := is(p, close) || (close == scanner.Kind.Gt && (is(p, scanner.Kind.Shr) || is(p, scanner.Kind.GtEq) || is(p, scanner.Kind.ShrEq)));
+        if (!is(p, scanner.Kind.Comma) && !is(p, scanner.Kind.Assign) && !atClose) {
+            n.a = constraintChecked(p);
+            if (p.failed) return;
         }
+        if (accept(p, scanner.Kind.Assign)) {
+            n.b = typeChecked(p);
+            if (p.failed) return;
+            sawDefault = true;
+        } else if (sawDefault) {
+            errNode(p, n, "Type parameter " + n.name + " requires a default after a defaulted type parameter");
+            return;
+        }
+        finish(p, n);
+        (*out).append(n);
         if (!accept(p, scanner.Kind.Comma)) break;
     }
 }
@@ -808,23 +706,13 @@ func startsType(p *Parser) bool {
 
 // paramList parses '(' ... ')' for parameters (allowVariadic) or results.
 func paramList(p *Parser, allowVariadic bool, what string) []*ast.Node {
-    return paramListOpts(p, allowVariadic, what, false);
-}
-
-func paramListOpts(p *Parser, allowVariadic bool, what string, allowBarePack bool) []*ast.Node {
     out := make([]*ast.Node);
     if (!expect(p, scanner.Kind.LParen, "Expected function parameter list")) return out;
     elems := make([]*paramElem);
     anyNamed := false;
     for (!is(p, scanner.Kind.RParen) && !is(p, scanner.Kind.EOF)) {
         e := new(paramElem);
-        if (packStruct(p) && peek(p, 2) == scanner.Kind.LBrace) {
-            if (!allowBarePack) {
-                err(p, "unnamed packed parameter requires '_': write '_ " + tok(p).text + " " + peekTok(p, 1).text + " { ... }'");
-                return out;
-            }
-            e.ty = constraintChecked(p);
-        } else if ((is(p, scanner.Kind.Ident) || is(p, scanner.Kind.Blank)) && (peek(p, 1) == scanner.Kind.Comma || peek(p, 1) == scanner.Kind.RParen)) {
+        if ((is(p, scanner.Kind.Ident) || is(p, scanner.Kind.Blank)) && (peek(p, 1) == scanner.Kind.Comma || peek(p, 1) == scanner.Kind.RParen)) {
             e.bare = true; e.name = tok(p).text; e.nameNode = node(p, ast.NK.Ident); e.nameNode.name = e.name;
             finish(p, e.nameNode); next(p);
         } else if ((is(p, scanner.Kind.Ident) || is(p, scanner.Kind.Blank)) && namedParamFollows(p) && !unnamedMapParam(p)) {
@@ -902,9 +790,24 @@ func namedParamFollows(p *Parser) bool {
         (k == scanner.Kind.KwExtern && peek(p, 2) == scanner.Kind.KwFunc);
 }
 
+// funcTypeResults parses an optional result list on a FuncType:
+// an unparenthesized single result is a Type (not a Constraint) so '|' binds
+// to an enclosing type list rather than the function type's result (§3.3, §6.13).
+func funcTypeResults(p *Parser) []*ast.Node {
+    if (is(p, scanner.Kind.LParen)) return paramList(p, false, "result");
+    out := make([]*ast.Node);
+    if (startsType(p) && !is(p, scanner.Kind.LBrace) && !is(p, scanner.Kind.Tilde)) {
+        n := node(p, ast.NK.Param);
+        n.a = typeChecked(p);
+        finish(p, n);
+        out.append(n);
+    }
+    return out;
+}
+
 // results parses an optional result list after parameters.
 func results(p *Parser) []*ast.Node {
-    if (is(p, scanner.Kind.LParen)) return paramListOpts(p, false, "result", true);
+    if (is(p, scanner.Kind.LParen)) return paramList(p, false, "result");
     out := make([]*ast.Node);
     if (startsType(p) && !is(p, scanner.Kind.LBrace)) {
         n := node(p, ast.NK.Param);
@@ -1037,70 +940,26 @@ func externFuncDeclWithAttrs(p *Parser, attrs []*ast.Node) *ast.Node {
 }
 
 func externDeclWithAttrs(p *Parser, attrs []*ast.Node) *ast.Node {
-    extTok := tok(p);
     n := node(p, ast.NK.Extern);
     next(p);
-    // Legacy contextual `thread_local` (deprecated in v0.6.0, removed in v0.6.1).
-    legacyTls := false;
-    tlsTok := zero(*scanner.Token);
-    tlsStart := 0; tlsEnd := 0;
-    if (isIdent(p, "thread_local") && peek(p, 1) != scanner.Kind.Semi && peek(p, 1) != scanner.Kind.LParen &&
-        peek(p, 1) != scanner.Kind.Dot && peek(p, 1) != scanner.Kind.Lt &&
-        !(peek(p, 1) == scanner.Kind.Ident && (peek(p, 2) == scanner.Kind.Semi || peek(p, 2) == scanner.Kind.LParen || peek(p, 2) == scanner.Kind.KwAsm))) {
-        tlsTok = tok(p);
-        attrs = mergeAttrs(p, attrs, []*ast.Node{makeLegacyAttr(p, tlsTok, "thread_local")});
-        if (p.failed) return n;
-        legacyTls = true;
-        tlsStart = tlsTok.off;
-        tlsEnd = trimFollowingSpace(p.src.text, tlsTok.end);
-        next(p);
-    }
     if (isIdent(p, "void") && peek(p, 1) == scanner.Kind.Ident) next(p);
     else n.a = typeChecked(p);
     if (!is(p, scanner.Kind.Ident)) { err(p, "Expected extern function name after return type"); return n; }
     n.name = tok(p).text; n.nameLine = tok(p).line; n.nameCol = tok(p).col;
     next(p);
-    if (is(p, scanner.Kind.KwAsm) || is(p, scanner.Kind.Semi)) {
+    if (accept(p, scanner.Kind.Semi)) {
         // extern T name; declares a C global variable
-        asmStart := 0; asmEnd := 0; asmRaw := "";
-        hasAsm := false;
-        asmTok := zero(*scanner.Token);
-        if (is(p, scanner.Kind.KwAsm)) {
-            hasAsm = true;
-            asmTok = tok(p);
-            asmStart = trimPrecedingSpace(p.src.text, asmTok.off);
-            if (!asmLabel(p, n, &asmRaw)) return n;
-            asmEnd = p.pos > 0 ? p.toks[p.pos - 1].end : tok(p).off;
-            la := makeLegacyAttr(p, asmTok, "symbol");
-            la.text = n.text;
-            attrs = mergeAttrs(p, attrs, []*ast.Node{la});
-            if (p.failed) return n;
-        }
-        if (!accept(p, scanner.Kind.Semi)) { err(p, "Expected semicolon after extern variable"); return n; }
         if (ast.Nil(n.a)) { err(p, "An extern variable cannot be void"); return n; }
         n.flag3 = true;
         if (!validateAttrs(p, attrs, "extern_var")) return n;
-        if (legacyTls) warnLegacy(p, tlsTok, "'extern thread_local' is deprecated; use '@thread_local extern' (run 'ocean migrate v0.6.0')");
-        if (hasAsm) warnLegacy(p, asmTok, "trailing 'asm(\"...\")' on extern is deprecated; use '@symbol(\"...\")' (run 'ocean migrate v0.6.0')");
         n.attrs = attrs;
         n.export = !ast.Nil(findAttrIn(attrs, "export"));
         n.flag2 = !ast.Nil(findAttrIn(attrs, "thread_local"));
-        if (p.migrate && (legacyTls || hasAsm)) {
-            prefix := "";
-            if (legacyTls) prefix += "@thread_local ";
-            if (hasAsm) prefix += "@symbol(" + asmRaw + ") ";
-            recordSpan(p, extTok.off, extTok.off, prefix);
-            if (legacyTls) recordSpan(p, tlsStart, tlsEnd, "");
-            if (hasAsm) {
-                cmts := extractComments(p.src.text[asmTok.off:asmEnd]);
-                recordSpan(p, asmStart, asmEnd, cmts != "" ? " " + cmts : "");
-            }
-        }
         return finish(p, n);
     }
     if (!accept(p, scanner.Kind.LParen)) { err(p, "Expected extern function parameter list, or ';' for an extern variable"); return n; }
     if (!ast.Nil(findAttrIn(attrs, "thread_local"))) {
-        err(p, legacyTls ? "Only extern variables can be thread_local" : "Attribute '@thread_local' is not allowed on an extern function declaration");
+        err(p, "Attribute '@thread_local' is not allowed on an extern function declaration");
         return n;
     }
     if (isIdent(p, "void") && peek(p, 1) == scanner.Kind.RParen) { next(p); }
@@ -1121,136 +980,19 @@ func externDeclWithAttrs(p *Parser, attrs []*ast.Node) *ast.Node {
         }
     }
     if (!accept(p, scanner.Kind.RParen)) { err(p, "Expected comma or closing parenthesis"); return n; }
-    asmStart := 0; asmEnd := 0; asmRaw := "";
-    hasAsm := false;
-    asmTok := zero(*scanner.Token);
-    if (is(p, scanner.Kind.KwAsm)) {
-        hasAsm = true;
-        asmTok = tok(p);
-        asmStart = trimPrecedingSpace(p.src.text, asmTok.off);
-        if (!asmLabel(p, n, &asmRaw)) return n;
-        asmEnd = p.pos > 0 ? p.toks[p.pos - 1].end : tok(p).off;
-        la := makeLegacyAttr(p, asmTok, "symbol");
-        la.text = n.text;
-        attrs = mergeAttrs(p, attrs, []*ast.Node{la});
-        if (p.failed) return n;
-    }
     expect(p, scanner.Kind.Semi, "Expected semicolon after extern function");
     if (!validateAttrs(p, attrs, "extern_fn")) return n;
-    if (hasAsm) warnLegacy(p, asmTok, "trailing 'asm(\"...\")' on extern is deprecated; use '@symbol(\"...\")' (run 'ocean migrate v0.6.0')");
     n.attrs = attrs;
     n.export = !ast.Nil(findAttrIn(attrs, "export"));
-    if (p.migrate && hasAsm) {
-        recordSpan(p, extTok.off, extTok.off, "@symbol(" + asmRaw + ") ");
-        cmts := extractComments(p.src.text[asmTok.off:asmEnd]);
-        recordSpan(p, asmStart, asmEnd, cmts != "" ? " " + cmts : "");
-    }
     return finish(p, n);
-}
-
-// asmLabel parses a legacy `asm("symbol")` after an extern declaration's
-// name or parameters into n.text: the assembler symbol it binds, as in C.
-func asmLabel(p *Parser, n *ast.Node, raw *string) bool {
-    if (!accept(p, scanner.Kind.KwAsm)) return true;
-    if (!accept(p, scanner.Kind.LParen)) { err(p, "Expected ( after asm"); return false; }
-    if (!is(p, scanner.Kind.Str)) { err(p, "Expected the quoted C symbol name in asm(\"...\")"); return false; }
-    st := tok(p);
-    *raw = p.src.text[st.off:st.end];
-    label := st.text;
-    next(p);
-    if (label == "") { err(p, "An asm symbol name cannot be empty"); return false; }
-    for (i := 0; i < len(label); i++) {
-        c := label[i];
-        ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c == '.' || c == '@';
-        if (!ok) { err(p, "An asm symbol name may contain only letters, digits, '_', '$', '.' and '@'"); return false; }
-    }
-    n.text = label;
-    if (!accept(p, scanner.Kind.RParen)) { err(p, "Expected ) after the asm symbol name"); return false; }
-    return true;
-}
-
-// packStruct reports whether the cursor is at `pack struct` or `pack union`
-// (pack is a contextual word).
-func packStruct(p *Parser) bool {
-    return isIdent(p, "pack") && (peek(p, 1) == scanner.Kind.KwStruct || peek(p, 1) == scanner.Kind.KwUnion);
-}
-
-// fieldModifier reports whether the cursor is at a field's `pack` or
-// `align(n)` modifier rather than at a field named pack or align: `pack`
-// modifies a field when a field name and the start of a type follow it.
-func fieldModifier(p *Parser) bool {
-    if (isIdent(p, "align")) return peek(p, 1) == scanner.Kind.LParen;
-    if (!isIdent(p, "pack") || (peek(p, 1) != scanner.Kind.Ident && peek(p, 1) != scanner.Kind.Blank)) return false;
-    k := peek(p, 2);
-    if (peekTok(p, 1).text == "align" && k == scanner.Kind.LParen) return true;
-    if (k == scanner.Kind.LBrack) {
-        // `pack map[int]int;` is a field named pack of a map type, while
-        // `pack map []int;` / `pack map [4]int;` packs an array field named map
-        if (peekTok(p, 1).text == "map") {
-            k3 := peek(p, 3);
-            if (k3 != scanner.Kind.RBrack && k3 != scanner.Kind.Int && k3 != scanner.Kind.LParen && k3 != scanner.Kind.Dot &&
-                !(k3 == scanner.Kind.Ident && peekTok(p, 3).text == "sizeof")) return false;
-        }
-        // `pack xs [4]int;` modifies xs, but `pack List[int];` is a field named pack
-        depth := 0;
-        for (i := 2; ; i++) {
-            ki := peek(p, i);
-            if (ki == scanner.Kind.EOF) return false;
-            if (ki == scanner.Kind.LBrack) depth++;
-            else if (ki == scanner.Kind.RBrack) {
-                depth--;
-                if (depth == 0) {
-                    after := peek(p, i + 1);
-                    return after != scanner.Kind.Semi && after != scanner.Kind.RBrace && after != scanner.Kind.Colon && after != scanner.Kind.Comma;
-                }
-            }
-        }
-    }
-    // `pack a, b u16;` groups names: a field named pack has a type, not a comma, after its name
-    return k == scanner.Kind.Comma || k == scanner.Kind.Ident || k == scanner.Kind.KwAny || k == scanner.Kind.Star ||
-        k == scanner.Kind.At || k == scanner.Kind.KwFunc || k == scanner.Kind.KwMixed || k == scanner.Kind.KwVarint ||
-        k == scanner.Kind.KwVaruint || k == scanner.Kind.KwInterface || k == scanner.Kind.KwStruct || k == scanner.Kind.KwUnion ||
-        (k == scanner.Kind.KwExtern && peek(p, 3) == scanner.Kind.KwFunc);
 }
 
 func fieldDecls(p *Parser, n *ast.Node, valueNames map[string]bool, fieldSubject string) {
     for (!is(p, scanner.Kind.RBrace) && !is(p, scanner.Kind.EOF)) {
         if (accept(p, scanner.Kind.Semi)) continue;
-        // `@...` attributes and legacy `pack` / `align(n)` modifiers apply to every name in the declaration.
-        fattrs := make([]*ast.Node);
-        for (;;) {
-            if (is(p, scanner.Kind.At)) {
-                a := parseOneAttribute(p);
-                if (p.failed) return;
-                fattrs = mergeAttrs(p, fattrs, []*ast.Node{a});
-                if (p.failed) return;
-                continue;
-            }
-            if (fieldModifier(p)) {
-                if (isIdent(p, "pack")) {
-                    pt := tok(p);
-                    warnLegacy(p, pt, "'pack' field modifier is deprecated; use '@pack' (run 'ocean migrate v0.6.0')");
-                    fattrs = mergeAttrs(p, fattrs, []*ast.Node{makeLegacyAttr(p, pt, "pack")});
-                    if (p.failed) return;
-                    if (p.migrate) recordSpan(p, pt.off, pt.end, "@pack");
-                    next(p);
-                    continue;
-                }
-                alTok := tok(p);
-                warnLegacy(p, alTok, "'align(...)' field modifier is deprecated; use '@align(...)' (run 'ocean migrate v0.6.0')");
-                if (p.migrate) recordSpan(p, alTok.off, alTok.end, "@align");
-                next(p); next(p);
-                alignExpr := expr(p);
-                if (p.failed) return;
-                if (!accept(p, scanner.Kind.RParen)) { err(p, "Expected closing parenthesis after alignment"); return; }
-                la := makeLegacyAttr(p, alTok, "align");
-                la.list.append(alignExpr);
-                fattrs = mergeAttrs(p, fattrs, []*ast.Node{la});
-                if (p.failed) return;
-                continue;
-            }
-            break;
-        }
+        // `@...` attributes apply to every name in the field declaration.
+        fattrs := parseAttributes(p);
+        if (p.failed) return;
         if (len(fattrs) > 0 && (is(p, scanner.Kind.RBrace) || is(p, scanner.Kind.Semi) || is(p, scanner.Kind.EOF))) {
             err(p, "Attribute must be followed by a field declaration");
             return;
@@ -1507,15 +1249,6 @@ func typeDeclWithAttrs(p *Parser, declAttrs []*ast.Node) *ast.Node {
     next(p);
     recAttrs := parseAttributes(p);
     if (p.failed) return n;
-    if (packStruct(p) && peek(p, 2) == scanner.Kind.LBrace) {
-        pt := tok(p);
-        kw := peekTok(p, 1).text;
-        warnLegacy(p, pt, "'pack " + kw + "' is deprecated; use '@pack " + kw + "' (run 'ocean migrate v0.6.0')");
-        recAttrs = mergeAttrs(p, recAttrs, []*ast.Node{makeLegacyAttr(p, pt, "pack")});
-        if (p.failed) return n;
-        if (p.migrate) recordSpan(p, pt.off, pt.end, "@pack");
-        next(p);
-    }
     if ((is(p, scanner.Kind.KwStruct) || is(p, scanner.Kind.KwUnion)) && peek(p, 1) == scanner.Kind.LBrace) {
         // type name [attrs] struct { ... } takes precedence over type name Type;
         isUnion := is(p, scanner.Kind.KwUnion);
@@ -1657,84 +1390,5 @@ func ParseExpression(src *ast.Source, diags *diag.List) (*ast.Node, bool) {
     return e, !p.failed && is(p, scanner.Kind.EOF);
 }
 
-// ---- target blocks ----
-
-// isTargetBlock recognizes the contextual keyword: `target` followed by a
-// selector, which no expression statement can begin with.
-func isTargetBlock(p *Parser) bool {
-    return isIdent(p, "target") && (peek(p, 1) == scanner.Kind.Ident || peek(p, 1) == scanner.Kind.Bang);
-}
-
 func targetArch(s string) bool { return s == "x86_64" || s == "aarch64" || s == "riscv64" || s == "wasm"; }
 func targetPlatform(s string) bool { return s == "linux" || s == "macos" || s == "windows" || s == "js"; }
-
-// targetHeader consumes legacy `target selectors {` (deprecated in v0.6.0,
-// removed in v0.6.1) and reports whether the block applies to the build target.
-func targetHeader(p *Parser) bool {
-    matched, _ := targetHeaderMask(p);
-    return matched;
-}
-
-// extractComments extracts all line and nested block comments from a span of
-// Ocean source text (skipping string/char literals) so migration rewrites do
-// not discard user comments inside removed clauses.
-func extractComments(s string) string {
-    out: util.Buf;
-    i := 0;
-    n := len(s);
-    inStr: i8 = 0;
-    for (i < n) {
-        c := s[i];
-        if (inStr != 0) {
-            if (c == '\\' && inStr != '`' && i + 1 < n) { i += 2; continue; }
-            if (c == inStr) inStr = 0;
-            i++; continue;
-        }
-        if (c == '"' || c == '\'' || c == '`') { inStr = c; i++; continue; }
-        if (c == '/' && i + 1 < n && s[i + 1] == '/') {
-            start := i;
-            for (i < n && s[i] != '\n') i++;
-            if (i < n) i++;
-            if (out.Len() > 0 && out.String()[out.Len() - 1] != '\n') out.Addc(' ');
-            out.Add(s[start:i]);
-            if (s[i - 1] != '\n') out.Addc('\n');
-            continue;
-        }
-        if (c == '/' && i + 1 < n && s[i + 1] == '*') {
-            start := i;
-            depth := 1;
-            i += 2;
-            for (i < n && depth > 0) {
-                if (s[i] == '/' && i + 1 < n && s[i + 1] == '*') { depth++; i += 2; }
-                else if (s[i] == '*' && i + 1 < n && s[i + 1] == '/') { depth--; i += 2; }
-                else i++;
-            }
-            if (out.Len() > 0 && out.String()[out.Len() - 1] != '\n') out.Addc(' ');
-            out.Add(s[start:i]);
-            continue;
-        }
-        i++;
-    }
-    return out.String();
-}
-
-func targetHeaderMask(p *Parser) (bool, int) {
-    tgtTok := tok(p);
-    next(p);
-    selStart := tok(p).off;
-    matched, mask := parseTargetSelectorsMask(p, false);
-    if (p.failed) return false, 0;
-    selEnd := p.pos > 0 ? p.toks[p.pos - 1].end : selStart;
-    if (!accept(p, scanner.Kind.LBrace)) { err(p, "Expected '{' after target selectors"); return false, 0; }
-    warnLegacy(p, tgtTok, "'target ... { ... }' is deprecated; use '@target(...) { ... }' (run 'ocean migrate v0.6.0')");
-    if (p.migrate && selEnd > selStart) {
-        cmts := extractComments(p.src.text[tgtTok.end:selStart]);
-        repl := "@target(" + p.src.text[selStart:selEnd] + ")";
-        if (cmts != "") {
-            sep := cmts[len(cmts) - 1] == '\n' ? "" : " ";
-            repl = cmts + sep + repl;
-        }
-        recordSpan(p, tgtTok.off, selEnd, repl);
-    }
-    return matched, mask;
-}

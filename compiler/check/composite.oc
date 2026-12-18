@@ -13,13 +13,32 @@ func checkElem(c *Checker, e *ast.Node, t *ast.Type) {
 
 func compositeExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     if (nilN(n.a)) {
-        if (!nilT(expected) && (literalType(expected) || (n.flag2 && !IsInterface(expected)))) return literalOf(c, n, expected);
+        if (!nilT(expected) && expected.kind != ast.TK.Invalid && (literalType(expected) || (n.flag2 && !IsInterface(expected) && !IsOptional(expected)))) return literalOf(c, n, expected);
+        if (!nilT(expected) && IsOptional(expected) && len(expected.args) == 1 && !IsOptional(expected.args[0])) {
+            inner := expected.args[0];
+            if (literalType(inner) || (n.flag2 && !IsInterface(inner))) return literalOf(c, n, inner);
+        }
         return standaloneLiteral(c, n);
     }
-    // enum record construction E.V{...}
+    // enum record construction .V{...}, E.V{...}, or use-bound V{...}
+    if (n.a.kind == ast.NK.DotVariant) {
+        if (nilT(expected) || expected.kind != ast.TK.Enum) {
+            err(c, n.a, "leading-dot variant requires an expected enum type");
+            return tInvalid;
+        }
+        return enumRecordNamed(c, n, expected, n.a.name, expected);
+    }
     if (n.a.kind == ast.NK.Member) {
-        et, isType := typeOfExpr(c, n.a.a);
+        et, isType := enumQualifierType(c, n.a.a);
         if (isType && (et.kind == ast.TK.Enum || et.kind == ast.TK.Family)) return enumRecord(c, n, et, expected);
+    }
+    if (n.a.kind == ast.NK.Ident) {
+        us := lookupRaw(c, n.a.name);
+        if (!nilS(us) && us.kind == ast.SK.UseVariant) {
+            et := useVariantEnumType(c, n.a, us, expected);
+            if (et.kind == ast.TK.Invalid) return tInvalid;
+            return enumRecordNamed(c, n, et, us.useVariant.name, expected);
+        }
     }
     t, isType := typeOfExpr(c, n.a);
     if (!isType && n.a.kind == ast.NK.Member && n.a.a.kind == ast.NK.Ident) {
@@ -38,6 +57,11 @@ func compositeExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     }
     if (t.kind == ast.TK.Array && t.len == -2) { err(c, n, "array<T> cannot instantiate an array; use T[n]"); return tInvalid; }
     if (t.kind == ast.TK.Family) { err(c, n, "struct literals require concrete type arguments"); return tInvalid; }
+    if (typeContainsTry(t)) {
+        err(c, n, "try is not allowed in composite literal length");
+        return tInvalid;
+    }
+    checkNestedRuntimeLen(c, n, t);
     return literalOf(c, n, t);
 }
 
@@ -48,7 +72,8 @@ func literalType(t *ast.Type) bool {
     u := Underlying(t);
     switch (u.kind) {
     case ast.TK.Struct, ast.TK.Dyn, ast.TK.Map: return true;
-    case ast.TK.Array, ast.TK.Buffer: return u.len >= 0 && !nilT(u.elem);
+    case ast.TK.Array: return (u.len >= 0 || u.len == -1) && !nilT(u.elem);
+    case ast.TK.Buffer: return (u.len > 0 || u.len == -2) && !nilT(u.elem);
     }
     return false;
 }
@@ -74,6 +99,7 @@ func literalOf(c *Checker, n *ast.Node, t *ast.Type) *ast.Type {
     case ast.TK.Array, ast.TK.Dyn, ast.TK.Buffer:
         if (u.kind == ast.TK.Buffer && nilT(u.elem)) { err(c, n, "zero requires a concrete buffer element type"); return tInvalid; }
         if (u.kind == ast.TK.Buffer && u.len == -1) { err(c, n, "runtime-sized buffers cannot have initializers"); return tInvalid; }
+        if (u.kind == ast.TK.Buffer && u.len == -2 && c.inFixedVariantPayload) { err(c, n, "unsized buffer literals cannot be used directly in enum fixed-variant payloads"); return tInvalid; }
 
         if (u.kind == ast.TK.Array && u.len == -2) { err(c, n, "array<T> cannot instantiate an array; use T[n]"); return tInvalid; }
         for (_, e := range n.list) {
@@ -175,14 +201,24 @@ func structLiteral(c *Checker, n *ast.Node, t *ast.Type, fields []*ast.FieldInfo
 }
 
 func enumRecord(c *Checker, n *ast.Node, et *ast.Type, expected *ast.Type) *ast.Type {
+    return enumRecordNamed(c, n, et, n.a.name, expected);
+}
+
+func enumRecordNamed(c *Checker, n *ast.Node, et *ast.Type, vname string, expected *ast.Type) *ast.Type {
     if (et.kind == ast.TK.Family) {
-        if (!nilT(expected) && expected.kind == ast.TK.Enum && expected.sym == et.sym) et = expected;
-        else { err(c, n, "generic enum constructor requires explicit type arguments"); return tInvalid; }
+        ctxT := matchExpectedEnum(c, et.sym, expected);
+        if (!nilT(ctxT)) et = ctxT;
+        else if (allParamsDefaulted(et.sym.typeParams)) {
+            args, ok := completeTypeArgs(c, n, et.sym.typeParams, make([]*ast.Type));
+            if (!ok || !checkTypeArgConstraints(c, n, et.sym.typeParams, args)) return tInvalid;
+            et = instantiate(c, n, et.sym, args);
+        } else { err(c, n, "generic enum constructor requires explicit type arguments"); return tInvalid; }
     }
-    v := variantOf(c, et, n.a.name);
-    if (nilV(v)) { err(c, n.a, "unknown enum variant: " + n.a.name); return tInvalid; }
+    v := variantOf(c, et, vname);
+    if (nilV(v)) { err(c, n.a, "unknown enum variant: " + vname); return tInvalid; }
     checkVariantExport(c, n.a, et, v);
     warnDeprecatedVariant(c, n.a, et.sym, v);
+    refVariantNode(c, n.a, et, v);
     if (v.vkind != 2) { err(c, n, "only record enum variants use brace construction"); return et; }
     n.sem = ast.Sem.CallEnum; n.ival = v.index; n.tyAlt = et;
     n.a.sem = ast.Sem.EnumSelector; n.a.ty = et; n.a.ival = v.index;
@@ -232,6 +268,7 @@ func assertExpr(c *Checker, n *ast.Node) *ast.Type {
     xt := valueExpr(c, n.a);
     if (xt.kind == ast.TK.Invalid) return tInvalid;
     if (xt.kind == ast.TK.Enum) return extractExpr(c, n, xt);
+    if (n.b.kind == ast.NK.DotVariant) { err(c, n, "enum extraction requires a value of the same enum"); return tInvalid; }
     if (n.b.kind == ast.NK.Member) {
         et, isType := typeOfExpr(c, n.b.a);
         if (isType && (et.kind == ast.TK.Enum || et.kind == ast.TK.Family)) { err(c, n, "enum extraction requires a value of the same enum"); return tInvalid; }
@@ -239,6 +276,7 @@ func assertExpr(c *Checker, n *ast.Node) *ast.Type {
     target := resolveTypeOrUnion(c, n.b);
     n.tyAlt = target;
     checkLenNodes(c, target);
+    checkNestedRuntimeLen(c, n, target);
     if (target.kind == ast.TK.Void) { err(c, n, "void is not a valid type assertion target"); return tInvalid; }
     if (hasInferredArray(target)) { err(c, n, "Inferred array length requires a literal body"); return tInvalid; }
     if (xt.kind != ast.TK.Interface && xt.kind != ast.TK.Union && xt.kind != ast.TK.Param && xt.kind != ast.TK.Family &&
@@ -252,15 +290,34 @@ func assertExpr(c *Checker, n *ast.Node) *ast.Type {
 
 func extractExpr(c *Checker, n *ast.Node, xt *ast.Type) *ast.Type {
     pat := n.b;
-    if (pat.kind == ast.NK.Inst || pat.kind == ast.NK.Ident) { err(c, n, "enum extraction requires a concrete variant"); return tInvalid; }
-    if (pat.kind != ast.NK.Member) { err(c, n, "enum extraction requires a concrete variant"); return tInvalid; }
-    et, isType := typeOfExpr(c, pat.a);
-    if (!isType || (et.kind != ast.TK.Enum && et.kind != ast.TK.Family)) { err(c, n, "enum extraction requires a value of the same enum"); return tInvalid; }
-    if (et.sym != xt.sym) { err(c, n, "enum extraction requires a value of the same enum"); return tInvalid; }
-    if (et.kind == ast.TK.Enum && !Identical(et, xt)) { err(c, n, "enum extraction type arguments do not match the source"); return tInvalid; }
+    vname := "";
+    if (pat.kind == ast.NK.Ident) {
+        us := lookupRaw(c, pat.name);
+        if (!nilS(us) && us.kind == ast.SK.UseVariant) {
+            if (us.useEnumSym != xt.sym) { err(c, n, "enum extraction requires a value of the same enum"); return tInvalid; }
+            if (us.useHasArgs) {
+                et := instantiate(c, pat, us.useEnumSym, us.useArgs);
+                if (!Identical(et, xt)) { err(c, n, "enum extraction type arguments do not match the source"); return tInvalid; }
+            }
+            vname = us.useVariant.name;
+        } else {
+            err(c, n, "enum extraction requires a concrete variant"); return tInvalid;
+        }
+    } else if (pat.kind == ast.NK.DotVariant) {
+        vname = pat.name;
+    } else if (pat.kind == ast.NK.Member) {
+        et, isType := enumQualifierType(c, pat.a);
+        if (!isType || (et.kind != ast.TK.Enum && et.kind != ast.TK.Family)) { err(c, n, "enum extraction requires a value of the same enum"); return tInvalid; }
+        if (et.sym != xt.sym) { err(c, n, "enum extraction requires a value of the same enum"); return tInvalid; }
+        if (et.kind == ast.TK.Enum && !Identical(et, xt)) { err(c, n, "enum extraction type arguments do not match the source"); return tInvalid; }
+        vname = pat.name;
+    } else {
+        err(c, n, "enum extraction requires a concrete variant"); return tInvalid;
+    }
     if (HasParams(xt) && false) { err(c, n, "enum extraction requires a concrete specialization"); }
-    v := variantOf(c, xt, pat.name);
-    if (nilV(v)) { err(c, pat, "unknown enum variant: " + pat.name); return tInvalid; }
+    v := variantOf(c, xt, vname);
+    if (nilV(v)) { err(c, pat, "unknown enum variant: " + vname); return tInvalid; }
+    refVariantNode(c, pat, xt, v);
     checkVariantExport(c, pat, xt, v);
     warnDeprecatedVariant(c, pat, xt.sym, v);
     n.sem = ast.Sem.EnumSelector; n.ival = v.index; n.tyAlt = xt;
@@ -297,12 +354,170 @@ func castExpr(c *Checker, n *ast.Node) *ast.Type {
     target := resolveTypeOrFamily(c, n.b);
     n.tyAlt = target;
     checkLenNodes(c, target);
+    checkNestedRuntimeLen(c, n, target);
+    if ((target.kind == ast.TK.Array || target.kind == ast.TK.Buffer) && !nilT(target.elem) && hasRuntimeLength(target.elem)) {
+        err(c, n, "runtime lengths are not allowed in nested cast target types");
+    }
     c.CheckLayoutSize(n, target);
     checkInstanceBitfields(c, n, target);
     st := expr(c, n.a, zero(*ast.Type));
     if (target.kind == ast.TK.Invalid || st.kind == ast.TK.Invalid) return target;
-    if (constStorageAsPointer(n.a, st, target)) { err(c, n, "cannot convert " + constRoot(n.a) + " to a mutable pointer or unsized buffer; use *const T or buffer<const T>"); return target; }
-    if (bufferAsPointer(st, target) && lowField(c, n.a) != "") { err(c, n, "cannot convert a buffer in packed field " + lowField(c, n.a) + " to a pointer or unsized buffer"); return target; }
+    fbMode := fixedBufCastMode(c, st, target);
+    if (fbMode == 2) n.flag2 = true;
+    if (!Identical(st, target) && admitsDirectFixedBuf(c, st)) {
+        needAddr := false;
+        needMut := false;
+        for (_, td := range paramConvertibleTerms(c, target)) {
+            utd := Underlying(td);
+            if (utd.kind == ast.TK.Ptr || (utd.kind == ast.TK.Buffer && !nilT(utd.elem) && utd.len == -2)) {
+                needAddr = true;
+                if (!IsReadOnly(td)) needMut = true;
+            } else if ((isDirectFixedBuf(td) && fbMode == 2) || (utd.kind == ast.TK.Buffer && !nilT(utd.elem) && utd.len == -1)) {
+                needAddr = true;
+                needMut = true;
+            } else if (utd.kind == ast.TK.Int || (utd.kind == ast.TK.Array && (utd.len >= 0 || utd.len == -1))) {
+                needAddr = true;
+            }
+        }
+        if (needMut && constPath(n.a)) { err(c, n, "cannot convert " + constRoot(n.a) + " to a mutable pointer or unsized buffer; use *const T or buffer<const T>"); return target; }
+        if (needAddr && lowField(c, n.a) != "") { err(c, n, "cannot convert a buffer in packed field " + lowField(c, n.a) + " to a pointer or unsized buffer"); return target; }
+        if (needAddr && !isAddressableStorage(c, n.a)) { err(c, n, "cannot convert a non-addressable fixed buffer to " + TypeString(target)); return target; }
+    }
+    // Casts to Optional<U> or a type parameter D admitting only built-in optionals (§7.5)
+    if (target.kind == ast.TK.Param) {
+        tdList := constraintTermInfos(c, target);
+        allTargetOpt := len(tdList) > 0;
+        for (_, td := range tdList) {
+            if (td.tilde || !IsOptional(td.ty) || len(td.ty.args) != 1) { allTargetOpt = false; break; }
+        }
+        if (allTargetOpt) {
+            if (st.kind == ast.TK.UntypedInt) {
+                if (coerceIntLitOpt(c, n.a, target, n, true)) {
+                    n.castOptWrap = true;
+                    n.a.optWrap = false;
+                    if (!nilT(n.a.widenTarget)) { n.castWidenTarget = n.a.widenTarget; n.a.widenTarget = zero(*ast.Type); }
+                    return target;
+                }
+                st = defaultType(c, n.a, st);
+            } else if (st.kind == ast.TK.UntypedFloat) {
+                if (coerceFloatLitOpt(c, n.a, target, n, true)) {
+                    n.castOptWrap = true;
+                    n.a.optWrap = false;
+                    if (!nilT(n.a.widenTarget)) { n.castWidenTarget = n.a.widenTarget; n.a.widenTarget = zero(*ast.Type); }
+                    return target;
+                }
+                st = defaultType(c, n.a, st);
+            }
+            if (st.kind == ast.TK.Null || Identical(st, target)) return target;
+            taList: []TermInfo;
+            if (st.kind == ast.TK.Param) {
+                taList = paramTermInfos(c, st);
+                if (len(taList) == 0) taList.append(TermInfo{ty: st, tilde: false});
+            } else {
+                taList.append(TermInfo{ty: st, tilde: false});
+            }
+            allRep := len(taList) > 0;
+            allWrap := len(taList) > 0;
+            for (_, td := range tdList) {
+                if (st.kind == ast.TK.Param && (isTypeList(td.ty.args[0]) || (td.ty.args[0].kind == ast.TK.Dyn && isTypeList(td.ty.args[0].elem)))) {
+                    if (!assignableNoOptWrap(c, st, td.ty.args[0])) allWrap = false;
+                }
+            }
+            for (_, ta := range taList) {
+                for (_, td := range tdList) {
+                    inner := td.ty.args[0];
+                    if (isNestedFamilyConstraintTerm(c, inner)) {
+                        allWrap = false;
+                        if (ta.ty.kind != ast.TK.Null) allRep = false;
+                        continue;
+                    }
+                    if (hasConstPtrConstraint(inner)) {
+                        if (ta.ty.kind != ast.TK.Null) allRep = false;
+                        if (ta.ty.kind == ast.TK.Null) allWrap = false;
+                        else if (inner.kind == ast.TK.Ptr && inner.ro && !hasConstPtrConstraint(inner.elem)) {
+                            mutPtr := ast.NewType(ast.TK.Ptr); mutPtr.elem = inner.elem; mutPtr.ro = false;
+                            if (ta.tilde || !paramTermAssignable(c, ta.ty, inner) || !paramTermAssignable(c, ta.ty, mutPtr)) allWrap = false;
+                        } else {
+                            allWrap = false;
+                        }
+                        continue;
+                    }
+                    if (!Identical(Underlying(ta.ty), td.ty) && ta.ty.kind != ast.TK.Null) allRep = false;
+                    if (ta.ty.kind == ast.TK.Null) allWrap = false;
+                    else if (st.kind == ast.TK.Param && (isTypeList(inner) || (inner.kind == ast.TK.Dyn && isTypeList(inner.elem)))) {
+                        // already checked uniformly above
+                    } else if (ta.tilde) {
+                        seen: map[string]bool;
+                        if (!IsAny(inner) && !(isTypeList(inner) && satisfiesTilde(c, ta.ty, inner, &seen))) allWrap = false;
+                    } else if (!paramTermAssignable(c, ta.ty, inner)) allWrap = false;
+                }
+            }
+            if (allRep) return target;
+            if (allWrap) {
+                for (_, td := range tdList) checkBufferToPointer(c, n.a, st, td.ty.args[0], n);
+                recordCastWidenTarget(c, n, st, target);
+                n.castOptWrap = true;
+                return target;
+            }
+            err(c, n, "invalid conversion");
+            return target;
+        }
+    }
+    if (IsOptional(target) && len(target.args) == 1) {
+        inner := target.args[0];
+        if (st.kind == ast.TK.UntypedInt) {
+            if (!IsOptional(inner) && coerceIntLitOpt(c, n.a, inner, n, false)) {
+                n.castOptWrap = true;
+                if (!nilT(n.a.widenTarget)) { n.castWidenTarget = n.a.widenTarget; n.a.widenTarget = zero(*ast.Type); }
+                return target;
+            }
+            st = defaultType(c, n.a, st);
+        } else if (st.kind == ast.TK.UntypedFloat) {
+            if (!IsOptional(inner) && coerceFloatLitOpt(c, n.a, inner, n, false)) {
+                n.castOptWrap = true;
+                if (!nilT(n.a.widenTarget)) { n.castWidenTarget = n.a.widenTarget; n.a.widenTarget = zero(*ast.Type); }
+                return target;
+            }
+            st = defaultType(c, n.a, st);
+        }
+        if (st.kind == ast.TK.Null || Identical(st, target)) return target;
+        // Case 2: representation cast from a defined type over Optional<U> (preserves tag)
+        if (Identical(Underlying(st), target)) return target;
+        // Uniform generic check
+        if (st.kind == ast.TK.Param) {
+            taList := paramTermInfos(c, st);
+            if (len(taList) == 0) taList.append(TermInfo{ty: st, tilde: false});
+            allRep := len(taList) > 0;
+            allWrap := len(taList) > 0;
+            if (isTypeList(inner) || (inner.kind == ast.TK.Dyn && isTypeList(inner.elem))) {
+                allWrap = assignableNoOptWrap(c, st, inner);
+                for (_, ta := range taList) {
+                    if ((!ta.tilde && (isCompositeFamilyTerm(c, ta.ty) || hasNestedConstPtr(ta.ty))) || (!Identical(Underlying(ta.ty), target) && ta.ty.kind != ast.TK.Null)) allRep = false;
+                }
+            } else {
+                for (_, ta := range taList) {
+                    if ((!ta.tilde && (isCompositeFamilyTerm(c, ta.ty) || hasNestedConstPtr(ta.ty))) || (!Identical(Underlying(ta.ty), target) && ta.ty.kind != ast.TK.Null)) allRep = false;
+                    if (ta.tilde) {
+                        seen: map[string]bool;
+                        if (!IsAny(inner) && !(isTypeList(inner) && satisfiesTilde(c, ta.ty, inner, &seen))) allWrap = false;
+                    } else if (!paramTermAssignable(c, ta.ty, inner)) allWrap = false;
+                }
+            }
+            if (allRep) return target;
+            if (allWrap) { checkBufferToPointer(c, n.a, st, inner, n); recordCastWidenTarget(c, n, st, inner); n.castOptWrap = true; return target; }
+            err(c, n, "invalid conversion");
+            return target;
+        }
+        // Case 3: wrap into Optional<U> if assignable to U (without a second optional wrap)
+        if (assignableNoOptWrap(c, st, inner)) {
+            checkBufferToPointer(c, n.a, st, inner, n);
+            recordCastWidenTarget(c, n, st, inner);
+            n.castOptWrap = true;
+            return target;
+        }
+        err(c, n, "invalid conversion");
+        return target;
+    }
     if (st.kind == ast.TK.UntypedInt) {
         u := Underlying(target);
         l := intLiteral(c, n.a);
@@ -335,8 +550,10 @@ func castExpr(c *Checker, n *ast.Node) *ast.Type {
     if (hasInferredArray(target)) { err(c, n, "Inferred array length requires a literal body"); return tInvalid; }
     if (!c.Convertible(st, target)) {
         ua := Underlying(st); ud := Underlying(target);
-        if ((isStringPtr(ua) || isStringPtr(ud)) && (ua.kind == ast.TK.Ptr || ua.kind == ast.TK.Buffer || ua.kind == ast.TK.Array) && (ud.kind == ast.TK.Ptr || ud.kind == ast.TK.Buffer || ud.kind == ast.TK.Array)) err(c, n, "cannot cast between pointers to immutable strings and mutable values");
+        if ((isStringPtrOrBuf(ua) || isStringPtrOrBuf(ud) || stringPtrOrBufConflict(c, ua, ud)) && (ua.kind == ast.TK.Ptr || ua.kind == ast.TK.Buffer || ua.kind == ast.TK.Array) && (ud.kind == ast.TK.Ptr || ud.kind == ast.TK.Buffer || ud.kind == ast.TK.Array)) err(c, n, "cannot cast between pointers to immutable strings and mutable values");
         else err(c, n, "invalid conversion");
+    } else {
+        recordCastWidenTarget(c, n, st, target);
     }
     return target;
 }
@@ -355,7 +572,9 @@ func zeroExpr(c *Checker, n *ast.Node) *ast.Type {
     if (IsAny(t) && n.a.kind == ast.NK.Ident && n.a.name == "any") { err(c, n, "zero requires a storage type or a type parameter, not any"); return tInvalid; }
     if (t.kind == ast.TK.Buffer && nilT(t.elem)) { err(c, n, "zero requires a concrete buffer element type"); return tInvalid; }
     if (t.kind == ast.TK.Buffer && t.len == -1) { err(c, n, "zero requires a fixed-size buffer type; use buffer<T, N> or buffer<T>"); return tInvalid; }
-    if (t.kind == ast.TK.Array && (t.len == -2 || t.len == -1)) { err(c, n, "array<T> cannot instantiate an array; use T[n]"); return tInvalid; }
+    u := Underlying(t);
+    if (t.kind != ast.TK.Param && u.kind == ast.TK.Array && u.len == -2) { err(c, n, "array<T> cannot instantiate an array; use T[n]"); return tInvalid; }
+    if (hasRuntimeLength(t)) { err(c, n, "zero requires a fixed-size array or buffer type without runtime dimensions"); return tInvalid; }
     if (t.kind == ast.TK.Family) { err(c, n, "struct literals require concrete type arguments"); return tInvalid; }
     c.CheckLayoutSize(n, t);
     checkInstanceBitfields(c, n, t);
@@ -371,6 +590,11 @@ func newExpr(c *Checker, n *ast.Node) *ast.Type {
     if (t.kind == ast.TK.Void || (t.kind == ast.TK.Array && t.len < 0 && !runtimeSized) || t.kind == ast.TK.Family || (t.kind == ast.TK.Buffer && t.len <= 0)) {
         err(c, n, "new requires a storage type"); return tInvalid;
     }
+    if (typeContainsTry(t)) {
+        err(c, n, "try is not allowed in new(...) array length");
+        return tInvalid;
+    }
+    checkNestedRuntimeLen(c, n, t);
     checkLenNodes(c, t);
     c.CheckLayoutSize(n, t);
     checkInstanceBitfields(c, n, t);
@@ -382,6 +606,7 @@ func makeExpr(c *Checker, n *ast.Node) *ast.Type {
     n.tyAlt = t;
     if (hasInferredArray(t)) { err(c, n, "Inferred array length requires a literal body"); return tInvalid; }
     checkLenNodes(c, t);
+    checkNestedRuntimeLen(c, n, t);
     if (t.kind != ast.TK.Dyn && t.kind != ast.TK.Map) { err(c, n, "make requires a dynamic array type T[] or map[K]V"); return tInvalid; }
     return t;
 }
@@ -392,7 +617,10 @@ func sizeofType(c *Checker, n *ast.Node) (*ast.Type, bool) {
     if (n.kind == ast.NK.TPtr) {
         if (constTop(n.a)) return resolveTypeOrFamily(c, n), true;
         elem, ok := sizeofType(c, n.a);
-        if (ok) return PtrTo(elem), true;
+        if (ok) {
+            if (hasRuntimeLength(elem)) { err(c, n, "pointer pointee type cannot contain runtime lengths; use *array<T>"); return tInvalid, true; }
+            return PtrTo(elem), true;
+        }
         n.kind = ast.NK.Unary;
         n.op = scanner.Kind.Star;
         return tInvalid, false;
@@ -408,10 +636,25 @@ func sizeofType(c *Checker, n *ast.Node) (*ast.Type, bool) {
     return typeOfExpr(c, n);
 }
 
+func typeContainsTry(t *ast.Type) bool {
+    if (nilT(t)) return false;
+    if (!nilN(t.lenNode) && containsTry(t.lenNode)) return true;
+    if (typeContainsTry(t.elem) || typeContainsTry(t.key)) return true;
+    for (_, a := range t.args) { if (typeContainsTry(a)) return true; }
+    for (_, p := range t.params) { if (typeContainsTry(p)) return true; }
+    for (_, r := range t.results) { if (typeContainsTry(r)) return true; }
+    for (_, tm := range t.terms) { if (typeContainsTry(tm)) return true; }
+    return false;
+}
+
 func sizeofExpr(c *Checker, n *ast.Node) *ast.Type {
     t, isType := sizeofType(c, n.a);
     if (!isType) {
         t = valueExpr(c, n.a);
+    } else {
+        if (containsTry(n.a) || typeContainsTry(t)) err(c, n, "try is not allowed in sizeof(Type)");
+        if (hasRuntimeLength(t)) err(c, n, "sizeof type operand requires constant lengths");
+        checkNestedRuntimeLen(c, n, t);
     }
     if (t.kind == ast.TK.Void) err(c, n, "void has no storage size");
     if (hasInferredArray(t)) { err(c, n, "Inferred array length requires a literal body"); t = tInvalid; }
@@ -427,6 +670,7 @@ func arrayAllocExpr(c *Checker, n *ast.Node) *ast.Type {
     e := resolveTypeOrUnion(c, n.a);
     if (e.kind == ast.TK.Void) { err(c, n, "void is not an array element storage type"); return tInvalid; }
     if (hasInferredArray(e)) { err(c, n, "Inferred array length requires a literal body"); return tInvalid; }
+    if (hasRuntimeLength(e)) { err(c, n, "dynamic array allocation element type cannot contain runtime lengths; use new([n][m]T) or a local [n][m]T"); return tInvalid; }
     checkLenNodes(c, e);
     lt := expr(c, n.b, tInt);
     if (isUntyped(lt)) defaultType(c, n.b, lt);
@@ -440,13 +684,21 @@ func arrayAllocExpr(c *Checker, n *ast.Node) *ast.Type {
 
 func bufferAllocExpr(c *Checker, n *ast.Node) *ast.Type {
     if (nilN(n.a) || nilN(n.b)) { err(c, n, "Array type expression requires a literal body"); return tInvalid; }
+    if (nilF(c.fn) || c.inFixedVariantPayload) { err(c, n, "runtime-sized buffer allocations are only allowed inside a function body"); return tInvalid; }
     e := resolveTypeOrUnion(c, n.a);
     if (e.kind == ast.TK.Void) { err(c, n, "void is not a buffer element storage type"); return tInvalid; }
     if (hasInferredArray(e)) { err(c, n, "Inferred array length requires a literal body"); return tInvalid; }
+    if (hasRuntimeLength(e)) { err(c, n, "buffer element type cannot contain runtime lengths"); return tInvalid; }
     checkLenNodes(c, e);
     lt := expr(c, n.b, tInt);
     if (isUntyped(lt)) defaultType(c, n.b, lt);
     if (!IsInteger(n.b.ty) && n.b.ty.kind != ast.TK.Invalid) err(c, n.b, "invalid runtime buffer size");
+    cv, cok := constLength(c, n.b, 0);
+    if (cok && cv < 0) err(c, n, "buffer size must not be negative");
+    else {
+        l := intLiteral(c, n.b);
+        if (l.ok && l.neg) err(c, n, "buffer size must not be negative");
+    }
     n.tyAlt = e;
     t := BufferOf(e, -1);
     t.lenNode = n.b;
@@ -465,7 +717,9 @@ func funcLit(c *Checker, n *ast.Node) *ast.Type {
     f.level = nilF(c.fn) ? 1 : c.fn.level + 1;
     f.results = ft.results;
     saved := c.fn;
+    savedFixed := c.inFixedVariantPayload;
     c.fn = f;
+    c.inFixedVariantPayload = false;
     push(c);
     c.scope.isFunc = true;
     declareParams(c, n.list, n.list2, f);
@@ -473,6 +727,7 @@ func funcLit(c *Checker, n *ast.Node) *ast.Type {
     funcBody(c, n.b, f);
     pop(c);
     c.fn = saved;
+    c.inFixedVariantPayload = savedFixed;
     n.ty = ft;
     return ft;
 }

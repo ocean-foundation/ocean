@@ -187,9 +187,42 @@ func familyTagEq(g *Gen, v V, tag int, concrete *ast.Type, negate bool) string {
 }
 
 func genBinary(g *Gen, n *ast.Node, t *ast.Type) V {
+    if (n.sem == ast.Sem.BindingTest) return genBindingTest(g, n);
     op := n.op;
     if (op == scanner.Kind.AndAnd || op == scanner.Kind.OrOr) return genLogical(g, n, t);
     if (op == scanner.Kind.EqEq || op == scanner.Kind.NotEq) {
+        // Variant selector comparison tests tag only without constructing/evaluating payload (§6.10).
+        sa := isSelectorNode(n.a);
+        sb := isSelectorNode(n.b);
+        if (sa || sb) {
+            at := typeOf(g, n.a); bt := typeOf(g, n.b);
+            ua := under(at); ub := under(bt);
+            if (sa && sb) {
+                eq := n.a.ival == n.b.ival;
+                if (op == scanner.Kind.NotEq) eq = !eq;
+                return mkV(eq ? "true" : "false", check.TBool());
+            }
+            if (sa && ub.kind == ast.TK.Enum) {
+                v := genExpr(g, n.b);
+                tg := tagOf(g, v);
+                r := tmp(g); emit(g, r + " = icmp " + (op == scanner.Kind.EqEq ? "eq" : "ne") + " i64 " + tg + ", " + itoa(n.a.ival));
+                return mkV(r, check.TBool());
+            }
+            if (sb && ua.kind == ast.TK.Enum) {
+                v := genExpr(g, n.a);
+                tg := tagOf(g, v);
+                r := tmp(g); emit(g, r + " = icmp " + (op == scanner.Kind.EqEq ? "eq" : "ne") + " i64 " + tg + ", " + itoa(n.b.ival));
+                return mkV(r, check.TBool());
+            }
+            if (sa && ub.kind == ast.TK.Family && ua.kind == ast.TK.Enum) {
+                v := genExpr(g, n.b);
+                return mkV(familyTagEq(g, v, n.a.ival, at, op == scanner.Kind.NotEq), check.TBool());
+            }
+            if (sb && ua.kind == ast.TK.Family && ub.kind == ast.TK.Enum) {
+                v := genExpr(g, n.a);
+                return mkV(familyTagEq(g, v, n.b.ival, bt, op == scanner.Kind.NotEq), check.TBool());
+            }
+        }
         fa := isFamilySelector(g, n.a);
         fb := isFamilySelector(g, n.b);
         if (fa || fb) {
@@ -205,6 +238,41 @@ func genBinary(g *Gen, n *ast.Node, t *ast.Type) V {
             }
             return mkV(r, check.TBool());
         }
+    }
+    if (op == scanner.Kind.Plus && (under(t).kind == ast.TK.Dyn || under(t).kind == ast.TK.Array)) {
+        elem := under(t).elem;
+        ue := under(elem);
+        if (check.IsOptional(ue) && len(ue.args) == 1) ue = under(ue.args[0]);
+        elemIsView := ue.kind == ast.TK.Ptr || (ue.kind == ast.TK.Buffer && !nilT(ue.elem) && ue.len < 0);
+        at := typeOf(g, n.a);
+        bt := typeOf(g, n.b);
+        aArr := n.ival == 1 || n.ival == 2 ? true : (n.ival == 3 ? false : isArraySide(g, at, t));
+        bArr := n.ival == 1 || n.ival == 3 ? true : (n.ival == 2 ? false : isArraySide(g, bt, t));
+        au0 := under(at);
+        bu0 := under(bt);
+        aArrDecay := aArr && elemIsView && (au0.kind == ast.TK.Array || au0.kind == ast.TK.Dyn) && isSizedBuffer(au0.elem);
+        bArrDecay := bArr && elemIsView && (bu0.kind == ast.TK.Array || bu0.kind == ast.TK.Dyn) && isSizedBuffer(bu0.elem);
+        a := aArr ? (aArrDecay && isLvalue(g, n.a) ? load(g, at, addrOf(g, n.a)) : genExpr(g, n.a)) : genForConv(g, n.a, elem);
+        if (aArrDecay && !pureExpr(n.b)) {
+            slot := alloca(g, check.DynOf(elem));
+            emit(g, "store ptr null, ptr " + slot);
+            uSlot := registerUnwindSlot(g, slot, check.DynOf(elem));
+            appendSide(g, slot, a, true, elem);
+            b := bArr ? (bArrDecay && isLvalue(g, n.b) ? load(g, bt, addrOf(g, n.b)) : genExpr(g, n.b)) : genForConv(g, n.b, elem);
+            appendSide(g, slot, b, bArr, elem);
+            homCheckSlot(g, t, slot, "0", "9223372036854775807");
+            clearUnwindSlot(g, uSlot);
+            return finishConcat(g, slot, t);
+        }
+        aDecay := !aArr && elemIsView && isSizedBuffer(a.t);
+        if (!aDecay && (isAgg(a.t) || owned(g, a.t)) && !a.fresh && !pureExpr(n.b)) a = copyV(g, a);
+        b := bArr ? (bArrDecay && isLvalue(g, n.b) ? load(g, bt, addrOf(g, n.b)) : genExpr(g, n.b)) : genForConv(g, n.b, elem);
+        if (n.ival == 1 || n.ival == 2 || n.ival == 3) {
+            aW := !nilT(n.a.widenTarget) ? sub(g, n.a.widenTarget) : zero(*ast.Type);
+            bW := !nilT(n.b.widenTarget) ? sub(g, n.b.widenTarget) : zero(*ast.Type);
+            return concatValuesModeWiden(g, a, b, t, aArr, bArr, n.a.optWrap, n.b.optWrap, aW, bW);
+        }
+        return binaryValues(g, n, op, a, b, t);
     }
     a := genExpr(g, n.a);
     // keep the left value stable against side effects of the right operand
@@ -237,8 +305,8 @@ func binaryValues(g *Gen, n *ast.Node, op scanner.Kind, a V, b V, t *ast.Type) V
     if (op == scanner.Kind.Plus && under(t).kind == ast.TK.String) {
         r := tmp(g);
         if (ua.kind == ast.TK.String && ub.kind == ast.TK.String) emit(g, r + " = call ptr @oc_str_concat(ptr " + a.r + ", ptr " + b.r + ")");
-        else if (ua.kind == ast.TK.String) emit(g, r + " = call ptr @oc_str_add_byte(ptr " + a.r + ", i8 " + b.r + ", i64 0)");
-        else emit(g, r + " = call ptr @oc_str_add_byte(ptr " + b.r + ", i8 " + a.r + ", i64 1)");
+        else if (ua.kind == ast.TK.String) { bv := intConv(g, b.r, b.t, check.TI8()); emit(g, r + " = call ptr @oc_str_add_byte(ptr " + a.r + ", i8 " + bv + ", i64 0)"); }
+        else { av := intConv(g, a.r, a.t, check.TI8()); emit(g, r + " = call ptr @oc_str_add_byte(ptr " + b.r + ", i8 " + av + ", i64 1)"); }
         return freshV(g, r, t);
     }
     // pointer arithmetic
@@ -323,7 +391,7 @@ func genTernary(g *Gen, n *ast.Node, t *ast.Type) V {
 // ---- equality ----
 
 func isSelectorNode(n *ast.Node) bool {
-    return n.kind == ast.NK.Member && (n.sem == ast.Sem.EnumSelector || n.sem == ast.Sem.EnumUnit || n.sem == ast.Sem.EnumFixed);
+    return (n.kind == ast.NK.Member || n.kind == ast.NK.Ident || n.kind == ast.NK.DotVariant) && (n.sem == ast.Sem.EnumSelector || n.sem == ast.Sem.EnumUnit || n.sem == ast.Sem.EnumFixed);
 }
 
 func genEquality(g *Gen, n *ast.Node, a V, b V, negate bool) string {
@@ -353,8 +421,8 @@ func equality(g *Gen, n *ast.Node, a V, b V) string {
     ua := under(a.t); ub := under(b.t);
     // enum compared with a variant selector tests only the tag
     if (!nilN(n) && n.kind == ast.NK.Binary && ua.kind == ast.TK.Enum && ub.kind == ast.TK.Enum) {
-        sa := isSelectorNode(n.a) && n.a.sem != ast.Sem.EnumFixed;
-        sb := isSelectorNode(n.b) && n.b.sem != ast.Sem.EnumFixed;
+        sa := isSelectorNode(n.a) && !n.a.optWrap;
+        sb := isSelectorNode(n.b) && !n.b.optWrap;
         if (sa || sb) {
             ta := tagOf(g, a); tb := tagOf(g, b);
             r := tmp(g); emit(g, r + " = icmp eq i64 " + ta + ", " + tb);
@@ -362,7 +430,7 @@ func equality(g *Gen, n *ast.Node, a V, b V) string {
         }
     }
     // boxed enum family compared with a concrete enum variant selector tests dynamic type and tag
-    if (!nilN(n) && n.kind == ast.NK.Binary && ((ua.kind == ast.TK.Family && ub.kind == ast.TK.Enum && isSelectorNode(n.b) && n.b.sem != ast.Sem.EnumFixed) || (ub.kind == ast.TK.Family && ua.kind == ast.TK.Enum && isSelectorNode(n.a) && n.a.sem != ast.Sem.EnumFixed))) {
+    if (!nilN(n) && n.kind == ast.NK.Binary && ((ua.kind == ast.TK.Family && ub.kind == ast.TK.Enum && isSelectorNode(n.b)) || (ub.kind == ast.TK.Family && ua.kind == ast.TK.Enum && isSelectorNode(n.a)))) {
         fam := ua.kind == ast.TK.Family ? a : b;
         sel := ua.kind == ast.TK.Family ? n.b : n.a;
         selTy := ua.kind == ast.TK.Family ? b.t : a.t;
@@ -448,8 +516,13 @@ func isArraySide(g *Gen, side *ast.Type, result *ast.Type) bool {
 
 // appendSide appends an operand (its elements, or itself) to the array at slot.
 func appendSide(g *Gen, slot string, v V, isArray bool, elem *ast.Type) {
+    appendSideWiden(g, slot, v, isArray, elem, zero(*ast.Type));
+}
+
+func appendSideWiden(g *Gen, slot string, v V, isArray bool, elem *ast.Type, elemWiden *ast.Type) {
     es := sizeOf(g, elem);
     if (!isArray) {
+        if (!nilT(elemWiden)) v = conv(g, v, elemWiden);
         e := copyV(g, conv(g, v, elem));
         dst := tmp(g);
         emitArrPush(g, dst, slot, elem);
@@ -459,7 +532,7 @@ func appendSide(g *Gen, slot string, v V, isArray bool, elem *ast.Type) {
     su := under(v.t);
     data := arrayDataPtr(g, v);
     n := collectionLen(g, v);
-    if (check.Identical(su.elem, elem)) {
+    if (check.Identical(su.elem, elem) && nilT(elemWiden)) {
         cur := tmp(g); emit(g, cur + " = load ptr, ptr " + slot);
         l := tmp(g); emit(g, l + " = call i64 @oc_arr_len(ptr " + cur + ")");
         emit(g, "call void @oc_arr_insert_from(ptr " + slot + ", i64 " + l + ", ptr " + data + ", i64 " + n + ", ptr " + desc(g, elem) + ", i64 0)");
@@ -474,7 +547,9 @@ func appendSide(g *Gen, slot string, v V, isArray bool, elem *ast.Type) {
     c := tmp(g); emit(g, c + " = icmp slt i64 " + i + ", " + n);
     condBr(g, c, body, done);
     label(g, body);
-    ev := copyV(g, conv(g, load(g, su.elem, gepDyn(g, data, i, sizeOf(g, su.elem))), elem));
+    rawEv := load(g, su.elem, gepDyn(g, data, i, sizeOf(g, su.elem)));
+    if (!nilT(elemWiden)) rawEv = conv(g, rawEv, elemWiden);
+    ev := copyV(g, conv(g, rawEv, elem));
     dst := tmp(g);
     emitArrPush(g, dst, slot, elem);
     store(g, elem, dst, ev);
@@ -484,14 +559,9 @@ func appendSide(g *Gen, slot string, v V, isArray bool, elem *ast.Type) {
     label(g, done);
 }
 
-func concatValues(g *Gen, a V, b V, t *ast.Type) V {
+func finishConcat(g *Gen, slot string, t *ast.Type) V {
     u := under(t);
     elem := u.elem;
-    slot := alloca(g, check.DynOf(elem));
-    emit(g, "store ptr null, ptr " + slot);
-    appendSide(g, slot, a, isArraySide(g, a.t, t), elem);
-    appendSide(g, slot, b, isArraySide(g, b.t, t), elem);
-    homCheckSlot(g, t, slot, "0", "9223372036854775807");
     r := tmp(g); emit(g, r + " = load ptr, ptr " + slot);
     if (u.kind == ast.TK.Dyn) return freshV(g, r, t);
     freshV(g, r, check.DynOf(elem));
@@ -507,11 +577,49 @@ func concatValues(g *Gen, a V, b V, t *ast.Type) V {
     return freshV(g, blk, t);
 }
 
+func concatValues(g *Gen, a V, b V, t *ast.Type) V {
+    return concatValuesMode(g, a, b, t, isArraySide(g, a.t, t), isArraySide(g, b.t, t), false, false);
+}
+
+func concatValuesMode(g *Gen, a V, b V, t *ast.Type, aArr bool, bArr bool, aWrap bool, bWrap bool) V {
+    return concatValuesModeWiden(g, a, b, t, aArr, bArr, aWrap, bWrap, zero(*ast.Type), zero(*ast.Type));
+}
+
+func concatValuesModeWiden(g *Gen, a V, b V, t *ast.Type, aArr bool, bArr bool, aWrap bool, bWrap bool, aWiden *ast.Type, bWiden *ast.Type) V {
+    u := under(t);
+    elem := u.elem;
+    slot := alloca(g, check.DynOf(elem));
+    emit(g, "store ptr null, ptr " + slot);
+    av := aArr ? a : convOptWiden(g, a, elem, aWrap, aWiden);
+    bv := bArr ? b : convOptWiden(g, b, elem, bWrap, bWiden);
+    appendSideWiden(g, slot, av, aArr, elem, aArr ? aWiden : zero(*ast.Type));
+    appendSideWiden(g, slot, bv, bArr, elem, bArr ? bWiden : zero(*ast.Type));
+    homCheckSlot(g, t, slot, "0", "9223372036854775807");
+    return finishConcat(g, slot, t);
+}
+
 // ---- boxed type-list operations: dispatch over concrete term pairs ----
 
 struct TermEntry { ty *ast.Type; tilde bool; }
 
-func typeList(u *ast.Type) bool { return u.kind == ast.TK.Union || (u.kind == ast.TK.Interface && len(u.terms) > 0); }
+func isMethodOnlyIface(u *ast.Type) bool {
+    seen: map[int]bool;
+    for (!nilT(u) && u.kind == ast.TK.Interface) {
+        k := u -> int;
+        v, ok := seen[k];
+        if (ok && v) return false;
+        seen[k] = true;
+        if (len(u.terms) == 0) return true;
+        if (len(u.terms) == 1 && (len(u.tilde) == 0 || !u.tilde[0]) && u.terms[0].kind == ast.TK.Interface) {
+            u = u.terms[0];
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
+func typeList(u *ast.Type) bool { return u.kind == ast.TK.Union || (u.kind == ast.TK.Interface && len(u.terms) > 0 && !isMethodOnlyIface(u)); }
 
 func flatUnionTerms(g *Gen, t *ast.Type) []TermEntry {
     out := make([]TermEntry);
@@ -578,6 +686,10 @@ func unionBinary(g *Gen, n *ast.Node, op scanner.Kind, a V, b V, t *ast.Type) V 
             if (isCmp(op)) rt = check.TBool();
             else if (under(x).kind == ast.TK.Array) rt = check.ArrayConcatType(under(x), under(y));
             else if (under(x).kind == ast.TK.String || under(x).kind == ast.TK.Dyn) rt = x;
+            else if (op == scanner.Kind.Minus && under(x).kind == ast.TK.Ptr && under(y).kind == ast.TK.Ptr) rt = check.TInt();
+            else if (under(x).kind == ast.TK.Ptr && under(y).kind == ast.TK.Int) rt = x;
+            else if (under(y).kind == ast.TK.Ptr && under(x).kind == ast.TK.Int) rt = y;
+            else if (check.IsComplex(x) || check.IsComplex(y)) rt = check.IsComplex(x) ? x : y;
             else rt = g.c.NumericResult(x, y);
             res := binaryValues(g, n, op, av, bv, rt);
             store(g, t, slot, conv(g, res, t));
@@ -592,6 +704,24 @@ func unionBinary(g *Gen, n *ast.Node, op scanner.Kind, a V, b V, t *ast.Type) V 
     return value;
 }
 
+func pureTypeLensWalk(t *ast.Type, depth int) bool {
+    if (nilT(t)) return true;
+    if (depth > 16) return false;
+    u := check.Underlying(t);
+    if (u.kind == ast.TK.Array || u.kind == ast.TK.Buffer) {
+        if (!nilN(u.lenNode) && !pureExpr(u.lenNode)) return false;
+        return pureTypeLensWalk(u.elem, depth + 1);
+    }
+    if (u.kind == ast.TK.Struct && !nilS(u.sym)) {
+        for (_, f := range u.sym.fields) {
+            if (!f.valueParam && !pureTypeLensWalk(f.ty, depth + 1)) return false;
+        }
+    }
+    return true;
+}
+
+func pureTypeLens(t *ast.Type) bool { return pureTypeLensWalk(t, 0); }
+
 // pureExpr: expressions that cannot mutate storage when evaluated.
 func pureExpr(n *ast.Node) bool {
     switch (n.kind) {
@@ -601,18 +731,35 @@ func pureExpr(n *ast.Node) bool {
     case ast.NK.Binary: return pureExpr(n.a) && pureExpr(n.b);
     case ast.NK.Index: return pureExpr(n.a) && pureExpr(n.b);
     case ast.NK.Composite:
+        if (!pureTypeLens(n.ty)) return false;
         for (_, e := range n.list) { if (!pureExpr(e.b) || (!nilN(e.a) && !pureExpr(e.a))) return false; }
         return true;
-    case ast.NK.Cast: return pureExpr(n.a);
+    case ast.NK.Cast: return pureExpr(n.a) && pureTypeLens(n.ty);
     }
     return false;
 }
 
 // rootSym is the variable at the root of an lvalue path (a.b[i].c -> a).
-func rootSym(n *ast.Node) *ast.Symbol {
+// Crossing a pointer auto-deref or pointer/unsized-buffer index (using the
+// substituted type) stops and returns nil, since the accessed storage lives in
+// the pointee rather than the local.
+func rootSym(g *Gen, n *ast.Node) *ast.Symbol {
     for (!nilN(n)) {
         if (n.kind == ast.NK.Ident) return n.sym;
-        if (n.kind == ast.NK.Member || n.kind == ast.NK.Index) { n = n.a; continue; }
+        if (n.kind == ast.NK.Member) {
+            if (!nilN(n.a) && !nilT(n.a.ty)) {
+                u := under(sub(g, n.a.ty));
+                if (u.kind == ast.TK.Ptr || u.kind == ast.TK.Param) return zero(*ast.Symbol);
+            }
+            n = n.a; continue;
+        }
+        if (n.kind == ast.NK.Index) {
+            if (!nilN(n.a) && !nilT(n.a.ty)) {
+                u := under(sub(g, n.a.ty));
+                if (u.kind == ast.TK.Ptr || (u.kind == ast.TK.Buffer && u.len <= 0) || u.kind == ast.TK.Param) return zero(*ast.Symbol);
+            }
+            n = n.a; continue;
+        }
         break;
     }
     return zero(*ast.Symbol);
@@ -641,20 +788,25 @@ func isWriteTarget(n *ast.Node) bool {
 // mayMutate reports whether evaluating e can change the variable rooted at s:
 // conservatively treats calls, multi-assignments, pointer/index writes, and
 // address-of / assignments on s as potentially mutating.
-func mayMutate(e *ast.Node, s *ast.Symbol) bool {
-    if (nilN(e) || nilS(s)) return false;
+func mayMutate(g *Gen, e *ast.Node, s *ast.Symbol) bool {
+    if (nilN(e)) return false;
+    if (nilS(s)) return !pureExpr(e);
     if (e.kind == ast.NK.FuncLit) return false;
     if (e.kind == ast.NK.MultiAssign) return true;
+    if (e.kind == ast.NK.Composite && !nilT(e.ty) && !pureTypeLens(sub(g, e.ty))) return true;
+    if (e.kind == ast.NK.Cast && !nilT(e.ty) && !pureTypeLens(sub(g, e.ty))) return true;
     if (e.kind == ast.NK.Call) {
-        u := check.Underlying(s.ty);
-        if (s.global || s.captured || s.addressTaken || rootSym(e.a) == s || u.kind == ast.TK.Ptr || u.kind == ast.TK.Buffer) return true;
+        u := under(sub(g, s.ty));
+        _, addressed := g.fn.addressed[s.id];
+        if (s.global || s.captured || s.addressTaken || addressed || rootSym(g, e.a) == s || u.kind == ast.TK.Ptr || u.kind == ast.TK.Buffer || u.kind == ast.TK.Dyn || u.kind == ast.TK.Map || u.kind == ast.TK.Param || (u.kind == ast.TK.Array && u.len < 0)) return true;
+        for (_, a := range e.list) { if (rootSym(g, a) == s) return true; }
     }
-    if (e.kind == ast.NK.Unary && e.op == scanner.Kind.Amp && rootSym(e.a) == s) return true;
+    if (e.kind == ast.NK.Unary && e.op == scanner.Kind.Amp && rootSym(g, e.a) == s) return true;
     if (e.kind == ast.NK.Assign || e.kind == ast.NK.PostInc || (e.kind == ast.NK.Unary && (e.op == scanner.Kind.PlusPlus || e.op == scanner.Kind.MinusMinus))) {
-        if (rootSym(e.a) == s || isWriteTarget(e.a)) return true;
+        if (rootSym(g, e.a) == s || isWriteTarget(e.a)) return true;
     }
-    if (mayMutate(e.a, s) || mayMutate(e.b, s) || mayMutate(e.c, s) || mayMutate(e.d, s)) return true;
-    for (_, x := range e.list) { if (mayMutate(x, s)) return true; }
-    for (_, x := range e.list2) { if (mayMutate(x, s)) return true; }
+    if (mayMutate(g, e.a, s) || mayMutate(g, e.b, s) || mayMutate(g, e.c, s) || mayMutate(g, e.d, s)) return true;
+    for (_, x := range e.list) { if (mayMutate(g, x, s)) return true; }
+    for (_, x := range e.list2) { if (mayMutate(g, x, s)) return true; }
     return false;
 }
