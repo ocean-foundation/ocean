@@ -19,6 +19,60 @@ Use separate commits for each change rather than bundling a lot of changes in on
 
 Read about the repository layout and more at [ocean-lang.dev/docs/contribute/compiler](https://ocean-lang.dev/docs/contribute/compiler).
 
+## Language Feature Stability
+
+- $\color{#2ea043}\text{Stable}$ — Fully stable
+- $\color{#d29922}\text{Subject to change}$ — Possibly subject to future change
+- $\color{#da3633}\text{Planned to change}$ — Already planned to be changed
+
+| Category | Feature | Status |
+| --- | --- | --- |
+| **Packages, Modules & Visibility** | Packages & `import` (aliases, dot/blank imports) | $\color{#2ea043}\text{Stable}$ |
+| | `use` declarations | $\color{#2ea043}\text{Stable}$ |
+| | Modules (`ocean.mod`, `ocean.sum`, `link`) | $\color{#d29922}\text{Subject to change}$ |
+| | Visibility (`@export`, `@private`, capitalization defaults) | $\color{#2ea043}\text{Stable}$ |
+| | Conditional compilation (`@target`) | $\color{#d29922}\text{Subject to change}$ |
+| **Declarations, Variables & Constants** | Variables (`name: T`, `:=` inference, multi-assignment) | $\color{#2ea043}\text{Stable}$ |
+| | `const` globals & read-only pointers/buffers (`*const T`, `buffer<const T>`) | $\color{#2ea043}\text{Stable}$ |
+| | Type declarations (`type Name T;` and aliases `type Alias = T;`) | $\color{#2ea043}\text{Stable}$ |
+| **Primitive & Numeric Types** | Standard numeric types (`int`/`i64`–`i8`, `uint`/`u64`–`u8`, `float`/`f64`, `f32`, `f16`, `bf16`, `f80`, `f128`, `bool`) | $\color{#2ea043}\text{Stable}$ |
+| | Parameterized integers (`varint(n)`, `varuint(n)`) | $\color{#2ea043}\text{Stable}$ |
+| | Complex numbers (`complex<T>`, `complex64`, `complex128`) | $\color{#2ea043}\text{Stable}$ |
+| | Strings (`string`, indexing, slicing, concatenation) | $\color{#2ea043}\text{Stable}$ |
+| | Explicit casts (`x -> T`) & implicit numeric conversions | $\color{#2ea043}\text{Stable}$ |
+| **Compound & Collection Types** | Pointers (`*T`, `new`, `free`, `&`, `*`) | $\color{#2ea043}\text{Stable}$ |
+| | Fixed arrays (`[N]T`, `[n]T`, `array<T>`, `[...]T{...}`) | $\color{#2ea043}\text{Stable}$ |
+| | Dynamic arrays (`[]T`, slicing, concatenation) | $\color{#2ea043}\text{Stable}$ |
+| | Maps (`map[K]V`, `make`, `delete`) | $\color{#2ea043}\text{Stable}$ |
+| | Raw buffers (`buffer<T>`, `buffer<T, N>`, `.data` copy assignment) | $\color{#2ea043}\text{Stable}$ |
+| | Structs (named structs, composite literals, blank fields) | $\color{#2ea043}\text{Stable}$ |
+| | Bitfields (`name T : size;`) | $\color{#2ea043}\text{Stable}$ |
+| | Unions (`union`) | $\color{#2ea043}\text{Stable}$ |
+| | Anonymous structs & unions | $\color{#2ea043}\text{Stable}$ |
+| | Layout & ABI attributes (`@pack`, `@align`, `@abi`) | $\color{#2ea043}\text{Stable}$ |
+| **Enums, Interfaces & Generics** | Enums & tagged payloads (including contextual variants) | $\color{#2ea043}\text{Stable}$ |
+| | Enum unpacking (`if (e == Variant(x))` payload binding) | $\color{#d29922}\text{Subject to change}$ |
+| | `match` expressions & statements | $\color{#2ea043}\text{Stable}$ |
+| | Interfaces & `any` (`mixed []I`, type assertions, type switches) | $\color{#2ea043}\text{Stable}$ |
+| | Generics (type parameters, value parameters, constraints / type lists) | $\color{#2ea043}\text{Stable}$ |
+| | Built-in `Optional<T>`, `Result<T>`, and `Error` (including implicit optional wrapping) | $\color{#2ea043}\text{Stable}$ |
+| **Control Flow & Expressions** | `if` / `else` statements | $\color{#2ea043}\text{Stable}$ |
+| | `for` loops (C-style, while-style, `defer` do-while/do-for, `range`) | $\color{#2ea043}\text{Stable}$ |
+| | `switch` statements (value & condition) | $\color{#2ea043}\text{Stable}$ |
+| | `goto` and labels | $\color{#2ea043}\text{Stable}$ |
+| | Ternary operator (`cond ? a : b`) | $\color{#2ea043}\text{Stable}$ |
+| | `try` operator (`Optional` & `Result` propagation) | $\color{#2ea043}\text{Stable}$ |
+| | Built-in functions (`len`, `sizeof`, `zero`, `new`, `make`, `free`, `delete`) | $\color{#2ea043}\text{Stable}$ |
+| **Functions, Closures & Error Handling** | Functions (declarations, multiple/named returns, variadics) | $\color{#2ea043}\text{Stable}$ |
+| | Methods (value & pointer receivers) | $\color{#2ea043}\text{Stable}$ |
+| | Function types, function literals & closures | $\color{#2ea043}\text{Stable}$ |
+| | `defer` statements | $\color{#2ea043}\text{Stable}$ |
+| | `panic`, `recover`, `return panic`, `forward panic` | $\color{#2ea043}\text{Stable}$ |
+| **Attributes, FFI & Low-Level** | Attributes (`@...` syntax, `@inline`, `@deprecated`, etc.) | $\color{#2ea043}\text{Stable}$ |
+| | C FFI (`extern`, `extern func`, `@symbol`, `@callconv`, `@thread_local`) | $\color{#2ea043}\text{Stable}$ |
+| | Inline assembly (`asm`) | $\color{#2ea043}\text{Stable}$ |
+| | Built-in testing (`*_test.oc`, `@test`) | $\color{#2ea043}\text{Stable}$ |
+
 ## Examples
 Note: before running an Ocean program, you need an ocean.mod file in your directory next to your source files. Run `ocean mod init` to create one.
 
