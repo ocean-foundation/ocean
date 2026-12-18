@@ -22,14 +22,14 @@ Read about the repository layout and more at [ocean-lang.dev/docs/contribute/com
 ## Language Feature Stability
 
 - ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) — Fully stable
-- ![Subject to change](https://img.shields.io/badge/Subject_to_change-d29922?style=flat-square) — Possibly subject to future change
-- ![Planned to change](https://img.shields.io/badge/Planned_to_change-da3633?style=flat-square) — Already planned to be changed
+- ![Tentative](https://img.shields.io/badge/Tentative-d29922?style=flat-square) — Possibly subject to future change
+- ![Changing](https://img.shields.io/badge/Changing-da3633?style=flat-square) — Already planned to be changed
 
 | Category | Feature | Status |
 | --- | --- | --- |
 | **Packages, Modules & Visibility** | Packages & `import` (aliases, dot/blank imports) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
 | | `use` declarations | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
-| | Modules (`ocean.mod`, `ocean.sum`, `link`) | ![Subject to change](https://img.shields.io/badge/Subject_to_change-d29922?style=flat-square) |
+| | Modules (`ocean.mod`, `ocean.sum`, `link`) | ![Tentative](https://img.shields.io/badge/Tentative-d29922?style=flat-square) |
 | | Visibility (`@export`, `@private`, capitalization defaults) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
 | | Conditional compilation (`@target`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
 | **Declarations, Variables & Constants** | Variables (`name: T`, `:=` inference, multi-assignment) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
@@ -51,7 +51,7 @@ Read about the repository layout and more at [ocean-lang.dev/docs/contribute/com
 | | Anonymous structs & unions | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
 | | Layout & ABI attributes (`@pack`, `@align`, `@abi`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
 | **Enums, Interfaces & Generics** | Enums & tagged payloads (including contextual variants) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
-| | Enum unpacking (`if (e == Variant(x))` payload binding) | ![Subject to change](https://img.shields.io/badge/Subject_to_change-d29922?style=flat-square) |
+| | Enum unpacking (`if (e == Variant(x))` payload binding) | ![Tentative](https://img.shields.io/badge/Tentative-d29922?style=flat-square) |
 | | `match` expressions & statements | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
 | | Interfaces & `any` (`mixed []I`, type assertions, type switches) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
 | | Generics (type parameters, value parameters, constraints / type lists) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
