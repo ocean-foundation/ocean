@@ -51,7 +51,7 @@ Read about the repository layout and more at [ocean-lang.dev/docs/contribute/com
 | | Anonymous structs & unions | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
 | | Layout & ABI attributes (`@pack`, `@align`, `@abi`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
 | **Enums, Interfaces & Generics** | Enums & tagged payloads (including contextual variants) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
-| | Enum unpacking (`if (e == Variant(x))` payload binding) | ![Tentative](https://img.shields.io/badge/Tentative-d29922?style=flat-square) |
+| | Enum unpacking (`if (e == Variant(x))` payload binding) | ![Changing](https://img.shields.io/badge/Changing-da3633?style=flat-square) |
 | | `match` expressions & statements | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
 | | Interfaces & `any` (`mixed []I`, type assertions, type switches) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
 | | Generics (type parameters, value parameters, constraints / type lists) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
