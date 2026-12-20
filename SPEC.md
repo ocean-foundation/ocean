@@ -309,7 +309,8 @@ Consequences:
 - `x = y = 4` assigns 4 to both.
 
 ```
-UnaryExpr   = Primary | ( '-' | '!' | '~' | '*' | '&' | '++' | '--' | 'try' ) UnaryExpr .
+UnaryExpr   = Primary | TryExpr | ( '-' | '!' | '~' | '*' | '&' | '++' | '--' ) UnaryExpr .
+TryExpr     = 'try' UnaryExpr .
 Primary     = Operand { Postfix } .
 Operand     = literal | identifier | '_' | 'any' | 'null'
             | '(' Expr ')'
@@ -408,7 +409,8 @@ unary, or instantiation expression.
 ### 3.5 Statements
 
 ```
-Statement  = Block | UseDecl | VarDecl ';' | SimpleStmt ';' | IfStmt | ForStmt | SwitchStmt
+Statement  = Block | UseDecl | VarDecl ( ';' | TryElse ) | SimpleStmt ( ';' | TryElse )
+           | IfStmt | ForStmt | SwitchStmt
            | MatchStmt | ReturnStmt | 'panic' AssignExpr ';' | 'return' 'panic' AssignExpr ';'
            | 'forward' 'panic' Statement | DeferStmt | LabeledStmt
            | 'break' [ identifier ] ';' | 'continue' [ identifier ] ';'
@@ -419,6 +421,7 @@ Block      = '{' { Statement } '}' .
 SimpleStmt = Expr .
 VarDecl    = Names ':' [ Type ] [ '=' AssignExpr { ',' AssignExpr } ]
            (* at least one of Type or '=' initializer; ':=' is ':' '=' *) .
+TryElse    = 'else' [ '(' ( identifier | '_' ) ')' ] Statement .
 Names      = ( identifier | '_' ) { ',' ( identifier | '_' ) } .
 ReturnStmt = 'return' [ AssignExpr { ',' AssignExpr } ] ( ';' | before '}' ) .
 DeferStmt  = 'defer' CallExpr ';' .
@@ -437,6 +440,22 @@ LabeledStmt = identifier ':' Statement .
   variable.
 - `func` at statement start inside a function followed by `(` begins an
   expression statement (an immediately invoked literal).
+- **`TryElse` attachment.** A `TryElse` clause is valid only when the preceding
+  `VarDecl` or `SimpleStmt` has a single unparenthesized `TryExpr` as its sole
+  initializer (`Names ':' [ Type ] '=' TryExpr TryElse`), as the sole right-hand
+  side of a plain `=` or simultaneous `=` assignment (`Targets '=' TryExpr TryElse`),
+  or as a standalone `try` statement (`TryExpr TryElse`). Parenthesized forms
+  such as `(try o) else return;`, `x := (try o) else return;`, and
+  `(x = try o) else return;`, as well as chained assignments
+  `x = y = try o else return;`, are rejected. Inside `TryElse`, a `(` directly
+  following `else` always begins the optional error-binding clause
+  `'(' ( identifier | '_' ) ')'` (no valid diverging `Statement` begins with
+  `(`). No trailing semicolon is required after `TryElse` because its
+  `Statement` is already terminated by `;` or `}`. In
+  `if (cond) x := try a else return;`, `else` attaches to `try a` (no `;`
+  precedes `else`); in `if (cond) x := try a; else y();`, the `;` terminates
+  the declaration so `else` attaches to `if`. A `use` declaration is rejected
+  as the lone controlled statement of `TryElse`. See §9.12.4.
 
 Remaining statement grammars are given in §10.
 
@@ -529,7 +548,7 @@ fields, enum variants, grouping blocks, and specific type forms.
   a string literal. Every resolved source reference or callsite to a deprecated
   symbol—calls, type references, variable/constant reads or writes, address-of,
   aliases, type assertions, field accesses, keyed or positional composite
-  literals, method calls, and patterns (§10.5.1, §10.9) or extractions—emits one standard
+  literals, method calls, and patterns (§10.5.2, §10.9) or extractions—emits one standard
   compile-time warning pointing at the source use site (generic instantiations
   do not multiply warnings), including `"msg"` when provided. References inside
   the deprecated declaration's own body, inside another `@deprecated`
@@ -926,7 +945,8 @@ Unknown selectors are errors.
 
 Scopes nest: universe → package → file (imports and file-level `use`) → function →
 blocks. A block is introduced by `{…}`, and also implicitly by `if`, `for`,
-`switch`, `match`, each `case`/match arm, and each function body.
+`switch`, `match`, each `case`/match arm, each `try ... else` clause (§9.12.4),
+and each function body.
 
 - Within one scope, two declarations with the same name are an error
   ("duplicate declaration"). An inner scope may shadow outer names.
@@ -1971,12 +1991,62 @@ Field      = identifier { ',' identifier } Type .
   No payload is constructed or evaluated for the selector, even for a fixed
   variant. Two bare selectors of the same specialization compare by tag.
   Comparing two constructed or stored values compares tag and payload.
-  Different enum types or specializations are incompatible. See §10.5.1
+  Different enum types or specializations are incompatible. See §10.5.2
   for binding patterns in `if` conditions.
-- **Extraction** `e.(E.V)` produces a non-addressable extracted value copy
-  (so payload fields of an inline extraction `e.(E.V).f` are non-addressable
-  rvalues; store the extracted record in an addressable local `r := e.(E.V)`
-  when addressable storage is required):
+- **Variant extraction calls.** For any value `e` whose type after alias
+  resolution and automatic pointer dereference (following any number of `*T` or
+  `*const T` indirections; dereferencing `0x0` is undefined behavior, §13.4) is
+  a statically known concrete or parameterized enum type `E` (such as `Event`
+  or `Box<T>`, excluding unspecialized families, interfaces, and type parameters
+  even when constrained to a single enum type, matching §6.10.1), and any
+  visible variant `V` of `E` (§4.5), calling `e.V()` extracts the variant
+  payload (or tests the tag for a unit variant):
+  - `e.V()` takes no type arguments and no call arguments; referencing `e.V`
+    without `()` is a compile-time error. A `@deprecated` variant emits the
+    standard deprecation warning (§3.6).
+  - Variant extraction calls are **not** methods and do **not** satisfy
+    interface method requirements (only built-in `Result<V, E>.error()` is a
+    method and may satisfy an interface, §6.12).
+  - **Unit variant** → returns `bool` (`true` iff `e` holds `V`; never panics).
+  - **Single-field tuple or fixed variant** → returns a copy of the payload (`T`).
+  - **Multi-field tuple variant** → returns a multi-value `(T1, …, TN)`, usable
+    in all multi-result contexts: multi-value declarations (`a, b := e.V()`),
+    simultaneous assignments (`a, b = e.V()`), multi-value returns
+    (`return e.V()`), single-argument call forwarding (`g(e.V())`, §9.7), or
+    discarded in an expression statement (`e.V();`); use `_` to discard unwanted
+    bindings.
+  - **Record variant** → returns a non-addressable copy of the immutable payload
+    record (fields accessible by name, e.g. `c := e.Click(); c.x, c.y`; store
+    the extracted record in an addressable local `c := e.V()` when addressable
+    storage is required).
+  - **Wrong-variant panic.** For any non-unit variant, evaluating `e.V()`
+    outside conditional unpacking (`if`/`for`, §10.5.1, §10.6) and
+    unparenthesized `try e.V()` (§9.12) when `e` does not hold `V` behaves like
+    a callee executing `return panic` (matching `Result.error()` and `unwrap()`
+    in §6.12, §11.5): the recoverable panic is attributed to the `e.V()` call
+    site in the enclosing function `f`, runs `f`'s defers (which may
+    `recover()`), and is forwarded to `f`'s caller (skipping `f`'s defers) only
+    when lexically inside `forward panic`. Evaluate `e` once.
+  - **`defer e.V();`** is allowed as a `CallExpr` (§11.3): `e` is evaluated
+    (and dereferenced, if a pointer) and copied at defer registration like a
+    value-receiver method, any extracted payload is discarded, and a wrong
+    variant raises a recoverable panic when the deferred call executes (unit
+    variants never panic).
+  - For non-panicking conditional extraction, use `if (v := e.V())` (§10.5.1),
+    `for (v := e.V())` (§10.6), `try e.V() [else ...]` (§9.12), or `match`
+    (§10.9).
+  - Built-in `Result<V, E>.error()` (§6.12) retains its method signature and
+    exact panic message, and also participates as a variant extraction call in
+    `if`, `for`, and `try` when the receiver's type after alias resolution and
+    automatic pointer dereference (following any number of `*T` or `*const T`
+    indirections) is statically known `Result<V, E>` (excluding interfaces and
+    type parameters, even when constrained to `Result<V, E>`).
+- **Legacy extraction `e.(E.V)` (deprecated, scheduled for removal in v0.9.0).**
+  `e.(E.V)`, `e.(.V)`, and `e.(E.V{...})` emit a deprecation warning and remain
+  supported until v0.9.0; prefer `e.V()`. `e.(E.V)` produces a non-addressable
+  extracted value copy (so payload fields of an inline extraction `e.(E.V).f`
+  are non-addressable rvalues; store the extracted record in an addressable
+  local `r := e.(E.V)` when addressable storage is required):
   - tuple with one field → that field; with several → a multi-value, unpacked
     as `a, b := e.(E.V)` (use `_` to discard);
   - record → the whole payload record (immutable fields, accessible by name);
@@ -2037,7 +2107,7 @@ local declarations or `use` bindings. No search across enums is performed.
 - A value switch supplies a destination to ordinary case expressions and
   a lookup type to bare selectors (§10.7). A match subject, extraction
   operand or binding test subject supplies the lookup type for its variant
-  references (§10.9, §10.5.1). For example, `e.(.V)` is the same trapping
+  references (§10.9, §10.5.2). For example, `e.(.V)` is the same trapping
   extraction as `e.(E.V)`.
 - A ternary with an enum assignment destination passes it to both result
   branches; with an outer lookup type alone, it supplies that lookup type
@@ -2246,8 +2316,11 @@ func (o Optional<T>) unwrap() T
   `hasError()` tests the tag, including when an error payload is a null
   interface. `error()` returns that payload unchanged or, on success, executes
   `return panic "Result.error() called on a value result";`. This built-in
-  method alone shares a variant name. `Result<V, E>.error(e)` constructs a
-  variant and `r.error()` invokes the method.
+  method alone shares a variant name; `Result<V, E>.error(e)` constructs a
+  variant and `r.error()` invokes the method (and also participates as a variant
+  extraction call in `if`, `for`, and `try`, §6.10, §9.12, §10.5, §10.6). The
+  remaining variants (`r.value()`, `o.value()`, `o.none()`) are ordinary enum
+  variant extraction calls (§6.10).
 - All three result unwrapping methods return the payload on success. On
   failure `unwrap()` executes `return panic e.String();`, calling the error
   method once. A panic evaluating that call, including dispatch on a null
@@ -3639,7 +3712,7 @@ parameters:
   fixed buffer `buffer<T, N>` with an unsized or runtime-sized buffer of
   matching element type compares unequal.
 - enums: tag and payload for values, tag only against a bare variant
-  selector (§6.10). In `if`, classify binding tests first (§10.5.1).
+  selector (§6.10). In `if`, classify binding tests first (§10.5.2).
 - maps: same set of entries.
 - Ocean function values (`func`): closure identity (`extern func` values
   compare by code address above).
@@ -3927,8 +4000,10 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
   (matches homogeneous arrays), `mixed []any` (matches any array), or `mixed []I`
   (checks each element).
 - Defined types keep their identity in boxes; an alias matches its target.
-- On enums `x.(E.V)` extracts the variant payload and traps on a mismatch
-  (§6.10). Use `match` or a binding test (§10.5.1) for conditional extraction.
+- On enums, `x.(E.V)` and `x.(.V)` are **deprecated** (scheduled for removal in
+  v0.9.0; §6.10). Prefer `x.V()` for panicking extraction, or `if (v := x.V())`
+  (§10.5), `for (v := x.V())` (§10.6), `try x.V() [else ...]` (§9.12), or
+  `match` (§10.9) for conditional extraction.
 
 ### 9.9 Address-of and dereference
 
@@ -4040,25 +4115,42 @@ returns on absence before allocating `xs`. In a function returning
 `Optional<[]int>`, `return [try n]int;` returns `none` on absence and
 wraps the newly allocated dynamic array on success.
 
-The operand must independently yield one value of the built-in
-`Optional<T>` or `Result<V, E>` after alias resolution.
-A lookalike enum, a family, an interface containing a boxed result, and a
-multiple-result call are invalid. Never infer a wrapper from the expected
-payload type or insert one around the operand.
+The operand must be one of:
 
-Evaluate the operand once. On `value`, yield the payload by value (§12),
-of type `T` or `V` respectively. On failure, the following rules determine
+1. An **unparenthesized** enum variant extraction call `e.V()` (§6.10, including
+   built-in `r.error()` on `Result<V, E>`). Enclosing the call in parentheses
+   (`try (e.V())`) evaluates `e.V()` as an ordinary panicking extraction first
+   and then applies `try` to its result. Thus for
+   `enum W { Opt(Optional<int>), Empty }`, `try w.Opt()` attempts to unpack
+   `.Opt` (yielding `Optional<int>` on match), whereas `try (w.Opt())` panics on
+   `.Empty` and unwraps the inner `Optional<int>`.
+2. An expression independently yielding one value of the built-in
+   `Optional<T>` or `Result<V, E>` after alias resolution.
+
+A lookalike enum (without a `.V()` call), a family, an interface containing a
+boxed result, and a multiple-result non-variant call are invalid. Never infer a
+wrapper from the expected payload type or insert one around the operand.
+
+Evaluate the operand once (for `e.V()`, evaluate the receiver `e` once). On
+success (`value` for `Optional`/`Result`, or matching tag `V` for `e.V()`),
+yield the payload by value (§12)—of type `T`, `V`, or the variant's extracted
+type respectively (`bool` `true` for a unit variant; a multi-value `(T1, …, TN)`
+for a multi-field tuple variant, usable in all multi-result contexts—`VarDecl`,
+simultaneous assignment, `return try e.V()`, single-argument call forwarding
+`g(try e.V())` per §9.7—or discarded in a standalone `try e.V();` or
+`try e.V() else ...` statement). On failure, if an `else`
+clause is attached (§9.12.4) execute it; otherwise the following rules determine
 an ordinary early return from that function. Validate them statically even
 for a constant success, an unevaluated operand of `sizeof` or an unreachable
 branch. In generic code the rules must hold for every admitted substitution.
 
-#### 9.12.1 Optional absence
+#### 9.12.1 Optional absence and enum variant mismatch
 
-For `none`, apply the first matching row. The optional's element type in
-the signature need not be the operand's element type. Use the signature
-as declared (§6.15). A single named result `(r T)` preserves `r` even
-when instantiated with `T = Optional<int>`. A declared `(r Optional<T>)`
-instead returns `.none`.
+For `Optional` `none` or a wrong-variant `e.V()` (without an `else` clause),
+apply the first matching row. The optional's element type in the signature need
+not be the operand's element type. Use the signature as declared (§6.15). A
+single named result `(r T)` preserves `r` even when instantiated with
+`T = Optional<int>`. A declared `(r Optional<T>)` instead returns `.none`.
 
 | Enclosing results | Effect |
 |---|---|
@@ -4076,6 +4168,11 @@ func lookup(n Optional<int>) (value int, found bool) {
     value = -1;
     value = try n;
     return value, true;
+}
+
+func area(e WebEvent) Optional<int> {
+    w, h, _ := try e.Resize();
+    return w * h;
 }
 ```
 
@@ -4119,7 +4216,7 @@ an assertion and is also invalid.
 
 #### 9.12.3 Control flow
 
-Only an evaluated `try` can return (§9.1). Failure abandons the surrounding
+Only an evaluated `try` can fail (§9.1). Failure abandons the surrounding
 expression and statement. Earlier side effects remain, later operands are
 skipped, and no pending store, call or defer registration waiting on that
 value takes place. This includes failure in a target expression of a
@@ -4127,11 +4224,84 @@ simultaneous assignment (§10.2). Return expressions and initializer lists
 evaluate and convert left to right (§9.1). Finish all explicit result
 expressions and their conversions before assigning any named result slots.
 
-Apply normal return-value copying, registered defers (including changes
-to named results), and scope cleanup (§10.10, §11.3, §12). The return is
-neither a panic nor a trap. It does not initiate unwinding via `panic` or
-activate `forward panic`. Reachability analysis retains a success path
-past `try` itself.
+For `try` without `else`, apply normal return-value copying, registered defers
+(including changes to named results), and scope cleanup (§10.10, §11.3, §12).
+The failure is neither a panic nor a trap; it does not initiate unwinding via
+`panic` or activate `forward panic`. Reachability analysis retains a success
+path past `try` (and past `try ... else`) itself.
+
+#### 9.12.4 `try ... else`
+
+```
+TryElse = 'else' [ '(' ( identifier | '_' ) ')' ] Statement .
+```
+
+A `TryElse` clause may attach to a `try` expression that is:
+
+- the sole initializer of a local variable declaration
+  (`Names ':' [ Type ] '=' TryExpr TryElse`),
+- the sole right-hand side of a plain `=` or simultaneous `=` assignment
+  (`Targets '=' TryExpr TryElse`), or
+- a standalone expression statement (`TryExpr TryElse`).
+
+It is not allowed on compound assignments (`+=`, etc.), in multi-value
+expression lists (`a, b := 1, try x else return;`), inside subexpressions, in
+`if`/`for`/`switch` headers, in `defer` or `return`, in `sizeof`, in runtime
+array/buffer lengths, or outside a function body.
+
+```ocean
+c := try event.Click() else return 0;
+w, h, _ := try event.Resize() else {
+    log("unexpected");
+    return 0;
+}
+n := try parseCount(text) else (err) {
+    log(err);
+    return -1;
+}
+```
+
+- **No enclosing-signature restriction.** When `TryElse` is present, the
+  enclosing function's return signature is unconstrained for the top-level
+  `try` to which `TryElse` attaches (the rules of §9.12.1 and §9.12.2 do not
+  apply to that `try`). Any nested `try` without `else` inside the operand
+  (`try f(try o) else return;`, `try try r else (err) { return; }`),
+  assignment target (`a[try o] = try p else return;`), or `else` body still
+  executes an ordinary early return under §9.12.1–§9.12.2 and still constrains
+  the enclosing function's return signature, never jumping to the outer `else`.
+- **Optional error binding `( identifier | '_' )`.** Permitted **only** when
+  the `try` operand is a direct `Result<V, E>` expression (not `Optional<T>`,
+  and not an enum variant extraction call `e.V()`, including `r.value()` or
+  `r.error()`). The `else` clause introduces an implicit scope (§5.1) enclosing
+  its `Statement`; a named binding declares a fresh local of type `E` in that
+  scope (so an inner `{ ... }` block may shadow it), initialized by copying the
+  failed `Result`'s error payload (§12) and released when leaving the `else`
+  clause. `_` discards the error payload without introducing a name.
+- **Divergence requirement.** Control must not be able to reach the end of the
+  `else` `Statement`—checked by the same structural reachability rules as
+  §10.10, except that `break`, `continue`, and `goto` count as diverging only
+  when their target lies **outside** the `else` `Statement`. Thus a `break`
+  targeting a loop, `switch`, or `match` nested inside `else` is non-diverging,
+  and a `goto` to a label declared inside `else` is treated as non-diverging
+  (so `else { goto L; L: return; }` diverges because the block ends in
+  `return;`, whereas `else { goto L; L: ; }` and backward-`goto` loops such as
+  `else { L: goto L; }` are rejected). `break` and `continue` targeting outside
+  `else` target the enclosing loop, `switch`, or `match` normally and
+  participate in enclosing loop reachability (§10.10).
+- **Scope, `goto`, and evaluation order.** On failure, any temporary owned
+  storage of the failed operand (other than a bound `Result` error value) is
+  released before or upon leaving `else`. In a `VarDecl`, the declared
+  variables are **not** initialized on failure and are **not** in scope inside
+  the `else` statement (outer names remain visible there); for §10.11's
+  jump-over-declaration rule, those variables count as declared **after**
+  `TryElse`, so a `goto` inside a `VarDecl`'s `TryElse` cannot jump forward to
+  a label in the same block where those variables are in scope (only backward
+  before the `VarDecl`, or to an enclosing block where they are not in scope).
+  `goto` cannot jump into a `TryElse` statement (§10.11). In a plain or
+  simultaneous assignment, no store occurs on failure; target evaluation order
+  follows §10.2 (in single assignment `a[i()] = try o else return;`, `i()` runs
+  before `try o`; in simultaneous assignment `a[i()], b = try e.V() else return;`,
+  `try e.V()` runs in Phase 1 before `i()`).
 
 ---
 
@@ -4235,14 +4405,68 @@ before `src`; its current storage and `len(arr)` are obtained after evaluating
 ### 10.5 `if`
 
 ```
-IfStmt = 'if' '(' [ SimpleStmtOrDecl ';' ] Expr ')' Statement [ 'else' Statement ] .
+IfStmt     = 'if' '(' ( SimpleStmtOrDecl ';' Expr
+                      | UnpackDecl [ ';' Expr ]
+                      | Expr ) ')' Statement [ 'else' Statement ] .
+UnpackDecl = Names ':' [ Type ] '=' EnumExtractCall .
 ```
 
-Parentheses are required. The condition must be `bool` and may include
-binding tests (§10.5.1). The optional initializer's declarations are scoped
-to the whole `if`/`else`. `else` binds to the nearest `if`.
+Parentheses are required. The condition (when present) must be `bool` and may
+include legacy binding tests (§10.5.2). For an ordinary `SimpleStmtOrDecl ';'
+Expr`, the initializer's declarations are scoped to the whole `if`/`else`.
+`else` binds to the nearest `if`.
 
-#### 10.5.1 Binding enum payloads with `==`
+#### 10.5.1 Conditional enum unpacking in `if`
+
+When an `if` header begins with a variable declaration (`Names ':' [ Type ] '='
+Expr`) whose sole right-hand side is an **unparenthesized** non-unit enum
+variant extraction call `e.V()` (§6.10, including `r.error()` on `Result<V, E>`),
+the `if` performs a non-panicking conditional unpack, with or without a trailing
+`; Expr` guard condition:
+
+```ocean
+if (c := event.Click()) {
+    return c.x + c.y;
+}
+if (w, h, _ := event.Resize(); h > 0) {
+    return w;
+}
+if (err := res.error()) {
+    log(err);
+}
+```
+
+- A unit variant without `; Expr` (`if (b := event.Close())`) is a
+  compile-time error; use `if (event.Close())` directly (§6.10). With `; Expr`
+  (`if (b := event.Close(); b)`), it is an ordinary `SimpleStmtOrDecl ';' Expr`
+  (not `UnpackDecl`), so `event.Close()` evaluates normally to `bool` and `b`
+  is scoped to both `if` and `else`.
+- A variable declaration without `; Expr` whose right-hand side is not an
+  unparenthesized non-unit enum variant extraction call (such as `if (x := 1)`)
+  is a compile-time error.
+- Parenthesizing the call (`if (c := (event.Click()); c.x > 0)`) disables
+  conditional unpacking and evaluates `event.Click()` as an ordinary panicking
+  initializer (and is rejected without `; Expr`).
+- **Evaluation and cleanup.** Evaluate `e` once. If `e` does not hold `V`,
+  release any temporary owned storage of `e` without extracting or panicking,
+  skip any `; Expr` guard and the true branch, and execute the `else` branch if
+  present. If `e` holds `V`, copy and convert the payload into the declared
+  bindings (applying ordinary `VarDecl` type/assignability rules, §5.3, §7.2)
+  and release any temporary owned storage of `e` (including discarded `_` tuple
+  fields) immediately before evaluating any `; Expr` guard or entering the true
+  branch. If the guard is `false`, leave the binding scope (releasing owned
+  bindings) before entering `else`.
+- **Scope.** Unlike an ordinary `if` initializer, `UnpackDecl` bindings are
+  scoped only to the optional `; Expr` guard and the true branch—never to the
+  `else` branch or enclosing scope. A conditional enum unpack `if` is never
+  treated as unconditionally `true` by reachability analysis even when its guard
+  is literal `true` (§10.10).
+
+#### 10.5.2 Binding enum payloads with `==` (deprecated, scheduled for removal in v0.9.0)
+
+> **Deprecated:** Binding enum payloads with `==` in `if` conditions emits a
+> deprecation warning and is scheduled for removal in **v0.9.0**. Use
+> `if (v := e.V())` (§10.5.1) or `match` (§10.9) instead.
 
 In an `if` condition, a positive equality test can introduce bindings
 using the same payload patterns as `match` (§10.9.1).
@@ -4324,11 +4548,29 @@ func horizontal(event WebEvent) int {
 ```
 ForStmt   = 'for' '(' ForHeader ')' Statement .
 ForHeader = [ Init ] ';' [ 'defer' ] [ Expr ] ';' [ Expr ]     (* three-clause *)
+          | UnpackDecl [ ';' Expr ]                            (* conditional enum unpack *)
           | Expr                                               (* condition only *)
           | 'defer' Expr                                       (* do-while *)
           | Names ':' '=' 'range' Expr .                       (* 1 or 2 names *)
 ```
 
+- **Conditional enum unpack** (`for (v := e.V())` or
+  `for (w, h, _ := e.V(); cond)`): uses the same `UnpackDecl` rules as §10.5.1
+  (sole RHS is an unparenthesized non-unit enum variant extraction call; unit
+  variants and non-variant declarations without a third clause are compile-time
+  errors; `defer` is not permitted in this form). Before each iteration, `e` is
+  evaluated once; if its tag does not match `V`, any temporary owned storage of
+  `e` is released and the loop terminates. On a match, fresh per-iteration
+  storage is allocated for the bindings (closures capture per-iteration
+  variables, just like range bindings and loop-body locals), initialized from
+  the payload, and any temporary owned storage of `e` (including discarded `_`
+  tuple fields) is released immediately before evaluating any `; Expr` guard or
+  entering the body. If the guard is `false`, the bindings are released and the
+  loop terminates. Otherwise the body runs, and on normal completion or
+  `continue` the bindings are released before the next iteration.
+  Unit-variant loops use the ordinary condition-only form (`for (e.Close())`).
+  A conditional enum unpack loop is never treated as an infinite loop by
+  reachability analysis (§10.10).
 - Three-clause: `Init` runs once; the condition (absent = `true`) is checked
   before each iteration; the post expression runs after each iteration
   (including after `continue`).
@@ -4445,7 +4687,7 @@ when `Color` names the enum.
 - The spellings `true` and `false` cannot be binding names in a payload
   pattern, even when shadowed. Fields of those names require aliases.
   In a match arm `.value(false)` is an error. Use `.value(flag)` and test
-  `flag` in the arm body. For comparisons in `if` see §10.5.1.
+  `flag` in the arm body. For comparisons in `if` see §10.5.2.
 - Each named binding is a fresh local initialized by copying the selected
   payload component with its declared, specialized type (§12). Assigning
   to a local does not write back to the payload. The arm's implicit scope
@@ -4527,17 +4769,30 @@ func isDown(event Input) bool {
 - If a value-returning function can reach the end of its body, the compiler
   issues a **warning** and the function returns zero values (named results:
   their current values) on that path. Reachability analysis treats `return`,
-  `panic`, `return panic`, infinite `for` loops (no condition or literal
-  `true`), `goto`, and exhaustive `match`/type switches (`case any`) precisely,
-  and treats `if (true)`/`if (false)` literally.
+  `panic`, `return panic`, `goto`, blocks, labeled statements, `forward panic`,
+  active `@target(...) { … }` blocks, infinite `for` loops (no condition,
+  literal `true`, or `for (defer true)`, excluding conditional enum unpack loops
+  §10.6), `switch` with `default` (including clauses ending in `fallthrough`
+  into a terminating clause), and exhaustive `match`/type switches (`case any`)
+  precisely. A block (or active `@target(...) { … }` block or `switch` clause)
+  terminates iff its **last non-empty statement** terminates—ignoring trailing
+  empty `;` statements and inactive `@target` blocks, while treating a labeled
+  empty statement (`L: ;`) as a labeled statement (not empty). For ordinary
+  `if`, literal `if (true)`/`if (false)` are treated
+  literally; for a conditional enum unpack `if` (§10.5.1), the true branch is
+  never treated as unconditionally taken (even with guard `true`), while a
+  literal guard `false` makes the true branch unreachable. A `break` inside a
+  `try ... else` statement (§9.12.4) counts as breaking out of its target loop,
+  `switch`, or `match`.
 
 ### 10.11 `goto` and labels
 
 - `Label: Statement`. Labels are function-local and must be unique per function.
 - `goto L;` may jump forward or backward to a label in the **same or an
-  enclosing** block. It may not jump into a nested block, loop body, or other
-  branch, and may not jump forward over a variable declaration that would be in
-  scope at the label.
+  enclosing** block. It may not jump into a nested block, loop body, `try ... else`
+  clause (§9.12.4), or other branch, and may not jump forward over a variable
+  declaration that would be in scope at the label (for a `VarDecl` with
+  `TryElse`, its declared variables count as declared after `TryElse`, §9.12.4).
 - A labeled `break L` may target an enclosing loop, switch or match
   statement. An unlabeled `break` exits the innermost such statement.
   `continue` requires an enclosing loop and can target only a loop.
@@ -5548,13 +5803,13 @@ package-level global initialization allocates process-lifetime storage (§6.8,
 | Array/dynamic array/string index out of range; invalid slice bounds; `remove`/`pop` on invalid index/empty | fatal error, e.g. `Array index out of bounds: index I, length N`, with source location and call trace; exit 1 (not recoverable) |
 | `.data` literal longer than a runtime-sized, `array<T>`, or `[]T` destination | fatal error `Array data literal too large: literal length L exceeds array length N` + location + trace; exit 1 |
 | Calling an uninitialized function value or a zero-valued (`0x0`) `extern func` | `Panic: call of an uninitialized function`; recoverable |
-| `panic`, `return panic`, `unwrap` failure | `Panic: <message>` + location + call trace; recoverable |
+| `panic`, `return panic`, `unwrap` failure, wrong-variant enum extraction call `e.V()` (§6.10) | `Panic: <message>` + location + call trace; recoverable |
 | Missing map key on single-value read | `Panic: map key does not exist`; recoverable |
 | Using a closed mutex or wait group, including a waiter woken by closing it | `Panic: synchronization object is closed`; recoverable |
 | Method call on null interface | `Panic: method call on null interface`; recoverable |
 | Integer division or remainder by zero | `Panic: ...`; recoverable |
 | Negative shift count | `Panic: ...`; recoverable |
-| Failed single-value type assertion; enum extraction of the wrong variant; narrowing interface cast failure; `.data` copy from an undersized non-literal sized buffer (§10.3); positive-length buffer-to-array cast (§7.5) or `.data` copy (§10.3) from address `0x0` | **trap** (abnormal termination) |
+| Failed single-value type assertion; legacy enum extraction `e.(E.V)` of the wrong variant (deprecated, §6.10); narrowing interface cast failure; `.data` copy from an undersized non-literal sized buffer (§10.3); positive-length buffer-to-array cast (§7.5) or `.data` copy (§10.3) from address `0x0` | **trap** (abnormal termination) |
 | Unchecked buffer access out of bounds, invalid pointer dereference, writing into a string's storage through `string.data` (not the isolated `extern`-argument copy, §11.6), C FFI misuse | undefined behavior |
 | Runtime violation of homogeneous-array or interface conformance | trap/abort |
 

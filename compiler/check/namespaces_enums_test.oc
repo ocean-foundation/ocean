@@ -1118,6 +1118,373 @@ func TestRound16Regressions(t *testing.T) {
     }
 }
 
+@test
+func TestEnumUnpackAndTryElseChecker(t *testing.T) {
+    ev := "enum WebEvent { Close, Key(int), Resize(int, int, int), Click { x int; y int; }, Fixed := 7 } ";
+    ok := []string{
+        // Variant extraction calls e.V()
+        ev + "func f(e WebEvent) bool { return e.Close(); }",
+        ev + "func f(e WebEvent) int { return e.Key(); }",
+        ev + "func f(e WebEvent) int { w, h, _ := e.Resize(); return w + h; }",
+        ev + "func f(e WebEvent) int { c := e.Click(); return c.x + c.y; }",
+        ev + "func f(e WebEvent) int { return e.Fixed(); }",
+        ev + "func f(e *WebEvent) int { return e.Key(); }",
+        ev + "func f(e **WebEvent) int { return e.Key(); }",
+        ev + "func f(e WebEvent) { defer e.Key(); defer e.Close(); }",
+        "enum Box<T> { Empty, Full(T) } func f<T>(b Box<T>) T { return b.Full(); }",
+        "func f(o Optional<int>) bool { return o.none(); }",
+        "func f(o Optional<int>) int { return o.value(); }",
+        "func f(r Result<int>) int { return r.value(); }",
+        "func f(r Result<int>) string { return r.error(); }",
+        // Conditional unpack in if and for
+        ev + "func f(e WebEvent) int { if (c := e.Click()) { return c.x; } return 0; }",
+        ev + "func f(e WebEvent) int { if (w, h, _ := e.Resize(); h > 0) { return w; } return 0; }",
+        ev + "func f(e WebEvent) int { if (b := e.Close(); b) { return 1; } else { _ = b; return 0; } }",
+        ev + "func f(e WebEvent) int { if (c := (e.Click()); c.x > 0) { return c.x; } else { return c.y; } }",
+        "func f(r Result<int>) string { if (e := r.error()) { return e; } return \"\"; }",
+        ev + "func f(e WebEvent) { for (k := e.Key()) { _ = k; break; } }",
+        ev + "func f(e WebEvent) { for (w, h, _ := e.Resize(); h > 0) { _ = w; break; } }",
+        // Generalized try on e.V() and try ... else
+        ev + "func f(e WebEvent) { c := try e.Click(); _ = c; }",
+        ev + "func f(e WebEvent) Optional<int> { w, h, _ := try e.Resize(); return w * h; }",
+        ev + "func f(e WebEvent) (sum int, ok bool) { c := try e.Click(); return c.x + c.y, true; }",
+        ev + "func f(e WebEvent) int { c := try e.Click() else return 0; return c.x; }",
+        ev + "func f(e WebEvent) int { w, h, _ := try e.Resize() else { return 0; } return w + h; }",
+        ev + "func f(e WebEvent) { for (i := 0; i < 3; i++) { k := try e.Key() else continue; _ = k; } }",
+        ev + "func f(e WebEvent) { for (i := 0; i < 3; i++) { k := try e.Key() else break; _ = k; } }",
+        "func f(o Optional<int>) int { v := try o else return -1; return v; }",
+        "func f(r Result<int>) int { v := try r else (err) { _ = err; return -1; } return v; }",
+        "func f(r Result<int>) int { v := try r else (err) { err := 1; _ = err; return -1; } return v; }",
+        "func f(r Result<int>) int { v := try r else (_) return -1; return v; }",
+        "func f(r Result<int>) int { v := 0; v = try r else (err) { _ = err; return -1; } return v; }",
+        "enum W { Opt(Optional<int>), Empty } func f(w W) Optional<int> { o := try w.Opt(); return o; }",
+        "enum W { Opt(Optional<int>), Empty } func f(w W) Optional<int> { x := try (w.Opt()); return x; }",
+        // goto inside try else targeting outside before VarDecl
+        "func f(o Optional<int>) int { start: x := try o else goto start; return x; }",
+        // block inside try else ending in labeled return
+        "func f(o Optional<int>) int { x := try o else { goto L; L: return 0; } return x; }",
+        // Council Pass 1 regressions:
+        // 1. Multi-value try call forwarding g(try e.V())
+        "enum P { Pair(int, int), None } func add2(a int, b int) int { return a + b; } func f(p P) Optional<int> { return add2(try p.Pair()); }",
+        // 7. Legacy binding test inside unpack guard
+        ev + "func f(e WebEvent) int { if (x := e.Key(); e == .Key(y)) { return x + y; } return 0; }",
+        // 9. Labeled break inside try else exiting enclosing loop
+        "func f(o Optional<int>) { for (true) { x := try o else L: break; _ = x; break; } }",
+        // 10. Unreachable break under literal false guard in try else
+        ev + "func f(o Optional<int>, e WebEvent) int { x := try o else { for (true) { if (k := e.Key(); false) break; } } return x; }",
+        // Council Pass 2 regressions:
+        // Astra #6: unreachable break after case any in type switch inside try else
+        "func f(o Optional<int>, v any) int { x := try o else switch (v.(type)) { case any: return 0; default: break; } return x; }",
+        // Astra #7: legacy binding test in unpack guard shadows unpack binding
+        "func f(o Optional<int>) int { if (v := o.value(); o == .value(v)) return v; return 0; }",
+        // Neon #2: inferSimpleExprType does not double-unwrap `try w.Opt()` when payload is Optional
+        "enum W { Opt(Optional<int>), Empty } func f(c bool, w W) Optional<bool> { return (c ? .none : try w.Opt()) == .none; }",
+        // Neon #3: switch clause ending in `fallthrough;` inside try else
+        "func f(o Optional<int>, k int) int { x := try o else { switch (k) { case 1: fallthrough; default: return 0; } } return x; }",
+        // Council Pass 4 Astra #3: loop body that always returns must not poison post-loop freed state
+        "func f(o Optional<int>) int { xs := []int{1}; for (v := o.value()) { free(xs); return v; } return len(xs); }",
+        // Council Pass 5 regressions:
+        // Astra #3: fresh per-iteration unpack binding does not inherit previous iteration's free
+        "func f(o Optional<[]int>) { for (xs := o.value(); len(xs) > 0) { free(xs); continue; } }",
+        // Astra #4: break stops fallthrough to next iteration
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value(); len(xs) > 0) { _ = v; free(xs); break; } }",
+        // Astra #5 + Neon #3: in-expression reassignment un-frees for subsequent subexpressions
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value(); (xs = []int{2}, len(xs) > 0)) { _ = v; free(xs); } }",
+        // Neon #1 (false positive): continue before free does not poison guard
+        "func f(o Optional<int>, cond bool) int { xs := []int{1}; for (v := o.value(); len(xs) > 0) { if (cond) continue; free(xs); return v; } return len(xs); }",
+        // Council Pass 6 regressions:
+        // Astra #3 + Neon #1: free(ptr) in unpack guard must not be flagged as dynamic array
+        "func f(o Optional<int>, p *int) { for (v := o.value(); (free(p), true)) { _ = v; break; } }",
+        // Astra #6: literal false unpack guard must not propagate body frees
+        "func f(o Optional<int>) int { xs := []int{1}; for (v := o.value(); false) { _ = v; free(xs); } return len(xs); }",
+        // Astra #7: infinite loop with guaranteed reassignment before break clears pre-loop freed state
+        "func f() int { xs := []int{1}; free(xs); for (;;) { xs = []int{2}; break; } return len(xs); }",
+        // Neon #3: break/continue in if/else body stops fallthrough cleanly
+        "func f(o Optional<int>, cond bool) int { xs := []int{1}; for (v := o.value(); len(xs) > 0) { _ = v; if (cond) { free(xs); break; } else { continue; } } return 0; }",
+        // Council Pass 7 regressions:
+        // Neon #2: diverging try ... else free inside unpack loop must not poison fallthrough
+        "func f(o Optional<int>, o2 Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; _ = try o2 else { free(xs); return; } _ = len(xs); } }",
+        // Neon #3: terminating if branch and literal false branch inside unpack loop
+        "func f(o Optional<int>, cond bool) { xs := []int{1}; for (v := o.value()) { _ = v; if (cond) { free(xs); return; } _ = len(xs); } }",
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; if (false) { free(xs); } _ = len(xs); } }",
+        // Neon #5: if (cond) { free(xs); break; } without else must not poison nextIter guard
+        "func f(o Optional<int>, cond bool) int { xs := []int{1}; for (v := o.value(); len(xs) > 0) { _ = v; if (cond) { free(xs); break; } } return 0; }",
+        // Council Pass 8 regressions:
+        // Neon #2a: terminating inner for body does not poison fallthrough
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; for (i := 0; i < 1; i++) { free(xs); return; } _ = len(xs); } }",
+        // Neon #2b: unconditional inner for(;;) recreating xs before break
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; for (;;) { xs = []int{2}; break; } _ = len(xs); free(xs); } }",
+        // Neon #3: terminating switch case does not poison fallthrough
+        "func f(o Optional<int>, k int) { xs := []int{1}; for (v := o.value()) { _ = v; switch (k) { case 1: free(xs); return; default: xs = []int{2}; } _ = len(xs); } }",
+        // Neon #4 (false positive): MatchExpr arms save/restore freed state independently
+        "enum E { A, B } func f(o Optional<int>, e E) { xs := []int{1}; for (v := o.value()) { _ = v; _ = match (e) { .A => (free(xs), 1), .B => len(xs) }; xs = []int{2}; } }",
+        // Council Pass 9 regressions:
+        // Neon #1: defer free(xs) inside repeating unpack loop
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; defer free(xs); _ = len(xs); } }",
+        // Neon #2 (fp): match arm with break after recreation followed by return
+        "enum E { A, B } func f(o Optional<int>, e E, cond bool) { xs := []int{1}; for (v := o.value()) { _ = v; match (e) { .A => { if (cond) { xs = []int{2}; break; } return; } .B => { xs = []int{2}; } } _ = len(xs); free(xs); } }",
+        // Neon #3: do-while for (defer false) recreating xs
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; for (defer false) { xs = []int{2}; } _ = len(xs); free(xs); } }",
+        // Neon #4: switch fallthrough propagates to next clause instead of exit
+        "func f(o Optional<int>, k int) { xs := []int{1}; for (v := o.value()) { _ = v; switch (k) { case 1: fallthrough; default: xs = []int{2}; } _ = len(xs); free(xs); } }",
+        // Council Pass 10 regressions:
+        // Neon #1: unreachable do-while condition + post-before-cond order
+        "func f() { xs := []int{1}; for (defer len(xs) > 0) { free(xs); break; } }",
+        "func f() { xs := []int{1}; for (; defer len(xs) > 0; xs = []int{2}) { free(xs); } }",
+        // Neon #4: inner for pre-test condition recreating xs before exit
+        "func f(o Optional<int>, cond bool) { xs := []int{1}; for (v := o.value()) { _ = v; for (; (xs = []int{2}, cond); ) { } _ = len(xs); free(xs); } }",
+        // Council Pass 11 regressions:
+        // Neon #1: for (i := 0; false; i++) {} typechecks post expression
+        "func f() { for (i := 0; false; i++) {} }",
+        // Neon #2: loop-local dynamic array freed in unpack loop body does not poison next iteration
+        "func f(o Optional<int>) { for (v := o.value()) { _ = v; ys := []int{1}; _ = len(ys); free(ys); } }",
+        // Council Pass 12 regressions:
+        // Neon #1: BindingTest on RHS of && inside unpack loop does not get re-poisoned
+        "func f(o Optional<int>, cond bool, e Optional<[]int>) { for (v := o.value()) { _ = v; if (cond && e == .value(ys)) { _ = len(ys); free(ys); } } }",
+        // Neon #2: nested unpack loop recreating outer xs in receiver before every iteration
+        "func f(o1 Optional<int>, o2 Optional<int>) { xs := []int{1}; for (v1 := o1.value()) { _ = v1; for (v2 := (xs = []int{2}, o2).value()) { _ = v2; free(xs); } _ = len(xs); free(xs); } }",
+        // Council Pass 13 regression:
+        // Neon #1: literal false guard on conditional unpack if with exiting else must not leak unreachable branch frees
+        "func f(o Optional<int>, c bool) { xs := []int{1}; if (c) goto L; if (v := o.value(); false) { _ = v; free(xs); } else { return; } L: _ = len(xs); }",
+        // CodeRabbit regression: recreating xs before FuncLit capture in unpack loop is valid
+        "func sink(fn func() int) { _ = fn(); } func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; xs = []int{2}; sink(func() int { return len(xs); }); free(xs); } }",
+        // Immediately-invoked FuncLit shares storage, so reassigning xs before reading inside it is valid
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; _ = func() int { xs = []int{2}; return len(xs); }(); xs = []int{3}; free(xs); } }",
+        // CodeRabbit Pass 3 regression: nested immediate closure preserves captured-variable writes
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; _ = func() int { func() { xs = []int{2}; }(); return len(xs); }(); xs = []int{3}; free(xs); } }",
+        // CodeRabbit Pass 3 regression: deferred closure body runs at function exit after xs is recreated
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; defer func() { _ = len(xs); }(); xs = []int{2}; free(xs); } xs = []int{3}; }",
+        // Council Pass 19 regressions (valid cases):
+        // Astra #5 / Neon #1a: immediate closure return does not contaminate outer exit state
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; defer func() { _ = len(xs); }(); func() { return; }(); xs = []int{2}; free(xs); } xs = []int{3}; }",
+        // Astra #6: deferred closures replay in reverse LIFO order
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; defer func() { _ = len(xs); }(); defer func() { xs = []int{2}; }(); o = null; } free(xs); }",
+        // Astra #7: mutually exclusive branch without defer does not contaminate exit state
+        "func f(o Optional<int>, b bool) { xs := []int{1}; if (b) { for (v := o.value()) { _ = v; defer func() { _ = len(xs); }(); o = null; } } else { free(xs); } }",
+        // Astra #8: return panic outside main skips current function defers
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; defer func() { _ = len(xs); }(); o = null; } free(xs); return panic \"x\"; }",
+        // Neon #1c (valid): nested defer inside immediate closure runs after xs is recreated inside the closure
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; func() { defer func() { _ = len(xs); }(); xs = []int{2}; }(); free(xs); } }",
+        // Council Pass 21 regressions (valid cases):
+        // Astra #1: unevaluated sizeof(try p) does not contribute an early return
+        "func f(o Optional<int>, p Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; func() { _ = sizeof(try p); xs = []int{2}; }(); _ = len(xs); free(xs); } }",
+        // Neon #1: immediate closure params and named results do not leak into outer freed state across nested loops
+        "func f(q Optional<int>, o Optional<int>) { for (u := q.value()) { _ = u; for (v := o.value(); func(a []int) bool { _ = len(a); free(a); return true; }([]int{1})) { _ = v; } } }",
+        "func f(q Optional<int>, o Optional<int>, b bool) { for (u := q.value()) { _ = u; for (v := o.value()) { _ = v; _ = func() (r []int) { _ = len(r); free(r); return; }(); if (b) break; } } }",
+        // Council Pass 22 regression (valid): outer runtime dimension recreates xs before inner len(xs)
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; a: [func() int { xs = []int{2}; return 1; }()][len(xs)]int; _ = a; free(xs); } }",
+        // Council Pass 23 regression (Astra #2, valid): dead fallthrough after return must not pollute subsequent label
+        "func f(o Optional<int>, b bool) { xs := []int{1}; for (v := o.value()) { _ = v; func() { if (b) goto Skip; xs = []int{2}; goto Mid; Done: _ = len(xs); return; Skip: return; Mid: goto Done; }(); xs = []int{4}; free(xs); } }",
+        // Council Pass 24 regressions (valid cases):
+        // Neon #1: standalone allocation expression recreates xs
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; a := [func() int { xs = []int{2}; return 1; }()]int; _ = a; _ = len(xs); free(xs); } }",
+        // Neon #2: partially-initialized fixed array literal recreates xs in omitted element dim
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; a := [2][func() int { xs = []int{2}; return 1; }()]int{{1}}; _ = a; _ = len(xs); free(xs); } }",
+        // Neon #3: dead fallthrough inside switch case and trailing dead stmt in block
+        "func f(o Optional<int>, b bool) { xs := []int{1}; for (v := o.value()) { _ = v; func() { switch (0) { case 0: if (b) goto Skip; xs = []int{2}; goto Mid; Done: _ = len(xs); return; Skip: { return; _ = 0; } Mid: goto Done; } }(); xs = []int{4}; free(xs); } }",
+        // Council Pass 25 regression (Astra #4, valid): unreachable label must not propagate dead free backward
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; Read: _ = len(xs); goto Live; Dead: free(xs); goto Read; Live: { xs = []int{2}; } } }",
+        // Council Pass 26 regression (Astra #3, valid): nested block ending with unreachable label stays dead
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value(); len(xs) > 0) { _ = v; goto Work; Next: continue; Work: { goto Done; Dead: _ = 0; } free(xs); goto Next; Done: break; } }",
+        // Council Pass 27 regressions (valid cases):
+        // Astra #4 / Neon #1: dead state propagated across if/switch/match/for compound statements
+        "func f(o Optional<int>, b bool) { xs := []int{1}; for (v := o.value(); len(xs) > 0) { _ = v; goto Work; Next: continue; Work: if (b) { goto Done; Dead1: _ = 0; } else { goto Done; Dead2: _ = 0; } free(xs); goto Next; Done: break; } }",
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value(); len(xs) > 0) { _ = v; goto Work; Next: continue; Work: switch (0) { default: goto Done; Dead: _ = 0; } free(xs); goto Next; Done: break; } }",
+        "enum E { A, B } func f(o Optional<int>, e E) { xs := []int{1}; for (v := o.value(); len(xs) > 0) { _ = v; goto Work; Next: continue; Work: match (e) { .A => { goto Done; Dead1: _ = 0; } .B => { goto Done; Dead2: _ = 0; } } free(xs); goto Next; Done: break; } }",
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value(); len(xs) > 0) { _ = v; goto Work; Next: continue; Work: for (;;) { goto Done; Dead: break; } free(xs); goto Next; Done: break; } }",
+        // Astra #5: unpack loop whose only path jumps backward to break never repeats
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value(); len(xs) > 0) { _ = v; goto Work; Done: break; Work: free(xs); goto Done; } }",
+    };
+    for (_, src := range ok) {
+        d := checkFixture(t, "package p; " + src);
+        if (d.errors != 0) t.Error("rejected valid enum unpack/try-else code: ", src, " -> ", d.items[0].message);
+    }
+
+    bad := []string{
+        // Bare e.V without ()
+        ev + "func f(e WebEvent) { _ = e.Key; }", "must be called",
+        // Arguments / type arguments on e.V()
+        ev + "func f(e WebEvent) { _ = e.Key(1); }", "takes no arguments",
+        ev + "func f(e WebEvent) { _ = e.Key<int>(); }", "does not take type arguments",
+        // Type parameter receiver excluded
+        ev + "func f<T WebEvent>(e T) int { return e.Key(); }", "",
+        // Interface satisfaction rejected (e.V() is not a method)
+        ev + "interface Keyer { Key() int; } func f(e WebEvent) Keyer { return e; }", "",
+        // Unit variant without ; cond in if / for
+        ev + "func f(e WebEvent) { if (b := e.Close()) { _ = b; } }", "unit enum variant has no payload",
+        ev + "func f(e WebEvent) { for (b := e.Close()) { _ = b; } }", "unit enum variant has no payload",
+        // Non-variant VarDecl without ; cond in if / 2-clause for
+        "func f() { if (x := 1) { _ = x; } }", "Expected semicolon",
+        "func f() { for (x := 1) { _ = x; } }", "Expected semicolon",
+        "func f() { for (i := 0; i < 10) { _ = i; } }", "Expected semicolon",
+        // UnpackDecl bindings excluded from else
+        ev + "func f(e WebEvent) int { if (c := e.Click()) { return c.x; } else { return c.x; } }", "unresolved name",
+        // try e.V() without else in invalid return signature
+        ev + "func f(e WebEvent) int { c := try e.Click(); return c.x; }", "try on enum variant",
+        // try else error binding rejected on Optional and e.V()
+        "func f(o Optional<int>) int { v := try o else (err) { _ = err; return 0; } return v; }", "only valid on Result",
+        ev + "func f(e WebEvent) int { c := try e.Click() else (err) { _ = err; return 0; } return c.x; }", "only valid on Result",
+        "func f(r Result<int>) int { v := try r.value() else (err) { _ = err; return 0; } return v; }", "only valid on Result",
+        // Non-diverging try else
+        "func f(o Optional<int>) int { v := try o else { _ = 1; } return v; }", "must diverge",
+        "func f(o Optional<int>) int { v := try o else { return 0; _ = 1; } return v; }", "must diverge",
+        "func f(o Optional<int>) int { v := try o else { L: goto L; } return v; }", "must diverge",
+        "func f(o Optional<int>) int { v := try o else { goto L; L: ; } return v; }", "must diverge",
+        "func f(o Optional<int>) int { v := try o else switch (1) { case 1: break; default: return 0; } return v; }", "must diverge",
+        ev + "func f(o Optional<int>, e WebEvent) int { v := try o else if (c := e.Click(); true) { _ = c; return 0; } return v; }", "must diverge",
+        // goto from VarDecl's TryElse jumping forward over its own declared variable
+        "func f(o Optional<int>) int { x := try o else goto fail; fail: return x; }", "cannot jump over a variable declaration",
+        // Nested try inside try ... else still requires valid enclosing signature
+        "func f(o Optional<int>, p Optional<int>) int { x := try (o == null ? p : Optional<int>.value(try o)) else return 0; return x; }", "try on Optional",
+        // Council Pass 1 regressions:
+        // 3. Skipped guard in if/for unpack must not hide use-after-free
+        ev + "func f(e WebEvent) int { xs := []int{1}; free(xs); if (x := e.Key(); (xs = []int{2}, true)) { _ = x; } return len(xs); }", "freed",
+        ev + "func f(e WebEvent) int { xs := []int{1}; free(xs); for (x := e.Key(); (xs = []int{2}, true)) { _ = x; break; } return len(xs); }", "freed",
+        // 4. try ... else break from switch must preserve freed state
+        "func f(o Optional<int>) int { xs := []int{1}; switch (1) { case 1: x := try o else { free(xs); break; } _ = x; } return len(xs); }", "freed",
+        // 8. Bare e.Key == e.Key inside sizeof must be rejected
+        ev + "func f(e WebEvent) { _ = sizeof(e.Key == e.Key); }", "must be called",
+        // Council Pass 2 regressions:
+        // Astra #1: invalid unpack header in value-returning function must not crash reachability
+        "func f() int { if (x := 1) return x; return 0; }", "Expected semicolon",
+        // Astra #2 + Neon #1: guard-side free must not be lost on guard false / else
+        "func f(o Optional<int>) int { xs := []int{1}; if (v := o.value(); (free(xs), false)) return v; else return len(xs); }", "freed",
+        "func f(o Optional<int>) int { xs := []int{1}; if (v := o.value(); (free(xs), v > 0)) return v; return len(xs); }", "freed",
+        // Astra #3: simultaneous assignment checks failing RHS before target reassignment
+        "enum P { Pair(int, int), None } func f(p P) int { a := []int{1}; xs := []int{1}; free(xs); b := 0; a[(xs = []int{2}, 0)], b = try p.Pair() else return len(xs); return b; }", "freed",
+        // Astra #4: continue merges freed state before loop post expression
+        "func f(o Optional<int>) { xs := []int{1}; for (i := 0; i < 2; i = len(xs)) { x := try o else { free(xs); continue; } _ = x; } }", "freed",
+        // Council Pass 4 Astra #2: continue frees variable read in unpack loop guard
+        "func f(o Optional<int>, p Optional<int>) { xs := []int{1}; for (v := o.value(); len(xs) > 0) { _ = v; _ = try p else { free(xs); continue; } break; } }", "freed",
+        // Council Pass 5 regressions:
+        // Astra #1 + Neon #2: receiver read of variable freed in body/continue
+        "func f() { xs := []Optional<int>{.value(1)}; for (v := xs[0].value()) { _ = v; free(xs); continue; } }", "freed",
+        // Astra #2 + Neon #1: terminating body with continue-free propagates post-loop
+        "func f(o Optional<int>) int { xs := []int{1}; for (v := o.value()) { o = null; _ = try o else { free(xs); continue; } return v; } return len(xs); }", "freed",
+        // Astra #6: guard-side free caught on next iteration
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value(); (len(xs), free(xs), true)) { _ = v; } }", "freed",
+        // Council Pass 6 regressions:
+        // Astra #1 + Neon #2: guard reassignment must not clear tag-mismatch exit freed state
+        "func f(o Optional<int>) int { xs := []int{1}; for (v := o.value(); (xs = []int{2}, true)) { _ = v; o = null; free(xs); continue; } return len(xs); }", "freed",
+        // Astra #2: body reads variable freed on previous iteration
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; _ = len(xs); free(xs); } }", "freed",
+        // Astra #3 + Neon #1: repeated free(xs) in guard caught on next iteration
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value(); (free(xs), true)) { _ = v; } }", "freed",
+        // Astra #4: short-circuit || RHS reassignment must not hide freed variable
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value(); (true || (xs = []int{2}, true)) && len(xs) > 0) { _ = v; free(xs); } }", "freed",
+        // Astra #5: simultaneous assignment in guard evaluates target index before clearing freed
+        "func f(o Optional<int>) { xs := []int{1}; ys := []int{1}; for (v := o.value(); (xs, ys[len(xs)-1] = []int{2}, 1, true)) { _ = v; free(xs); } }", "freed",
+        // Council Pass 7 regressions:
+        // Neon #1: do-while for (defer false) runs body once
+        "func f() int { xs := []int{1}; for (defer false) { free(xs); } return len(xs); }", "freed",
+        // Neon #4: cross-iteration freed read inside nested ForRange in unpack loop
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; for (_, x := range xs) { _ = x; } free(xs); } }", "freed",
+        // Council Pass 8 regressions:
+        // Neon #1: match arm breaking to match itself preserves freed state
+        "enum E { A, B } func f(o Optional<int>, e E) { xs := []int{1}; for (v := o.value()) { _ = v; match (e) { .A => { xs = []int{2}; } .B => { break; } } _ = len(xs); free(xs); } }", "freed",
+        // Neon #4 (false negative): MatchExpr .A recreation does not hide freed xs in .B
+        "enum E { A, B } func f(o Optional<int>, e E) { xs := []int{1}; for (v := o.value()) { _ = v; _ = match (e) { .A => (xs = []int{2}, 1), .B => len(xs) }; free(xs); } }", "freed",
+        // Council Pass 9 regressions:
+        // Neon #2 (fn): early break in nested for(;;) exits with xs still freed
+        "func f(o Optional<int>, cond bool) { xs := []int{1}; for (v := o.value()) { _ = v; for (;;) { if (cond) { break; } xs = []int{2}; break; } _ = len(xs); free(xs); } }", "freed",
+        // Neon #3: do-while condition evaluated after body
+        "func f() { xs := []int{1}; for (defer len(xs) > 0) { free(xs); } }", "freed",
+        // Council Pass 10 regressions:
+        // Neon #1: three-clause defer loop runs post before cond
+        "func f() { xs := []int{1}; for (; defer len(xs) > 0; free(xs)) { } }", "freed",
+        // Neon #2: continue inside inner do-while preserves freed state
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; for (defer false) { continue; } _ = len(xs); free(xs); } }", "freed",
+        // Neon #3: goto inside unpack loop body preserves freed state at label
+        "func f(o Optional<int>, cond bool) { xs := []int{1}; for (v := o.value()) { _ = v; if (cond) { goto L; } xs = []int{2}; L: _ = len(xs); free(xs); } }", "freed",
+        // Council Pass 11 regressions:
+        // Neon #1: bad post expression in for (i := 0; false; nope) must error
+        "func f() { for (i := 0; false; nope) {} }", "unresolved name",
+        // Neon #3: external goto from unpack loop Pass 2 propagates freed state to OUT label
+        "func f(o Optional<int>, cond bool) { xs := []int{1}; for (v := o.value()) { _ = v; if (cond) { goto OUT; } free(xs); } xs = []int{2}; OUT: _ = len(xs); }", "freed",
+        // Neon #4: switch fallthrough skips next case expression evaluation
+        "func f(o Optional<int>, k int) { xs := []int{1}; for (v := o.value()) { _ = v; switch (k) { case 1: fallthrough; case (xs = []int{2}, 2): _ = len(xs); default: xs = []int{2}; } free(xs); } }", "freed",
+        // CodeRabbit regression: capturing freed dynamic array in FuncLit on second iteration of unpack loop
+        "func sink(fn func() int) { _ = fn(); } func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; sink(func() int { return len(xs); }); xs = []int{2}; free(xs); } }", "freed",
+        // CodeRabbit Pass 2 regression: escaping FuncLit copies captures before body runs, even if body reassigns xs first
+        "func sink(fn func() int) { _ = fn(); } func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; sink(func() int { xs = []int{2}; return len(xs); }); xs = []int{3}; free(xs); } }", "freed",
+        // Council Pass 19 regression (Astra #1 / Neon #1b): immediate closure early return preserves freed state
+        "func f(o Optional<int>, b bool) { xs := []int{1}; for (v := o.value()) { _ = v; func() { if (b) return; xs = []int{2}; }(); _ = len(xs); free(xs); } }", "freed",
+        // Council Pass 21 regressions (rejected cases):
+        // Astra #1: unevaluated sizeof operand must not clear freed state
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; _ = sizeof(func() int { xs = []int{2}; return 1; }()); _ = len(xs); free(xs); } }", "freed",
+        // Astra #2: runtime-length try in VarDecl type expression contributes early return
+        "func f(o Optional<int>, p Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; func() { a: [try p]int; _ = a; xs = []int{2}; }(); _ = len(xs); free(xs); } }", "freed",
+        // Astra #3: backward goto to earlier return inside immediate closure preserves freed state
+        "func f(o Optional<int>, b bool) { xs := []int{1}; for (v := o.value()) { _ = v; func() { if (b) goto Skip; xs = []int{2}; Done: return; Skip: goto Done; }(); _ = len(xs); free(xs); } }", "freed",
+        // Council Pass 22 regressions (rejected cases):
+        // Astra #1 / Neon #1: backward goto reaching freed read at label reports error
+        "func f(o Optional<int>, b bool) { xs := []int{1}; for (v := o.value()) { _ = v; func() { if (b) goto Skip; xs = []int{2}; Done: _ = len(xs); xs = []int{3}; return; Skip: goto Done; }(); free(xs); } }", "freed",
+        // Astra #2 / Neon #2: multi-hop backward goto chain reaches earlier return
+        "func f(o Optional<int>, b bool) { xs := []int{1}; for (v := o.value()) { _ = v; func() { if (b) goto Skip; xs = []int{2}; Done: return; Mid: goto Done; Skip: goto Mid; }(); _ = len(xs); free(xs); } }", "freed",
+        // Astra #3 / Neon #3: nested runtime array dimensions evaluated outer-to-inner
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; a: [len(xs)][func() int { xs = []int{2}; return 1; }()]int; _ = a; free(xs); } }", "freed",
+        // Astra #4: initialized array declaration does not evaluate declared dimensions
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; a: [func() int { xs = []int{2}; return 1; }()]int = [1]int{1}; _ = a; _ = len(xs); free(xs); } }", "freed",
+        // Council Pass 23 regressions (rejected cases):
+        // Astra #1: typed array literal does not evaluate declared dimensions
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; a := [func() int { xs = []int{2}; return 1; }()][len(xs)]int{{len(xs)}}; _ = a; free(xs); } }", "freed",
+        // Neon #1: blank-only uninitialized VarDecl does not evaluate runtime dimensions
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; _: [func() int { xs = []int{2}; return 1; }()]int; _ = len(xs); free(xs); } }", "freed",
+        // Neon #2: zero-length outer fixed array does not evaluate inner runtime dimensions
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; a: [0][func() int { xs = []int{2}; return 1; }()]int; _ = a; _ = len(xs); free(xs); } }", "freed",
+        // Council Pass 24 regressions (rejected cases):
+        // Astra #1 / Neon #1: standalone array and buffer allocation expressions evaluate lengths
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; _ = [len(xs)]int; xs = []int{2}; free(xs); } }", "freed",
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; _ = buffer<int, len(xs)>; xs = []int{2}; free(xs); } }", "freed",
+        // Astra #2 / Neon #2: partially-initialized fixed array literal evaluates omitted element runtime dims
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; _ = [2][len(xs)]int{{1}}; xs = []int{2}; free(xs); } }", "freed",
+        // Astra #3: backward goto in unpack loop body reaches earlier label
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; goto Mid; Done: _ = len(xs); goto Finish; Mid: goto Done; Finish: ; xs = []int{2}; free(xs); } }", "freed",
+        // Neon #3: forward panic L: stmt is reachable under dead state
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; func() { goto L; forward panic L: _ = len(xs); }(); xs = []int{4}; free(xs); } }", "freed",
+        // Neon #4: multi-var uninitialized VarDecl evaluates dims once per non-blank variable
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; a, b: [(len(xs), free(xs), 1)]int; _ = a; _ = b; xs = []int{2}; } }", "freed",
+        // Council Pass 25 regression (Astra #1): backward goto to continue feeds freed state into next guard
+        "func f(o Optional<int>, b bool) { xs := []int{1}; for (v := o.value(); len(xs) > 0) { _ = v; goto Work; Next: continue; Work: if (b) { free(xs); b = false; goto Next; } break; } }", "freed",
+        // Council Pass 26 regressions (rejected cases):
+        // Astra #1 / Neon #3: stacked labels where inner label is reached
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; goto L; Outer: L: _ = len(xs); free(xs); } }", "freed",
+        // Astra #2 / Neon #1: backward goto to continue reaches next body and post-loop read
+        "func f(o Optional<int>, b bool) { xs := []int{1}; for (v := o.value()) { _ = v; if (!b) _ = len(xs); goto Work; Next: continue; Work: if (b) { free(xs); b = false; goto Next; } break; } }", "freed",
+        "func f(o Optional<int>, b bool) { xs := []int{1}; for (v := o.value()) { _ = v; goto Work; Next: continue; Work: if (b) { free(xs); b = false; goto Next; } break; } _ = len(xs); }", "freed",
+        // Neon #1.3: backward goto to body fallthrough feeds next guard
+        "func f(o Optional<int>, b bool) { xs := []int{1}; for (v := o.value(); len(xs) > 0) { _ = v; goto Work; Next: goto Done; Work: if (b) { free(xs); b = false; goto Next; } break; Done: _ = 0; } }", "freed",
+        // Council Pass 27 regression (Astra #3): nested ForRange continue preserves freed state
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value(); len(xs) > 0) { for (_, x := range []int{v}) { goto Work; Next: continue; Work: if (x > 0) { free(xs); goto Next; } } } }", "freed",
+        // Council Pass 28 regressions (rejected cases):
+        // Astra #1 / Neon #1: non-repeating hasBodyGoto loop still diagnoses backward-goto freed read
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; goto Work; Done: _ = len(xs); break; Work: free(xs); goto Done; } }", "freed",
+        // Astra #2 / Neon #1: non-repeating hasBodyGoto loop preserves outgoing goto state
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { _ = v; goto Work; Done: goto Out; Work: free(xs); goto Done; } xs = []int{2}; Out: _ = len(xs); }", "freed",
+        // Astra #3: unmatched switch case expression side effects propagate to unmatched path
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value(); len(xs) > 0) { goto Work; Work: switch (v) { case (free(xs), 0): return; } } }", "freed",
+        // Council Pass 29 regressions (rejected cases):
+        // Astra #1 / Neon #1: non-final default sees all case-expression frees
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value(); len(xs) > 0) { goto Work; Work: switch (v) { default: continue; case (free(xs), 0): return; } } }", "freed",
+        // Astra #2 / Neon #2: multi-expression case merges each match point separately
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value(); len(xs) > 0) { goto Work; Work: switch (v) { case (free(xs), 0), (xs = []int{2}, 1): continue; default: return; } } }", "freed",
+        // Astra #3: non-repeating loop with trailing break still runs backward-goto check
+        "func f(o Optional<int>) { xs := []int{1}; for (v := o.value()) { goto Work; Done: _ = len(xs); break; Work: if (v > 0) { free(xs); goto Done; } break; } }", "freed",
+    };
+    for (i := 0; i < len(bad); i += 2) {
+        if (!hasOnlyError(t, "package p; " + bad[i], bad[i + 1])) t.Error("accepted or wrong error: ", bad[i]);
+    }
+
+    // Deprecation warnings scheduled for v0.9.0
+    d1 := checkFixture(t, "package p; " + ev + "func f(e WebEvent) int { return e.(.Key); }");
+    if (d1.errors != 0) t.Error("legacy e.(.Key) should still compile");
+    if (d1.warnings < 1) t.Error("expected v0.9.0 deprecation warning for e.(.Key)");
+
+    d2 := checkFixture(t, "package p; " + ev + "func f(e WebEvent) int { if (e == .Key(k)) return k; return 0; }");
+    if (d2.errors != 0) t.Error("legacy if (e == .Key(k)) should still compile");
+    if (d2.warnings < 1) t.Error("expected v0.9.0 deprecation warning for if (e == .Key(k))");
+}
+
 
 
 

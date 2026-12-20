@@ -8,7 +8,7 @@ func checkArgs(c *Checker, n *ast.Node, ft *ast.Type, args []*ast.Node, spread b
     params := ft.params;
     // single multi-result call supplies all arguments
     prechecked := false;
-    if (len(args) == 1 && args[0].kind == ast.NK.Call && !spread) {
+    if (len(args) == 1 && (args[0].kind == ast.NK.Call || args[0].kind == ast.NK.Try) && !spread) {
         hint := zero(*ast.Type);
         if (len(params) >= 1) hint = (ft.variadic && len(params) == 1) ? params[0].elem : params[0];
         t := expr(c, args[0], hint);
@@ -272,6 +272,7 @@ func callExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
             c.genericCallee = false;
             if (mem.sem == ast.Sem.Method && mem.text != "") return collectionMethod(c, n, mem);
             if (mem.sem == ast.Sem.Method) return methodCall(c, n, f, mem, ft);
+            if (mem.sem == ast.Sem.CallEnumExtract) return enumExtractCall(c, n, f, mem);
             if (mem.sem == ast.Sem.IfaceMethod) return ifaceCall(c, n, f, mem, ft);
             if (mem.sem == ast.Sem.PkgMember && !nilS(mem.sym) && mem.sym.kind == ast.SK.Func) {
                 n.sem = ast.Sem.CallFunc; n.sym = mem.sym;
@@ -362,8 +363,16 @@ func genericCallWithArgs(c *Checker, n *ast.Node, at *ast.Node, s *ast.Symbol, s
 func receiverOK(c *Checker, recv *ast.Node, m *ast.Symbol) {
     if (!m.recvPtr) return;
     t := paramBound(recv.ty);
-    if (!nilT(t) && Underlying(t).kind == ast.TK.Ptr) {
-        if (IsReadOnly(memberPtr(t))) err(c, recv, "pointer method " + m.name + " cannot be called through a " + TypeString(memberPtr(t)));
+    if (!nilT(t) && (nilS(m.owner) || t.sym != m.owner) && Underlying(t).kind == ast.TK.Ptr) {
+        u := Underlying(t);
+        seen := make(map[int]bool);
+        for (u.kind == ast.TK.Ptr && !nilT(u.elem) && (nilS(m.owner) || u.elem.sym != m.owner) && Underlying(u.elem).kind == ast.TK.Ptr) {
+            k := u -> int;
+            if (_, dup := seen[k]; dup) break;
+            seen[k] = true;
+            u = Underlying(u.elem);
+        }
+        if (IsReadOnly(u)) err(c, recv, "pointer method " + m.name + " cannot be called through a " + TypeString(u));
         return;
     }
     if (constPath(recv)) {
@@ -419,7 +428,13 @@ func methodCall(c *Checker, n *ast.Node, f *ast.Node, mem *ast.Node, ft *ast.Typ
     receiverOK(c, mem.a, m);
     if (len(m.typeParams) > 0) {
         base := mem.a.ty;
-        for (!nilT(base) && Underlying(base).kind == ast.TK.Ptr) base = Underlying(base).elem;
+        seen := make(map[int]bool);
+        for (!nilT(base) && (nilS(m.owner) || base.sym != m.owner) && Underlying(base).kind == ast.TK.Ptr) {
+            k := base -> int;
+            if (_, dup := seen[k]; dup) break;
+            seen[k] = true;
+            base = Underlying(base).elem;
+        }
         recvEnv := zero(*Env);
         hasRecvEnv := false;
         if (!nilT(base) && len(m.recvParams) > 0 && len(m.recvParams) == len(base.args)) {
@@ -1079,18 +1094,20 @@ func dataAssign(c *Checker, n *ast.Node, target *ast.Node) *ast.Type {
 // multiAssign checks simultaneous assignment a, b = x, y.
 func multiAssign(c *Checker, n *ast.Node) {
     targets := n.list; values := n.list2;
-    tts := make([]*ast.Type);
-    for (_, t := range targets) {
-        if (t.kind == ast.NK.Blank) { tts.append(zero(*ast.Type)); continue; }
-        c.assignTarget = t.kind == ast.NK.Ident;
-        tt := expr(c, t, zero(*ast.Type));
-        c.assignTarget = false;
-        if (t.kind == ast.NK.Member && t.sem == ast.Sem.ArrayData) err(c, n, "array.data copy assignment must be used on its own");
-        tts.append(tt);
-        checkWritable(c, t, "assignment requires a writable value");
-    }
     if (len(values) == 1 && len(targets) > 1) {
+        // §10.2 Phase 1 before Phase 2: check the multi-value RHS before targets
+        // so a failing `try ... else` in RHS does not see target side effects.
         vt := multiValue(c, n, values[0], len(targets));
+        tts := make([]*ast.Type);
+        for (_, t := range targets) {
+            if (t.kind == ast.NK.Blank) { tts.append(zero(*ast.Type)); continue; }
+            c.assignTarget = t.kind == ast.NK.Ident;
+            tt := expr(c, t, zero(*ast.Type));
+            c.assignTarget = false;
+            if (t.kind == ast.NK.Member && t.sem == ast.Sem.ArrayData) err(c, n, "array.data copy assignment must be used on its own");
+            tts.append(tt);
+            checkWritable(c, t, "assignment requires a writable value");
+        }
         if (vt.kind != ast.TK.Tuple) return;
         n.optWraps = make([]bool);
         n.widenTargets = make([]*ast.Type);
@@ -1103,6 +1120,16 @@ func multiAssign(c *Checker, n *ast.Node) {
         }
         for (_, t := range targets) freedReassign(c, t);
         return;
+    }
+    tts := make([]*ast.Type);
+    for (_, t := range targets) {
+        if (t.kind == ast.NK.Blank) { tts.append(zero(*ast.Type)); continue; }
+        c.assignTarget = t.kind == ast.NK.Ident;
+        tt := expr(c, t, zero(*ast.Type));
+        c.assignTarget = false;
+        if (t.kind == ast.NK.Member && t.sem == ast.Sem.ArrayData) err(c, n, "array.data copy assignment must be used on its own");
+        tts.append(tt);
+        checkWritable(c, t, "assignment requires a writable value");
     }
     if (len(values) != len(targets)) { err(c, n, "assignment count mismatch"); for (_, v := range values) valueExpr(c, v); return; }
     origins := make([]*ast.Scope);
@@ -1194,4 +1221,51 @@ func externTarget(c *Checker, f *ast.Node) *ast.Symbol {
     warnDeprecatedSym(c, f, ex);
     f.sym = ex;
     return ex;
+}
+
+func enumExtractCall(c *Checker, n *ast.Node, f *ast.Node, mem *ast.Node) *ast.Type {
+    if (f.kind == ast.NK.Inst) {
+        err(c, f, "enum variant extraction does not take type arguments");
+        for (_, a := range n.list) valueExpr(c, a);
+        return tInvalid;
+    }
+    if (len(n.list) > 0) {
+        err(c, n, "enum variant extraction takes no arguments");
+        for (_, a := range n.list) valueExpr(c, a);
+        return tInvalid;
+    }
+    et := mem.tyAlt;
+    vs := c.VariantsOf(et);
+    if (mem.ival < 0 || mem.ival >= len(vs)) return tInvalid;
+    v := vs[mem.ival];
+    n.sem = ast.Sem.CallEnumExtract;
+    n.ival = v.index;
+    n.tyAlt = et;
+    if (v.vkind == 0) return tBool;
+    if (v.vkind == 3) return v.fixedType;
+    if (v.vkind == 1) {
+        if (len(v.types) == 1) return v.types[0];
+        return TupleOf(v.types);
+    }
+    return recordType(c, et, v);
+}
+
+// enumExtractInfo reports whether n is an unparenthesized enum variant extraction call
+// e.V() (including built-in Result<V, E>.error() on a concrete Result receiver)
+// and returns its enum type, variant index, and whether it is a unit variant.
+func enumExtractInfo(c *Checker, n *ast.Node) (*ast.Type, int, bool, bool) {
+    if (nilN(n) || n.kind != ast.NK.Call || n.paren) return zero(*ast.Type), -1, false, false;
+    if (n.sem == ast.Sem.CallEnumExtract && !nilT(n.tyAlt)) {
+        vs := c.VariantsOf(n.tyAlt);
+        isUnit := n.ival >= 0 && n.ival < len(vs) && vs[n.ival].vkind == 0;
+        return n.tyAlt, n.ival, isUnit, true;
+    }
+    if (n.sem == ast.Sem.CallMethod && !nilN(n.a) && n.a.kind == ast.NK.Member && !nilS(n.sym) && n.sym.builtin && n.a.name == "error" && len(n.list) == 0) {
+        raw := n.a.a.ty;
+        for (!nilT(raw) && Underlying(raw).kind == ast.TK.Ptr) raw = Underlying(raw).elem;
+        if (!nilT(raw) && raw.kind == ast.TK.Enum && raw.sym == c.resultSym) {
+            return raw, 1, false, true;
+        }
+    }
+    return zero(*ast.Type), -1, false, false;
 }

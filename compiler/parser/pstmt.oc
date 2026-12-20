@@ -209,9 +209,12 @@ func statement1(p *Parser) *ast.Node {
             return useDecl(p, make([]*ast.Node));
         }
         if (isDeclStart(p)) {
-            d := varDecl(p);
-            semi(p, "Expected semicolon");
-            return d;
+            d := varDeclNoShadow(p);
+            if (!(len(d.list2) == 1 && !d.list2[0].paren && parseTryElse(p, d.list2[0]))) {
+                semi(p, "Expected semicolon");
+            }
+            addShadowNodes(p, d.list);
+            return finish(p, d);
         }
         if (k == scanner.Kind.Ident && peek(p, 1) == scanner.Kind.Colon) {
             n := node(p, ast.NK.Labeled);
@@ -226,8 +229,41 @@ func statement1(p *Parser) *ast.Node {
     e := expr(p);
     s := nodeAt(p, ast.NK.ExprStmt, e);
     s.a = e;
-    semi(p, "Expected semicolon");
+    hasTryElse := false;
+    if (e.kind == ast.NK.Try && !e.paren) hasTryElse = parseTryElse(p, e);
+    else if (e.kind == ast.NK.Assign && !e.paren && e.op == scanner.Kind.Assign && !ast.Nil(e.b) && !e.b.paren) hasTryElse = parseTryElse(p, e.b);
+    else if (e.kind == ast.NK.MultiAssign && !e.paren && len(e.list2) == 1 && !e.list2[0].paren) hasTryElse = parseTryElse(p, e.list2[0]);
+    if (!hasTryElse) semi(p, "Expected semicolon");
     return finish(p, s);
+}
+
+func parseTryElse(p *Parser, t *ast.Node) bool {
+    if (ast.Nil(t) || t.kind != ast.NK.Try || t.paren || !accept(p, scanner.Kind.KwElse)) return false;
+    pushShadow(p);
+    if (accept(p, scanner.Kind.LParen)) {
+        if (is(p, scanner.Kind.Ident) || is(p, scanner.Kind.Blank)) {
+            id := node(p, is(p, scanner.Kind.Blank) ? ast.NK.Blank : ast.NK.Ident);
+            id.name = tok(p).text;
+            next(p);
+            finish(p, id);
+            t.c = id;
+            if (id.kind != ast.NK.Blank) addShadow(p, id.name);
+        } else {
+            err(p, "Expected error binding identifier after 'else ('");
+            popShadow(p);
+            return true;
+        }
+        if (!accept(p, scanner.Kind.RParen)) {
+            err(p, "Expected ')' after error binding");
+            popShadow(p);
+            return true;
+        }
+    }
+    t.b = statement(p);
+    if (!p.failed && t.b.kind == ast.NK.Use) errNode(p, t.b, "use declaration is not allowed as a lone controlled statement");
+    popShadow(p);
+    finish(p, t);
+    return true;
 }
 
 func ifStmt(p *Parser) *ast.Node {
@@ -243,9 +279,22 @@ func ifStmt1(p *Parser) *ast.Node {
     if (!accept(p, scanner.Kind.LParen)) { err(p, "Expected condition for if statement"); return n; }
     if (is(p, scanner.Kind.RParen)) { err(p, "Expected expression for if condition"); return n; }
     first := simpleOrDecl(p);
+    isUnpackShadow := false;
     if (accept(p, scanner.Kind.Semi)) {
         n.a = first;
         n.b = expr(p);
+        if (p.failed && p.recover && p.trial == 0 && !ast.Nil(n.a)) {
+            p.failed = false;
+            n.b = node(p, ast.NK.Bad);
+            for (!is(p, scanner.Kind.RParen) && !is(p, scanner.Kind.LBrace) && !is(p, scanner.Kind.RBrace) && !is(p, scanner.Kind.EOF)) next(p);
+            accept(p, scanner.Kind.RParen);
+            if (is(p, scanner.Kind.LBrace)) n.c = block(p);
+            else n.c = node(p, ast.NK.Empty);
+            return finish(p, n);
+        }
+    } else if (first.kind == ast.NK.VarDecl) {
+        n.a = first;
+        isUnpackShadow = true;
     } else {
         if (first.kind != ast.NK.ExprStmt) { err(p, "Expected semicolon"); return n; }
         n.b = first.a;
@@ -253,6 +302,10 @@ func ifStmt1(p *Parser) *ast.Node {
     if (!accept(p, scanner.Kind.RParen)) { err(p, "Expected right paren"); return n; }
     n.c = statement(p);
     if (!p.failed && n.c.kind == ast.NK.Use) errNode(p, n.c, "use declaration is only allowed in a file or block statement list");
+    if (isUnpackShadow) {
+        popShadow(p);
+        pushShadow(p);
+    }
     if (accept(p, scanner.Kind.KwElse)) {
         n.d = statement(p);
         if (!p.failed && n.d.kind == ast.NK.Use) errNode(p, n.d, "use declaration is only allowed in a file or block statement list");
@@ -315,6 +368,13 @@ func forStmt1(p *Parser) *ast.Node {
         if (is(p, scanner.Kind.RParen)) { err(p, "Expected expression for for condition"); return n; }
         first := simpleOrDecl(p);
         if (accept(p, scanner.Kind.RParen)) {
+            if (first.kind == ast.NK.VarDecl) {
+                n.a = first;
+                n.flag2 = true;
+                n.d = statement(p);
+                if (!p.failed && n.d.kind == ast.NK.Use) errNode(p, n.d, "use declaration is only allowed in a file or block statement list");
+                return finish(p, n);
+            }
             if (first.kind != ast.NK.ExprStmt) { err(p, "Expected semicolon after for condition"); return n; }
             n.flag2 = true;
             n.b = first.a;
@@ -326,7 +386,29 @@ func forStmt1(p *Parser) *ast.Node {
     }
     if (!accept(p, scanner.Kind.Semi)) { err(p, "Expected semicolon after for condition"); return n; }
     if (accept(p, scanner.Kind.KwDefer)) n.flag = true;
-    if (!is(p, scanner.Kind.Semi)) n.b = expr(p);
+    if (!is(p, scanner.Kind.Semi)) {
+        n.b = expr(p);
+        if (p.failed && p.recover && p.trial == 0 && !ast.Nil(n.a) && n.a.kind == ast.NK.VarDecl) {
+            p.failed = false;
+            n.b = node(p, ast.NK.Bad);
+            n.flag2 = true;
+            for (!is(p, scanner.Kind.RParen) && !is(p, scanner.Kind.LBrace) && !is(p, scanner.Kind.RBrace) && !is(p, scanner.Kind.EOF)) next(p);
+            accept(p, scanner.Kind.RParen);
+            if (is(p, scanner.Kind.LBrace)) n.d = block(p);
+            else n.d = node(p, ast.NK.Empty);
+            return finish(p, n);
+        }
+    }
+    if (accept(p, scanner.Kind.RParen)) {
+        if (!ast.Nil(n.a) && n.a.kind == ast.NK.VarDecl && !n.flag && !ast.Nil(n.b)) {
+            n.flag2 = true;
+            n.d = statement(p);
+            if (!p.failed && n.d.kind == ast.NK.Use) errNode(p, n.d, "use declaration is only allowed in a file or block statement list");
+            return finish(p, n);
+        }
+        err(p, "Expected semicolon after for condition");
+        return n;
+    }
     if (!accept(p, scanner.Kind.Semi)) { err(p, "Expected semicolon after for condition"); return n; }
     if (!is(p, scanner.Kind.RParen)) n.c = expr(p);
     if (!accept(p, scanner.Kind.RParen)) { err(p, "Expected end of for loop header"); return n; }
