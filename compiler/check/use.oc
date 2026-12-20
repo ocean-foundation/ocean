@@ -485,6 +485,19 @@ func inferSimpleExprType(c *Checker, n *ast.Node) *ast.Type {
         }
         return zero(*ast.Type);
     case ast.NK.Try:
+        // Unparenthesized enum variant call `try e.V()` (including `try r.error()`):
+        // fall back to full probe so an Optional/Result payload is not unwrapped twice (§9.12).
+        if (!nilN(n.a) && !n.a.paren && n.a.kind == ast.NK.Call && len(n.a.list) == 0 && !nilN(n.a.a) && n.a.a.kind == ast.NK.Member) {
+            rt := inferSimpleExprType(c, n.a.a.a);
+            seen := make(map[int]bool);
+            for (!nilT(rt) && Underlying(rt).kind == ast.TK.Ptr) {
+                k := rt -> int;
+                if (_, dup := seen[k]; dup) break;
+                seen[k] = true;
+                rt = Underlying(rt).elem;
+            }
+            if (!nilT(rt) && rt.kind == ast.TK.Enum) return zero(*ast.Type);
+        }
         bt := inferSimpleExprType(c, n.a);
         if (!nilT(bt) && (IsOptional(bt) || IsResult(bt)) && len(bt.args) >= 1) return bt.args[0];
         return zero(*ast.Type);
@@ -863,6 +876,7 @@ func checkIfBindingCond(c *Checker, n *ast.Node, bound *map[string]bool) {
     rhs := n.b;
     v := resolveVariantRefForSubject(c, rhs.a, st);
     if (nilV(v)) return;
+    warn(c, n, "binding enum payloads with '==' is deprecated and will be removed in v0.9.0; use 'if (v := e." + v.name + "())'");
     n.sem = ast.Sem.BindingTest;
     n.ival = v.index;
     n.tyAlt = st;
@@ -963,6 +977,28 @@ func containsTry(n *ast.Node) bool {
     return false;
 }
 
+func checkTryElse(c *Checker, n *ast.Node, errTy *ast.Type) {
+    before := copyFreed(c.fn.freed);
+    push(c);
+    span(c, n.b);
+    if (!nilN(n.c)) {
+        if (nilT(errTy)) {
+            err(c, n.c, "try else error binding is only valid on Result values");
+        } else {
+            declareLocal(c, n.c, errTy);
+            n.sym = n.c.sym;
+        }
+    }
+    stmtScoped(c, n.b);
+    pop(c);
+    c.fn.freed = before;
+    localLabels := make(map[string]bool);
+    collectLocalLabels(n.b, &localLabels);
+    if (!diverges(c, n.b, &localLabels, 0, 0)) {
+        err(c, n.b, "try else branch must diverge (return, break, continue, goto, or panic)");
+    }
+}
+
 func tryExpr(c *Checker, n *ast.Node) *ast.Type {
     if (nilF(c.fn) || c.inFixedVariantPayload) {
         err(c, n, "try is only valid inside a function body");
@@ -972,7 +1008,34 @@ func tryExpr(c *Checker, n *ast.Node) *ast.Type {
     ot := valueExpr(c, n.a);
     if (ot.kind == ast.TK.Invalid) return tInvalid;
     results := c.fn.results;
+    // Unparenthesized enum variant extraction call: try e.V() [else ...]
+    et, vidx, _, isExt := enumExtractInfo(c, n.a);
+    if (isExt) {
+        n.a.sem = ast.Sem.CallEnumExtract;
+        n.a.tyAlt = et;
+        n.a.ival = vidx;
+        if (!nilN(n.b)) {
+            checkTryElse(c, n, zero(*ast.Type));
+            n.ival = 8; // enum variant extract with else
+            return ot;
+        }
+        if (len(results) == 1 && IsOptional(results[0])) {
+            n.ival = 6; // enum variant extract -> return .none;
+            n.tyAlt = results[0];
+        } else if (len(results) == 0 || len(c.fn.named) == len(results)) {
+            n.ival = 7; // enum variant extract -> return;
+        } else {
+            err(c, n, "try on enum variant requires a function returning Optional, no results, or all named results, or an else branch");
+            return tInvalid;
+        }
+        return ot;
+    }
     if (IsOptional(ot) && len(ot.args) == 1) {
+        if (!nilN(n.b)) {
+            checkTryElse(c, n, zero(*ast.Type));
+            n.ival = 4; // Optional with else
+            return ot.args[0];
+        }
         if (len(results) == 1 && IsOptional(results[0])) {
             n.ival = 1; // return .none;
             n.tyAlt = results[0];
@@ -985,6 +1048,11 @@ func tryExpr(c *Checker, n *ast.Node) *ast.Type {
         return ot.args[0];
     }
     if (ot.kind == ast.TK.Enum && ot.sym == c.resultSym && len(ot.args) == 2) {
+        if (!nilN(n.b)) {
+            checkTryElse(c, n, ot.args[1]);
+            n.ival = 5; // Result with else
+            return ot.args[0];
+        }
         if (len(results) != 1 || results[0].kind != ast.TK.Enum || results[0].sym != c.resultSym || len(results[0].args) != 2) {
             err(c, n, "try on Result requires a function returning a single Result");
             return tInvalid;
@@ -1005,7 +1073,7 @@ func tryExpr(c *Checker, n *ast.Node) *ast.Type {
         n.tyAlt = results[0];
         return ot.args[0];
     }
-    err(c, n, "try requires an Optional or Result value");
+    err(c, n, "try requires an Optional or Result value, or an enum variant extraction call");
     return tInvalid;
 }
 

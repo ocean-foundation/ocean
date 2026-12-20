@@ -162,6 +162,559 @@ func copyFreed(state map[int]bool) map[int]bool {
     return copy;
 }
 
+// checkFreedInExpr reports reads in n of variables that became freed after
+// `prev` (e.g. freed before `continue` in a loop body and read in the next
+// iteration's receiver, guard, or body), updating `c.fn.freed` for
+// in-expression reassignments and frees.
+func clearBindingTestSyms(n *ast.Node, freed *map[int]bool) {
+    if (nilN(n)) return;
+    if (n.kind == ast.NK.Binary && n.op == scanner.Kind.AndAnd) {
+        clearBindingTestSyms(n.a, freed);
+        clearBindingTestSyms(n.b, freed);
+        return;
+    }
+    if (n.sem == ast.Sem.BindingTest && !nilN(n.b)) {
+        for (_, b := range n.b.list) { if (!nilS(b.sym)) delete(*freed, b.sym.id); }
+    }
+}
+
+func nodeHasGoto(n *ast.Node) bool {
+    if (nilN(n) || n.kind == ast.NK.FuncLit) return false;
+    if (n.kind == ast.NK.Goto) return true;
+    if (nodeHasGoto(n.a) || nodeHasGoto(n.b) || nodeHasGoto(n.c) || nodeHasGoto(n.d)) return true;
+    for (_, x := range n.list) { if (nodeHasGoto(x)) return true; }
+    for (_, x := range n.list2) { if (nodeHasGoto(x)) return true; }
+    return false;
+}
+
+func freedLabelCount(m map[string]map[int]bool) int {
+    total := 0;
+    for (_, st := range m) total += 1 + len(st);
+    return total;
+}
+
+func sameFreed(a map[int]bool, b map[int]bool) bool {
+    if (len(a) != len(b)) return false;
+    for (id, _ := range a) { if (_, ok := b[id]; !ok) return false; }
+    return true;
+}
+
+func checkFreedInRuntimeType(c *Checker, t *ast.Type, prev map[int]bool) {
+    if (nilT(t)) return;
+    u := Underlying(t);
+    if (u.kind == ast.TK.Buffer) {
+        if (u.len == -1 && !nilN(u.lenNode)) checkFreedInExpr(c, u.lenNode, prev);
+        return;
+    }
+    if (u.kind != ast.TK.Array) return;
+    if (u.len == -1) {
+        for (cur := u; !nilT(cur) && cur.kind == ast.TK.Array; cur = Underlying(cur.elem)) {
+            if (cur.len == -1 && !nilN(cur.lenNode)) checkFreedInExpr(c, cur.lenNode, prev);
+        }
+        return;
+    }
+    if (u.len > 0) checkFreedInRuntimeType(c, u.elem, prev);
+}
+
+func checkFreedInFuncLitBody(c *Checker, n *ast.Node, prev map[int]bool) {
+    if (nilN(n) || nilN(n.b)) return;
+    entryFreed := copyFreed(c.fn.freed);
+    capSet := make(map[int]bool);
+    capEntry := make(map[int]bool);
+    for (_, s := range n.syms) {
+        if (nilS(s)) continue;
+        capSet[s.id] = true;
+        if (freed, ok := entryFreed[s.id]; ok) capEntry[s.id] = freed;
+    }
+    k := n -> int;
+    if (c.fn.suppressFreedErrs) {
+        if (mi, ok := c.gotoMemoIn[k]; ok && sameFreed(mi, capEntry)) {
+            res := make(map[int]bool);
+            for (id, freed := range entryFreed) { if (_, isCap := capSet[id]; !isCap) res[id] = freed; }
+            mergeFreed(&res, c.gotoMemoOut[k]);
+            c.fn.freed = res;
+            return;
+        }
+    }
+    savedBreak := c.fn.freedAtBreak;
+    savedCont := c.fn.freedAtContinue;
+    savedLbl := c.fn.freedAtLabel;
+    savedBT := c.fn.branchTargets;
+    savedRet := c.fn.freedAtReturn;
+    savedSup := c.fn.suppressFreedErrs;
+    initMemo := !savedSup && len(c.gotoMemoIn) == 0;
+    c.fn.freedAtLabel = make(map[string]map[int]bool);
+    hasGoto := nodeHasGoto(n.b);
+    exitFreed := make(map[int]bool);
+    if (hasGoto) {
+        c.fn.suppressFreedErrs = true;
+        for (;;) {
+            beforeCnt := freedLabelCount(c.fn.freedAtLabel);
+            c.fn.freed = copyFreed(capEntry);
+            c.fn.freedAtBreak = make(map[int]map[int]bool);
+            c.fn.freedAtContinue = make(map[int]map[int]bool);
+            c.fn.branchTargets = make([]*ast.Node);
+            c.fn.freedAtReturn = make(map[int]bool);
+            checkFreedInStmt(c, n.b, prev);
+            if (freedLabelCount(c.fn.freedAtLabel) == beforeCnt) {
+                exitFreed = copyFreed(c.fn.freedAtReturn);
+                if (!terminates(c, n.b)) mergeFreed(&exitFreed, c.fn.freed);
+                break;
+            }
+        }
+        c.fn.suppressFreedErrs = savedSup;
+    }
+    if (!savedSup || !hasGoto) {
+        c.fn.freed = copyFreed(capEntry);
+        c.fn.freedAtBreak = make(map[int]map[int]bool);
+        c.fn.freedAtContinue = make(map[int]map[int]bool);
+        c.fn.branchTargets = make([]*ast.Node);
+        c.fn.freedAtReturn = make(map[int]bool);
+        checkFreedInStmt(c, n.b, prev);
+        exitFreed = copyFreed(c.fn.freedAtReturn);
+        if (!terminates(c, n.b)) mergeFreed(&exitFreed, c.fn.freed);
+    }
+    c.fn.freedAtBreak = savedBreak;
+    c.fn.freedAtContinue = savedCont;
+    c.fn.freedAtLabel = savedLbl;
+    c.fn.branchTargets = savedBT;
+    c.fn.freedAtReturn = savedRet;
+    c.fn.suppressFreedErrs = savedSup;
+    // Immediate closures cannot free captured variables (§12); only retain
+    // captured keys from capEntry plus untouched non-captured keys from entryFreed.
+    capOut := make(map[int]bool);
+    for (id, freed := range exitFreed) {
+        if (_, ok := capEntry[id]; ok) capOut[id] = freed;
+    }
+    if (savedSup) {
+        c.gotoMemoIn[k] = copyFreed(capEntry);
+        c.gotoMemoOut[k] = copyFreed(capOut);
+    } else if (initMemo) {
+        c.gotoMemoIn = make(map[int]map[int]bool);
+        c.gotoMemoOut = make(map[int]map[int]bool);
+    }
+    filtered := make(map[int]bool);
+    for (id, freed := range entryFreed) { if (_, isCap := capSet[id]; !isCap) filtered[id] = freed; }
+    mergeFreed(&filtered, capOut);
+    c.fn.freed = filtered;
+}
+
+func checkFreedInExpr(c *Checker, n *ast.Node, prev map[int]bool) {
+    if (nilN(n)) return;
+    if (n.kind == ast.NK.Sizeof) return;
+    if (n.kind == ast.NK.TArray || n.kind == ast.NK.TBuffer) {
+        if (!nilT(n.ty)) checkFreedInExpr(c, n.b, prev);
+        return;
+    }
+    if (n.kind == ast.NK.Composite) {
+        for (_, e := range n.list) checkFreedInExpr(c, e, prev);
+        if (!nilN(n.a) && !nilT(n.ty)) {
+            u := Underlying(n.ty);
+            if (u.kind == ast.TK.Array && u.len > 0 && len(n.list) < u.len) checkFreedInRuntimeType(c, u.elem, prev);
+        }
+        return;
+    }
+    if (n.kind == ast.NK.New) {
+        checkFreedInRuntimeType(c, n.tyAlt, prev);
+        return;
+    }
+    if (n.kind == ast.NK.Call && !nilN(n.a) && n.a.kind == ast.NK.FuncLit) {
+        for (_, a := range n.list) checkFreedInExpr(c, a, prev);
+        if (n != c.deferredCall) checkFreedInFuncLitBody(c, n.a, prev);
+        return;
+    }
+    if (n.kind == ast.NK.FuncLit) {
+        for (_, s := range n.syms) {
+            if (nilS(s)) continue;
+            nowFreed, _ := c.fn.freed[s.id];
+            wasFreed, _ := prev[s.id];
+            if (nowFreed && !wasFreed && !c.fn.suppressFreedErrs) err(c, n, "dynamic array has been freed; re-create it before use");
+        }
+        return;
+    }
+    if (n.kind == ast.NK.Ident && n.sem == ast.Sem.LocalVar && !nilS(n.sym)) {
+        nowFreed, _ := c.fn.freed[n.sym.id];
+        wasFreed, _ := prev[n.sym.id];
+        if (nowFreed && !wasFreed && !c.fn.suppressFreedErrs) err(c, n, "dynamic array has been freed; re-create it before use");
+        return;
+    }
+    if (n.kind == ast.NK.Binary && (n.op == scanner.Kind.AndAnd || n.op == scanner.Kind.OrOr)) {
+        checkFreedInExpr(c, n.a, prev);
+        saved := copyFreed(c.fn.freed);
+        checkFreedInExpr(c, n.b, prev);
+        if (n.op == scanner.Kind.AndAnd) clearBindingTestSyms(n.b, &saved);
+        mergeFreed(&c.fn.freed, saved);
+        return;
+    }
+    if (n.kind == ast.NK.Ternary) {
+        checkFreedInExpr(c, n.a, prev);
+        saved := copyFreed(c.fn.freed);
+        checkFreedInExpr(c, n.b, prev);
+        yes := copyFreed(c.fn.freed);
+        c.fn.freed = saved;
+        checkFreedInExpr(c, n.c, prev);
+        mergeFreed(&c.fn.freed, yes);
+        return;
+    }
+    if (n.kind == ast.NK.Assign && n.op == scanner.Kind.Assign && !nilN(n.a) && n.a.kind == ast.NK.Ident) {
+        checkFreedInExpr(c, n.b, prev);
+        if (!nilS(n.a.sym)) delete(c.fn.freed, n.a.sym.id);
+        return;
+    }
+    if (n.kind == ast.NK.MultiAssign) {
+        for (_, x := range n.list2) checkFreedInExpr(c, x, prev);
+        for (_, t := range n.list) {
+            if (nilN(t) || t.kind != ast.NK.Ident) checkFreedInExpr(c, t, prev);
+        }
+        for (_, t := range n.list) {
+            if (!nilN(t) && t.kind == ast.NK.Ident && !nilS(t.sym)) delete(c.fn.freed, t.sym.id);
+        }
+        return;
+    }
+    if (n.kind == ast.NK.Call && n.sem == ast.Sem.CallBuiltin && n.text == "free" && len(n.list) == 1) {
+        a := n.list[0];
+        checkFreedInExpr(c, a, prev);
+        if (n != c.deferredCall && !nilN(a) && a.kind == ast.NK.Ident && a.sem == ast.Sem.LocalVar && !nilS(a.sym) && !nilT(a.ty)) {
+            ut := Underlying(a.ty);
+            if (ut.kind == ast.TK.Dyn || ut.kind == ast.TK.String) c.fn.freed[a.sym.id] = true;
+        }
+        return;
+    }
+    if (n.sem == ast.Sem.BindingTest) {
+        checkFreedInExpr(c, n.a, prev);
+        if (!nilN(n.b)) {
+            for (_, b := range n.b.list) { if (!nilS(b.sym)) delete(c.fn.freed, b.sym.id); }
+        }
+        return;
+    }
+    if (n.kind == ast.NK.MatchExpr) {
+        checkFreedInExpr(c, n.a, prev);
+        base := copyFreed(c.fn.freed);
+        out := make(map[int]bool);
+        for (_, arm := range n.list) {
+            if (arm.flag2) continue;
+            c.fn.freed = copyFreed(base);
+            if (!nilN(arm.a)) {
+                for (_, b := range arm.a.list) { if (!nilS(b.sym)) delete(c.fn.freed, b.sym.id); }
+            }
+            checkFreedInExpr(c, arm.b, prev);
+            mergeFreed(&out, c.fn.freed);
+        }
+        c.fn.freed = out;
+        return;
+    }
+    if (n.kind == ast.NK.Try) {
+        checkFreedInExpr(c, n.a, prev);
+        if (nilN(n.b)) {
+            mergeFreed(&c.fn.freedAtReturn, c.fn.freed);
+        } else {
+            saved := copyFreed(c.fn.freed);
+            if (!nilS(n.sym)) delete(c.fn.freed, n.sym.id);
+            checkFreedInStmt(c, n.b, prev);
+            c.fn.freed = saved;
+        }
+        return;
+    }
+    checkFreedInExpr(c, n.a, prev);
+    checkFreedInExpr(c, n.b, prev);
+    checkFreedInExpr(c, n.c, prev);
+    checkFreedInExpr(c, n.d, prev);
+    for (_, x := range n.list) checkFreedInExpr(c, x, prev);
+    for (_, x := range n.list2) checkFreedInExpr(c, x, prev);
+}
+
+func branchExits(c *Checker, s *ast.Node) bool {
+    if (nilN(s)) return false;
+    labels := make(map[string]bool);
+    collectLocalLabels(s, &labels);
+    return diverges(c, s, &labels, 0, 0);
+}
+
+func hasReachedLabel(s *ast.Node, labels map[string]map[int]bool) bool {
+    for (!nilN(s)) {
+        if (s.kind == ast.NK.Forward) { s = s.a; continue; }
+        if (s.kind == ast.NK.Labeled) {
+            if (_, reached := labels[s.name]; reached) return true;
+            s = s.a;
+            continue;
+        }
+        break;
+    }
+    return false;
+}
+
+func checkFreedInStmts(c *Checker, stmts []*ast.Node, prev map[int]bool) bool {
+    dead := false;
+    for (_, s := range stmts) {
+        if (dead) {
+            if (!hasReachedLabel(s, c.fn.freedAtLabel)) continue;
+            c.fn.freed = make(map[int]bool);
+            dead = false;
+        }
+        if (checkFreedInStmt(c, s, prev) || branchExits(c, s)) dead = true;
+    }
+    if (dead) c.fn.freed = make(map[int]bool);
+    return dead;
+}
+
+func checkFreedInStmt(c *Checker, n *ast.Node, prev map[int]bool) bool {
+    if (nilN(n)) return false;
+    switch (n.kind) {
+    case ast.NK.Block:
+        return checkFreedInStmts(c, n.list, prev);
+    case ast.NK.ExprStmt:
+        checkFreedInExpr(c, n.a, prev);
+    case ast.NK.VarDecl:
+        if (len(n.list2) == 0) {
+            for (_, id := range n.list) {
+                if (!nilS(id.sym)) checkFreedInRuntimeType(c, id.sym.ty, prev);
+            }
+        }
+        for (_, v := range n.list2) checkFreedInExpr(c, v, prev);
+        for (_, id := range n.list) { if (!nilS(id.sym)) delete(c.fn.freed, id.sym.id); }
+    case ast.NK.Return:
+        for (_, v := range n.list) checkFreedInExpr(c, v, prev);
+        mergeFreed(&c.fn.freedAtReturn, c.fn.freed);
+        return true;
+    case ast.NK.Panic, ast.NK.ReturnPanic:
+        checkFreedInExpr(c, n.a, prev);
+        return true;
+    case ast.NK.Defer:
+        prevDef := c.deferredCall;
+        c.deferredCall = n.a;
+        checkFreedInExpr(c, n.a, prev);
+        c.deferredCall = prevDef;
+    case ast.NK.Break:
+        target := zero(*ast.Node);
+        if (n.name != "") target = n.ref;
+        else if (len(c.fn.branchTargets) > 0) target = c.fn.branchTargets[len(c.fn.branchTargets) - 1];
+        if (!nilN(target)) {
+            key := nodeKey(target);
+            st, ok := c.fn.freedAtBreak[key];
+            if (!ok) st = make(map[int]bool);
+            mergeFreed(&st, c.fn.freed);
+            c.fn.freedAtBreak[key] = st;
+        }
+        return true;
+    case ast.NK.Continue:
+        target := zero(*ast.Node);
+        if (n.name != "") target = n.ref;
+        else {
+            for (i := len(c.fn.branchTargets) - 1; i >= 0; i--) {
+                bt := c.fn.branchTargets[i];
+                if (bt.kind == ast.NK.For || bt.kind == ast.NK.ForRange) { target = bt; break; }
+            }
+        }
+        if (!nilN(target)) {
+            key := nodeKey(target);
+            st, ok := c.fn.freedAtContinue[key];
+            if (!ok) st = make(map[int]bool);
+            mergeFreed(&st, c.fn.freed);
+            c.fn.freedAtContinue[key] = st;
+        }
+        return true;
+    case ast.NK.Goto:
+        incoming, hasIncoming := c.fn.freedAtLabel[n.name];
+        if (!hasIncoming) incoming = make(map[int]bool);
+        mergeFreed(&incoming, c.fn.freed);
+        c.fn.freedAtLabel[n.name] = incoming;
+        return true;
+    case ast.NK.If:
+        if (n.flag3) {
+            if (!nilN(n.a)) checkFreedInStmt(c, n.a, prev);
+            before := copyFreed(c.fn.freed);
+            if (!nilN(n.b)) {
+                checkFreedInExpr(c, n.b, prev);
+                mergeFreed(&before, c.fn.freed);
+            }
+            yesDead := !nilN(n.b) && isFalseLit(n.b);
+            if (!yesDead) yesDead = checkFreedInStmt(c, n.c, prev) || branchExits(c, n.c);
+            yes := copyFreed(c.fn.freed);
+            c.fn.freed = before;
+            noDead := false;
+            if (!nilN(n.d)) noDead = checkFreedInStmt(c, n.d, prev) || branchExits(c, n.d);
+            if (yesDead && noDead) { c.fn.freed = make(map[int]bool); return true; }
+            if (!yesDead && noDead) c.fn.freed = yes;
+            else if (!yesDead && !noDead) mergeFreed(&c.fn.freed, yes);
+            return false;
+        }
+        if (!nilN(n.a)) _ = checkFreedInStmt(c, n.a, prev);
+        if (!nilN(n.b)) checkFreedInExpr(c, n.b, prev);
+        if (isTrueLit(n.b)) return checkFreedInStmt(c, n.c, prev);
+        if (isFalseLit(n.b)) { if (!nilN(n.d)) return checkFreedInStmt(c, n.d, prev); return false; }
+        saved := copyFreed(c.fn.freed);
+        yesDead := checkFreedInStmt(c, n.c, prev) || branchExits(c, n.c);
+        yes := copyFreed(c.fn.freed);
+        c.fn.freed = saved;
+        noDead := false;
+        if (!nilN(n.d)) noDead = checkFreedInStmt(c, n.d, prev) || branchExits(c, n.d);
+        if (yesDead && noDead) { c.fn.freed = make(map[int]bool); return true; }
+        if (!yesDead && noDead) c.fn.freed = yes;
+        else if (!yesDead && !noDead) mergeFreed(&c.fn.freed, yes);
+    case ast.NK.For:
+        if (!nilN(n.a)) _ = checkFreedInStmt(c, n.a, prev);
+        beforeGuard := copyFreed(c.fn.freed);
+        if (!n.flag && !nilN(n.b)) checkFreedInExpr(c, n.b, prev);
+        afterGuard := copyFreed(c.fn.freed);
+        loopExitFromHeader := copyFreed(beforeGuard);
+        if (n.flag3) mergeFreed(&loopExitFromHeader, afterGuard);
+        else loopExitFromHeader = afterGuard;
+        if (!n.flag && !nilN(n.b) && isFalseLit(n.b)) { c.fn.freed = loopExitFromHeader; return false; }
+        key := nodeKey(n);
+        savedBrk, hadBrk := c.fn.freedAtBreak[key];
+        delete(c.fn.freedAtBreak, key);
+        savedCont, hadCont := c.fn.freedAtContinue[key];
+        delete(c.fn.freedAtContinue, key);
+        c.fn.branchTargets.append(n);
+        bodyDead := checkFreedInStmt(c, n.d, prev);
+        conts, hasConts := c.fn.freedAtContinue[key];
+        if (hadCont) c.fn.freedAtContinue[key] = savedCont;
+        else delete(c.fn.freedAtContinue, key);
+        bodyStops := bodyDead || branchExits(c, n.d);
+        canRepeat := !bodyStops || hasConts;
+        nextIter := hasConts ? copyFreed(conts) : make(map[int]bool);
+        if (!bodyStops) mergeFreed(&nextIter, c.fn.freed);
+        if (canRepeat) {
+            c.fn.freed = nextIter;
+            if (n.flag3 && !nilN(n.a) && len(n.a.list2) == 1) {
+                for (_, id := range n.a.list) { if (!nilS(id.sym)) delete(c.fn.freed, id.sym.id); }
+                checkFreedInExpr(c, n.a.list2[0].a.a, prev);
+                for (_, id := range n.a.list) { if (!nilS(id.sym)) delete(c.fn.freed, id.sym.id); }
+                afterRecv := copyFreed(c.fn.freed);
+                if (!nilN(n.b)) checkFreedInExpr(c, n.b, prev);
+                mergeFreed(&c.fn.freed, afterRecv);
+            }
+            if (!nilN(n.c)) checkFreedInExpr(c, n.c, prev);
+            if (n.flag && !nilN(n.b)) checkFreedInExpr(c, n.b, prev);
+        }
+        c.fn.branchTargets.pop();
+        infiniteCond := !n.flag3 && (nilN(n.b) || isTrueLit(n.b));
+        if (!canRepeat) {
+            c.fn.freed = (infiniteCond || n.flag) ? make(map[int]bool) : loopExitFromHeader;
+        } else if (infiniteCond) {
+            c.fn.freed = make(map[int]bool);
+        } else if (!n.flag) {
+            mergeFreed(&c.fn.freed, loopExitFromHeader);
+        }
+        brks, hasBrks := c.fn.freedAtBreak[key];
+        if (hasBrks) mergeFreed(&c.fn.freed, brks);
+        if (hadBrk) c.fn.freedAtBreak[key] = savedBrk;
+        else delete(c.fn.freedAtBreak, key);
+        if (!hasBrks && (infiniteCond || (n.flag && !canRepeat))) { c.fn.freed = make(map[int]bool); return true; }
+    case ast.NK.ForRange:
+        checkFreedInExpr(c, n.a, prev);
+        for (_, id := range n.list) { if (!nilS(id.sym)) delete(c.fn.freed, id.sym.id); }
+        before := copyFreed(c.fn.freed);
+        key := nodeKey(n);
+        savedBrk, hadBrk := c.fn.freedAtBreak[key];
+        delete(c.fn.freedAtBreak, key);
+        savedCont, hadCont := c.fn.freedAtContinue[key];
+        delete(c.fn.freedAtContinue, key);
+        c.fn.branchTargets.append(n);
+        _ = checkFreedInStmt(c, n.d, prev);
+        c.fn.branchTargets.pop();
+        mergeFreed(&c.fn.freed, before);
+        conts, hasConts := c.fn.freedAtContinue[key];
+        if (hasConts) mergeFreed(&c.fn.freed, conts);
+        if (hadCont) c.fn.freedAtContinue[key] = savedCont;
+        else delete(c.fn.freedAtContinue, key);
+        brks, hasBrks := c.fn.freedAtBreak[key];
+        if (hasBrks) mergeFreed(&c.fn.freed, brks);
+        if (hadBrk) c.fn.freedAtBreak[key] = savedBrk;
+        else delete(c.fn.freedAtBreak, key);
+    case ast.NK.Switch, ast.NK.TypeSwitch:
+        if (!nilN(n.a)) _ = checkFreedInStmt(c, n.a, prev);
+        if (!nilN(n.b)) checkFreedInExpr(c, n.b, prev);
+        base := copyFreed(c.fn.freed);
+        out := make(map[int]bool);
+        hasDef := false;
+        anyLiveOut := false;
+        anyClause := n.kind == ast.NK.TypeSwitch ? typeSwitchAnyClause(n) : -1;
+        key := nodeKey(n);
+        savedBrk, hadBrk := c.fn.freedAtBreak[key];
+        delete(c.fn.freedAtBreak, key);
+        c.fn.branchTargets.append(n);
+        fallState := make(map[int]bool);
+        hasFall := false;
+        caseEntries := make([]map[int]bool);
+        for (i, cl := range n.list) {
+            if (anyClause >= 0 && (i > anyClause || cl.flag)) { caseEntries.append(make(map[int]bool)); continue; }
+            if (cl.flag) { hasDef = true; caseEntries.append(make(map[int]bool)); continue; }
+            c.fn.freed = copyFreed(base);
+            entry := make(map[int]bool);
+            for (_, e := range cl.list) {
+                checkFreedInExpr(c, e, prev);
+                mergeFreed(&entry, c.fn.freed);
+            }
+            if (len(cl.list) == 0) entry = copyFreed(base);
+            base = copyFreed(c.fn.freed);
+            caseEntries.append(entry);
+        }
+        for (i, cl := range n.list) {
+            if (anyClause >= 0 && (i > anyClause || cl.flag)) continue;
+            c.fn.freed = cl.flag ? copyFreed(base) : copyFreed(caseEntries[i]);
+            if (hasFall) { mergeFreed(&c.fn.freed, fallState); hasFall = false; }
+            if (!nilS(cl.sym)) delete(c.fn.freed, cl.sym.id);
+            caseDead := checkFreedInStmts(c, cl.list2, prev);
+            last := zero(*ast.Node);
+            for (j := len(cl.list2) - 1; j >= 0; j--) {
+                if (!isEmptyStmt(cl.list2[j])) { last = cl.list2[j]; break; }
+            }
+            if (!nilN(last) && last.kind == ast.NK.Fallthrough) {
+                if (!caseDead) {
+                    fallState = copyFreed(c.fn.freed);
+                    hasFall = true;
+                }
+            } else {
+                b := new(ast.Node); b.kind = ast.NK.Block; b.list = cl.list2;
+                if (!caseDead && !branchExits(c, b)) { mergeFreed(&out, c.fn.freed); anyLiveOut = true; }
+            }
+        }
+        c.fn.branchTargets.pop();
+        if (hasFall) { mergeFreed(&out, fallState); anyLiveOut = true; }
+        if (!hasDef && anyClause < 0) { mergeFreed(&out, base); anyLiveOut = true; }
+        brks, hasBrks := c.fn.freedAtBreak[key];
+        if (hasBrks) mergeFreed(&out, brks);
+        if (hadBrk) c.fn.freedAtBreak[key] = savedBrk;
+        else delete(c.fn.freedAtBreak, key);
+        if ((hasDef || anyClause >= 0) && !hasBrks && !anyLiveOut) { c.fn.freed = make(map[int]bool); return true; }
+        c.fn.freed = out;
+    case ast.NK.Match:
+        checkFreedInExpr(c, n.a, prev);
+        base := copyFreed(c.fn.freed);
+        out := make(map[int]bool);
+        anyLiveOut := false;
+        key := nodeKey(n);
+        savedBrk, hadBrk := c.fn.freedAtBreak[key];
+        delete(c.fn.freedAtBreak, key);
+        c.fn.branchTargets.append(n);
+        for (_, arm := range n.list) {
+            if (arm.flag2) continue;
+            c.fn.freed = copyFreed(base);
+            if (!nilN(arm.a)) {
+                for (_, b := range arm.a.list) { if (!nilS(b.sym)) delete(c.fn.freed, b.sym.id); }
+            }
+            armDead := checkFreedInStmt(c, arm.b, prev) || branchExits(c, arm.b);
+            if (!armDead) { mergeFreed(&out, c.fn.freed); anyLiveOut = true; }
+        }
+        c.fn.branchTargets.pop();
+        if (!n.flag) { mergeFreed(&out, base); anyLiveOut = true; }
+        brks, hasBrks := c.fn.freedAtBreak[key];
+        if (hasBrks) mergeFreed(&out, brks);
+        if (hadBrk) c.fn.freedAtBreak[key] = savedBrk;
+        else delete(c.fn.freedAtBreak, key);
+        if (n.flag && !hasBrks && !anyLiveOut && len(n.list) > 0) { c.fn.freed = make(map[int]bool); return true; }
+        c.fn.freed = out;
+    case ast.NK.Labeled:
+        incoming, hasIncoming := c.fn.freedAtLabel[n.name];
+        if (hasIncoming) mergeFreed(&c.fn.freed, incoming);
+        return checkFreedInStmt(c, n.a, prev);
+    case ast.NK.Forward:
+        return checkFreedInStmt(c, n.a, prev);
+    }
+    return false;
+}
+
 func stmt(c *Checker, n *ast.Node) {
     switch (n.kind) {
     case ast.NK.Block: block(c, n);
@@ -186,11 +739,108 @@ func stmt(c *Checker, n *ast.Node) {
         t := expr(c, n.a, zero(*ast.Type));
         defaultType(c, n.a, t);
         if (n.a.kind == ast.NK.Member && (n.a.sem == ast.Sem.Method || n.a.sem == ast.Sem.IfaceMethod)) err(c, n.a, "bound method values are not supported");
+        else if (n.a.kind == ast.NK.Member && n.a.sem == ast.Sem.CallEnumExtract) err(c, n.a, "enum variant extraction must be called: use ." + n.a.name + "()");
         else if ((n.a.kind == ast.NK.Member || n.a.kind == ast.NK.Ident || n.a.kind == ast.NK.DotVariant) && n.a.sem == ast.Sem.EnumSelector) err(c, n.a, enumSelectorErr(c, n.a));
     case ast.NK.If:
         push(c);
         span(c, n);
-        if (!nilN(n.a)) stmt(c, n.a);
+        if (!nilN(n.a) && n.a.kind == ast.NK.VarDecl && len(n.a.list2) == 1) {
+            // Check in a nested binding scope first so if it is an UnpackDecl,
+            // bindings are excluded from the else branch (§10.5.1).
+            push(c);
+            span(c, n.a);
+            if (!nilN(n.b)) span(c, n.b);
+            span(c, n.c);
+            stmt(c, n.a);
+            et, vidx, isUnit, isExt := enumExtractInfo(c, n.a.list2[0]);
+            if (isExt && !isUnit) {
+                n.flag3 = true;
+                n.a.list2[0].sem = ast.Sem.CallEnumExtract;
+                n.a.list2[0].tyAlt = et;
+                n.a.list2[0].ival = vidx;
+                before := copyFreed(c.fn.freed);
+                pushedGuard := false;
+                if (!nilN(n.b)) {
+                    if (hasBindingTest(c, n.b)) {
+                        n.flag2 = true;
+                        pushedGuard = true;
+                        push(c);
+                        span(c, n.b);
+                        span(c, n.c);
+                        bound := make(map[string]bool);
+                        checkIfBindingCond(c, n.b, &bound);
+                    } else {
+                        condition(c, n.b);
+                        markIfBoolGuards(c, n.b);
+                    }
+                    // Guard may have freed variables before evaluating false:
+                    // else/fallthrough can come from tag mismatch (before) OR guard false (c.fn.freed).
+                    mergeFreed(&before, c.fn.freed);
+                }
+                stmtScoped(c, n.c);
+                yes := c.fn.freed;
+                c.fn.freed = before;
+                if (pushedGuard) pop(c);
+                pop(c); // leave UnpackDecl binding scope before else branch
+                if (!nilN(n.d)) stmtScoped(c, n.d);
+                if ((nilN(n.b) || !isFalseLit(n.b)) && !nilN(n.d) && branchExits(c, n.d)) c.fn.freed = yes;
+                else if ((nilN(n.b) || !isFalseLit(n.b)) && !branchExits(c, n.c)) mergeFreed(&c.fn.freed, yes);
+                pop(c);
+                return;
+            }
+            if (nilN(n.b)) {
+                if (isExt && isUnit) err(c, n.a, "unit enum variant has no payload; use if (e." + n.a.list2[0].a.name + "())");
+                else err(c, n.a, "Expected semicolon");
+                stmtScoped(c, n.c);
+                pop(c);
+                if (!nilN(n.d)) stmtScoped(c, n.d);
+                pop(c);
+                return;
+            }
+            // Ordinary `if (VarDecl; cond)` keeps initializer bindings visible in both branches.
+            // Continue inside the same scope so `else` sees them too.
+            if (hasBindingTest(c, n.b)) {
+                n.flag2 = true;
+                push(c);
+                span(c, n.b);
+                span(c, n.c);
+                bound := make(map[string]bool);
+                checkIfBindingCond(c, n.b, &bound);
+                before := copyFreed(c.fn.freed);
+                stmtScoped(c, n.c);
+                yes := c.fn.freed;
+                c.fn.freed = before;
+                pop(c);
+                if (!nilN(n.d)) stmtScoped(c, n.d);
+                if (!nilN(n.d) && branchExits(c, n.d)) c.fn.freed = yes;
+                else if (!branchExits(c, n.c)) mergeFreed(&c.fn.freed, yes);
+            } else {
+                condition(c, n.b);
+                markIfBoolGuards(c, n.b);
+                before := copyFreed(c.fn.freed);
+                stmtScoped(c, n.c);
+                yes := c.fn.freed;
+                c.fn.freed = before;
+                if (!nilN(n.d)) stmtScoped(c, n.d);
+                if (isTrueLit(n.b) || (!isFalseLit(n.b) && branchExits(c, n.d))) c.fn.freed = yes;
+                else if (!isFalseLit(n.b) && !branchExits(c, n.c)) {
+                    mergeFreed(&c.fn.freed, yes);
+                }
+            }
+            pop(c);
+            pop(c);
+            return;
+        }
+        if (!nilN(n.a)) {
+            stmt(c, n.a);
+            if (nilN(n.b)) {
+                err(c, n.a, "Expected semicolon");
+                stmtScoped(c, n.c);
+                if (!nilN(n.d)) stmtScoped(c, n.d);
+                pop(c);
+                return;
+            }
+        }
         if (hasBindingTest(c, n.b)) {
             n.flag2 = true;
             push(c);
@@ -204,8 +854,8 @@ func stmt(c *Checker, n *ast.Node) {
             c.fn.freed = before;
             pop(c); // leave binding scope before else branch
             if (!nilN(n.d)) stmtScoped(c, n.d);
-            if (!nilN(n.d) && terminates(c, n.d)) c.fn.freed = yes;
-            else if (!terminates(c, n.c)) mergeFreed(&c.fn.freed, yes);
+            if (!nilN(n.d) && branchExits(c, n.d)) c.fn.freed = yes;
+            else if (!branchExits(c, n.c)) mergeFreed(&c.fn.freed, yes);
         } else {
             condition(c, n.b);
             markIfBoolGuards(c, n.b);
@@ -214,8 +864,8 @@ func stmt(c *Checker, n *ast.Node) {
             yes := c.fn.freed;
             c.fn.freed = before;
             if (!nilN(n.d)) stmtScoped(c, n.d);
-            if (isTrueLit(n.b) || (!isFalseLit(n.b) && terminates(c, n.d))) c.fn.freed = yes;
-            else if (!isFalseLit(n.b) && !terminates(c, n.c)) {
+            if (isTrueLit(n.b) || (!isFalseLit(n.b) && branchExits(c, n.d))) c.fn.freed = yes;
+            else if (!isFalseLit(n.b) && !branchExits(c, n.c)) {
                 mergeFreed(&c.fn.freed, yes);
             }
         }
@@ -223,16 +873,140 @@ func stmt(c *Checker, n *ast.Node) {
     case ast.NK.For:
         push(c);
         span(c, n);
+        beforeInit := copyFreed(c.fn.freed);
         if (!nilN(n.a)) stmt(c, n.a);
-        if (!nilN(n.b)) condition(c, n.b);
-        before := copyFreed(c.fn.freed);
+        if (n.flag2 && !nilN(n.a) && n.a.kind == ast.NK.VarDecl) {
+            if (len(n.a.list2) == 1) {
+                et, vidx, isUnit, isExt := enumExtractInfo(c, n.a.list2[0]);
+                if (isExt && !isUnit) {
+                    n.flag3 = true;
+                    n.a.list2[0].sem = ast.Sem.CallEnumExtract;
+                    n.a.list2[0].tyAlt = et;
+                    n.a.list2[0].ival = vidx;
+                } else if (isExt && isUnit) {
+                    err(c, n.a, "unit enum variant has no payload; use for (e." + n.a.list2[0].a.name + "())");
+                } else {
+                    err(c, n.a, "Expected semicolon after for condition");
+                }
+            } else {
+                err(c, n.a, "Expected semicolon after for condition");
+            }
+        }
+        beforeGuard := copyFreed(c.fn.freed);
+        if (!n.flag && !nilN(n.b)) condition(c, n.b);
+        afterGuard := copyFreed(c.fn.freed);
+        loopExitFromHeader := copyFreed(beforeGuard);
+        if (n.flag3) mergeFreed(&loopExitFromHeader, afterGuard);
+        else loopExitFromHeader = afterGuard;
         c.fn.loopDepth++;
         c.fn.branchTargets.append(n);
         stmtScoped(c, n.d);
-        if (!nilN(n.c)) valueExpr(c, n.c);
-        if (!nilN(n.b) && !isTrueLit(n.b)) mergeFreed(&c.fn.freed, before);
-        breaks, hasBreaks := c.fn.freedAtBreak[nodeKey(n)];
-        if (hasBreaks) mergeFreed(&c.fn.freed, breaks);
+        conts, hasConts := c.fn.freedAtContinue[nodeKey(n)];
+        delete(c.fn.freedAtContinue, nodeKey(n));
+        bodyLabels := make(map[string]bool);
+        collectLocalLabels(n.d, &bodyLabels);
+        // Check if body can fall through normally to the next iteration (break/continue/return/panic/goto stop fallthrough).
+        bodyStops := diverges(c, n.d, &bodyLabels, 0, 0);
+        neverEnters := !n.flag && !nilN(n.b) && isFalseLit(n.b);
+        canRepeat := !neverEnters && (!bodyStops || hasConts);
+        nextIter := hasConts ? copyFreed(conts) : make(map[int]bool);
+        if (!bodyStops) mergeFreed(&nextIter, c.fn.freed);
+        if (n.flag3 && !nilN(n.a)) {
+            for (_, id := range n.a.list) {
+                if (!nilS(id.sym)) delete(nextIter, id.sym.id);
+            }
+        }
+        if (n.flag3 && (canRepeat || (!neverEnters && nodeHasGoto(n.d)))) {
+            savedLabels := c.fn.freedAtLabel;
+            c.fn.freedAtLabel = make(map[string]map[int]bool);
+            hasBodyGoto := nodeHasGoto(n.d);
+            if (hasBodyGoto) {
+                nextIter = make(map[int]bool);
+                savedSup := c.fn.suppressFreedErrs;
+                c.fn.suppressFreedErrs = true;
+                fixRepeats := false;
+                for (;;) {
+                    beforeCnt := freedLabelCount(c.fn.freedAtLabel) + len(nextIter);
+                    delete(c.fn.freedAtContinue, nodeKey(n));
+                    if (fixRepeats) {
+                        c.fn.freed = copyFreed(nextIter);
+                        checkFreedInExpr(c, n.a.list2[0].a.a, beforeInit);
+                        for (_, id := range n.a.list) {
+                            if (!nilS(id.sym)) delete(c.fn.freed, id.sym.id);
+                        }
+                        if (!nilN(n.b)) checkFreedInExpr(c, n.b, beforeGuard);
+                    } else {
+                        c.fn.freed = copyFreed(afterGuard);
+                    }
+                    bodyDead := checkFreedInStmt(c, n.d, afterGuard);
+                    newConts, hasNewConts := c.fn.freedAtContinue[nodeKey(n)];
+                    if (!bodyDead && !bodyStops) { mergeFreed(&nextIter, c.fn.freed); fixRepeats = true; }
+                    if (hasNewConts) { mergeFreed(&nextIter, newConts); fixRepeats = true; }
+                    for (_, id := range n.a.list) {
+                        if (!nilS(id.sym)) delete(nextIter, id.sym.id);
+                    }
+                    if (freedLabelCount(c.fn.freedAtLabel) + len(nextIter) == beforeCnt) break;
+                }
+                c.fn.suppressFreedErrs = savedSup;
+                c.gotoMemoIn = make(map[int]map[int]bool);
+                c.gotoMemoOut = make(map[int]map[int]bool);
+                delete(c.fn.freedAtContinue, nodeKey(n));
+                if (!fixRepeats) canRepeat = false;
+            }
+            if (canRepeat) {
+                c.fn.freed = copyFreed(nextIter);
+                checkFreedInExpr(c, n.a.list2[0].a.a, beforeInit);
+                for (_, id := range n.a.list) {
+                    if (!nilS(id.sym)) delete(c.fn.freed, id.sym.id);
+                }
+                afterRecv := copyFreed(c.fn.freed);
+                if (!nilN(n.b)) checkFreedInExpr(c, n.b, beforeGuard);
+                afterNextGuard := copyFreed(c.fn.freed);
+                _ = checkFreedInStmt(c, n.d, afterGuard);
+                delete(c.fn.freedAtContinue, nodeKey(n));
+                c.fn.freed = afterNextGuard;
+                mergeFreed(&c.fn.freed, afterRecv);
+                nextIter = copyFreed(c.fn.freed);
+            } else {
+                c.fn.freed = copyFreed(afterGuard);
+                _ = checkFreedInStmt(c, n.d, afterGuard);
+                delete(c.fn.freedAtContinue, nodeKey(n));
+            }
+            for (lbl, st := range c.fn.freedAtLabel) {
+                _, isLocal := bodyLabels[lbl];
+                if (!isLocal) {
+                    cur, ok := savedLabels[lbl];
+                    if (!ok) cur = make(map[int]bool);
+                    mergeFreed(&cur, st);
+                    savedLabels[lbl] = cur;
+                }
+            }
+            c.fn.freedAtLabel = savedLabels;
+        }
+        infiniteCond := !n.flag3 && (nilN(n.b) || isTrueLit(n.b));
+        if (neverEnters) {
+            c.fn.freed = make(map[int]bool);
+            if (!nilN(n.c)) valueExpr(c, n.c);
+            c.fn.freed = loopExitFromHeader;
+            delete(c.fn.freedAtBreak, nodeKey(n));
+        } else if (canRepeat) {
+            c.fn.freed = nextIter;
+            if (!nilN(n.c)) valueExpr(c, n.c);
+            if (n.flag && !nilN(n.b)) condition(c, n.b);
+            if (infiniteCond) c.fn.freed = make(map[int]bool);
+            else if (!n.flag) mergeFreed(&c.fn.freed, loopExitFromHeader);
+        } else {
+            c.fn.freed = make(map[int]bool);
+            if (!nilN(n.c)) valueExpr(c, n.c);
+            if (n.flag && !nilN(n.b)) condition(c, n.b);
+            if (infiniteCond || n.flag) c.fn.freed = make(map[int]bool);
+            else c.fn.freed = loopExitFromHeader;
+        }
+        if (!neverEnters) {
+            breaks, hasBreaks := c.fn.freedAtBreak[nodeKey(n)];
+            if (hasBreaks) mergeFreed(&c.fn.freed, breaks);
+            delete(c.fn.freedAtBreak, nodeKey(n));
+        }
         c.fn.branchTargets.pop();
         c.fn.loopDepth--;
         pop(c);
@@ -285,7 +1059,7 @@ func stmt(c *Checker, n *ast.Node) {
         if (n.name != "") { branchLabel(c, n, false); target = n.ref; }
         else if (len(c.fn.branchTargets) == 0) err(c, n, "break requires an enclosing loop or switch");
         else target = c.fn.branchTargets[len(c.fn.branchTargets) - 1];
-        if (!nilN(target) && (target.kind == ast.NK.For || target.kind == ast.NK.Match)) {
+        if (!nilN(target) && (target.kind == ast.NK.For || target.kind == ast.NK.ForRange || target.kind == ast.NK.Switch || target.kind == ast.NK.TypeSwitch || target.kind == ast.NK.Match)) {
             key := nodeKey(target);
             state, ok := c.fn.freedAtBreak[key];
             if (!ok) state = make(map[int]bool);
@@ -293,8 +1067,22 @@ func stmt(c *Checker, n *ast.Node) {
             c.fn.freedAtBreak[key] = state;
         }
     case ast.NK.Continue:
-        if (n.name != "") { branchLabel(c, n, true); }
+        target := zero(*ast.Node);
+        if (n.name != "") { branchLabel(c, n, true); target = n.ref; }
         else if (c.fn.loopDepth == 0) err(c, n, "continue requires an enclosing loop");
+        else {
+            for (i := len(c.fn.branchTargets) - 1; i >= 0; i--) {
+                bt := c.fn.branchTargets[i];
+                if (bt.kind == ast.NK.For || bt.kind == ast.NK.ForRange) { target = bt; break; }
+            }
+        }
+        if (!nilN(target)) {
+            key := nodeKey(target);
+            state, ok := c.fn.freedAtContinue[key];
+            if (!ok) state = make(map[int]bool);
+            mergeFreed(&state, c.fn.freed);
+            c.fn.freedAtContinue[key] = state;
+        }
     case ast.NK.Goto:
         incoming, hasIncoming := c.fn.freedAtLabel[n.name];
         if (!hasIncoming) incoming = make(map[int]bool);
@@ -458,7 +1246,10 @@ func localVar(c *Checker, n *ast.Node) {
             if (t.kind == ast.TK.Family) err(c, n, "struct literals require concrete type arguments");
             for (_, id := range names) {
                 declareLocal(c, id, t);
-                if (!nilS(id.sym) && u.kind == ast.TK.Buffer && (u.len > 0 || u.len == -1)) id.sym.stackBufScope = c.scope;
+                if (!nilS(id.sym)) {
+                    id.sym.useDeclEnd = n.end;
+                    if (u.kind == ast.TK.Buffer && (u.len > 0 || u.len == -1)) id.sym.stackBufScope = c.scope;
+                }
             }
             return;
         }
@@ -477,7 +1268,10 @@ func localVar(c *Checker, n *ast.Node) {
             }
             for (_, id := range names) {
                 declareLocal(c, id, t);
-                if (!nilS(id.sym) && t.kind == ast.TK.Buffer && t.len > 0) id.sym.stackBufScope = c.scope;
+                if (!nilS(id.sym)) {
+                    id.sym.useDeclEnd = n.end;
+                    if (t.kind == ast.TK.Buffer && t.len > 0) id.sym.stackBufScope = c.scope;
+                }
             }
             return;
         }
@@ -493,6 +1287,7 @@ func localVar(c *Checker, n *ast.Node) {
         for (i, id := range names) {
             declareLocal(c, id, t);
             if (!nilS(id.sym)) {
+                id.sym.useDeclEnd = n.end;
                 if (t.kind == ast.TK.Buffer && t.len > 0) id.sym.stackBufScope = c.scope;
                 else if (i < len(values)) id.sym.stackBufScope = stackBufferScope(c, values[i]);
             }
@@ -506,7 +1301,10 @@ func localVar(c *Checker, n *ast.Node) {
             t := tInvalid;
             if (vt.kind == ast.TK.Tuple && i < len(vt.results)) t = vt.results[i];
             declareLocal(c, id, t);
-            if (!nilS(id.sym) && t.kind == ast.TK.Buffer && t.len > 0) id.sym.stackBufScope = c.scope;
+            if (!nilS(id.sym)) {
+                id.sym.useDeclEnd = n.end;
+                if (t.kind == ast.TK.Buffer && t.len > 0) id.sym.stackBufScope = c.scope;
+            }
         }
         return;
     }
@@ -527,6 +1325,7 @@ func localVar(c *Checker, n *ast.Node) {
     for (i, id := range names) {
         declareLocal(c, id, types[i]);
         if (!nilS(id.sym)) {
+            id.sym.useDeclEnd = n.end;
             if (types[i].kind == ast.TK.Buffer && types[i].len > 0) id.sym.stackBufScope = c.scope;
             else id.sym.stackBufScope = stackBufferScope(c, values[i]);
         }
@@ -577,6 +1376,12 @@ func forRange(c *Checker, n *ast.Node) {
     before := copyFreed(c.fn.freed);
     stmtScoped(c, n.d);
     mergeFreed(&c.fn.freed, before);
+    conts, hasConts := c.fn.freedAtContinue[nodeKey(n)];
+    if (hasConts) mergeFreed(&c.fn.freed, conts);
+    delete(c.fn.freedAtContinue, nodeKey(n));
+    breaks, hasBreaks := c.fn.freedAtBreak[nodeKey(n)];
+    if (hasBreaks) mergeFreed(&c.fn.freed, breaks);
+    delete(c.fn.freedAtBreak, nodeKey(n));
     c.fn.branchTargets.pop();
     c.fn.loopDepth--;
     pop(c);
@@ -627,6 +1432,9 @@ func switchStmt(c *Checker, n *ast.Node) {
         c.blockStack.pop(); c.indexStack.pop();
         pop(c);
     }
+    breaks, hasBreaks := c.fn.freedAtBreak[nodeKey(n)];
+    if (hasBreaks) mergeFreed(&c.fn.freed, breaks);
+    delete(c.fn.freedAtBreak, nodeKey(n));
     c.fn.branchTargets.pop();
     c.fn.switchDepth--;
     pop(c);
@@ -670,6 +1478,9 @@ func typeSwitch(c *Checker, n *ast.Node) {
         c.blockStack.pop(); c.indexStack.pop();
         pop(c);
     }
+    breaks, hasBreaks := c.fn.freedAtBreak[nodeKey(n)];
+    if (hasBreaks) mergeFreed(&c.fn.freed, breaks);
+    delete(c.fn.freedAtBreak, nodeKey(n));
     c.fn.branchTargets.pop();
     c.fn.switchDepth--;
     pop(c);
@@ -1001,7 +1812,7 @@ func returnStmt(c *Checker, n *ast.Node) {
         err(c, n, "return count mismatch: Expected " + itoa(len(results)) + " return values, but got 1.");
         return;
     }
-    if (len(n.list) == 1 && len(results) == 1 && n.list[0].kind == ast.NK.Call) {
+    if (len(n.list) == 1 && len(results) == 1 && (n.list[0].kind == ast.NK.Call || n.list[0].kind == ast.NK.Try)) {
         t := expr(c, n.list[0], results[0]);
         if (t.kind == ast.TK.Tuple) { err(c, n, "return count mismatch: Expected 1 return values, but got " + itoa(len(t.results)) + "."); return; }
         defaultType(c, n.list[0], t);
@@ -1078,8 +1889,18 @@ func checkGlobal(c *Checker, d *ast.Node) {
 
 // ---- reachability ----
 
-func isTrueLit(n *ast.Node) bool { return n.kind == ast.NK.Ident && n.sem == ast.Sem.BuiltinName && n.name == "true"; }
-func isFalseLit(n *ast.Node) bool { return n.kind == ast.NK.Ident && n.sem == ast.Sem.BuiltinName && n.name == "false"; }
+func isTrueLit(n *ast.Node) bool { return !nilN(n) && n.kind == ast.NK.Ident && n.sem == ast.Sem.BuiltinName && n.name == "true"; }
+func isFalseLit(n *ast.Node) bool { return !nilN(n) && n.kind == ast.NK.Ident && n.sem == ast.Sem.BuiltinName && n.name == "false"; }
+
+func typeSwitchAnyClause(n *ast.Node) int {
+    for (i, cl := range n.list) {
+        for (_, t := range cl.types) {
+            if (IsAny(t)) return i;
+            if (t.kind == ast.TK.Union) { for (j, term := range t.terms) { if (!t.tilde[j] && IsAny(term)) return i; } }
+        }
+    }
+    return -1;
+}
 
 // hasBreak reports whether a break targets the loop/switch `target` inside n.
 func hasBreak(n *ast.Node, target *ast.Node, depth int) bool {
@@ -1091,13 +1912,21 @@ func hasBreak(n *ast.Node, target *ast.Node, depth int) bool {
     case ast.NK.For, ast.NK.ForRange, ast.NK.Switch, ast.NK.TypeSwitch:
         if (n == target) {
             if (n.kind == ast.NK.Switch || n.kind == ast.NK.TypeSwitch) {
-                for (_, cl := range n.list) { for (_, s := range cl.list2) { if (hasBreak(s, target, 0)) return true; } }
+                anyClause := n.kind == ast.NK.TypeSwitch ? typeSwitchAnyClause(n) : -1;
+                for (i, cl := range n.list) {
+                    if (anyClause >= 0 && (i > anyClause || cl.flag)) continue;
+                    for (_, s := range cl.list2) { if (hasBreak(s, target, 0)) return true; }
+                }
                 return false;
             }
             return hasBreak(n.d, target, 0);
         }
         if (n.kind == ast.NK.Switch || n.kind == ast.NK.TypeSwitch) {
-            for (_, cl := range n.list) { for (_, s := range cl.list2) { if (hasBreak(s, target, depth + 1)) return true; } }
+            anyClause := n.kind == ast.NK.TypeSwitch ? typeSwitchAnyClause(n) : -1;
+            for (i, cl := range n.list) {
+                if (anyClause >= 0 && (i > anyClause || cl.flag)) continue;
+                for (_, s := range cl.list2) { if (hasBreak(s, target, depth + 1)) return true; }
+            }
             return false;
         }
         return hasBreak(n.d, target, depth + 1);
@@ -1108,9 +1937,28 @@ func hasBreak(n *ast.Node, target *ast.Node, depth int) bool {
     case ast.NK.Block:
         for (_, s := range n.list) { if (hasBreak(s, target, depth)) return true; }
         return false;
-    case ast.NK.If: return hasBreak(n.c, target, depth) || hasBreak(n.d, target, depth);
+    case ast.NK.If:
+        if (!n.flag3 && isTrueLit(n.b)) return hasBreak(n.c, target, depth);
+        if (!nilN(n.b) && isFalseLit(n.b)) return hasBreak(n.d, target, depth);
+        return hasBreak(n.c, target, depth) || hasBreak(n.d, target, depth);
     case ast.NK.Labeled, ast.NK.Forward: return hasBreak(n.a, target, depth);
+    case ast.NK.VarDecl:
+        if (len(n.list2) == 1 && n.list2[0].kind == ast.NK.Try) return hasBreak(n.list2[0].b, target, depth);
+        return false;
+    case ast.NK.ExprStmt:
+        if (nilN(n.a)) return false;
+        if (n.a.kind == ast.NK.Try) return hasBreak(n.a.b, target, depth);
+        if (n.a.kind == ast.NK.Assign && !nilN(n.a.b) && n.a.b.kind == ast.NK.Try) return hasBreak(n.a.b.b, target, depth);
+        if (n.a.kind == ast.NK.MultiAssign && len(n.a.list2) == 1 && n.a.list2[0].kind == ast.NK.Try) return hasBreak(n.a.list2[0].b, target, depth);
+        return false;
     }
+    return false;
+}
+
+func isEmptyStmt(s *ast.Node) bool {
+    if (nilN(s)) return true;
+    if (s.kind == ast.NK.Empty) return true;
+    if (s.kind == ast.NK.Block && s.text == "target" && len(s.list) == 0) return true;
     return false;
 }
 
@@ -1121,20 +1969,26 @@ func terminates(c *Checker, n *ast.Node) bool {
     case ast.NK.Block:
         for (i := len(n.list) - 1; i >= 0; i--) {
             s := n.list[i];
-            if (s.kind == ast.NK.Empty) continue;
+            if (isEmptyStmt(s)) continue;
             if (terminates(c, s)) return true;
             if (s.kind == ast.NK.Labeled) return false;
             return false;
         }
         return false;
     case ast.NK.If:
+        if (n.flag3) {
+            if (!nilN(n.b) && isFalseLit(n.b)) return !nilN(n.d) && terminates(c, n.d);
+            return !nilN(n.d) && terminates(c, n.c) && terminates(c, n.d);
+        }
         if (isTrueLit(n.b)) return terminates(c, n.c);
         if (isFalseLit(n.b)) return !nilN(n.d) && terminates(c, n.d);
         return !nilN(n.d) && terminates(c, n.c) && terminates(c, n.d);
     case ast.NK.For:
-        infinite := nilN(n.b) || isTrueLit(n.b);
+        infinite := !n.flag3 && (nilN(n.b) || isTrueLit(n.b));
         return infinite && !hasBreak(n, n, 0);
-    case ast.NK.Labeled: return terminates(c, n.a) && !hasBreak(n.a, n.a, 0);
+    case ast.NK.Labeled:
+        breakable := !nilN(n.a) && (n.a.kind == ast.NK.For || n.a.kind == ast.NK.ForRange || n.a.kind == ast.NK.Switch || n.a.kind == ast.NK.TypeSwitch || n.a.kind == ast.NK.Match);
+        return terminates(c, n.a) && (!breakable || !hasBreak(n.a, n.a, 0));
     case ast.NK.Forward: return terminates(c, n.a);
     case ast.NK.Switch, ast.NK.TypeSwitch:
         hasDefault := false;
@@ -1153,8 +2007,11 @@ func terminates(c *Checker, n *ast.Node) bool {
         for (i, cl := range n.list) {
             // with a case any, later clauses and the default are unreachable
             if (anyClause >= 0 && (i > anyClause || cl.flag)) continue;
-            if (len(cl.list2) == 0) return false;
-            last := cl.list2[len(cl.list2) - 1];
+            last := zero(*ast.Node);
+            for (j := len(cl.list2) - 1; j >= 0; j--) {
+                if (!isEmptyStmt(cl.list2[j])) { last = cl.list2[j]; break; }
+            }
+            if (nilN(last)) return false;
             if (last.kind == ast.NK.Fallthrough) continue;
             b := new(ast.Node); b.kind = ast.NK.Block; b.list = cl.list2;
             if (!terminates(c, b)) return false;
@@ -1170,6 +2027,103 @@ func terminates(c *Checker, n *ast.Node) bool {
         }
         if (!exhaustive) return false;
         for (_, arm := range n.list) { if (!arm.flag2 && !terminates(c, arm.b)) return false; }
+        return len(n.list) > 0;
+    }
+    return false;
+}
+
+func collectLocalLabels(n *ast.Node, labels *map[string]bool) {
+    if (nilN(n)) return;
+    if (n.kind == ast.NK.FuncLit) return;
+    if (n.kind == ast.NK.Labeled && n.name != "") (*labels)[n.name] = true;
+    collectLocalLabels(n.a, labels);
+    collectLocalLabels(n.b, labels);
+    collectLocalLabels(n.c, labels);
+    collectLocalLabels(n.d, labels);
+    for (_, x := range n.list) collectLocalLabels(x, labels);
+    for (_, x := range n.list2) collectLocalLabels(x, labels);
+}
+
+func diverges(c *Checker, n *ast.Node, localLabels *map[string]bool, breakDepth int, contDepth int) bool {
+    if (nilN(n)) return false;
+    switch (n.kind) {
+    case ast.NK.Return, ast.NK.ReturnPanic, ast.NK.Panic: return true;
+    case ast.NK.Goto:
+        _, isLocal := (*localLabels)[n.name];
+        return !isLocal;
+    case ast.NK.Break:
+        if (n.name != "") {
+            _, isLocal := (*localLabels)[n.name];
+            return !isLocal;
+        }
+        return breakDepth == 0;
+    case ast.NK.Continue:
+        if (n.name != "") {
+            _, isLocal := (*localLabels)[n.name];
+            return !isLocal;
+        }
+        return contDepth == 0;
+    case ast.NK.Block:
+        for (i := len(n.list) - 1; i >= 0; i--) {
+            s := n.list[i];
+            if (isEmptyStmt(s)) continue;
+            if (diverges(c, s, localLabels, breakDepth, contDepth)) return true;
+            if (s.kind == ast.NK.Labeled) return false;
+            return false;
+        }
+        return false;
+    case ast.NK.If:
+        if (n.flag3) {
+            if (!nilN(n.b) && isFalseLit(n.b)) return !nilN(n.d) && diverges(c, n.d, localLabels, breakDepth, contDepth);
+            return !nilN(n.d) && diverges(c, n.c, localLabels, breakDepth, contDepth) && diverges(c, n.d, localLabels, breakDepth, contDepth);
+        }
+        if (isTrueLit(n.b)) return diverges(c, n.c, localLabels, breakDepth, contDepth);
+        if (isFalseLit(n.b)) return !nilN(n.d) && diverges(c, n.d, localLabels, breakDepth, contDepth);
+        return !nilN(n.d) && diverges(c, n.c, localLabels, breakDepth, contDepth) && diverges(c, n.d, localLabels, breakDepth, contDepth);
+    case ast.NK.For:
+        infinite := !n.flag3 && (nilN(n.b) || isTrueLit(n.b));
+        return infinite && !hasBreak(n, n, 0);
+    case ast.NK.Labeled:
+        breakable := !nilN(n.a) && (n.a.kind == ast.NK.For || n.a.kind == ast.NK.ForRange || n.a.kind == ast.NK.Switch || n.a.kind == ast.NK.TypeSwitch || n.a.kind == ast.NK.Match);
+        return diverges(c, n.a, localLabels, breakDepth, contDepth) && (!breakable || !hasBreak(n.a, n.a, 0));
+    case ast.NK.Forward:
+        return diverges(c, n.a, localLabels, breakDepth, contDepth);
+    case ast.NK.Switch, ast.NK.TypeSwitch:
+        hasDefault := false;
+        anyClause := -1;
+        for (i, cl := range n.list) {
+            if (cl.flag) hasDefault = true;
+            if (n.kind == ast.NK.TypeSwitch && anyClause < 0) {
+                for (_, t := range cl.types) {
+                    if (IsAny(t)) anyClause = i;
+                    if (t.kind == ast.TK.Union) { for (j, term := range t.terms) { if (!t.tilde[j] && IsAny(term)) anyClause = i; } }
+                }
+            }
+        }
+        if (anyClause >= 0) hasDefault = true;
+        if (!hasDefault || hasBreak(n, n, 0)) return false;
+        for (i, cl := range n.list) {
+            if (anyClause >= 0 && (i > anyClause || cl.flag)) continue;
+            last := zero(*ast.Node);
+            for (j := len(cl.list2) - 1; j >= 0; j--) {
+                if (!isEmptyStmt(cl.list2[j])) { last = cl.list2[j]; break; }
+            }
+            if (nilN(last)) return false;
+            if (last.kind == ast.NK.Fallthrough) continue;
+            b := new(ast.Node); b.kind = ast.NK.Block; b.list = cl.list2;
+            if (!diverges(c, b, localLabels, breakDepth + 1, contDepth)) return false;
+        }
+        return true;
+    case ast.NK.Match:
+        if (hasBreak(n, n, 0)) return false;
+        exhaustive := n.flag;
+        if (!exhaustive && !nilT(n.a.ty) && n.a.ty.kind == ast.TK.Enum) {
+            count := 0;
+            for (_, arm := range n.list) { if (arm.a.name != "") count++; }
+            exhaustive = count == len(c.VariantsOf(n.a.ty));
+        }
+        if (!exhaustive) return false;
+        for (_, arm := range n.list) { if (!arm.flag2 && !diverges(c, arm.b, localLabels, breakDepth + 1, contDepth)) return false; }
         return len(n.list) > 0;
     }
     return false;
@@ -1197,7 +2151,13 @@ func checkGoto(c *Checker, g *ast.Node, label *ast.Node) {
     gi := gj.idx[k];
     if ((top.kind != ast.NK.Block && top.kind != ast.NK.Case) || gi >= li) return;
     stmts := top.kind == ast.NK.Case ? top.list2 : top.list;
-    for (j := gi + 1; j < li; j++) {
+    start := gi + 1;
+    if (gi >= 0 && gi < len(stmts)) {
+        cur := stmts[gi];
+        for (cur.kind == ast.NK.Labeled || cur.kind == ast.NK.Forward) cur = cur.a;
+        if (cur.kind == ast.NK.VarDecl) start = gi;
+    }
+    for (j := start; j < li; j++) {
         st := stmts[j];
         for (st.kind == ast.NK.Labeled || st.kind == ast.NK.Forward) st = st.a;
         if (st.kind == ast.NK.VarDecl) { gotoErr(c, g, "goto cannot jump over a variable declaration"); return; }
