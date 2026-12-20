@@ -209,7 +209,7 @@ func checkFreedInExpr(c *Checker, n *ast.Node, prev map[int]bool) {
     if (n.kind == ast.NK.Call && n.sem == ast.Sem.CallBuiltin && n.text == "free" && len(n.list) == 1) {
         a := n.list[0];
         checkFreedInExpr(c, a, prev);
-        if (!nilN(a) && a.kind == ast.NK.Ident && a.sem == ast.Sem.LocalVar && !nilS(a.sym) && !nilT(a.ty)) {
+        if (n != c.deferredCall && !nilN(a) && a.kind == ast.NK.Ident && a.sem == ast.Sem.LocalVar && !nilS(a.sym) && !nilT(a.ty)) {
             ut := Underlying(a.ty);
             if (ut.kind == ast.TK.Dyn || ut.kind == ast.TK.String) c.fn.freed[a.sym.id] = true;
         }
@@ -263,8 +263,24 @@ func checkFreedInStmt(c *Checker, n *ast.Node, prev map[int]bool) {
         for (_, v := range n.list2) checkFreedInExpr(c, v, prev);
     case ast.NK.Return:
         for (_, v := range n.list) checkFreedInExpr(c, v, prev);
-    case ast.NK.Panic, ast.NK.ReturnPanic, ast.NK.Defer:
+    case ast.NK.Panic, ast.NK.ReturnPanic:
         checkFreedInExpr(c, n.a, prev);
+    case ast.NK.Defer:
+        prevDef := c.deferredCall;
+        c.deferredCall = n.a;
+        checkFreedInExpr(c, n.a, prev);
+        c.deferredCall = prevDef;
+    case ast.NK.Break:
+        target := zero(*ast.Node);
+        if (n.name != "") target = n.ref;
+        else if (len(c.fn.branchTargets) > 0) target = c.fn.branchTargets[len(c.fn.branchTargets) - 1];
+        if (!nilN(target)) {
+            key := nodeKey(target);
+            st, ok := c.fn.freedAtBreak[key];
+            if (!ok) st = make(map[int]bool);
+            mergeFreed(&st, c.fn.freed);
+            c.fn.freedAtBreak[key] = st;
+        }
     case ast.NK.If:
         if (n.flag3) {
             if (!nilN(n.a)) checkFreedInStmt(c, n.a, prev);
@@ -297,20 +313,38 @@ func checkFreedInStmt(c *Checker, n *ast.Node, prev map[int]bool) {
         before := copyFreed(c.fn.freed);
         if (!n.flag && !nilN(n.b)) checkFreedInExpr(c, n.b, prev);
         if (!n.flag && !nilN(n.b) && isFalseLit(n.b)) return;
+        key := nodeKey(n);
+        savedBrk, hadBrk := c.fn.freedAtBreak[key];
+        delete(c.fn.freedAtBreak, key);
+        c.fn.branchTargets.append(n);
         checkFreedInStmt(c, n.d, prev);
         if (n.flag && !nilN(n.b)) checkFreedInExpr(c, n.b, prev);
         if (!nilN(n.c)) checkFreedInExpr(c, n.c, prev);
+        c.fn.branchTargets.pop();
         infiniteCond := !n.flag3 && (nilN(n.b) || isTrueLit(n.b));
-        if (!hasBreak(n, n, 0) && branchExits(c, n.d)) {
-            c.fn.freed = before;
-        } else if (!infiniteCond) {
+        if (branchExits(c, n.d)) {
+            c.fn.freed = (infiniteCond || n.flag) ? make(map[int]bool) : copyFreed(before);
+        } else if (!infiniteCond && !n.flag) {
             mergeFreed(&c.fn.freed, before);
         }
+        brks, hasBrks := c.fn.freedAtBreak[key];
+        if (hasBrks) mergeFreed(&c.fn.freed, brks);
+        if (hadBrk) c.fn.freedAtBreak[key] = savedBrk;
+        else delete(c.fn.freedAtBreak, key);
     case ast.NK.ForRange:
         checkFreedInExpr(c, n.a, prev);
         before := copyFreed(c.fn.freed);
+        key := nodeKey(n);
+        savedBrk, hadBrk := c.fn.freedAtBreak[key];
+        delete(c.fn.freedAtBreak, key);
+        c.fn.branchTargets.append(n);
         checkFreedInStmt(c, n.d, prev);
+        c.fn.branchTargets.pop();
         mergeFreed(&c.fn.freed, before);
+        brks, hasBrks := c.fn.freedAtBreak[key];
+        if (hasBrks) mergeFreed(&c.fn.freed, brks);
+        if (hadBrk) c.fn.freedAtBreak[key] = savedBrk;
+        else delete(c.fn.freedAtBreak, key);
     case ast.NK.Switch, ast.NK.TypeSwitch:
         if (!nilN(n.a)) checkFreedInStmt(c, n.a, prev);
         if (!nilN(n.b)) checkFreedInExpr(c, n.b, prev);
@@ -318,28 +352,59 @@ func checkFreedInStmt(c *Checker, n *ast.Node, prev map[int]bool) {
         out := make(map[int]bool);
         hasDef := false;
         anyClause := n.kind == ast.NK.TypeSwitch ? typeSwitchAnyClause(n) : -1;
+        key := nodeKey(n);
+        savedBrk, hadBrk := c.fn.freedAtBreak[key];
+        delete(c.fn.freedAtBreak, key);
+        c.fn.branchTargets.append(n);
+        fallState := make(map[int]bool);
+        hasFall := false;
         for (i, cl := range n.list) {
             if (anyClause >= 0 && (i > anyClause || cl.flag)) continue;
             if (cl.flag) hasDef = true;
             c.fn.freed = copyFreed(base);
+            if (hasFall) { mergeFreed(&c.fn.freed, fallState); hasFall = false; }
             for (_, e := range cl.list) checkFreedInExpr(c, e, prev);
             for (_, s := range cl.list2) checkFreedInStmt(c, s, prev);
-            b := new(ast.Node); b.kind = ast.NK.Block; b.list = cl.list2;
-            if (hasBreak(b, n, 0) || !branchExits(c, b)) mergeFreed(&out, c.fn.freed);
+            last := zero(*ast.Node);
+            for (j := len(cl.list2) - 1; j >= 0; j--) {
+                if (!isEmptyStmt(cl.list2[j])) { last = cl.list2[j]; break; }
+            }
+            if (!nilN(last) && last.kind == ast.NK.Fallthrough) {
+                fallState = copyFreed(c.fn.freed);
+                hasFall = true;
+            } else {
+                b := new(ast.Node); b.kind = ast.NK.Block; b.list = cl.list2;
+                if (!branchExits(c, b)) mergeFreed(&out, c.fn.freed);
+            }
         }
+        c.fn.branchTargets.pop();
+        if (hasFall) mergeFreed(&out, fallState);
         if (!hasDef && anyClause < 0) mergeFreed(&out, base);
+        brks, hasBrks := c.fn.freedAtBreak[key];
+        if (hasBrks) mergeFreed(&out, brks);
+        if (hadBrk) c.fn.freedAtBreak[key] = savedBrk;
+        else delete(c.fn.freedAtBreak, key);
         c.fn.freed = out;
     case ast.NK.Match:
         checkFreedInExpr(c, n.a, prev);
         base := copyFreed(c.fn.freed);
         out := make(map[int]bool);
+        key := nodeKey(n);
+        savedBrk, hadBrk := c.fn.freedAtBreak[key];
+        delete(c.fn.freedAtBreak, key);
+        c.fn.branchTargets.append(n);
         for (_, arm := range n.list) {
             if (arm.flag2) continue;
             c.fn.freed = copyFreed(base);
             checkFreedInStmt(c, arm.b, prev);
-            if (hasBreak(arm.b, n, 0) || !branchExits(c, arm.b)) mergeFreed(&out, c.fn.freed);
+            if (!branchExits(c, arm.b)) mergeFreed(&out, c.fn.freed);
         }
+        c.fn.branchTargets.pop();
         if (!n.flag) mergeFreed(&out, base);
+        brks, hasBrks := c.fn.freedAtBreak[key];
+        if (hasBrks) mergeFreed(&out, brks);
+        if (hadBrk) c.fn.freedAtBreak[key] = savedBrk;
+        else delete(c.fn.freedAtBreak, key);
         c.fn.freed = out;
     case ast.NK.Labeled, ast.NK.Forward:
         checkFreedInStmt(c, n.a, prev);
@@ -524,7 +589,7 @@ func stmt(c *Checker, n *ast.Node) {
             }
         }
         beforeGuard := copyFreed(c.fn.freed);
-        if (!nilN(n.b)) condition(c, n.b);
+        if (!n.flag && !nilN(n.b)) condition(c, n.b);
         afterGuard := copyFreed(c.fn.freed);
         loopExitFromHeader := copyFreed(beforeGuard);
         if (n.flag3) mergeFreed(&loopExitFromHeader, afterGuard);
@@ -542,6 +607,11 @@ func stmt(c *Checker, n *ast.Node) {
         canRepeat := !neverEnters && (!bodyStops || hasConts);
         nextIter := hasConts ? copyFreed(conts) : make(map[int]bool);
         if (!bodyStops) mergeFreed(&nextIter, c.fn.freed);
+        if (n.flag && !nilN(n.b)) {
+            if (canRepeat) c.fn.freed = copyFreed(nextIter);
+            condition(c, n.b);
+            if (canRepeat) nextIter = copyFreed(c.fn.freed);
+        }
         if (n.flag3 && !nilN(n.a)) {
             for (_, id := range n.a.list) {
                 if (!nilS(id.sym)) delete(nextIter, id.sym.id);
@@ -569,10 +639,10 @@ func stmt(c *Checker, n *ast.Node) {
             c.fn.freed = nextIter;
             if (!nilN(n.c)) valueExpr(c, n.c);
             if (infiniteCond) c.fn.freed = make(map[int]bool);
-            else mergeFreed(&c.fn.freed, loopExitFromHeader);
+            else if (!n.flag) mergeFreed(&c.fn.freed, loopExitFromHeader);
         } else {
             if (!nilN(n.c)) valueExpr(c, n.c);
-            if (infiniteCond) c.fn.freed = make(map[int]bool);
+            if (infiniteCond || n.flag) c.fn.freed = make(map[int]bool);
             else c.fn.freed = loopExitFromHeader;
         }
         if (!neverEnters) {
