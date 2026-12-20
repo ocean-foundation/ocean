@@ -58,17 +58,8 @@ func funcBody(c *Checker, body *ast.Node, f *FuncCtx) {
         f.node.flag3 = true;
     }
     if (len(f.deferredLits) > 0) {
-        if (!terminates(c, body)) mergeFreed(&f.freedAtExit, f.freed);
-        savedFreed := f.freed;
-        seen := make(map[int]bool);
-        for (i, lit := range f.deferredLits) {
-            k := lit -> int;
-            if (_, dup := seen[k]; dup) continue;
-            seen[k] = true;
-            f.freed = copyFreed(f.freedAtExit);
-            checkFreedInFuncLitBody(c, lit, f.deferredLitPrev[i]);
-        }
-        f.freed = savedFreed;
+        isMain := !f.isLiteral && !nilS(f.sym) && f.sym.name == "main";
+        _ = replayDeferredLits(c, body, f.deferredLits, make(map[int]bool), isMain);
     }
 }
 
@@ -191,21 +182,373 @@ func clearBindingTestSyms(n *ast.Node, freed *map[int]bool) {
     }
 }
 
+struct ExitWalk {
+    c *Checker;
+    isMain bool;
+    freed map[int]bool;
+    deferActive bool;
+    exitFreed map[int]bool;
+    breakFreed map[int]map[int]bool;
+    breakDef map[int]bool;
+    contFreed map[int]map[int]bool;
+    contDef map[int]bool;
+    labelFreed map[string]map[int]bool;
+    labelDef map[string]bool;
+    targets []*ast.Node;
+    deferredCall *ast.Node;
+}
+
+func joinExitState(f1 *map[int]bool, d1 *bool, f2 map[int]bool, d2 bool) {
+    if (*d1 && !d2) return;
+    if (!*d1 && d2) { *f1 = copyFreed(f2); *d1 = true; return; }
+    mergeFreed(f1, f2);
+}
+
+func walkExitExpr(w *ExitWalk, n *ast.Node) {
+    if (nilN(n)) return;
+    if (n.kind == ast.NK.Call && !nilN(n.a) && n.a.kind == ast.NK.FuncLit) {
+        for (_, a := range n.list) walkExitExpr(w, a);
+        if (n == w.deferredCall) return;
+        // Immediate closure shares captured variables with its caller, while
+        // isolating its own returns, breaks, continues, labels, and defers.
+        iw := new(ExitWalk);
+        iw.c = w.c;
+        iw.freed = copyFreed(w.freed);
+        iw.deferActive = true;
+        walkExitStmt(iw, n.a.b);
+        if (!terminates(w.c, n.a.b)) mergeFreed(&iw.exitFreed, iw.freed);
+        w.freed = iw.exitFreed;
+        return;
+    }
+    if (n.kind == ast.NK.FuncLit) return;
+    if (n.kind == ast.NK.Binary && (n.op == scanner.Kind.AndAnd || n.op == scanner.Kind.OrOr)) {
+        walkExitExpr(w, n.a);
+        savedF := copyFreed(w.freed); savedD := w.deferActive;
+        walkExitExpr(w, n.b);
+        if (n.op == scanner.Kind.AndAnd) clearBindingTestSyms(n.b, &savedF);
+        joinExitState(&w.freed, &w.deferActive, savedF, savedD);
+        return;
+    }
+    if (n.kind == ast.NK.Ternary) {
+        walkExitExpr(w, n.a);
+        savedF := copyFreed(w.freed); savedD := w.deferActive;
+        walkExitExpr(w, n.b);
+        yesF := copyFreed(w.freed); yesD := w.deferActive;
+        w.freed = savedF; w.deferActive = savedD;
+        walkExitExpr(w, n.c);
+        joinExitState(&w.freed, &w.deferActive, yesF, yesD);
+        return;
+    }
+    if (n.kind == ast.NK.Assign && n.op == scanner.Kind.Assign && !nilN(n.a) && n.a.kind == ast.NK.Ident) {
+        walkExitExpr(w, n.b);
+        if (!nilS(n.a.sym)) delete(w.freed, n.a.sym.id);
+        return;
+    }
+    if (n.kind == ast.NK.MultiAssign) {
+        for (_, x := range n.list2) walkExitExpr(w, x);
+        for (_, t := range n.list) { if (nilN(t) || t.kind != ast.NK.Ident) walkExitExpr(w, t); }
+        for (_, t := range n.list) { if (!nilN(t) && t.kind == ast.NK.Ident && !nilS(t.sym)) delete(w.freed, t.sym.id); }
+        return;
+    }
+    if (n.kind == ast.NK.Call && n.sem == ast.Sem.CallBuiltin && n.text == "free" && len(n.list) == 1) {
+        a := n.list[0];
+        walkExitExpr(w, a);
+        if (n != w.deferredCall && !nilN(a) && a.kind == ast.NK.Ident && a.sem == ast.Sem.LocalVar && !nilS(a.sym) && !nilT(a.ty)) {
+            ut := Underlying(a.ty);
+            if (ut.kind == ast.TK.Dyn || ut.kind == ast.TK.String) w.freed[a.sym.id] = true;
+        }
+        return;
+    }
+    if (n.kind == ast.NK.Try) {
+        walkExitExpr(w, n.a);
+        if (nilN(n.b)) {
+            if (w.deferActive) mergeFreed(&w.exitFreed, w.freed);
+        } else {
+            savedF := copyFreed(w.freed); savedD := w.deferActive;
+            if (!nilS(n.sym)) delete(w.freed, n.sym.id);
+            walkExitStmt(w, n.b);
+            w.freed = savedF; w.deferActive = savedD;
+        }
+        return;
+    }
+    if (n.kind == ast.NK.MatchExpr) {
+        walkExitExpr(w, n.a);
+        baseF := copyFreed(w.freed); baseD := w.deferActive;
+        outF := make(map[int]bool); outD := false; hasOut := false;
+        for (_, arm := range n.list) {
+            if (arm.flag2) continue;
+            w.freed = copyFreed(baseF); w.deferActive = baseD;
+            walkExitExpr(w, arm.b);
+            if (!hasOut) { outF = copyFreed(w.freed); outD = w.deferActive; hasOut = true; }
+            else joinExitState(&outF, &outD, w.freed, w.deferActive);
+        }
+        if (hasOut) { w.freed = outF; w.deferActive = outD; }
+        return;
+    }
+    walkExitExpr(w, n.a);
+    walkExitExpr(w, n.b);
+    walkExitExpr(w, n.c);
+    walkExitExpr(w, n.d);
+    for (_, x := range n.list) walkExitExpr(w, x);
+    for (_, x := range n.list2) walkExitExpr(w, x);
+}
+
+func walkExitStmt(w *ExitWalk, n *ast.Node) {
+    if (nilN(n)) return;
+    switch (n.kind) {
+    case ast.NK.Block:
+        for (_, s := range n.list) walkExitStmt(w, s);
+    case ast.NK.ExprStmt:
+        walkExitExpr(w, n.a);
+    case ast.NK.VarDecl:
+        for (_, v := range n.list2) walkExitExpr(w, v);
+        for (_, id := range n.list) { if (!nilS(id.sym)) delete(w.freed, id.sym.id); }
+    case ast.NK.Return:
+        for (_, v := range n.list) walkExitExpr(w, v);
+        if (w.deferActive) mergeFreed(&w.exitFreed, w.freed);
+    case ast.NK.Panic:
+        walkExitExpr(w, n.a);
+        if (w.deferActive) mergeFreed(&w.exitFreed, w.freed);
+    case ast.NK.ReturnPanic:
+        walkExitExpr(w, n.a);
+        if (w.isMain && w.deferActive) mergeFreed(&w.exitFreed, w.freed);
+    case ast.NK.Defer:
+        prevDef := w.deferredCall;
+        w.deferredCall = n.a;
+        walkExitExpr(w, n.a);
+        w.deferredCall = prevDef;
+        w.deferActive = true;
+    case ast.NK.Break:
+        target := zero(*ast.Node);
+        if (n.name != "") target = n.ref;
+        else if (len(w.targets) > 0) target = w.targets[len(w.targets) - 1];
+        if (!nilN(target)) {
+            key := nodeKey(target);
+            st, ok := w.breakFreed[key];
+            bd, _ := w.breakDef[key];
+            if (!ok) { w.breakFreed[key] = copyFreed(w.freed); w.breakDef[key] = w.deferActive; }
+            else { joinExitState(&st, &bd, w.freed, w.deferActive); w.breakFreed[key] = st; w.breakDef[key] = bd; }
+        }
+    case ast.NK.Continue:
+        target := zero(*ast.Node);
+        if (n.name != "") target = n.ref;
+        else {
+            for (i := len(w.targets) - 1; i >= 0; i--) {
+                bt := w.targets[i];
+                if (bt.kind == ast.NK.For || bt.kind == ast.NK.ForRange) { target = bt; break; }
+            }
+        }
+        if (!nilN(target)) {
+            key := nodeKey(target);
+            st, ok := w.contFreed[key];
+            cd, _ := w.contDef[key];
+            if (!ok) { w.contFreed[key] = copyFreed(w.freed); w.contDef[key] = w.deferActive; }
+            else { joinExitState(&st, &cd, w.freed, w.deferActive); w.contFreed[key] = st; w.contDef[key] = cd; }
+        }
+    case ast.NK.Goto:
+        st, ok := w.labelFreed[n.name];
+        ld, _ := w.labelDef[n.name];
+        if (!ok) { w.labelFreed[n.name] = copyFreed(w.freed); w.labelDef[n.name] = w.deferActive; }
+        else { joinExitState(&st, &ld, w.freed, w.deferActive); w.labelFreed[n.name] = st; w.labelDef[n.name] = ld; }
+    case ast.NK.Labeled:
+        if (st, ok := w.labelFreed[n.name]; ok) {
+            ld, _ := w.labelDef[n.name];
+            joinExitState(&w.freed, &w.deferActive, st, ld);
+        }
+        walkExitStmt(w, n.a);
+    case ast.NK.Forward:
+        walkExitStmt(w, n.a);
+    case ast.NK.If:
+        if (!nilN(n.a)) walkExitStmt(w, n.a);
+        beforeF := copyFreed(w.freed); beforeD := w.deferActive;
+        if (!nilN(n.b)) {
+            walkExitExpr(w, n.b);
+            if (n.flag3) joinExitState(&beforeF, &beforeD, w.freed, w.deferActive);
+            else { beforeF = copyFreed(w.freed); beforeD = w.deferActive; }
+        }
+        if (nilN(n.b) || !isFalseLit(n.b)) walkExitStmt(w, n.c);
+        yesF := copyFreed(w.freed); yesD := w.deferActive;
+        yesReach := (nilN(n.b) || !isFalseLit(n.b)) && !branchExits(w.c, n.c);
+        noReach := (n.flag3 || nilN(n.b) || !isTrueLit(n.b)) && (nilN(n.d) || !branchExits(w.c, n.d));
+        w.freed = beforeF; w.deferActive = beforeD;
+        if (!nilN(n.d) && (n.flag3 || nilN(n.b) || !isTrueLit(n.b))) walkExitStmt(w, n.d);
+        noF := copyFreed(w.freed); noD := w.deferActive;
+        if (yesReach && noReach) {
+            w.freed = yesF; w.deferActive = yesD;
+            joinExitState(&w.freed, &w.deferActive, noF, noD);
+        } else if (yesReach) {
+            w.freed = yesF; w.deferActive = yesD;
+        } else if (noReach) {
+            w.freed = noF; w.deferActive = noD;
+        }
+    case ast.NK.For, ast.NK.ForRange:
+        if (n.kind == ast.NK.For) {
+            if (!nilN(n.a)) walkExitStmt(w, n.a);
+            if (!n.flag && !nilN(n.b)) walkExitExpr(w, n.b);
+        } else {
+            walkExitExpr(w, n.a);
+        }
+        key := nodeKey(n);
+        savedBrkF, hadBrk := w.breakFreed[key]; savedBrkD, _ := w.breakDef[key];
+        savedContF, hadCont := w.contFreed[key]; savedContD, _ := w.contDef[key];
+        delete(w.breakFreed, key); delete(w.breakDef, key);
+        delete(w.contFreed, key); delete(w.contDef, key);
+        w.targets.append(n);
+        entryF := copyFreed(w.freed); entryD := w.deferActive;
+        body := n.kind == ast.NK.For ? n.d : n.b;
+        for (pass := 0; pass < 2; pass++) {
+            if (pass == 1) {
+                if (n.kind == ast.NK.For && !nilN(n.c)) walkExitExpr(w, n.c);
+                if (n.kind == ast.NK.For && !nilN(n.b)) walkExitExpr(w, n.b);
+                if (n.kind == ast.NK.For && n.flag3 && !nilN(n.a)) walkExitStmt(w, n.a);
+            }
+            walkExitStmt(w, body);
+            if (st, ok := w.contFreed[key]; ok) {
+                cd, _ := w.contDef[key];
+                joinExitState(&w.freed, &w.deferActive, st, cd);
+            }
+            if (pass == 0 && w.deferActive == entryD && len(w.freed) == len(entryF)) {
+                same := true;
+                for (id, _ := range w.freed) { if (_, ok := entryF[id]; !ok) { same = false; break; } }
+                if (same) break;
+            }
+        }
+        w.targets.pop();
+        if (st, ok := w.breakFreed[key]; ok) {
+            bd, _ := w.breakDef[key];
+            joinExitState(&w.freed, &w.deferActive, st, bd);
+        }
+        if (n.kind == ast.NK.ForRange || (n.kind == ast.NK.For && !n.flag && !nilN(n.b) && !isTrueLit(n.b))) {
+            joinExitState(&w.freed, &w.deferActive, entryF, entryD);
+        }
+        if (hadBrk) { w.breakFreed[key] = savedBrkF; w.breakDef[key] = savedBrkD; }
+        else { delete(w.breakFreed, key); delete(w.breakDef, key); }
+        if (hadCont) { w.contFreed[key] = savedContF; w.contDef[key] = savedContD; }
+        else { delete(w.contFreed, key); delete(w.contDef, key); }
+    case ast.NK.Switch, ast.NK.TypeSwitch:
+        if (!nilN(n.a)) walkExitStmt(w, n.a);
+        if (!nilN(n.b)) walkExitExpr(w, n.b);
+        baseF := copyFreed(w.freed); baseD := w.deferActive;
+        outF := make(map[int]bool); outD := false; hasOut := false; hasDef := false;
+        key := nodeKey(n);
+        savedBrkF, hadBrk := w.breakFreed[key]; savedBrkD, _ := w.breakDef[key];
+        delete(w.breakFreed, key); delete(w.breakDef, key);
+        w.targets.append(n);
+        for (_, cl := range n.list) {
+            if (cl.flag) hasDef = true;
+            w.freed = copyFreed(baseF); w.deferActive = baseD;
+            for (_, e := range cl.list) walkExitExpr(w, e);
+            for (_, s := range cl.list2) walkExitStmt(w, s);
+            b := new(ast.Node); b.kind = ast.NK.Block; b.list = cl.list2;
+            if (!branchExits(w.c, b)) {
+                if (!hasOut) { outF = copyFreed(w.freed); outD = w.deferActive; hasOut = true; }
+                else joinExitState(&outF, &outD, w.freed, w.deferActive);
+            }
+        }
+        w.targets.pop();
+        if (!hasDef) {
+            if (!hasOut) { outF = copyFreed(baseF); outD = baseD; hasOut = true; }
+            else joinExitState(&outF, &outD, baseF, baseD);
+        }
+        if (st, ok := w.breakFreed[key]; ok) {
+            bd, _ := w.breakDef[key];
+            if (!hasOut) { outF = copyFreed(st); outD = bd; hasOut = true; }
+            else joinExitState(&outF, &outD, st, bd);
+        }
+        if (hadBrk) { w.breakFreed[key] = savedBrkF; w.breakDef[key] = savedBrkD; }
+        else { delete(w.breakFreed, key); delete(w.breakDef, key); }
+        if (hasOut) { w.freed = outF; w.deferActive = outD; }
+    case ast.NK.Match:
+        walkExitExpr(w, n.a);
+        baseF := copyFreed(w.freed); baseD := w.deferActive;
+        outF := make(map[int]bool); outD := false; hasOut := false;
+        key := nodeKey(n);
+        savedBrkF, hadBrk := w.breakFreed[key]; savedBrkD, _ := w.breakDef[key];
+        delete(w.breakFreed, key); delete(w.breakDef, key);
+        w.targets.append(n);
+        for (_, arm := range n.list) {
+            if (arm.flag2) continue;
+            w.freed = copyFreed(baseF); w.deferActive = baseD;
+            walkExitStmt(w, arm.b);
+            if (!branchExits(w.c, arm.b)) {
+                if (!hasOut) { outF = copyFreed(w.freed); outD = w.deferActive; hasOut = true; }
+                else joinExitState(&outF, &outD, w.freed, w.deferActive);
+            }
+        }
+        w.targets.pop();
+        if (!n.flag) {
+            if (!hasOut) { outF = copyFreed(baseF); outD = baseD; hasOut = true; }
+            else joinExitState(&outF, &outD, baseF, baseD);
+        }
+        if (st, ok := w.breakFreed[key]; ok) {
+            bd, _ := w.breakDef[key];
+            if (!hasOut) { outF = copyFreed(st); outD = bd; hasOut = true; }
+            else joinExitState(&outF, &outD, st, bd);
+        }
+        if (hadBrk) { w.breakFreed[key] = savedBrkF; w.breakDef[key] = savedBrkD; }
+        else { delete(w.breakFreed, key); delete(w.breakDef, key); }
+        if (hasOut) { w.freed = outF; w.deferActive = outD; }
+    }
+}
+
+func collectDeferredExitFreed(c *Checker, body *ast.Node, initFreed map[int]bool, isMain bool) map[int]bool {
+    w := new(ExitWalk);
+    w.c = c;
+    w.isMain = isMain;
+    w.freed = copyFreed(initFreed);
+    walkExitStmt(w, body);
+    if (!terminates(c, body) && w.deferActive) mergeFreed(&w.exitFreed, w.freed);
+    return w.exitFreed;
+}
+
+func replayDeferredLits(c *Checker, body *ast.Node, lits []*ast.Node, initFreed map[int]bool, isMain bool) map[int]bool {
+    exitFreed := collectDeferredExitFreed(c, body, initFreed, isMain);
+    savedFreed := c.fn.freed;
+    c.fn.freed = copyFreed(exitFreed);
+    seen := make(map[int]bool);
+    for (i := len(lits) - 1; i >= 0; i--) {
+        lit := lits[i];
+        k := lit -> int;
+        if (_, dup := seen[k]; dup) continue;
+        seen[k] = true;
+        prev, ok := c.deferredLitPrev[k];
+        if (!ok) prev = make(map[int]bool);
+        checkFreedInFuncLitBody(c, lit, prev);
+    }
+    post := copyFreed(c.fn.freed);
+    c.fn.freed = savedFreed;
+    return post;
+}
+
 func checkFreedInFuncLitBody(c *Checker, n *ast.Node, prev map[int]bool) {
     if (nilN(n) || nilN(n.b)) return;
+    entryFreed := copyFreed(c.fn.freed);
     savedBreak := c.fn.freedAtBreak;
     savedCont := c.fn.freedAtContinue;
     savedLbl := c.fn.freedAtLabel;
     savedBT := c.fn.branchTargets;
+    savedRet := c.fn.freedAtReturn;
+    savedDefLits := c.fn.deferredLits;
     c.fn.freedAtBreak = make(map[int]map[int]bool);
     c.fn.freedAtContinue = make(map[int]map[int]bool);
     c.fn.freedAtLabel = make(map[string]map[int]bool);
     c.fn.branchTargets = make([]*ast.Node);
+    c.fn.freedAtReturn = make(map[int]bool);
+    c.fn.deferredLits = make([]*ast.Node);
     checkFreedInStmt(c, n.b, prev);
+    exitFreed := copyFreed(c.fn.freedAtReturn);
+    if (!terminates(c, n.b)) mergeFreed(&exitFreed, c.fn.freed);
+    litDefers := c.fn.deferredLits;
     c.fn.freedAtBreak = savedBreak;
     c.fn.freedAtContinue = savedCont;
     c.fn.freedAtLabel = savedLbl;
     c.fn.branchTargets = savedBT;
+    c.fn.freedAtReturn = savedRet;
+    c.fn.deferredLits = savedDefLits;
+    if (len(litDefers) > 0) {
+        exitFreed = replayDeferredLits(c, n.b, litDefers, entryFreed, false);
+    }
+    c.fn.freed = exitFreed;
 }
 
 func checkFreedInExpr(c *Checker, n *ast.Node, prev map[int]bool) {
@@ -214,7 +557,6 @@ func checkFreedInExpr(c *Checker, n *ast.Node, prev map[int]bool) {
         for (_, a := range n.list) checkFreedInExpr(c, a, prev);
         if (n == c.deferredCall) {
             c.fn.deferredLits.append(n.a);
-            c.fn.deferredLitPrev.append(copyFreed(prev));
         } else {
             checkFreedInFuncLitBody(c, n.a, prev);
         }
@@ -302,7 +644,9 @@ func checkFreedInExpr(c *Checker, n *ast.Node, prev map[int]bool) {
     }
     if (n.kind == ast.NK.Try) {
         checkFreedInExpr(c, n.a, prev);
-        if (!nilN(n.b)) {
+        if (nilN(n.b)) {
+            mergeFreed(&c.fn.freedAtReturn, c.fn.freed);
+        } else {
             saved := copyFreed(c.fn.freed);
             if (!nilS(n.sym)) delete(c.fn.freed, n.sym.id);
             checkFreedInStmt(c, n.b, prev);
@@ -337,10 +681,9 @@ func checkFreedInStmt(c *Checker, n *ast.Node, prev map[int]bool) {
         for (_, id := range n.list) { if (!nilS(id.sym)) delete(c.fn.freed, id.sym.id); }
     case ast.NK.Return:
         for (_, v := range n.list) checkFreedInExpr(c, v, prev);
-        if (c.fn.hasDefer) mergeFreed(&c.fn.freedAtExit, c.fn.freed);
+        mergeFreed(&c.fn.freedAtReturn, c.fn.freed);
     case ast.NK.Panic, ast.NK.ReturnPanic:
         checkFreedInExpr(c, n.a, prev);
-        if (c.fn.hasDefer) mergeFreed(&c.fn.freedAtExit, c.fn.freed);
     case ast.NK.Defer:
         prevDef := c.deferredCall;
         c.deferredCall = n.a;
@@ -801,15 +1144,11 @@ func stmt(c *Checker, n *ast.Node) {
     case ast.NK.Switch: switchStmt(c, n);
     case ast.NK.TypeSwitch: typeSwitch(c, n);
     case ast.NK.Match: matchStmt(c, n);
-    case ast.NK.Return:
-        returnStmt(c, n);
-        if (c.fn.hasDefer) mergeFreed(&c.fn.freedAtExit, c.fn.freed);
+    case ast.NK.Return: returnStmt(c, n);
     case ast.NK.ReturnPanic:
         exprExpect(c, n.a, tString);
-        if (c.fn.hasDefer) mergeFreed(&c.fn.freedAtExit, c.fn.freed);
     case ast.NK.Panic:
         exprExpect(c, n.a, tString);
-        if (c.fn.hasDefer) mergeFreed(&c.fn.freedAtExit, c.fn.freed);
     case ast.NK.Forward:
         c.fn.forwardDepth++;
         if (n.a.kind == ast.NK.VarDecl) localVar(c, n.a);
