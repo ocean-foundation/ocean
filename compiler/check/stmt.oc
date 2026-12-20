@@ -206,19 +206,28 @@ func stmt(c *Checker, n *ast.Node) {
                 n.a.list2[0].tyAlt = et;
                 n.a.list2[0].ival = vidx;
                 before := copyFreed(c.fn.freed);
+                pushedGuard := false;
                 if (!nilN(n.b)) {
                     if (hasBindingTest(c, n.b)) {
                         n.flag2 = true;
+                        pushedGuard = true;
+                        push(c);
+                        span(c, n.b);
+                        span(c, n.c);
                         bound := make(map[string]bool);
                         checkIfBindingCond(c, n.b, &bound);
                     } else {
                         condition(c, n.b);
                         markIfBoolGuards(c, n.b);
                     }
+                    // Guard may have freed variables before evaluating false:
+                    // else/fallthrough can come from tag mismatch (before) OR guard false (c.fn.freed).
+                    mergeFreed(&before, c.fn.freed);
                 }
                 stmtScoped(c, n.c);
                 yes := c.fn.freed;
                 c.fn.freed = before;
+                if (pushedGuard) pop(c);
                 pop(c); // leave UnpackDecl binding scope before else branch
                 if (!nilN(n.d)) stmtScoped(c, n.d);
                 if (!nilN(n.d) && terminates(c, n.d)) c.fn.freed = yes;
@@ -330,11 +339,17 @@ func stmt(c *Checker, n *ast.Node) {
             }
         }
         before := copyFreed(c.fn.freed);
-        if (!nilN(n.b)) condition(c, n.b);
+        if (!nilN(n.b)) {
+            condition(c, n.b);
+            if (n.flag3) mergeFreed(&before, c.fn.freed);
+        }
         if (!n.flag3) before = copyFreed(c.fn.freed);
         c.fn.loopDepth++;
         c.fn.branchTargets.append(n);
         stmtScoped(c, n.d);
+        conts, hasConts := c.fn.freedAtContinue[nodeKey(n)];
+        if (hasConts) mergeFreed(&c.fn.freed, conts);
+        delete(c.fn.freedAtContinue, nodeKey(n));
         if (!nilN(n.c)) valueExpr(c, n.c);
         if (n.flag3 || (!nilN(n.b) && !isTrueLit(n.b))) mergeFreed(&c.fn.freed, before);
         breaks, hasBreaks := c.fn.freedAtBreak[nodeKey(n)];
@@ -411,10 +426,10 @@ func stmt(c *Checker, n *ast.Node) {
         }
         if (!nilN(target)) {
             key := nodeKey(target);
-            state, ok := c.fn.freedAtBreak[key];
+            state, ok := c.fn.freedAtContinue[key];
             if (!ok) state = make(map[int]bool);
             mergeFreed(&state, c.fn.freed);
-            c.fn.freedAtBreak[key] = state;
+            c.fn.freedAtContinue[key] = state;
         }
     case ast.NK.Goto:
         incoming, hasIncoming := c.fn.freedAtLabel[n.name];
@@ -709,6 +724,9 @@ func forRange(c *Checker, n *ast.Node) {
     before := copyFreed(c.fn.freed);
     stmtScoped(c, n.d);
     mergeFreed(&c.fn.freed, before);
+    conts, hasConts := c.fn.freedAtContinue[nodeKey(n)];
+    if (hasConts) mergeFreed(&c.fn.freed, conts);
+    delete(c.fn.freedAtContinue, nodeKey(n));
     breaks, hasBreaks := c.fn.freedAtBreak[nodeKey(n)];
     if (hasBreaks) mergeFreed(&c.fn.freed, breaks);
     delete(c.fn.freedAtBreak, nodeKey(n));
@@ -1219,8 +1237,18 @@ func checkGlobal(c *Checker, d *ast.Node) {
 
 // ---- reachability ----
 
-func isTrueLit(n *ast.Node) bool { return n.kind == ast.NK.Ident && n.sem == ast.Sem.BuiltinName && n.name == "true"; }
-func isFalseLit(n *ast.Node) bool { return n.kind == ast.NK.Ident && n.sem == ast.Sem.BuiltinName && n.name == "false"; }
+func isTrueLit(n *ast.Node) bool { return !nilN(n) && n.kind == ast.NK.Ident && n.sem == ast.Sem.BuiltinName && n.name == "true"; }
+func isFalseLit(n *ast.Node) bool { return !nilN(n) && n.kind == ast.NK.Ident && n.sem == ast.Sem.BuiltinName && n.name == "false"; }
+
+func typeSwitchAnyClause(n *ast.Node) int {
+    for (i, cl := range n.list) {
+        for (_, t := range cl.types) {
+            if (IsAny(t)) return i;
+            if (t.kind == ast.TK.Union) { for (j, term := range t.terms) { if (!t.tilde[j] && IsAny(term)) return i; } }
+        }
+    }
+    return -1;
+}
 
 // hasBreak reports whether a break targets the loop/switch `target` inside n.
 func hasBreak(n *ast.Node, target *ast.Node, depth int) bool {
@@ -1232,13 +1260,21 @@ func hasBreak(n *ast.Node, target *ast.Node, depth int) bool {
     case ast.NK.For, ast.NK.ForRange, ast.NK.Switch, ast.NK.TypeSwitch:
         if (n == target) {
             if (n.kind == ast.NK.Switch || n.kind == ast.NK.TypeSwitch) {
-                for (_, cl := range n.list) { for (_, s := range cl.list2) { if (hasBreak(s, target, 0)) return true; } }
+                anyClause := n.kind == ast.NK.TypeSwitch ? typeSwitchAnyClause(n) : -1;
+                for (i, cl := range n.list) {
+                    if (anyClause >= 0 && (i > anyClause || cl.flag)) continue;
+                    for (_, s := range cl.list2) { if (hasBreak(s, target, 0)) return true; }
+                }
                 return false;
             }
             return hasBreak(n.d, target, 0);
         }
         if (n.kind == ast.NK.Switch || n.kind == ast.NK.TypeSwitch) {
-            for (_, cl := range n.list) { for (_, s := range cl.list2) { if (hasBreak(s, target, depth + 1)) return true; } }
+            anyClause := n.kind == ast.NK.TypeSwitch ? typeSwitchAnyClause(n) : -1;
+            for (i, cl := range n.list) {
+                if (anyClause >= 0 && (i > anyClause || cl.flag)) continue;
+                for (_, s := range cl.list2) { if (hasBreak(s, target, depth + 1)) return true; }
+            }
             return false;
         }
         return hasBreak(n.d, target, depth + 1);
@@ -1319,8 +1355,11 @@ func terminates(c *Checker, n *ast.Node) bool {
         for (i, cl := range n.list) {
             // with a case any, later clauses and the default are unreachable
             if (anyClause >= 0 && (i > anyClause || cl.flag)) continue;
-            if (len(cl.list2) == 0) return false;
-            last := cl.list2[len(cl.list2) - 1];
+            last := zero(*ast.Node);
+            for (j := len(cl.list2) - 1; j >= 0; j--) {
+                if (!isEmptyStmt(cl.list2[j])) { last = cl.list2[j]; break; }
+            }
+            if (nilN(last)) return false;
             if (last.kind == ast.NK.Fallthrough) continue;
             b := new(ast.Node); b.kind = ast.NK.Block; b.list = cl.list2;
             if (!terminates(c, b)) return false;
@@ -1413,8 +1452,11 @@ func diverges(c *Checker, n *ast.Node, localLabels *map[string]bool, breakDepth 
         if (!hasDefault || hasBreak(n, n, 0)) return false;
         for (i, cl := range n.list) {
             if (anyClause >= 0 && (i > anyClause || cl.flag)) continue;
-            if (len(cl.list2) == 0) return false;
-            last := cl.list2[len(cl.list2) - 1];
+            last := zero(*ast.Node);
+            for (j := len(cl.list2) - 1; j >= 0; j--) {
+                if (!isEmptyStmt(cl.list2[j])) { last = cl.list2[j]; break; }
+            }
+            if (nilN(last)) return false;
             if (last.kind == ast.NK.Fallthrough) continue;
             b := new(ast.Node); b.kind = ast.NK.Block; b.list = cl.list2;
             if (!diverges(c, b, localLabels, breakDepth + 1, contDepth)) return false;
