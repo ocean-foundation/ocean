@@ -51,7 +51,7 @@ Read about the repository layout and more at [ocean-lang.dev/docs/contribute/com
 | | Anonymous structs & unions | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
 | | Layout & ABI attributes (`@pack`, `@align`, `@abi`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
 | **Enums, Interfaces & Generics** | Enums & tagged payloads (including contextual variants) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
-| | Enum unpacking (`if (e == Variant(x))` payload binding) | ![Changing](https://img.shields.io/badge/Changing-da3633?style=flat-square) |
+| | Enum unpacking (`e.V()`, `if`/`for (x := e.V())`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
 | | `match` expressions & statements | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
 | | Interfaces & `any` (`mixed []I`, type assertions, type switches) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
 | | Generics (type parameters, value parameters, constraints / type lists) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
@@ -61,7 +61,7 @@ Read about the repository layout and more at [ocean-lang.dev/docs/contribute/com
 | | `switch` statements (value & condition) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
 | | `goto` and labels | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
 | | Ternary operator (`cond ? a : b`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
-| | `try` operator (`Optional` & `Result` propagation) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
+| | `try` operator (`Optional`, `Result` & `e.V()`, `try ... else`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
 | | Built-in functions (`len`, `sizeof`, `zero`, `new`, `make`, `free`, `delete`) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
 | **Functions, Closures & Error Handling** | Functions (declarations, multiple/named returns, variadics) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
 | | Methods (value & pointer receivers) | ![Stable](https://img.shields.io/badge/Stable-2ea043?style=flat-square) |
