@@ -193,16 +193,48 @@ func freedLabelCount(m map[string]map[int]bool) int {
     return total;
 }
 
+func sameFreed(a map[int]bool, b map[int]bool) bool {
+    if (len(a) != len(b)) return false;
+    for (id, _ := range a) { if (_, ok := b[id]; !ok) return false; }
+    return true;
+}
+
+func checkFreedInRuntimeType(c *Checker, t *ast.Type, prev map[int]bool) {
+    if (nilT(t)) return;
+    u := Underlying(t);
+    if (u.kind == ast.TK.Buffer) {
+        if (u.len == -1 && !nilN(u.lenNode)) checkFreedInExpr(c, u.lenNode, prev);
+        return;
+    }
+    if (u.kind != ast.TK.Array) return;
+    if (u.len == -1) {
+        for (cur := u; !nilT(cur) && cur.kind == ast.TK.Array; cur = Underlying(cur.elem)) {
+            if (cur.len == -1 && !nilN(cur.lenNode)) checkFreedInExpr(c, cur.lenNode, prev);
+        }
+        return;
+    }
+    if (u.len > 0) checkFreedInRuntimeType(c, u.elem, prev);
+}
+
 func checkFreedInFuncLitBody(c *Checker, n *ast.Node, prev map[int]bool) {
     if (nilN(n) || nilN(n.b)) return;
     entryFreed := copyFreed(c.fn.freed);
+    k := n -> int;
+    if (c.fn.suppressFreedErrs) {
+        if (mi, ok := c.gotoMemoIn[k]; ok && sameFreed(mi, entryFreed)) {
+            c.fn.freed = copyFreed(c.gotoMemoOut[k]);
+            return;
+        }
+    }
     savedBreak := c.fn.freedAtBreak;
     savedCont := c.fn.freedAtContinue;
     savedLbl := c.fn.freedAtLabel;
     savedBT := c.fn.branchTargets;
     savedRet := c.fn.freedAtReturn;
     savedSup := c.fn.suppressFreedErrs;
+    initMemo := !savedSup && len(c.gotoMemoIn) == 0;
     c.fn.freedAtLabel = make(map[string]map[int]bool);
+    exitFreed := make(map[int]bool);
     if (nodeHasGoto(n.b)) {
         c.fn.suppressFreedErrs = true;
         for (;;) {
@@ -215,20 +247,26 @@ func checkFreedInFuncLitBody(c *Checker, n *ast.Node, prev map[int]bool) {
             c.fn.branchTargets = make([]*ast.Node);
             c.fn.freedAtReturn = make(map[int]bool);
             checkFreedInStmt(c, n.b, prev);
-            if (freedLabelCount(c.fn.freedAtLabel) == beforeCnt) break;
+            if (freedLabelCount(c.fn.freedAtLabel) == beforeCnt) {
+                exitFreed = copyFreed(c.fn.freedAtReturn);
+                if (!terminates(c, n.b)) mergeFreed(&exitFreed, c.fn.freed);
+                break;
+            }
         }
         c.fn.suppressFreedErrs = savedSup;
     }
-    c.fn.freed = copyFreed(entryFreed);
-    for (_, p := range n.list) { if (!nilS(p.sym)) delete(c.fn.freed, p.sym.id); }
-    for (_, r := range n.list2) { if (!nilS(r.sym)) delete(c.fn.freed, r.sym.id); }
-    c.fn.freedAtBreak = make(map[int]map[int]bool);
-    c.fn.freedAtContinue = make(map[int]map[int]bool);
-    c.fn.branchTargets = make([]*ast.Node);
-    c.fn.freedAtReturn = make(map[int]bool);
-    checkFreedInStmt(c, n.b, prev);
-    exitFreed := copyFreed(c.fn.freedAtReturn);
-    if (!terminates(c, n.b)) mergeFreed(&exitFreed, c.fn.freed);
+    if (!savedSup || !nodeHasGoto(n.b)) {
+        c.fn.freed = copyFreed(entryFreed);
+        for (_, p := range n.list) { if (!nilS(p.sym)) delete(c.fn.freed, p.sym.id); }
+        for (_, r := range n.list2) { if (!nilS(r.sym)) delete(c.fn.freed, r.sym.id); }
+        c.fn.freedAtBreak = make(map[int]map[int]bool);
+        c.fn.freedAtContinue = make(map[int]map[int]bool);
+        c.fn.branchTargets = make([]*ast.Node);
+        c.fn.freedAtReturn = make(map[int]bool);
+        checkFreedInStmt(c, n.b, prev);
+        exitFreed = copyFreed(c.fn.freedAtReturn);
+        if (!terminates(c, n.b)) mergeFreed(&exitFreed, c.fn.freed);
+    }
     c.fn.freedAtBreak = savedBreak;
     c.fn.freedAtContinue = savedCont;
     c.fn.freedAtLabel = savedLbl;
@@ -241,15 +279,21 @@ func checkFreedInFuncLitBody(c *Checker, n *ast.Node, prev map[int]bool) {
     for (id, freed := range exitFreed) {
         if (_, ok := entryFreed[id]; ok) filtered[id] = freed;
     }
+    if (savedSup) {
+        c.gotoMemoIn[k] = copyFreed(entryFreed);
+        c.gotoMemoOut[k] = copyFreed(filtered);
+    } else if (initMemo) {
+        c.gotoMemoIn = make(map[int]map[int]bool);
+        c.gotoMemoOut = make(map[int]map[int]bool);
+    }
     c.fn.freed = filtered;
 }
 
 func checkFreedInExpr(c *Checker, n *ast.Node, prev map[int]bool) {
     if (nilN(n)) return;
-    if (n.kind == ast.NK.Sizeof) return;
-    if (n.kind == ast.NK.TArray || n.kind == ast.NK.TBuffer) {
-        checkFreedInExpr(c, n.b, prev);
-        checkFreedInExpr(c, n.a, prev);
+    if (n.kind == ast.NK.Sizeof || n.kind == ast.NK.TArray || n.kind == ast.NK.TBuffer) return;
+    if (n.kind == ast.NK.New) {
+        checkFreedInRuntimeType(c, n.tyAlt, prev);
         return;
     }
     if (n.kind == ast.NK.Call && !nilN(n.a) && n.a.kind == ast.NK.FuncLit) {
@@ -368,11 +412,24 @@ func checkFreedInStmt(c *Checker, n *ast.Node, prev map[int]bool) {
     if (nilN(n)) return;
     switch (n.kind) {
     case ast.NK.Block:
-        for (_, s := range n.list) checkFreedInStmt(c, s, prev);
+        dead := false;
+        for (_, s := range n.list) {
+            if (dead) {
+                if (s.kind != ast.NK.Labeled) continue;
+                c.fn.freed = make(map[int]bool);
+                dead = false;
+            }
+            checkFreedInStmt(c, s, prev);
+            if (branchExits(c, s)) dead = true;
+        }
     case ast.NK.ExprStmt:
         checkFreedInExpr(c, n.a, prev);
     case ast.NK.VarDecl:
-        if (len(n.list2) == 0 && !nilN(n.a)) checkFreedInExpr(c, n.a, prev);
+        if (len(n.list2) == 0) {
+            for (_, id := range n.list) {
+                if (!nilS(id.sym)) { checkFreedInRuntimeType(c, id.sym.ty, prev); break; }
+            }
+        }
         for (_, v := range n.list2) checkFreedInExpr(c, v, prev);
         for (_, id := range n.list) { if (!nilS(id.sym)) delete(c.fn.freed, id.sym.id); }
     case ast.NK.Return:
