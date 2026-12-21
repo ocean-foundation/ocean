@@ -3058,11 +3058,13 @@ func Process() string {
 #include <wchar.h>
 #else
 #ifdef __linux__
-#include <sys/prctl.h>
+#include <sys/syscall.h>
 #endif
 #include <fcntl.h>
+#include <poll.h>
 #include <spawn.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -3999,11 +4001,19 @@ int32_t ocean_process_kill_group(int64_t handle, int64_t job_handle) {
 }
 void ocean_process_close_job(int64_t job_handle) { (void)job_handle; }
 
+static int move_fd_above_std(int fd) {
+    if (fd < 0) return -1;
+    if (fd >= 3) return fd;
+    int moved = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    if (moved < 0) return -1;
+    close(fd);
+    return moved;
+}
 static int open_devnull(int flags) {
     int fd = open("/dev/null", flags | O_CLOEXEC);
     if (fd >= 0 && fd < 3) {
-        int moved = fcntl(fd, F_DUPFD_CLOEXEC, 3);
-        close(fd);
+        int moved = move_fd_above_std(fd);
+        if (moved < 0) { close(fd); return -1; }
         fd = moved;
     }
     return fd;
@@ -4018,12 +4028,19 @@ static int dup_above_std(int fd, int *owned) {
 }
 static int pipe_cloexec(int fds[2]) {
 #ifdef __linux__
-    if (pipe2(fds, O_CLOEXEC) == 0) return 0;
-#endif
+    if (pipe2(fds, O_CLOEXEC) != 0) return -1;
+#else
     if (pipe(fds) != 0) return -1;
     if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0) {
         close(fds[0]); close(fds[1]); return -1;
     }
+#endif
+    int r = move_fd_above_std(fds[0]);
+    if (r < 0) { close(fds[0]); close(fds[1]); return -1; }
+    fds[0] = r;
+    int w = move_fd_above_std(fds[1]);
+    if (w < 0) { close(fds[0]); close(fds[1]); return -1; }
+    fds[1] = w;
     return 0;
 }
 static char *empty_env_list[1] = { NULL };
@@ -4063,6 +4080,66 @@ static int read_exec_err(int fd, int *err_out) {
     }
     return 1;
 }
+
+#ifdef __linux__
+/* Supervises child for the lifetime of the parent process (not the calling
+ * thread) using pidfd_open on both the parent thread-group leader and child.
+ * Double-forks so the watcher leaves no zombie and closes all unrelated fds. */
+static void close_fds_from(int min_fd) {
+#ifdef SYS_close_range
+    if (syscall(SYS_close_range, (unsigned int)min_fd, ~0U, 0U) == 0) return;
+#endif
+    struct rlimit rl;
+    int limit = 1024;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur > 0 && rl.rlim_cur < 65536)
+        limit = (int)rl.rlim_cur;
+    for (int fd = min_fd; fd < limit; fd++) close(fd);
+}
+static int spawn_parent_death_watcher(pid_t child, int new_process_group) {
+#if defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
+    int parent_fd = (int)syscall(SYS_pidfd_open, getpid(), 0U);
+    if (parent_fd < 0) return -1;
+    int moved = move_fd_above_std(parent_fd);
+    if (moved < 0) { close(parent_fd); return -1; }
+    parent_fd = moved;
+
+    int child_fd = (int)syscall(SYS_pidfd_open, child, 0U);
+    if (child_fd < 0) { close(parent_fd); return -1; }
+    moved = move_fd_above_std(child_fd);
+    if (moved < 0) { close(child_fd); close(parent_fd); return -1; }
+    child_fd = moved;
+
+    pid_t helper = fork();
+    if (helper < 0) { close(child_fd); close(parent_fd); return -1; }
+    if (helper == 0) {
+        pid_t watcher = fork();
+        if (watcher < 0) _exit(127);
+        if (watcher > 0) _exit(0);
+        if (dup2(parent_fd, 0) < 0 || dup2(child_fd, 1) < 0) _exit(127);
+        close_fds_from(2);
+        struct pollfd pfds[2] = {{0, POLLIN, 0}, {1, POLLIN, 0}};
+        for (;;) {
+            int r = poll(pfds, 2, -1);
+            if (r < 0) { if (errno == EINTR) continue; _exit(0); }
+            if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) _exit(0);
+            if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
+                if (new_process_group) (void)kill(-child, SIGKILL);
+                if (syscall(SYS_pidfd_send_signal, 1, SIGKILL, NULL, 0U) != 0) (void)kill(child, SIGKILL);
+                _exit(0);
+            }
+        }
+    }
+    close(child_fd);
+    close(parent_fd);
+    int st = 0;
+    while (waitpid(helper, &st, 0) < 0 && errno == EINTR) {}
+    return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
+#else
+    (void)child; (void)new_process_group;
+    return -1;
+#endif
+}
+#endif
 
 int32_t ocean_process_start_ex(OceanProcess *p, const OceanStartOptions *opts, int64_t *handle, int64_t *pid, int64_t *job_handle) {
     p->exit_code = -1; p->output = NULL; p->output_size = 0; p->error = NULL;
@@ -4109,50 +4186,6 @@ int32_t ocean_process_start_ex(OceanProcess *p, const OceanStartOptions *opts, i
     char **env = select_env(p, opts->clear_env);
     pid_t child = -1;
 
-#ifdef __linux__
-    if (opts->kill_on_parent_exit) {
-        int errpipe[2];
-        if (pipe_cloexec(errpipe) != 0) {
-            for (int i = 0; i < 3; i++) if (owned[i] && fds[i] >= 0) close(fds[i]);
-            free(resolved);
-            return fail(p, "exec: cannot create status pipe");
-        }
-        pid_t parent_pid = getpid();
-        child = fork();
-        if (child < 0) {
-            close(errpipe[0]); close(errpipe[1]);
-            for (int i = 0; i < 3; i++) if (owned[i] && fds[i] >= 0) close(fds[i]);
-            free(resolved);
-            return fail(p, "exec: executable could not be started");
-        }
-        if (child == 0) {
-            close(errpipe[0]);
-            if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != parent_pid) _exit(127);
-            if (opts->new_process_group && setpgid(0, 0) != 0) { write_all_err(errpipe[1], errno); _exit(127); }
-            if (fds[0] >= 0 && dup2(fds[0], 0) < 0) { write_all_err(errpipe[1], errno); _exit(127); }
-            if (fds[1] >= 0 && dup2(fds[1], 1) < 0) { write_all_err(errpipe[1], errno); _exit(127); }
-            if (fds[2] >= 0 && dup2(fds[2], 2) < 0) { write_all_err(errpipe[1], errno); _exit(127); }
-            if (p->directory && *p->directory && chdir(p->directory) != 0) { write_all_err(errpipe[1], errno); _exit(127); }
-            execve(exec_path, (char *const *)p->argv, env);
-            write_all_err(errpipe[1], errno);
-            _exit(127);
-        }
-        close(errpipe[1]);
-        for (int i = 0; i < 3; i++) if (owned[i] && fds[i] >= 0) close(fds[i]);
-        free(resolved);
-        int child_err = 0;
-        int got_err = read_exec_err(errpipe[0], &child_err);
-        close(errpipe[0]);
-        if (got_err != 0) {
-            int st;
-            while (waitpid(child, &st, 0) < 0 && errno == EINTR) {}
-            return fail(p, "exec: executable could not be started");
-        }
-        *handle = child; *pid = child;
-        return 0;
-    }
-#endif
-
     posix_spawn_file_actions_t actions;
     if (posix_spawn_file_actions_init(&actions)) {
         for (int i = 0; i < 3; i++) if (owned[i] && fds[i] >= 0) close(fds[i]);
@@ -4172,6 +4205,13 @@ int32_t ocean_process_start_ex(OceanProcess *p, const OceanStartOptions *opts, i
     if (!failed && fds[0] >= 0) failed = posix_spawn_file_actions_adddup2(&actions, fds[0], 0);
     if (!failed && fds[1] >= 0) failed = posix_spawn_file_actions_adddup2(&actions, fds[1], 1);
     if (!failed && fds[2] >= 0) failed = posix_spawn_file_actions_adddup2(&actions, fds[2], 2);
+    /* Close borrowed caller descriptors in the child after dup2 so non-CLOEXEC
+     * caller handles do not remain open at extra fd numbers. */
+    for (int i = 0; i < 3 && !failed; i++) {
+        int seen = 0;
+        for (int j = 0; j < i; j++) if (fds[j] == fds[i]) seen = 1;
+        if (fds[i] >= 3 && !owned[i] && !seen) failed = posix_spawn_file_actions_addclose(&actions, fds[i]);
+    }
     if (!failed && p->directory && *p->directory) failed = add_directory(&actions, p->directory);
     if (!failed) failed = posix_spawn(&child, exec_path, &actions, has_attr ? &attr : NULL, (char *const *)p->argv, env);
     if (has_attr) posix_spawnattr_destroy(&attr);
@@ -4179,6 +4219,17 @@ int32_t ocean_process_start_ex(OceanProcess *p, const OceanStartOptions *opts, i
     for (int i = 0; i < 3; i++) if (owned[i] && fds[i] >= 0) close(fds[i]);
     free(resolved);
     if (failed) return fail(p, "exec: executable could not be started");
+#ifdef __linux__
+    if (opts->kill_on_parent_exit) {
+        if (spawn_parent_death_watcher(child, opts->new_process_group != 0) != 0) {
+            if (opts->new_process_group) (void)kill(-child, SIGKILL);
+            (void)kill(child, SIGKILL);
+            int st;
+            while (waitpid(child, &st, 0) < 0 && errno == EINTR) {}
+            return fail(p, "exec: cannot configure parent-exit cleanup");
+        }
+    }
+#endif
     *handle = child; *pid = child;
     return 0;
 }
@@ -4194,9 +4245,19 @@ static int pty_set_winsize(int fd, int64_t rows, int64_t cols) {
 int32_t ocean_pty_open(int64_t rows, int64_t cols, int64_t *master_fd, int64_t *slave_fd) {
     *master_fd = -1; *slave_fd = -1;
     if (rows <= 0 || rows > 65535 || cols <= 0 || cols > 65535) return -1;
+#ifdef __linux__
+    int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+#else
     int master = posix_openpt(O_RDWR | O_NOCTTY);
+#endif
     if (master < 0) return -1;
-    if (fcntl(master, F_SETFD, FD_CLOEXEC) != 0 || grantpt(master) != 0 || unlockpt(master) != 0) {
+#ifndef __linux__
+    if (fcntl(master, F_SETFD, FD_CLOEXEC) != 0) { close(master); return -1; }
+#endif
+    int moved_master = move_fd_above_std(master);
+    if (moved_master < 0) { close(master); return -1; }
+    master = moved_master;
+    if (grantpt(master) != 0 || unlockpt(master) != 0) {
         close(master); return -1;
     }
     char name[256];
@@ -4207,6 +4268,9 @@ int32_t ocean_pty_open(int64_t rows, int64_t cols, int64_t *master_fd, int64_t *
 #endif
     int slave = open(name, O_RDWR | O_NOCTTY | O_CLOEXEC);
     if (slave < 0) { close(master); return -1; }
+    int moved_slave = move_fd_above_std(slave);
+    if (moved_slave < 0) { close(slave); close(master); return -1; }
+    slave = moved_slave;
     if (pty_set_winsize(master, rows, cols) != 0) { close(slave); close(master); return -1; }
     *master_fd = master;
     *slave_fd = slave;
