@@ -1039,6 +1039,14 @@ static int read_exec_err(int fd, int *err_out) {
 }
 
 #ifdef __linux__
+typedef struct {
+    uint64_t d_ino;
+    int64_t d_off;
+    uint16_t d_reclen;
+    uint8_t d_type;
+    char d_name[];
+} OceanDirent64;
+
 /* Supervises child for the lifetime of the parent process (not the calling
  * thread) using pidfd_open on both the parent thread-group leader and child.
  * Double-forks so the watcher leaves no zombie and closes all unrelated fds. */
@@ -1046,11 +1054,40 @@ static void close_fds_from(int min_fd) {
 #ifdef SYS_close_range
     if (syscall(SYS_close_range, (unsigned int)min_fd, ~0U, 0U) == 0) return;
 #endif
+#ifdef SYS_getdents64
+    int dirfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirfd >= 0) {
+        char buf[4096];
+        for (;;) {
+            long n = syscall(SYS_getdents64, dirfd, buf, sizeof(buf));
+            if (n <= 0) break;
+            for (long pos = 0; pos < n; ) {
+                OceanDirent64 *ent = (OceanDirent64 *)(buf + pos);
+                if (ent->d_reclen == 0) break;
+                pos += ent->d_reclen;
+                const char *s = ent->d_name;
+                if (s[0] < '0' || s[0] > '9') continue;
+                int fd = 0;
+                int valid = 1;
+                for (; *s; s++) {
+                    if (*s < '0' || *s > '9' || fd > (INT32_MAX - 9) / 10) { valid = 0; break; }
+                    fd = fd * 10 + (*s - '0');
+                }
+                if (valid && fd >= min_fd && fd != dirfd) close(fd);
+            }
+        }
+        close(dirfd);
+        return;
+    }
+#endif
     struct rlimit rl;
-    int limit = 1024;
-    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur > 0 && rl.rlim_cur < 65536)
-        limit = (int)rl.rlim_cur;
-    for (int fd = min_fd; fd < limit; fd++) close(fd);
+    long limit = 1024;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+        if (rl.rlim_cur != RLIM_INFINITY && (long)rl.rlim_cur > limit) limit = (long)rl.rlim_cur;
+        if (rl.rlim_max != RLIM_INFINITY && (long)rl.rlim_max > limit) limit = (long)rl.rlim_max;
+    }
+    if (limit > 1048576) limit = 1048576;
+    for (int fd = min_fd; fd < (int)limit; fd++) close(fd);
 }
 static int spawn_parent_death_watcher(pid_t child, int new_process_group) {
 #if defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
@@ -1066,15 +1103,23 @@ static int spawn_parent_death_watcher(pid_t child, int new_process_group) {
     if (moved < 0) { close(child_fd); close(parent_fd); return -1; }
     child_fd = moved;
 
+    int ready_pipe[2];
+    if (pipe_cloexec(ready_pipe) != 0) { close(child_fd); close(parent_fd); return -1; }
+
     pid_t helper = fork();
-    if (helper < 0) { close(child_fd); close(parent_fd); return -1; }
+    if (helper < 0) { close(ready_pipe[0]); close(ready_pipe[1]); close(child_fd); close(parent_fd); return -1; }
     if (helper == 0) {
         pid_t watcher = fork();
         if (watcher < 0) _exit(127);
         if (watcher > 0) _exit(0);
         (void)setsid();
-        if (dup2(parent_fd, 0) < 0 || dup2(child_fd, 1) < 0) _exit(127);
-        close_fds_from(2);
+        if (dup2(parent_fd, 0) < 0 || dup2(child_fd, 1) < 0 || dup2(ready_pipe[1], 2) < 0) _exit(127);
+        close_fds_from(3);
+        char ok = '1';
+        ssize_t w;
+        do { w = write(2, &ok, 1); } while (w < 0 && errno == EINTR);
+        close(2);
+        if (w != 1) _exit(127);
         struct pollfd pfds[2] = {{0, POLLIN, 0}, {1, POLLIN, 0}};
         for (;;) {
             int r = poll(pfds, 2, -1);
@@ -1087,11 +1132,16 @@ static int spawn_parent_death_watcher(pid_t child, int new_process_group) {
             }
         }
     }
+    close(ready_pipe[1]);
     close(child_fd);
     close(parent_fd);
     int st = 0;
     while (waitpid(helper, &st, 0) < 0 && errno == EINTR) {}
-    return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
+    char ready = 0;
+    ssize_t got;
+    do { got = read(ready_pipe[0], &ready, 1); } while (got < 0 && errno == EINTR);
+    close(ready_pipe[0]);
+    return (WIFEXITED(st) && WEXITSTATUS(st) == 0 && got == 1 && ready == '1') ? 0 : -1;
 #else
     (void)child; (void)new_process_group;
     return -1;
@@ -1144,6 +1194,80 @@ int32_t ocean_process_start_ex(OceanProcess *p, const OceanStartOptions *opts, i
     char **env = select_env(p, opts->clear_env);
     pid_t child = -1;
 
+#ifdef __linux__
+    if (opts->kill_on_parent_exit) {
+        int go_pipe[2], err_pipe[2];
+        if (pipe_cloexec(go_pipe) != 0) {
+            for (int i = 0; i < 3; i++) if (owned[i] && fds[i] >= 0) close(fds[i]);
+            free(resolved);
+            return fail(p, "exec: cannot create sync pipe");
+        }
+        if (pipe_cloexec(err_pipe) != 0) {
+            close(go_pipe[0]); close(go_pipe[1]);
+            for (int i = 0; i < 3; i++) if (owned[i] && fds[i] >= 0) close(fds[i]);
+            free(resolved);
+            return fail(p, "exec: cannot create status pipe");
+        }
+        child = fork();
+        if (child < 0) {
+            close(go_pipe[0]); close(go_pipe[1]); close(err_pipe[0]); close(err_pipe[1]);
+            for (int i = 0; i < 3; i++) if (owned[i] && fds[i] >= 0) close(fds[i]);
+            free(resolved);
+            return fail(p, "exec: executable could not be started");
+        }
+        if (child == 0) {
+            close(go_pipe[1]);
+            close(err_pipe[0]);
+            /* Wait until parent confirms the process-lifetime death watcher is active.
+             * If the parent dies or watcher setup fails, go_pipe[1] closes and we exit
+             * without ever execing. */
+            char go = 0;
+            ssize_t n;
+            do { n = read(go_pipe[0], &go, 1); } while (n < 0 && errno == EINTR);
+            close(go_pipe[0]);
+            if (n != 1 || go != 'G') _exit(127);
+            if (opts->new_process_group && setpgid(0, 0) != 0) { write_all_err(err_pipe[1], errno); _exit(127); }
+            if (fds[0] >= 0 && dup2(fds[0], 0) < 0) { write_all_err(err_pipe[1], errno); _exit(127); }
+            if (fds[1] >= 0 && dup2(fds[1], 1) < 0) { write_all_err(err_pipe[1], errno); _exit(127); }
+            if (fds[2] >= 0 && dup2(fds[2], 2) < 0) { write_all_err(err_pipe[1], errno); _exit(127); }
+            for (int i = 0; i < 3; i++) {
+                int seen = 0;
+                for (int j = 0; j < i; j++) if (fds[j] == fds[i]) seen = 1;
+                if (fds[i] >= 3 && !owned[i] && !seen) close(fds[i]);
+            }
+            if (p->directory && *p->directory && chdir(p->directory) != 0) { write_all_err(err_pipe[1], errno); _exit(127); }
+            execve(exec_path, (char *const *)p->argv, env);
+            write_all_err(err_pipe[1], errno);
+            _exit(127);
+        }
+        close(go_pipe[0]);
+        close(err_pipe[1]);
+        for (int i = 0; i < 3; i++) if (owned[i] && fds[i] >= 0) close(fds[i]);
+        free(resolved);
+        if (spawn_parent_death_watcher(child, opts->new_process_group != 0) != 0) {
+            close(go_pipe[1]);
+            close(err_pipe[0]);
+            int st;
+            while (waitpid(child, &st, 0) < 0 && errno == EINTR) {}
+            return fail(p, "exec: cannot configure parent-exit cleanup");
+        }
+        char go = 'G';
+        ssize_t w;
+        do { w = write(go_pipe[1], &go, 1); } while (w < 0 && errno == EINTR);
+        close(go_pipe[1]);
+        int child_err = 0;
+        int got_err = read_exec_err(err_pipe[0], &child_err);
+        close(err_pipe[0]);
+        if (w != 1 || got_err != 0) {
+            int st;
+            while (waitpid(child, &st, 0) < 0 && errno == EINTR) {}
+            return fail(p, "exec: executable could not be started");
+        }
+        *handle = child; *pid = child;
+        return 0;
+    }
+#endif
+
     posix_spawn_file_actions_t actions;
     if (posix_spawn_file_actions_init(&actions)) {
         for (int i = 0; i < 3; i++) if (owned[i] && fds[i] >= 0) close(fds[i]);
@@ -1177,17 +1301,6 @@ int32_t ocean_process_start_ex(OceanProcess *p, const OceanStartOptions *opts, i
     for (int i = 0; i < 3; i++) if (owned[i] && fds[i] >= 0) close(fds[i]);
     free(resolved);
     if (failed) return fail(p, "exec: executable could not be started");
-#ifdef __linux__
-    if (opts->kill_on_parent_exit) {
-        if (spawn_parent_death_watcher(child, opts->new_process_group != 0) != 0) {
-            if (opts->new_process_group) (void)kill(-child, SIGKILL);
-            (void)kill(child, SIGKILL);
-            int st;
-            while (waitpid(child, &st, 0) < 0 && errno == EINTR) {}
-            return fail(p, "exec: cannot configure parent-exit cleanup");
-        }
-    }
-#endif
     *handle = child; *pid = child;
     return 0;
 }
