@@ -47,7 +47,14 @@ version, full Git commit hash, commit date, UTC build date, and copyright year f
 the commit date; `ocean logo` prints only the logo. Metadata is injected via
 `-ldflags "-X importpath.name=value"` (supported by `ocean build` and `ocean run` to
 set package-level `string` variables). `-ldflags "-lname -Ldir"` links C
-libraries for one build (`ocean build -ldflags "-lraylib -L/opt/raylib/lib"`). `SOURCE_DATE_EPOCH` can fix the build timestamp
+libraries for one build (`ocean build -ldflags "-lraylib -L/opt/raylib/lib"`).
+`-clangflags "..."` (also `--clangflags`, supported by `ocean build` and
+`ocean run`) passes allowed optimization and code-generation flags to Clang
+(`-O0`–`-O3`/`-Os`/`-Oz`/`-Ofast`, `-march=`/`-mcpu=`/`-mtune=`/`-mfpu=`/`-mfloat-abi=`/`-m<feature>`,
+`-flto[=thin|full]`, `-ffp-contract=`, `-ffast-math`, `-f[no-]vectorize`,
+`-f[no-]slp-vectorize`, `-f[no-]unroll-loops`, `-f[no-]omit-frame-pointer`,
+`-f[no-]strict-aliasing`, `-f[no-]PIC`/`-f[no-]PIE`, and `-g[0-3]`).
+`SOURCE_DATE_EPOCH` can fix the build timestamp
 for reproducible builds. The top-level `-v` does not change `ocean test -v` (verbose test reporting).
 
 The compiler repository also contains an interactive release installer in
@@ -236,7 +243,8 @@ LLVM verification, or native compilation/linking and does not require Clang for
 validation. Use standalone `ocean check` to verify backend support and linking.
 Protocol positions use UTF-16. Completion includes `@` attributes, visible locals, parameters,
 package functions/types, import qualifiers, struct fields, interface/receiver
-methods, enum variants (including specialized generic enums), and collection
+methods, enum variants (on enum types, including specialized generic enums, and
+on enum values including through pointers and defined pointer types), and collection
 operations, respecting `@export`/`@private` visibility. Hover includes doc comments. After `extern.` it offers the file's `extern` declarations and the
 package's `extern func` definitions; bare-name completion omits `extern func`s,
 since they can only be called as `extern.name(...)`. Names are filtered by the
@@ -340,7 +348,29 @@ root: importing any root package uses the final component of the module import
 path, regardless of its package declaration (including `package main;`). For
 example, `import "example.com/calculator";` binds `calculator`. Explicit
 `as alias`, dot imports, and blank imports override the default. Import bindings
-are file-scoped.
+are file-scoped and visible throughout the file regardless of position.
+
+Use `use` declarations at file scope or inside a block to bring package members
+or enum variants into local scope without re-exporting them:
+
+```ocean
+import "math";
+use math.{Sin, Cos as cosine};
+use graphics.Color.{Red, Blue};
+
+func wave(x float) float {
+    use math.*;
+    return Sin(x) + cosine(x) + math.Cos(x);
+}
+```
+
+`use` takes a bound package import or an accessible enum type (optionally
+package-qualified or specialized), followed by `.Item`, `.{Item1, Item2 as alias}`,
+or `.*`. Bindings take effect after the semicolon through the end of the
+enclosing file or block; duplicate bound names in the same scope are errors.
+A bare generic enum in `use` retains its unspecialized qualifier and resolves
+specialization at each use site (from context first, then defaults).
+
 Target-specific source files are selected before import loading and name
 resolution by attaching `@target(...)` to the file's `package` declaration
 (for example, `@target(native) package foo;` or `@target(wasm) package foo;`).
@@ -449,8 +479,8 @@ It is idiomatic to define a custom type with `type nibble varint(4);` rather
 than repeat `varint(4)` at every use. Named types are distinct: initialize with
 `x := 3->nibble;` and convert back with `x->int`. Use `varint(4)` directly when
 an anonymous width is appropriate, for example `x: varint(4) = 3;`.
-`varint` and `varuint` are keywords: they cannot name variables, fields,
-parameters, functions, or types.
+`varint`, `varuint`, and `async` (reserved for future use) are keywords: they
+cannot name variables, fields, parameters, functions, or types.
 
 `varuint(n)` is the unsigned counterpart of `varint(n)`, with an integer
 literal width from 1 through 8388608 and range 0 through 2^n-1. For example,
@@ -830,8 +860,11 @@ Return-path analysis recognizes exhaustive enum `match` statements. When every
 variant returns or panics, the match does not trigger an implicit-zero-return
 warning. Covering every variant still warns if a reachable arm can fall through.
 
-Control flow includes `if`/`else`, `for`, range loops, `switch`, `break`,
-`continue`, and explicit `fallthrough`. A one-binding range receives the index,
+Control flow includes `if`/`else`, `for`, range loops, `switch`, `match`
+(statement and expression), `try` / `try ... else`, `break`, `continue`, and
+explicit `fallthrough`. Both `if` and `for` support non-panicking conditional
+enum unpacking (`if (v := e.V() [; guard])`, `for (v := e.V() [; guard])`; see
+Enums below). A one-binding range receives the index,
 not the element. Use `_` in either binding to discard it, such as
 `for (_, value := range values)`. `for (_ := range values)` runs once per
 entry without binding a variable. `range` evaluates once and iterates over a
@@ -1233,10 +1266,18 @@ type UserID int;                 // distinct identity
 type ID = UserID;                // alias, same identity
 ```
 
-Generic arguments use `<...>`; supply explicit function/method arguments:
-`identity<int>(42)`, `box.Pair<bool>(true)`. Type inference for generic calls is
-unsupported. Missing constraints default to `any`; receiver type parameters
-bind from the struct or enum. Value receivers copy; pointer receivers borrow addressable
+Generic arguments use `<...>`; supply explicit function/method arguments unless
+all omitted trailing parameters have defaults: `identity<int>(42)`,
+`box.Pair<bool>(true)`. Type inference from call arguments is unsupported.
+Each generic constraint applies **only to the immediately preceding parameter**
+(`<T, U G>` constrains only `U`; write `<T G, U G>` to constrain both), and
+missing constraints default to `any`. Trailing type parameters may declare
+defaults (`struct Pair<T, U = T>`, `func identity<T = int>(x T) T`), which may
+refer only to earlier parameters; omitting trailing arguments (or the entire
+argument list when all parameters have defaults) substitutes those defaults
+left to right (`Pair<int>` is `Pair<int, int>`, `identity(1)` uses `int`).
+Receiver type parameters bind fresh names for every position (including
+defaulted ones) from the struct or enum. Value receivers copy; pointer receivers borrow addressable
 values automatically. Struct value parameters are immutable fields preceding
 ordinary fields, initialized once in literals such as `Matrix{2, 3}`.
 
@@ -1259,29 +1300,77 @@ concrete type first. Module/package resolution, build commands, standard-library
 requirements, and native linking dependencies are unchanged by method dispatch.
 
 ```ocean
-enum Result<T> { value(T), error(string), }
-func unwrap<T>(result Result<T>, fallback T) T {
-    match (result) {
-        Result.value(v) => return v;
-        Result.error(_) => return fallback;
-    }
-    return fallback;
+enum WebEvent {
+    Click { x, y int },
+    Resize(int, int, int),
+    Key(int),
+    Close,
 }
-// Inside a function:
-// result := Result<int>.value(42);
-// extracted := result.(Result<int>.value);
+
+func describe(e WebEvent) string {
+    return match (e) {
+        .Click{x, y} => io.Sprint("click ", x, ",", y),
+        .Resize(w, h, _) => io.Sprint("resize ", w, "x", h),
+        .Key(code) => io.Sprint("key ", code),
+        .Close => "close",
+    };
+}
+
+func handle(e WebEvent) Optional<int> {
+    if (e.Close()) return .none;                    // unit variant -> bool
+    if (c := e.Click()) return c.x + c.y;           // conditional unpack
+    if (w, h, _ := e.Resize(); h > 0) return w * h; // conditional unpack + guard
+    code := try e.Key();                            // early return .none on mismatch
+    return code;
+}
 ```
 
 Enums are nominal tagged variants, not integers. They support unit, tuple,
-record (`Click{x, y int}`), and fixed payload variants. Payloads are immutable;
-wrong-variant extraction traps. Use `match`, not enum type-guard switches;
-`EnumName => statement;` is the default arm. An enum with `@private` variants
-is non-exhaustive in external packages without a default arm. Generic
-constructors require type arguments; patterns can infer them from the subject.
-Enums support value and pointer receiver methods, including generic receivers
-(`func (r Result<T>) unwrap() T`). Method names cannot collide with variant
-names or named payload fields. Methods are called on values; `Result.unwrap(v)`
-is not a variant constructor or match pattern.
+record (`Click { x, y int }`), and fixed payload variants. Payloads are
+immutable. Generic constructors take explicit type arguments unless a known
+expected type provides the specialization (e.g., `return Result.value(42);` or
+leading-dot contextual variants `.Red`, `.Key(65)`, `.Click{x: 1, y: 2}`).
+Contextual `.Variant` lookup works anywhere a concrete enum type is statically
+known (typed initializers, assignments, parameters, returns, `match` subjects,
+`switch` cases, and `==`/`!=` with a typed enum sibling); in an `Optional<E>`
+destination, a leading dot selects from `Optional` itself (write `E.V` or
+`.value(.V)`, not bare `.V`).
+
+- **Variant extraction calls (`e.V()`):** For any value `e` whose type (after
+  alias resolution and automatic `*T`/`*const T` pointer dereference) is a
+  statically known enum `E` and any visible variant `V`:
+  - Unit variant `e.V()` returns `bool` (`true` iff `e` holds `V`; never panics).
+  - Single-field tuple or fixed variant returns a copy of the payload `T`.
+  - Multi-field tuple variant returns a multi-value `(T1, ..., TN)` usable in
+    multi-value declarations (`w, h, _ := e.Resize()`), simultaneous
+    assignments, multi-value returns, or call forwarding `g(e.Resize())`.
+  - Record variant returns an immutable copy of the payload record (`c := e.Click(); c.x`).
+  - Calling a non-unit `e.V()` directly when `e` holds another variant raises a
+    caller-attributed recoverable panic (runs defers / `recover()`, and
+    participates in `forward panic`). `defer e.V();` copies `e` at registration.
+  - Variant extraction calls are not methods and do not satisfy interfaces
+    (built-in `Result<V, E>.error()` is a real method that also participates as
+    a variant extraction call in `if`, `for`, and `try`).
+- **Conditional unpacking (`if` / `for`):** `if (v := e.V())`,
+  `if (w, h, _ := e.V(); guard)`, `for (v := e.V())`, and
+  `for (w, h, _ := e.V(); guard)` test the tag without panicking. Bindings are
+  scoped only to the optional `; guard` and true/loop body (never to `else`),
+  and `for` allocates fresh per-iteration storage. Unit variants use
+  `if (e.Close())` / `for (e.Close())` directly (`if (b := e.Close())` without
+  a guard is an error). Parenthesizing the call (`(e.V())`) disables conditional
+  unpacking and evaluates `e.V()` as an ordinary panicking extraction.
+- **`match` statements and expressions:** Use `match` (not enum type switches)
+  to dispatch on variants. Patterns support unit `.Close`, tuple `.Resize(w, h, _)`,
+  record `.Click{cx = x, y}` (subset of fields, no `_`), fixed `.One(v)`,
+  alternatives `.Down(x, _) | .Up(x, _)`, and `_ =>` (or legacy `EnumName =>`)
+  defaults. `match` statements warn on incomplete coverage; `match` expressions
+  (comma-separated `Pattern => Expr` arms) require exhaustive coverage. An enum
+  with `@private` variants is non-exhaustive in external packages without a
+  default arm.
+- **Methods:** Enums support value and pointer receiver methods, including
+  generic receivers (`func (r Result<V, E>) unwrap() V`). Method names cannot
+  collide with variant names or named payload fields (except built-in
+  `Result.error()`). Methods are called on values; `E.m(v)` is invalid.
 
 `reflect.IsEnum(value any)` identifies enum values, including generic enums,
 `Optional<T>`, and `Result<T>`. `reflect.EnumVariant(value any)` returns the
@@ -1700,76 +1789,125 @@ other native output failures return errors.
 ## Built-in Optional
 
 `Optional<T>` needs no imports or standard-library files. It is an enum with
-`Optional<T>.value(value)` carrying one `T` and `Optional<T>.none` carrying no
-payload. `none` equals `null`; assigning `null` to an optional selects `none`.
-Uninitialized optionals and `zero(Optional<T>)` are `none`. `Optional<*int>.value(zero(*int))`
-and `Optional<any>.value(null)` are still `value`, so they do not equal `null`.
-Raw `*T` and unsized `buffer<T>` are non-nullable (use `Optional<*T>` or `Optional<buffer<T>>`).
-The built-in `hasValue() bool` method returns true for `value` and false for `none`,
-including true for `value(null)`.
-The built-in `unwrap() T` method returns the payload of `value` (including a null
-payload) and panics on `none`, attributed to the caller. Returned payloads follow
-normal value-copy and ownership rules.
+`Optional<T>.none` (variant 0) carrying no payload and `Optional<T>.value(value)`
+carrying one `T`. `none` equals `null`; assigning `null` to an optional selects
+`none`. Uninitialized optionals and `zero(Optional<T>)` are `none`.
+`Optional<*int>.value(zero(*int))` and `Optional<any>.value(null)` are still
+`value`, so they do not equal `null`. Raw `*T` and unsized `buffer<T>` are
+non-nullable (use `Optional<*T>` or `Optional<buffer<T>>`).
+
+**Single-level implicit wrapping:** Where an `Optional<T>` destination is
+expected (typed initializers, assignments, parameters, returns, composite slots,
+ternary/match arms), a value assignable to `T` wraps automatically into
+`.value(v)` by one level (`n: Optional<int> = 3;`,
+`a: Optional<int> = null; b: Optional<Optional<int>> = a;` produces
+`value(none)`). Wrapping never applies two levels implicitly, and a leading dot
+in an `Optional<E>` destination still selects from `Optional` (`.none`,
+`.value(...)`), not `E`.
+
+The built-in `hasValue() bool` method returns `true` for `value` and `false`
+for `none` (including `true` for `value(null)`). `unwrap() T` returns the
+payload of `value` and raises a caller-attributed recoverable panic on `none`.
+Variant extraction calls `o.value()` and `o.none()` also work directly, in
+`if`/`for` conditional unpacking, and with `try`.
 
 ```ocean
 value: Optional<int> = null;
-value = Optional<int>.value(42);
-if (value != null) { number := value.(Optional.value); }
+value = 42;                                   // implicit wrap -> .value(42)
+if (number := value.value()) { /* use number */ }
 match (value) {
-    Optional.value(number) => { /* use number */ }
-    Optional.none => { /* absent */ }
+    .value(number) => { /* use number */ }
+    .none => { /* absent */ }
 }
 ```
 
 Normal enum equality, extraction, match, ownership, and explicit generic type
 arguments apply. Its lowercase variants and methods are public built-ins,
 independent of package capitalization rules. A user declaration can shadow
-`Optional`. Compiler CLI, package layout, builds, and standard-library integration
-are unchanged.
+`Optional`.
 
-## Built-in Result and number parsing
+## Built-in Error, Result, `try`, and number parsing
 
-`Result<T>` is available without imports or standard-library files. It is the
-compiler-owned equivalent of:
+The built-in `Error` interface and `Result<V, E = string>` enum are available
+without imports or standard-library files:
 
 ```ocean
-enum Result<T> { value(T), error(string) }
+interface Error {
+    String() string;
+}
+
+enum Result<V, E Error = string> { value(V), error(E) }
 ```
 
-Construct values with explicit type arguments, for example
-`Result<int>.value(42)` or `Result<float>.error("invalid number")`. Use normal
-variant comparisons, extraction, and `match` to inspect either case. Its
-lowercase variants and methods are public language built-ins, independent of
-package capitalization rules; ordinary package members retain those rules.
-`result.error()` is an instance method; `Result<T>.error(message)` constructs
-the error variant. This built-in accessor is an exception to the usual ban on
-methods sharing an enum variant name.
-A user-declared Result may shadow the built-in name and remains a distinct type.
+`string` implements `Error` (`s.String()` returns `s`). `Result<V>` is
+identical to `Result<V, string>` via the default error type parameter `E`.
+Construct values with explicit type arguments (`Result<int>.value(42)`,
+`Result<int, MyErr>.error(MyErr.NotFound)`) or contextually (`.value(42)`,
+`.error("invalid number")`). Its lowercase variants and methods are public
+language built-ins, independent of package capitalization rules.
+`result.error()` is a real method (an exception to the usual ban on methods
+sharing a variant name) that also participates as a variant extraction call in
+`if`, `for`, and `try`; `Result<V, E>.error(err)` constructs the error variant.
+A user-declared `Result` or `Error` may shadow the built-in name and remains a
+distinct type.
 
 | Method | value case | error case |
 | --- | --- | --- |
-| `hasError() bool` | Returns false | Returns true |
-| `error() string` | Panics | Returns the stored error string |
-| `unwrap() T` | Returns the payload | Returns a panic containing the stored error string, attributed to the caller |
-| `unwrapOrElse(fallback T) T` | Returns the payload | Returns the provided fallback value |
-| `unwrapOrZero() T` | Returns the payload | Returns `zero(T)` |
+| `hasError() bool` | Returns `false` | Returns `true` |
+| `error() E` | Caller-attributed recoverable panic | Returns the stored error `E` |
+| `unwrap() V` | Returns the payload | Caller-attributed recoverable panic with `e.String()` |
+| `unwrapOrElse(fallback V) V` | Returns the payload | Returns the eagerly evaluated `fallback` |
+| `unwrapOrZero() V` | Returns the payload | Returns `zero(V)` |
 
-`unwrapOrElse` accepts a value, not a callback; its argument is evaluated with
-normal function-call rules even when the Result holds a value. Payloads and
-fallbacks retain ordinary value-copy and ownership behavior. `zero(T)` follows
-Ocean's existing zero semantics, including the zero-address pointer `zero(*T)` (`0x0`).
+### Propagating and handling failures (`try` and `try ... else`)
+
+`try` is a prefix expression (postfix operations bind tighter: `try f().g()`
+applies to `g`'s result; `(try f()).g()` calls `g` on the unwrapped payload).
+Its operand must be either a built-in `Optional<T>`, a built-in `Result<V, E>`,
+or an **unparenthesized** enum variant extraction call `e.V()` (including
+`r.error()`). Parenthesizing `try (e.V())` evaluates `e.V()` as a panicking
+extraction first, then applies `try` to its result.
+
+- **Without `else` (early return):**
+  - On `Result<V, E>` error: the enclosing function must return a single
+    `Result<W, F>` where `E` converts implicitly to `F` (e.g., identical type,
+    boxing concrete `E` into `Error`, or safe interface widening); returns
+    `.error(e)`.
+  - On `Optional<T>` `none` or wrong-variant `e.V()`: returns `.none` if the
+    enclosing function returns a single `Optional<U>`; executes `return;` if
+    the function has no results; or executes `return;` preserving current named
+    results if all results are named. Otherwise it is a compile-time error.
+- **With `else` (`try expr else [(err)] Statement`):**
+  - Works in **any** function signature (no return-type restriction).
+  - Attaches to a `try` that is the sole initializer of a local variable
+    declaration (`x := try ... else ...`), the sole RHS of a plain or
+    simultaneous `=` assignment (`a, b = try ... else ...`), or a standalone
+    expression statement (`try ... else ...`).
+  - The optional `(err)` or `(_)` binding is allowed **only** when the `try`
+    operand is a direct `Result<V, E>` expression (not `Optional<T>` and not
+    `e.V()`).
+  - Control must not reach the end of the `else` statement (it must diverge via
+    `return`, `panic`, `break`, `continue`, or `goto` to an outer target).
 
 ```ocean
 package main;
 import "io";
 
+func parsePair(a, b string) Result<int> {
+    x := try io.ParseInt(a);                       // propagates error to Result<int>
+    y := try io.ParseInt(b) else (err) {           // handles error in any signature
+        io.Println("bad b: ", err);
+        return .error(err);
+    }
+    return .value(x + y);
+}
+
 func main() {
     count := io.ParseInt("42").unwrap();
     ratio := io.ParseFloat("1.25e-2").unwrapOrElse(0.0);
     result := io.ParseInt("not a number");
-    match(result) {
-        Result<int>.value(value) => io.Println(value);
-        Result<int>.error(message) => io.Println(message);
+    if (err := result.error()) {
+        io.Println(err);
     }
     io.Println(count, " ", ratio);
 }
@@ -2006,81 +2144,77 @@ text (including spellings for NaN/infinity); JSON rejects non-finite text.
 
 ### net/http
 
-HTTP/1.1 and verified HTTPS use libcurl 7.68+ (TLS + asynchronous DNS) across
-Linux x86-64/AArch64/RISC-V64, macOS x86-64/AArch64, and Windows x86-64/AArch64.
-The matching compiler links -lcurl automatically, including object-cache hits.
-The development/import library, shared library/DLL dependencies, and trust store
-must be installed. Manual links also need -lcurl and Ocean's ordinary ABI/thread
-runtime dependencies. Static HTTP executable links query
-`pkg-config --static --libs libcurl`; install pkg-config and the complete static
-dependency closure advertised by libcurl.pc. Some distributions omit static
-libraries for optional SSH/GSSAPI backends, requiring a reduced static libcurl
-build. Dynamic links continue to use -lcurl.
+Go-inspired HTTP/1.1 and HTTPS clients and servers with TLS 1.2/1.3, mTLS,
+deadlines, cancellation, cookies, redirects, IPv6 URL literals, routing, and
+handle-confined static file serving across Linux x86-64/AArch64/RISC-V64, macOS
+x86-64/AArch64, and Windows x86-64/AArch64. Native clients use libcurl 7.68+
+(TLS + asynchronous DNS; `-lcurl` linked automatically, including cache hits;
+static links query `pkg-config --static --libs libcurl`), and native TLS servers
+dynamically load OpenSSL (`libssl`) at runtime with no extra link flags.
 
-Get(url) and Post(url, contentType, body) return Result<Response>. NewRequest
-accepts HTTP/HTTPS; empty method means GET. Client.Do/Get/Post return the same
-Result type. Bodies are owned strings; no Body.Close is needed. Non-2xx status
-codes are normal responses. Header.Set/Add/Get/Values/Del are case insensitive.
-Request fields: Method, URL, Header, Body, Cancel, Deadline, ResponseLimit.
-Response fields: Status, StatusCode, Header, Body.
-
-Client fields: MaxResponseBytes, Timeout, TLSClientConfig, Transport. Timeout is
-nonnegative nanoseconds (time.Second/Millisecond); zero means no deadline. It
-spans preparation, DNS, TCP/TLS connect, upload, and reading. The native transport
-polls at up to 10 ms intervals, subject to scheduling, clock resolution, and
-libcurl operations. Timeout errors say "http: timeout exceeded". A positive
-Request.Deadline is absolute time.Monotonic() nanoseconds; the earliest request
-or client deadline wins. Do populates Deadline and ResponseLimit for transports.
-
-Cancellation's zero value works. Cancel() is permanent/idempotent and Canceled()
-reports its state. Attach a borrowed *Cancellation with NewRequestWithCancel,
-request.WithCancel, or Request.Cancel. Native tokens synchronize across threads;
-keep them at stable addresses, never copy them after use, and keep them alive
-until all requests/canceling threads finish. Errors say "http: request canceled".
-This is distinct from threads.Kill.
-
-TLS verifies the peer chain and hostname, requires TLS 1.2+, and uses libcurl's
-default trust store. TLSClientConfig.RootCAFile selects a private PEM CA bundle.
-There is no insecure verification bypass. Custom transports own TLS settings.
-MaxResponseBytes defaults to 16 MiB when nonpositive, counting received HTTP
-headers/chunk framing. Headers/trailers have 64 KiB limits. Length/chunked/HEAD/
-no-body responses finish at their frame boundary; close-delimited bodies need
-EOF. Validate framing, duplicate transfer encoding, lengths, and truncation.
-Framing request headers are reserved. Paths must be escaped; fragments are
-removed. Proxies (including environment settings), redirects, IPv6 URL literals,
-cookies, compression, pooling, and servers are not implemented.
+- **Client API:** `Get(url)`, `Head(url)`, `Post(url, contentType, body)`, and
+  `PostForm(url, data)` return `Result<Response>`. `NewRequest(method, url, body)`
+  accepts HTTP/HTTPS URLs including bracketed IPv6 (`http://[::1]:8080/path`);
+  empty method means GET. `Client` configures `MaxResponseBytes` (default 16 MiB),
+  `Timeout` (nonnegative nanoseconds; zero means no deadline; errors say
+  `"http: timeout exceeded"`), `TLSClientConfig`, `Transport`, `RedirectPolicy`
+  (`Follow`/`NoFollow`), `MaxRedirects` (default 10), `CheckRedirect`, `Jar`
+  (`CookieJar` / `NewCookieJar()`), and `ProxyURL` (ambient env proxies are
+  disabled unless set). Bodies are owned strings; non-2xx statuses are normal
+  responses. `Header` (`Set`/`Add`/`Get`/`Lookup`/`Values`/`Del`) is
+  case-insensitive.
+- **Request/Response & helpers:** `Request` has `Method`, `URL`, `Header`,
+  `Body`, `Cancel`, `Deadline`, `ResponseLimit`, `Proto`, `Host`, `RemoteAddr`,
+  `Path`, `RawQuery`, `TLS Optional<ConnectionState>`, and helpers `PathValue`,
+  `Query`, `QueryValue`, `FormValue`, `Cookies`, `Cookie`, `SetBasicAuth`,
+  `BasicAuth`. `Response` has `Status`, `StatusCode`, `Header`, `Trailer`,
+  `Body`, `TLS`, `Cookies()`, `Cookie(name)`. URL/encoding/cookie helpers:
+  `PercentEncode`/`PercentDecode`, `QueryParse`/`QueryEncode`,
+  `Base64Encode`/`Base64Decode`, `Cookie`, `SameSite`, `ParseSetCookie`,
+  `ParseCookies`, `SetCookie`, `CookieJar`/`MemoryCookieJar`.
+- **Cancellation:** `Cancellation` zero value works (`Cancel()`, `Canceled()`,
+  permanent/idempotent, distinct from `threads.Kill`). Attach via
+  `NewRequestWithCancel`, `request.WithCancel`, or `Request.Cancel`; keep native
+  tokens at stable addresses until all requests/cancelers finish. Errors say
+  `"http: request canceled"`.
+- **Server API:** `ResponseWriter` (`Header`, `Write`, `WriteHeader`; live
+  writers also implement `Flusher` for chunked/SSE streaming), `Handler`
+  (`ServeHTTP`), `HandlerFunc`, `ServeMux` (`NewServeMux()`, `DefaultServeMux`,
+  `Handle`/`HandleFunc`) with method/host prefixes and named wildcards
+  (`"GET /users/{id}"`, `"/files/{path...}"`), `Server` (`Addr`, `Handler`,
+  `TLSConfig`, `ReadTimeout`, `WriteTimeout`, `IdleTimeout`, `MaxHeaderBytes`,
+  `MaxBodyBytes`, `MaxConnections`, `ErrorLog`, `Listen`, `Serve`, `ServeTLS`,
+  `ListenAndServe`, `ListenAndServeTLS`, `Close`, `Shutdown`, `ErrServerClosed`),
+  and static/middleware helpers (`DetectContentType`, `ServeContent`,
+  `ServeFile`, `FileServer`, `StripPrefix`, `MaxBytesHandler`, `StatusText`,
+  `Error`, `NotFound`, `Redirect`).
+- **TLS (`TLSConfig`):** Shared by client and server: `RootCAFile`,
+  `ClientCAFile`/`ClientCAPEM`, `CertFile`/`KeyFile`, `CertPEM`/`KeyPEM`,
+  `ServerName`, `InsecureSkipVerify` (default `false`), `MinVersion`/`MaxVersion`
+  (`TLSVersion.Default`/`TLS12`/`TLS13`, default TLS 1.2+), and `ClientAuth`
+  (`None`/`VerifyIfGiven`/`RequireAndVerify` for mTLS). HTTP/2, HTTP/3,
+  compression, and client connection pooling are not implemented.
 
 ```ocean
 import "net/http";
 import "time";
 client: http.Client;
 client.Timeout = 5 * time.Second;
-cancel: http.Cancellation;
-request := http.NewRequestWithCancel(&cancel, "GET", "https://example.com", "").unwrap();
-response := client.Do(request).unwrap();
+response := client.Get("https://example.com").unwrap();
+
+mux := http.NewServeMux();
+mux.HandleFunc("GET /hello/{name}", func(w http.ResponseWriter, r *http.Request) {
+    w.Header().Set("Content-Type", "text/plain");
+    if (name := r.PathValue("name")) w.Write("hello " + name);
+});
+http.ListenAndServe(":8080", mux);
 ```
 
-For Wasm, `@target(wasm)` implementations avoid native libcurl and sync imports.
-Client.Transport accepts a RoundTripper with RoundTrip(Request) Result<Response>.
-A host adapter must handle network I/O, TLS/CORS/browser header policy, and honor
-Deadline, cancellation, and ResponseLimit. Do checks before/after delegation and
-bounds the returned body; it cannot preempt a noncooperating transport. Ocean's
-API is synchronous and Fetch is asynchronous: no built-in synchronous Fetch
-adapter is supplied. Default Wasm requests return "http: WebAssembly requires a
-host-supplied RoundTripper". Wasm cancellation is a single-threaded flag;
-in-flight cancellation needs host execution/suspension/worker integration.
-The host must supply Ocean's normal runtime plus env.ocean_time_monotonic_ns()
-returning i64/JavaScript BigInt monotonic nanoseconds. Client.Do generally imports
-this clock even when Timeout is zero because its deadline machinery references it.
-
-All library behavior tests are `@target(native)` Ocean `*_test.oc` files. Run ocean
- test net/http time. net/http/tests/integration.py only supplies local TLS/server
-fixtures, environment addresses, and invokes ocean test; network tests otherwise
-skip. Ocean tests verify TLS, timeout/cancellation (including uploads), and
-concurrency. linking.py tests
-cold/hot/uncached linkage. wasm.py compiles and runs a Node host-transport smoke
-test with no native imports; its allocator shim is test-only. assembly.py checks
-all seven clock variants. Native runtime portability needs the CI target matrix.
+For Wasm, `@target(wasm)` excludes native libcurl/OpenSSL/sync imports. Supply
+`Client.Transport` implementing `RoundTripper` (`RoundTrip(Request) Result<Response>`);
+without one, requests return `"http: WebAssembly requires a host-supplied RoundTripper"`.
+The Wasm host must supply Ocean's runtime plus `env.ocean_time_monotonic_ns() -> i64`
+and `env.ocean_time_now_ns() -> i64` (Unix nanoseconds as JS BigInt).
 
 ### os/exec
 
@@ -2125,7 +2259,7 @@ pointer results with `handle == zero(*void)` or `(handle -> int) == 0`.
 
 ### Text, paths and the operating system
 
-`strings` (Contains/Index/Split/SplitN/Fields/Lines/Cut/Join/Trim*/Replace/
+`strings` (Contains/Index/Split/SplitN/Fields/Lines/Cut/CutPrefix/CutSuffix/Join/Trim*/Replace/
 ReplaceAll/Repeat/ToLower/ToUpper/EqualFold; byte offsets, ASCII case) and
 `strings.Builder` (zero value ready; pass by pointer). `strconv`: Itoa,
 FormatInt/FormatUint(n, base), Atoi/ParseInt/ParseUint(text, base) Result,
