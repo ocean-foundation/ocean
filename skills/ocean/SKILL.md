@@ -2216,40 +2216,78 @@ without one, requests return `"http: WebAssembly requires a host-supplied RoundT
 The Wasm host must supply Ocean's runtime plus `env.ocean_time_monotonic_ns() -> i64`
 and `env.ocean_time_now_ns() -> i64` (Unix nanoseconds as JS BigInt).
 
-### os/exec
+### os/exec and os/pty
 
 The backend uses POSIX spawn on Linux and macOS and Unicode CreateProcess on
-Windows, with direct argument passing. `exec.Command(name string, args ...string) Cmd` constructs a command;
-no shell is inserted. `LookPath(name string) Result<string>` checks explicit
-paths or searches PATH, rejecting implicit relative PATH results.
+Windows, with direct argument passing (no shell is inserted). Both packages cover
+Linux, macOS, and Windows (not Wasm).
 
-Cmd fields: Path, Args (excluding argv[0]), Dir, Env, ExitCode. Empty Dir/Env
-inherit the parent directory/environment. A nonempty Env replaces the child
-environment with KEY=value entries; empty Env cannot request an empty environment.
-Run() Result<int> inherits standard streams and returns zero on success.
-Output() Result<string> captures stdout and inherits stderr.
-CombinedOutput() Result<string> captures both streams in write order.
-Each Cmd can execute once. Nonzero/signal exits, NUL-containing inputs, spawn,
-wait, and capture errors return errors. ExitCode is -1 before completion or on
-a signal, otherwise the child exit code. Output errors do not carry partial
-output. Temporary-file capture avoids pipe-buffer deadlocks; files/actions are
-released and interrupted waits retried. Capture is unbounded.
-`c.SetStdin(text)` feeds text as standard input (staged in a temporary file).
-`c.Start() Result<Process>` runs in the background with inherited stdout/stderr;
-`Process` has `Pid`, `ExitCode`, `Signal` and `Wait() Result<int>` (repeatable,
-errors like Run), `Poll() Result<bool>`, `Kill() Result<bool>`. Always Wait.
-There are no pipes, started-process capture, timeouts or cancellation. The
-backend covers Linux, macOS and Windows (not Wasm).
-
-This example requires a `printf` executable on PATH, as provided on Unix systems.
+- `exec.Command(name string, args ...string) Cmd` constructs a command;
+  `LookPath(name string) Result<string>` checks explicit paths or searches PATH,
+  rejecting implicit relative PATH results.
+- `Cmd` fields: `Path`, `Args` (excluding `argv[0]`), `Dir`, `Env`, `ExitCode`,
+  `Timeout` (nanoseconds; `0` = none), `Cancel *Cancellation`, `Process Optional<Process>`,
+  `ClearEnv bool` (empty child environment when `Env` is empty),
+  `NewProcessGroup bool` (`setpgid(0, 0)` on POSIX; `CREATE_NEW_PROCESS_GROUP` + Job
+  Object on Windows), `KillOnParentExit bool` (process-lifetime supervision on Linux
+  and Windows Job Object `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`; unsupported on macOS),
+  and `MaxOutputBytes int` (caps captured output; `0` = unlimited).
+- Environment helpers: `c.SetEnv(key, value)` and `c.UnsetEnv(key)` start from
+  `os.Environ()` unless `Env` was already set or `ClearEnv` is true.
+- Stream & pipe helpers:
+  - `c.SetStdin(text)` stages static input in a temporary file.
+  - `c.StdinPipe()`, `c.StdoutPipe()`, `c.StderrPipe()`, and `c.CombinedPipe()`
+    return `Result<os.File>` live OS pipes (composable with `os.PollFiles`,
+    `io.NewScanner`, `io.Copy`/`io.ReadAll`, and `encoding/json`'s `NewDecoder`/`NewEncoder`).
+  - `c.SetStdinFile(file)`, `c.SetStdout(file)`, `c.SetStderr(file)`,
+    `c.NullStdin()`, `c.NullStdout()`, `c.NullStderr()`, and `c.MergeStderr()`
+    configure stream redirection.
+- Execution:
+  - `Run() Result<int>` returns `0` on success; `Output() Result<string>` and
+    `CombinedOutput() Result<string>` capture stdout (or interleaved stdout+stderr)
+    and honor `Timeout`, `Cancel`, and `MaxOutputBytes`.
+  - `RunCaptured() Result<OutputResult>` captures stdout and stderr separately into
+    `OutputResult{Stdout, Stderr, ExitCode, Signal}` and returns it even on nonzero
+    exit or signal.
+  - `Start() Result<Process>` runs in the background. `Process` exposes `Pid`,
+    `ExitCode`, `Signal`, `Wait() Result<int>`, `WaitTimeout(ns int) Result<int>`,
+    `Poll() Result<bool>`, `IsRunning() bool`, `Kill() Result<bool>`,
+    `SendSignal(sig int) Result<bool>`, `Terminate() Result<bool>`,
+    `Stop(grace int) Result<int>`, `SignalGroup(sig int) Result<bool>`, and
+    `KillTree() Result<bool>`. Always `Wait` to reap.
+  - `Pipeline(commands ...*Cmd) Result<string>` and
+    `StartPipeline(commands ...*Cmd) Result<PipelineProcess>` connect stages with
+    real OS pipes and run them concurrently.
+  - `Cancellation` (`Cancel()`, `Canceled()`) cancels running commands/pipelines
+    from another thread.
+- `os/pty`:
+  - `pty.Start(cmd *exec.Cmd, rows, cols int) Result<PTY>` and
+    `pty.StartCommand(name string, rows, cols int, args ...string) Result<PTY>`
+    launch a child attached to a POSIX PTY (Linux/macOS) or ConPTY (Windows).
+  - `pty.Open(rows, cols int) Result<Pair>` allocates a POSIX master/slave pair
+    (`Pair{Master, Slave os.File}`; unsupported on Windows).
+  - `PTY` implements `io.Reader` (`Readchunk`, mapping Linux `EIO` on child exit
+    to EOF) and `io.Writer` (`Write`), and provides `Reader()`, `Writer()`,
+    `PollRead()`, `Resize(rows, cols)`, `Wait()`, `WaitTimeout(ns)`, `Poll()`,
+    `Kill()`, `Terminate()`, `SendSignal(sig)`, and `Close()`. Drain PTY output
+    before or alongside `Wait`.
+- Related `os` and `io` helpers:
+  - `os.Pipe() Result<PipePair>` (`{Reader, Writer os.File}`), `os.PollFiles(files []os.File, timeout int) Result<[]int>`, and `os.Environ() []string`.
+  - `io.Reader`, `io.Writer`, `io.Copy(dst, src)`, `io.CopyN(dst, src, limit)`,
+    `io.ReadAll(src)`, and `io.ReadAllLimited(src, limit)`.
 
 ```ocean
 import "os/exec";
 command := exec.Command("printf", "%s", "hello world");
 output := command.Output().unwrap();
+
+server := exec.Command("ocean", "check", "--lsp");
+stdin := server.StdinPipe().unwrap();
+stdout := server.StdoutPipe().unwrap();
+proc := server.Start().unwrap();
 ```
 
-Run `ocean test encoding/json net/http os/exec io` or `ocean test ./...` from the
+Run `ocean test encoding/json net/http os/exec os/pty io` or `ocean test ./...` from the
 standard-library root. HTTP integration tests need local loopback socket access;
 no external network is used. Process tests use local Unix tools.
 
