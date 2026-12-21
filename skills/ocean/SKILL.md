@@ -479,8 +479,8 @@ It is idiomatic to define a custom type with `type nibble varint(4);` rather
 than repeat `varint(4)` at every use. Named types are distinct: initialize with
 `x := 3->nibble;` and convert back with `x->int`. Use `varint(4)` directly when
 an anonymous width is appropriate, for example `x: varint(4) = 3;`.
-`varint` and `varuint` are keywords: they cannot name variables, fields,
-parameters, functions, or types.
+`varint`, `varuint`, and `async` (reserved for future use) are keywords: they
+cannot name variables, fields, parameters, functions, or types.
 
 `varuint(n)` is the unsigned counterpart of `varint(n)`, with an integer
 literal width from 1 through 8388608 and range 0 through 2^n-1. For example,
@@ -2144,81 +2144,77 @@ text (including spellings for NaN/infinity); JSON rejects non-finite text.
 
 ### net/http
 
-HTTP/1.1 and verified HTTPS use libcurl 7.68+ (TLS + asynchronous DNS) across
-Linux x86-64/AArch64/RISC-V64, macOS x86-64/AArch64, and Windows x86-64/AArch64.
-The matching compiler links -lcurl automatically, including object-cache hits.
-The development/import library, shared library/DLL dependencies, and trust store
-must be installed. Manual links also need -lcurl and Ocean's ordinary ABI/thread
-runtime dependencies. Static HTTP executable links query
-`pkg-config --static --libs libcurl`; install pkg-config and the complete static
-dependency closure advertised by libcurl.pc. Some distributions omit static
-libraries for optional SSH/GSSAPI backends, requiring a reduced static libcurl
-build. Dynamic links continue to use -lcurl.
+Go-inspired HTTP/1.1 and HTTPS clients and servers with TLS 1.2/1.3, mTLS,
+deadlines, cancellation, cookies, redirects, IPv6 URL literals, routing, and
+handle-confined static file serving across Linux x86-64/AArch64/RISC-V64, macOS
+x86-64/AArch64, and Windows x86-64/AArch64. Native clients use libcurl 7.68+
+(TLS + asynchronous DNS; `-lcurl` linked automatically, including cache hits;
+static links query `pkg-config --static --libs libcurl`), and native TLS servers
+dynamically load OpenSSL (`libssl`) at runtime with no extra link flags.
 
-Get(url) and Post(url, contentType, body) return Result<Response>. NewRequest
-accepts HTTP/HTTPS; empty method means GET. Client.Do/Get/Post return the same
-Result type. Bodies are owned strings; no Body.Close is needed. Non-2xx status
-codes are normal responses. Header.Set/Add/Get/Values/Del are case insensitive.
-Request fields: Method, URL, Header, Body, Cancel, Deadline, ResponseLimit.
-Response fields: Status, StatusCode, Header, Body.
-
-Client fields: MaxResponseBytes, Timeout, TLSClientConfig, Transport. Timeout is
-nonnegative nanoseconds (time.Second/Millisecond); zero means no deadline. It
-spans preparation, DNS, TCP/TLS connect, upload, and reading. The native transport
-polls at up to 10 ms intervals, subject to scheduling, clock resolution, and
-libcurl operations. Timeout errors say "http: timeout exceeded". A positive
-Request.Deadline is absolute time.Monotonic() nanoseconds; the earliest request
-or client deadline wins. Do populates Deadline and ResponseLimit for transports.
-
-Cancellation's zero value works. Cancel() is permanent/idempotent and Canceled()
-reports its state. Attach a borrowed *Cancellation with NewRequestWithCancel,
-request.WithCancel, or Request.Cancel. Native tokens synchronize across threads;
-keep them at stable addresses, never copy them after use, and keep them alive
-until all requests/canceling threads finish. Errors say "http: request canceled".
-This is distinct from threads.Kill.
-
-TLS verifies the peer chain and hostname, requires TLS 1.2+, and uses libcurl's
-default trust store. TLSClientConfig.RootCAFile selects a private PEM CA bundle.
-There is no insecure verification bypass. Custom transports own TLS settings.
-MaxResponseBytes defaults to 16 MiB when nonpositive, counting received HTTP
-headers/chunk framing. Headers/trailers have 64 KiB limits. Length/chunked/HEAD/
-no-body responses finish at their frame boundary; close-delimited bodies need
-EOF. Validate framing, duplicate transfer encoding, lengths, and truncation.
-Framing request headers are reserved. Paths must be escaped; fragments are
-removed. Proxies (including environment settings), redirects, IPv6 URL literals,
-cookies, compression, pooling, and servers are not implemented.
+- **Client API:** `Get(url)`, `Head(url)`, `Post(url, contentType, body)`, and
+  `PostForm(url, data)` return `Result<Response>`. `NewRequest(method, url, body)`
+  accepts HTTP/HTTPS URLs including bracketed IPv6 (`http://[::1]:8080/path`);
+  empty method means GET. `Client` configures `MaxResponseBytes` (default 16 MiB),
+  `Timeout` (nonnegative nanoseconds; zero means no deadline; errors say
+  `"http: timeout exceeded"`), `TLSClientConfig`, `Transport`, `RedirectPolicy`
+  (`Follow`/`NoFollow`), `MaxRedirects` (default 10), `CheckRedirect`, `Jar`
+  (`CookieJar` / `NewCookieJar()`), and `ProxyURL` (ambient env proxies are
+  disabled unless set). Bodies are owned strings; non-2xx statuses are normal
+  responses. `Header` (`Set`/`Add`/`Get`/`Lookup`/`Values`/`Del`) is
+  case-insensitive.
+- **Request/Response & helpers:** `Request` has `Method`, `URL`, `Header`,
+  `Body`, `Cancel`, `Deadline`, `ResponseLimit`, `Proto`, `Host`, `RemoteAddr`,
+  `Path`, `RawQuery`, `TLS Optional<ConnectionState>`, and helpers `PathValue`,
+  `Query`, `QueryValue`, `FormValue`, `Cookies`, `Cookie`, `SetBasicAuth`,
+  `BasicAuth`. `Response` has `Status`, `StatusCode`, `Header`, `Trailer`,
+  `Body`, `TLS`, `Cookies()`, `Cookie(name)`. URL/encoding/cookie helpers:
+  `PercentEncode`/`PercentDecode`, `QueryParse`/`QueryEncode`,
+  `Base64Encode`/`Base64Decode`, `Cookie`, `SameSite`, `ParseSetCookie`,
+  `ParseCookies`, `SetCookie`, `CookieJar`/`MemoryCookieJar`.
+- **Cancellation:** `Cancellation` zero value works (`Cancel()`, `Canceled()`,
+  permanent/idempotent, distinct from `threads.Kill`). Attach via
+  `NewRequestWithCancel`, `request.WithCancel`, or `Request.Cancel`; keep native
+  tokens at stable addresses until all requests/cancelers finish. Errors say
+  `"http: request canceled"`.
+- **Server API:** `ResponseWriter` (`Header`, `Write`, `WriteHeader`; live
+  writers also implement `Flusher` for chunked/SSE streaming), `Handler`
+  (`ServeHTTP`), `HandlerFunc`, `ServeMux` (`NewServeMux()`, `DefaultServeMux`,
+  `Handle`/`HandleFunc`) with method/host prefixes and named wildcards
+  (`"GET /users/{id}"`, `"/files/{path...}"`), `Server` (`Addr`, `Handler`,
+  `TLSConfig`, `ReadTimeout`, `WriteTimeout`, `IdleTimeout`, `MaxHeaderBytes`,
+  `MaxBodyBytes`, `MaxConnections`, `ErrorLog`, `Listen`, `Serve`, `ServeTLS`,
+  `ListenAndServe`, `ListenAndServeTLS`, `Close`, `Shutdown`, `ErrServerClosed`),
+  and static/middleware helpers (`DetectContentType`, `ServeContent`,
+  `ServeFile`, `FileServer`, `StripPrefix`, `MaxBytesHandler`, `StatusText`,
+  `Error`, `NotFound`, `Redirect`).
+- **TLS (`TLSConfig`):** Shared by client and server: `RootCAFile`,
+  `ClientCAFile`/`ClientCAPEM`, `CertFile`/`KeyFile`, `CertPEM`/`KeyPEM`,
+  `ServerName`, `InsecureSkipVerify` (default `false`), `MinVersion`/`MaxVersion`
+  (`TLSVersion.Default`/`TLS12`/`TLS13`, default TLS 1.2+), and `ClientAuth`
+  (`None`/`VerifyIfGiven`/`RequireAndVerify` for mTLS). HTTP/2, HTTP/3,
+  compression, and client connection pooling are not implemented.
 
 ```ocean
 import "net/http";
 import "time";
 client: http.Client;
 client.Timeout = 5 * time.Second;
-cancel: http.Cancellation;
-request := http.NewRequestWithCancel(&cancel, "GET", "https://example.com", "").unwrap();
-response := client.Do(request).unwrap();
+response := client.Get("https://example.com").unwrap();
+
+mux := http.NewServeMux();
+mux.HandleFunc("GET /hello/{name}", func(w http.ResponseWriter, r *http.Request) {
+    w.Header().Set("Content-Type", "text/plain");
+    if (name := r.PathValue("name")) w.Write("hello " + name);
+});
+http.ListenAndServe(":8080", mux);
 ```
 
-For Wasm, `@target(wasm)` implementations avoid native libcurl and sync imports.
-Client.Transport accepts a RoundTripper with RoundTrip(Request) Result<Response>.
-A host adapter must handle network I/O, TLS/CORS/browser header policy, and honor
-Deadline, cancellation, and ResponseLimit. Do checks before/after delegation and
-bounds the returned body; it cannot preempt a noncooperating transport. Ocean's
-API is synchronous and Fetch is asynchronous: no built-in synchronous Fetch
-adapter is supplied. Default Wasm requests return "http: WebAssembly requires a
-host-supplied RoundTripper". Wasm cancellation is a single-threaded flag;
-in-flight cancellation needs host execution/suspension/worker integration.
-The host must supply Ocean's normal runtime plus env.ocean_time_monotonic_ns()
-returning i64/JavaScript BigInt monotonic nanoseconds. Client.Do generally imports
-this clock even when Timeout is zero because its deadline machinery references it.
-
-All library behavior tests are `@target(native)` Ocean `*_test.oc` files. Run ocean
- test net/http time. net/http/tests/integration.py only supplies local TLS/server
-fixtures, environment addresses, and invokes ocean test; network tests otherwise
-skip. Ocean tests verify TLS, timeout/cancellation (including uploads), and
-concurrency. linking.py tests
-cold/hot/uncached linkage. wasm.py compiles and runs a Node host-transport smoke
-test with no native imports; its allocator shim is test-only. assembly.py checks
-all seven clock variants. Native runtime portability needs the CI target matrix.
+For Wasm, `@target(wasm)` excludes native libcurl/OpenSSL/sync imports. Supply
+`Client.Transport` implementing `RoundTripper` (`RoundTrip(Request) Result<Response>`);
+without one, requests return `"http: WebAssembly requires a host-supplied RoundTripper"`.
+The Wasm host must supply Ocean's runtime plus `env.ocean_time_monotonic_ns() -> i64`
+and `env.ocean_time_now_ns() -> i64` (Unix nanoseconds as JS BigInt).
 
 ### os/exec
 
@@ -2263,7 +2259,7 @@ pointer results with `handle == zero(*void)` or `(handle -> int) == 0`.
 
 ### Text, paths and the operating system
 
-`strings` (Contains/Index/Split/SplitN/Fields/Lines/Cut/Join/Trim*/Replace/
+`strings` (Contains/Index/Split/SplitN/Fields/Lines/Cut/CutPrefix/CutSuffix/Join/Trim*/Replace/
 ReplaceAll/Repeat/ToLower/ToUpper/EqualFold; byte offsets, ASCII case) and
 `strings.Builder` (zero value ready; pass by pointer). `strconv`: Itoa,
 FormatInt/FormatUint(n, base), Atoi/ParseInt/ParseUint(text, base) Result,
