@@ -548,7 +548,7 @@ fields, enum variants, grouping blocks, and specific type forms.
   a string literal. Every resolved source reference or callsite to a deprecated
   symbol—calls, type references, variable/constant reads or writes, address-of,
   aliases, type assertions, field accesses, keyed or positional composite
-  literals, method calls, and patterns (§10.5.2, §10.9) or extractions—emits one standard
+  literals, method calls, patterns (§10.9), and variant extraction calls (§6.10)—emits one standard
   compile-time warning pointing at the source use site (generic instantiations
   do not multiply warnings), including `"msg"` when provided. References inside
   the deprecated declaration's own body, inside another `@deprecated`
@@ -1843,7 +1843,7 @@ Buffers are unchecked contiguous storage, used mainly for C interop.
   rvalue (including `buffer<T, N>{…}` / untyped `{…}` literals, same-type
   identity casts, packed fields of rvalues such as `P{}.buf` or `makeP().buf`,
   and non-addressable value-parameter or enum-payload rvalues such as
-  `Config{…}.buf` or `e.(E.Rec).buf`) or map entry (such as `m["k"]`,
+  `Config{…}.buf` or `e.Rec().buf`) or map entry (such as `m["k"]`,
   `m["k"].buf`, `mp["k"].buf`, or a `const` map entry `CM["k"]`) copies the `N`
   elements into an aligned call-scoped temporary (so callee writes do not
   affect the original storage, §6.9, §9.9, matching §11.3's defer copy rule;
@@ -1985,14 +1985,14 @@ Field      = identifier { ',' identifier } Type .
     assignment destination, check for a matching qualifier as in §7.2.1
     before applying defaults (§6.15).
   - A tuple or record variant without construction is valid only as a
-    selector (comparison, switch case, extraction, pattern or `use` item).
+    selector (comparison, switch case, pattern or `use` item).
 - **Selector comparison.** Comparing an enum value with a bare variant
   selector (`e == E.V`, `e != .V`, either operand order) compares tags only.
   No payload is constructed or evaluated for the selector, even for a fixed
   variant. Two bare selectors of the same specialization compare by tag.
   Comparing two constructed or stored values compares tag and payload.
-  Different enum types or specializations are incompatible. See §10.5.2
-  for binding patterns in `if` conditions.
+  Different enum types or specializations are incompatible. See §10.5.1
+  for conditional enum unpacking in `if` conditions.
 - **Variant extraction calls.** For any value `e` whose type after alias
   resolution and automatic pointer dereference (following any number of `*T` or
   `*const T` indirections; dereferencing `0x0` is undefined behavior, §13.4) is
@@ -2089,10 +2089,8 @@ local declarations or `use` bindings. No search across enums is performed.
   to the other or inserting an optional wrapper. If both operands require
   such context the comparison is invalid.
 - A value switch supplies a destination to ordinary case expressions and
-  a lookup type to bare selectors (§10.7). A match subject, extraction
-  operand or binding test subject supplies the lookup type for its variant
-  references (§10.9, §10.5.2). For example, `e.(.V)` is the same trapping
-  extraction as `e.(E.V)`.
+  a lookup type to bare selectors (§10.7). A match subject supplies the
+  lookup type for its variant references (§10.9).
 - A ternary with an enum assignment destination passes it to both result
   branches; with an outer lookup type alone, it supplies that lookup type
   to its type-determining branch (§9.11). Without an outer assignment
@@ -3696,7 +3694,7 @@ parameters:
   fixed buffer `buffer<T, N>` with an unsized or runtime-sized buffer of
   matching element type compares unequal.
 - enums: tag and payload for values, tag only against a bare variant
-  selector (§6.10). In `if`, classify binding tests first (§10.5.2).
+  selector (§6.10).
 - maps: same set of entries.
 - Ocean function values (`func`): closure identity (`extern func` values
   compare by code address above).
@@ -4589,7 +4587,7 @@ when `Color` names the enum.
 - The spellings `true` and `false` cannot be binding names in a payload
   pattern, even when shadowed. Fields of those names require aliases.
   In a match arm `.value(false)` is an error. Use `.value(flag)` and test
-  `flag` in the arm body. For comparisons in `if` see §10.5.2.
+  `flag` in the arm body.
 - Each named binding is a fresh local initialized by copying the selected
   payload component with its declared, specialized type (§12). Assigning
   to a local does not write back to the payload. The arm's implicit scope
