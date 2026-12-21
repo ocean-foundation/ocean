@@ -246,7 +246,7 @@ Type        = '*' Type                          (* pointer *)
             | [ Attributes ] 'extern' 'func' Params [ Type | 'void' ]   (* C function pointer, §6.13 *)
             | 'interface' '{' InterfaceBody '}'
             | [ Attributes ] ( 'struct' | 'union' ) '{' { FieldDecl } '}' .   (* anonymous struct/union, §6.7.3 *)
-NamedType   = ( identifier | 'any' ) { '.' identifier } [ TypeArgs ] { '.' identifier } .
+NamedType   = ( identifier | 'any' ) [ '.' identifier ] [ TypeArgs ] .
 TypeArgs    = '<' Type { ',' Type } [ ',' ] '>' .
 Dimension   = TernaryExpr .                     (* any expression except assignment/comma *)
 BufferSize  = AdditiveExpr .                    (* includes unary expressions; parenthesize looser operators *)
@@ -328,7 +328,7 @@ Operand     = literal | identifier | '_' | 'any' | 'null'
             | ('zero' | 'new' | 'make') '(' Type ')' .
 ArrayType   = '[' [ Dimension | '...' ] ']' Type .
 Postfix     = '.' identifier
-            | '.' '(' ( Type | '.' identifier ) [ CompositeBody ] ')'  (* assertion / extraction *)
+            | '.' '(' Type ')'                        (* type assertion *)
             | '.' '(' 'type' ')'                      (* only in a type-switch header *)
             | '[' Expr ']' | '[' [ Expr ] ':' [ Expr ] ']'
             | TypeArgs                                (* see disambiguation *)
@@ -2041,22 +2041,6 @@ Field      = identifier { ',' identifier } Type .
     automatic pointer dereference (following any number of `*T` or `*const T`
     indirections) is statically known `Result<V, E>` (excluding interfaces and
     type parameters, even when constrained to `Result<V, E>`).
-- **Legacy extraction `e.(E.V)` (deprecated, scheduled for removal in v0.9.0).**
-  `e.(E.V)`, `e.(.V)`, and `e.(E.V{...})` emit a deprecation warning and remain
-  supported until v0.9.0; prefer `e.V()`. `e.(E.V)` produces a non-addressable
-  extracted value copy (so payload fields of an inline extraction `e.(E.V).f`
-  are non-addressable rvalues; store the extracted record in an addressable
-  local `r := e.(E.V)` when addressable storage is required):
-  - tuple with one field → that field; with several → a multi-value, unpacked
-    as `a, b := e.(E.V)` (use `_` to discard);
-  - record → the whole payload record (immutable fields, accessible by name);
-    `x, y := e.(E.V{y, x})` binds by field name (order of names on the left
-    determines binding; `alias = field` renames);
-  - fixed → the fixed value; unit → error.
-  - If `e` does not hold `V`, the program **traps** (abnormal termination, no
-    diagnostic).
-  - `E.V` without type arguments infers the specialization from `e`; explicit
-    type arguments must match.
 - Payload fields are immutable under the same shallow immutability rules as
   §6.16, except that taking `&` of a payload field or any inline part of it
   (`&r.f`, `&r.f.nested`, `&r.buf[0]`) is a compile-time error (§9.9): neither
@@ -2065,7 +2049,7 @@ Field      = identifier { ',' identifier } Type .
   `buffer<const T>`, with §11.6's extern-string copy exception, §6.3) may be
   modified; when a fixed `buffer<T, N>` expression in
   such a field is itself addressable (for example `r.buf` on a local
-  `r := e.(E.V)`, as opposed to an inline rvalue `e.(E.V).buf`, a map entry
+  `r := e.V()`, as opposed to an inline rvalue `e.V().buf`, a map entry
   such as `r.m["k"]`, or an unaddressable packed field), it obeys §6.16's
   read-only sized-buffer rules (converting implicitly only to `buffer<const T>`, permitting read-only casts
   and integer address casts, and disallowing direct mutable pointer,
@@ -4000,10 +3984,10 @@ mixed []I{…}, []interface{…}{…}, map[K]V{…}
   (matches homogeneous arrays), `mixed []any` (matches any array), or `mixed []I`
   (checks each element).
 - Defined types keep their identity in boxes; an alias matches its target.
-- On enums, `x.(E.V)` and `x.(.V)` are **deprecated** (scheduled for removal in
-  v0.9.0; §6.10). Prefer `x.V()` for panicking extraction, or `if (v := x.V())`
-  (§10.5), `for (v := x.V())` (§10.6), `try x.V() [else ...]` (§9.12), or
-  `match` (§10.9) for conditional extraction.
+- Type assertions are not supported on enums; use `x.V()` (§6.10) for
+  panicking extraction, or `if (v := x.V())` (§10.5), `for (v := x.V())`
+  (§10.6), `try x.V() [else ...]` (§9.12), or `match` (§10.9) for conditional
+  extraction.
 
 ### 9.9 Address-of and dereference
 
@@ -4411,10 +4395,9 @@ IfStmt     = 'if' '(' ( SimpleStmtOrDecl ';' Expr
 UnpackDecl = Names ':' [ Type ] '=' EnumExtractCall .
 ```
 
-Parentheses are required. The condition (when present) must be `bool` and may
-include legacy binding tests (§10.5.2). For an ordinary `SimpleStmtOrDecl ';'
-Expr`, the initializer's declarations are scoped to the whole `if`/`else`.
-`else` binds to the nearest `if`.
+Parentheses are required. The condition (when present) must be `bool`. For an
+ordinary `SimpleStmtOrDecl ';' Expr`, the initializer's declarations are scoped
+to the whole `if`/`else`. `else` binds to the nearest `if`.
 
 #### 10.5.1 Conditional enum unpacking in `if`
 
@@ -4461,87 +4444,6 @@ if (err := res.error()) {
   `else` branch or enclosing scope. A conditional enum unpack `if` is never
   treated as unconditionally `true` by reachability analysis even when its guard
   is literal `true` (§10.10).
-
-#### 10.5.2 Binding enum payloads with `==` (deprecated, scheduled for removal in v0.9.0)
-
-> **Deprecated:** Binding enum payloads with `==` in `if` conditions emits a
-> deprecation warning and is scheduled for removal in **v0.9.0**. Use
-> `if (v := e.V())` (§10.5.1) or `match` (§10.9) instead.
-
-In an `if` condition, a positive equality test can introduce bindings
-using the same payload patterns as `match` (§10.9.1).
-
-```
-BindingTest = Expr '==' VariantRef PayloadPattern .
-```
-
-Here `Expr` is the left operand determined by the ordinary precedence
-and associativity of `==` (§3.4). This production classifies a comparison
-in the positions below. It introduces no new precedence level.
-
-```ocean
-enum WebEvent {
-    ClickEvent { x, y int },
-    Resize(int, int, int),
-    Key(int),
-    Close,
-}
-
-func horizontal(event WebEvent) int {
-    if (event == WebEvent.ClickEvent{cx = x, y}) {
-        return cx + y;
-    }
-    if (event == .Resize(width, height, scale) && height > 0) {
-        return width * scale;
-    }
-    if (event == .Key(code)) return code;
-    return 0;
-}
-```
-
-- Start at the condition root, stripping parentheses around whole tests
-  and recursively splitting top-level `&&` operands. In each resulting
-  term of the form `subject == rhs`, recognize a binding test when the
-  **entire unparenthesized right operand** fits the variant and payload
-  part of `BindingTest`. The reference must be a leading-dot variant, a
-  selector on an enum type (including a package-qualified type), or a
-  `use` binding for a variant. Ordinary function and method calls remain
-  expressions. `.ClickEvent{cx = x, y}` and the qualified pattern above
-  are equivalent. A record pattern can follow a fully qualified generic
-  selector, as in `if (b == lib.Box<int>.Full{val})`.
-- **Boolean operands.** If any positional entry in parentheses or braces
-  is the bare spelling `true` or `false`, classify the entire right operand
-  as an expression. This syntactic exception applies even if the name is
-  shadowed. Resolve it as an ordinary expression under §5.2. Thus
-  `if (o == .value(true))` compares the payload to `true` and does not
-  match `.value(false)` when the built-ins are in scope. To bind a record
-  field named `true` use `{flag = true}`. Only `if` admits a constructor
-  comparison here. A match arm must instead be a valid pattern (§10.9.1).
-- Recognize this syntax before checking payload names as expressions.
-  In a binding test, binding names declare locals even if an outer name
-  already exists. `cx = x` selects field `x` without reading a variable
-  or performing an assignment. A malformed pattern (wrong arity, repeated
-  name, unknown field or mismatched enum) is an error once recognized.
-  Never retry it as a constructor.
-- Evaluate the subject once, with no type inferred from the pattern. On
-  a matching tag, initialize the bindings and yield `true`. A different
-  tag yields `false` without extracting anything or trapping. The new
-  locals share a scope nested inside the implicit `if` scope. Each is
-  visible in subsequent `&&` terms and the true branch, never in its own
-  subject, the `else` branch or after the `if`. Duplicate names across
-  terms are errors. If a later term fails, leave the binding scope before
-  entering `else`. Normal short-circuit and block cleanup rules apply.
-- All other comparisons have their ordinary meaning (§9.3). In particular,
-  `!=`, negation of a test, tests under `||`, patterns on the left, and
-  comparisons outside an `if` condition introduce no bindings. A bare
-  selector (`event == .Key`) still tests only the tag.
-- To compare a constructed value containing an existing variable, put
-  parentheses **around the constructor**. In `if (event == (.Key(k)))`
-  the payload must equal the existing `k`. In `if ((event == .Key(k)))`
-  the test binds a new `k`. This distinction also applies to qualified
-  constructors in older programs. A literal argument (`.Key(13)`) or a
-  keyed initializer (`.ClickEvent{x: a, y: b}`) does not fit the pattern
-  grammar and remains a value comparison.
 
 ### 10.6 `for`
 
@@ -5809,7 +5711,7 @@ package-level global initialization allocates process-lifetime storage (§6.8,
 | Method call on null interface | `Panic: method call on null interface`; recoverable |
 | Integer division or remainder by zero | `Panic: ...`; recoverable |
 | Negative shift count | `Panic: ...`; recoverable |
-| Failed single-value type assertion; legacy enum extraction `e.(E.V)` of the wrong variant (deprecated, §6.10); narrowing interface cast failure; `.data` copy from an undersized non-literal sized buffer (§10.3); positive-length buffer-to-array cast (§7.5) or `.data` copy (§10.3) from address `0x0` | **trap** (abnormal termination) |
+| Failed single-value type assertion; narrowing interface cast failure; `.data` copy from an undersized non-literal sized buffer (§10.3); positive-length buffer-to-array cast (§7.5) or `.data` copy (§10.3) from address `0x0` | **trap** (abnormal termination) |
 | Unchecked buffer access out of bounds, invalid pointer dereference, writing into a string's storage through `string.data` (not the isolated `extern`-argument copy, §11.6), C FFI misuse | undefined behavior |
 | Runtime violation of homogeneous-array or interface conformance | trap/abort |
 

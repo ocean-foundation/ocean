@@ -1367,10 +1367,6 @@ destination, a leading dot selects from `Optional` itself (write `E.V` or
   (comma-separated `Pattern => Expr` arms) require exhaustive coverage. An enum
   with `@private` variants is non-exhaustive in external packages without a
   default arm.
-- **Deprecated forms (scheduled for removal in v0.9.0):** Legacy trapping
-  extraction `e.(E.V)` / `e.(.V)` / `e.(E.V{...})` and `if (e == .V(x))`
-  binding tests emit deprecation warnings; use `e.V()`, `if (v := e.V())`,
-  `try e.V() [else ...]`, or `match` instead.
 - **Methods:** Enums support value and pointer receiver methods, including
   generic receivers (`func (r Result<V, E>) unwrap() V`). Method names cannot
   collide with variant names or named payload fields (except built-in
