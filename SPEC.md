@@ -64,15 +64,16 @@ identifier = id_start { id_continue } .
 The following are reserved and cannot be used as identifiers:
 
 ```
-any       as        asm       break     case      const     continue
-default   defer     else      enum      extern    fallthrough         for
-func      goto      if        import    interface match     mixed
-null      package   panic     range     return    struct    switch
-try       type      union     varint    varuint
+any       as        asm       async     break     case      const
+continue  default   defer     else      enum      extern    fallthrough
+for       func      goto      if        import    interface match
+mixed     null      package   panic     range     return    struct
+switch    try       type      union     varint    varuint
 ```
 
-`varint` and `varuint` begin the parameterized integer types `varint(n)` and
-`varuint(n)` (§6.2.1) and must always be followed by `(width)`.
+`async` is reserved for future use. `varint` and `varuint` begin the
+parameterized integer types `varint(n)` and `varuint(n)` (§6.2.1) and must
+always be followed by `(width)`.
 
 **Not keywords** (they are ordinary identifiers that have special meaning only
 in certain positions): `true`, `false`, `sizeof`, `zero`, `make`, `new`, `len`,
