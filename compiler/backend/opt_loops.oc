@@ -1,0 +1,213 @@
+package backend;
+import "github.com/ocean-foundation/ocean/compiler/ast";
+import "github.com/ocean-foundation/ocean/compiler/scanner";
+
+// ---- Hoisted-array element swap (`tmp := a[i]; a[i] = a[j]; a[j] = tmp;`) ----
+
+func matchHoistedDynIndex(g *Gen, n *ast.Node) (*ast.Symbol, *ast.Symbol, *ast.Type, bool) {
+    if (nilN(n) || n.kind != ast.NK.Index || nilN(n.a) || nilN(n.b)) return zero(*ast.Symbol), zero(*ast.Symbol), zero(*ast.Type), false;
+    u := under(typeOf(g, n.a));
+    if (u.kind != ast.TK.Dyn || owned(g, u.elem)) return zero(*ast.Symbol), zero(*ast.Symbol), zero(*ast.Type), false;
+    cs, _ := indexedDynSym(g, n.a);
+    if (nilS(cs)) return zero(*ast.Symbol), zero(*ast.Symbol), zero(*ast.Type), false;
+    if (_, cached := g.fn.arrDataCache[cs.id]; !cached) return zero(*ast.Symbol), zero(*ast.Symbol), zero(*ast.Type), false;
+    if (n.b.kind != ast.NK.Ident || nilS(n.b.sym)) return zero(*ast.Symbol), zero(*ast.Symbol), zero(*ast.Type), false;
+    return cs, n.b.sym, u.elem, true;
+}
+
+// tryGenHoistedSwap fuses `tmp := a[i]; a[i] = a[j]; a[j] = tmp;` when `a` is
+// loop-hoisted with plain elements and `tmp` is not referenced afterwards,
+// checking bounds for `i` and `j` once each instead of three times.
+func tryGenHoistedSwap(g *Gen, s0 *ast.Node, s1 *ast.Node, s2 *ast.Node, stmts []*ast.Node, nextIdx int) bool {
+    if (nilN(s0) || nilN(s1) || nilN(s2)) return false;
+    if (s0.kind != ast.NK.VarDecl || len(s0.list) != 1 || len(s0.list2) != 1) return false;
+    tmpId := s0.list[0];
+    if (nilN(tmpId) || nilS(tmpId.sym) || tmpId.name == "_") return false;
+    tmpSym := tmpId.sym;
+    if (tmpSym.global || tmpSym.captured) return false;
+    if (_, isAddr := g.fn.addressed[tmpSym.id]; isAddr) return false;
+    if (stmtsMentionSym(stmts, nextIdx, tmpSym)) return false;
+
+    arr0, i0, elemT, ok0 := matchHoistedDynIndex(g, s0.list2[0]);
+    if (!ok0) return false;
+    if (s1.kind != ast.NK.ExprStmt || nilN(s1.a) || s1.a.kind != ast.NK.Assign || s1.a.op != scanner.Kind.Assign) return false;
+    arr1, i1, _, ok1 := matchHoistedDynIndex(g, s1.a.a);
+    arr2, j1, _, ok2 := matchHoistedDynIndex(g, s1.a.b);
+    if (!ok1 || !ok2 || arr1 != arr0 || arr2 != arr0 || i1 != i0) return false;
+    if (s2.kind != ast.NK.ExprStmt || nilN(s2.a) || s2.a.kind != ast.NK.Assign || s2.a.op != scanner.Kind.Assign) return false;
+    arr3, j2, _, ok3 := matchHoistedDynIndex(g, s2.a.a);
+    if (!ok3 || arr3 != arr0 || j2 != j1) return false;
+    if (nilN(s2.a.b) || s2.a.b.kind != ast.NK.Ident || s2.a.b.sym != tmpSym) return false;
+
+    cData := g.fn.arrDataCache[arr0.id];
+    cLen := g.fn.arrLenCache[arr0.id];
+    u := under(typeOf(g, s0.list2[0].a));
+    mark := len(g.fn.temps);
+    iv := genExpr(g, s0.list2[0].b);
+    idxI := toI64Index(g, iv.r, iv.t);
+    if (!indexProvenInBounds(g, s0.list2[0].b, u, arr0.id) && !isIdxChecked(g, arr0.id, s0.list2[0].b)) {
+        boundsCheck(g, s0.list2[0], idxI, cLen);
+        markIdxChecked(g, arr0.id, s0.list2[0].b);
+    }
+    jv := genExpr(g, s1.a.b.b);
+    idxJ := toI64Index(g, jv.r, jv.t);
+    if (!indexProvenInBounds(g, s1.a.b.b, u, arr0.id) && !isIdxChecked(g, arr0.id, s1.a.b.b)) {
+        boundsCheck(g, s1.a.b, idxJ, cLen);
+        markIdxChecked(g, arr0.id, s1.a.b.b);
+    }
+    sz := sizeOf(g, elemT);
+    pi := gepDyn(g, cData, idxI, sz);
+    pj := gepDyn(g, cData, idxJ, sz);
+    if (isAgg(elemT)) {
+        al := alignOf(g, elemT);
+        if (sz == 16 && al >= 8) {
+            vi := tmp(g); emit(g, vi + " = load <2 x i64>, ptr " + pi + ", align " + itoa(al));
+            vj := tmp(g); emit(g, vj + " = load <2 x i64>, ptr " + pj + ", align " + itoa(al));
+            emit(g, "store <2 x i64> " + vj + ", ptr " + pi + ", align " + itoa(al));
+            emit(g, "store <2 x i64> " + vi + ", ptr " + pj + ", align " + itoa(al));
+        } else if (sz == 8 && al >= 8) {
+            vi := tmp(g); emit(g, vi + " = load i64, ptr " + pi + ", align " + itoa(al));
+            vj := tmp(g); emit(g, vj + " = load i64, ptr " + pj + ", align " + itoa(al));
+            emit(g, "store i64 " + vj + ", ptr " + pi + ", align " + itoa(al));
+            emit(g, "store i64 " + vi + ", ptr " + pj + ", align " + itoa(al));
+        } else {
+            tSlot := alloca(g, elemT);
+            emit(g, "call void @llvm.memcpy.p0.p0.i64(ptr align " + itoa(al) + " " + tSlot + ", ptr align " + itoa(al) + " " + pi + ", i64 " + itoa(sz) + ", i1 false)");
+            emit(g, "call void @llvm.memmove.p0.p0.i64(ptr align " + itoa(al) + " " + pi + ", ptr align " + itoa(al) + " " + pj + ", i64 " + itoa(sz) + ", i1 false)");
+            emit(g, "call void @llvm.memcpy.p0.p0.i64(ptr align " + itoa(al) + " " + pj + ", ptr align " + itoa(al) + " " + tSlot + ", i64 " + itoa(sz) + ", i1 false)");
+        }
+    } else {
+        vi := load(g, elemT, pi);
+        vj := load(g, elemT, pj);
+        store(g, elemT, pi, vj);
+        store(g, elemT, pj, vi);
+    }
+    dropTemps(g, mark, false);
+    return true;
+}
+
+func isIdentSym(n *ast.Node, sym *ast.Symbol) bool {
+    return !nilN(n) && n.kind == ast.NK.Ident && n.sym == sym;
+}
+
+// ---- General Loop-Invariant Array-Element Scalar Promotion ----
+// When an inner loop `for (j := i + k; ...; j++)` (proving j != i) reads and
+// updates `a[i]` (where `a` is a hoisted local array with plain elements, `i`
+// is invariant in the inner loop, and every access to `a` in the body is `a[i]`
+// or `a[j]`), promote `a[i]` into an entry-block stack slot before the loop
+// and write it back after the loop so LLVM -O1 SROA/mem2reg keeps all fields
+// of `a[i]` in registers.
+
+struct PromotedElem {
+    arrId int;
+    elemPtr string;
+    slot string;
+    elemT *ast.Type;
+    active bool;
+}
+
+func isArrIndexOf(n *ast.Node, arrSym *ast.Symbol, idxId int) bool {
+    if (nilN(n)) return false;
+    if (n.kind == ast.NK.Member && n.sem == ast.Sem.Field) return isArrIndexOf(n.a, arrSym, idxId);
+    if (n.kind == ast.NK.Index && !nilN(n.a) && !nilN(n.b)) {
+        return n.a.kind == ast.NK.Ident && n.a.sym == arrSym &&
+               n.b.kind == ast.NK.Ident && !nilS(n.b.sym) && n.b.sym.id == idxId;
+    }
+    return false;
+}
+
+func collectOuterIndexedArrs(g *Gen, n *ast.Node, outerId int, out *[]*ast.Symbol, seen *map[int]bool) {
+    if (nilN(n)) return;
+    if (n.kind == ast.NK.Index && !nilN(n.a) && !nilN(n.b) &&
+        n.a.kind == ast.NK.Ident && !nilS(n.a.sym) &&
+        n.b.kind == ast.NK.Ident && !nilS(n.b.sym) && n.b.sym.id == outerId) {
+        s := n.a.sym;
+        if (_, ok := (*seen)[s.id]; !ok) {
+            (*seen)[s.id] = true;
+            out.append(s);
+        }
+    }
+    collectOuterIndexedArrs(g, n.a, outerId, out, seen);
+    collectOuterIndexedArrs(g, n.b, outerId, out, seen);
+    collectOuterIndexedArrs(g, n.c, outerId, out, seen);
+    collectOuterIndexedArrs(g, n.d, outerId, out, seen);
+    for (_, x := range n.list) collectOuterIndexedArrs(g, x, outerId, out, seen);
+    for (_, x := range n.list2) collectOuterIndexedArrs(g, x, outerId, out, seen);
+}
+
+func nodeAllArrRefsDisjoint(n *ast.Node, arrSym *ast.Symbol, outerId int, innerId int, hasOuterWrite *bool) bool {
+    if (nilN(n)) return true;
+    if (n.kind == ast.NK.Assign && isArrIndexOf(n.a, arrSym, outerId)) *hasOuterWrite = true;
+    if (n.kind == ast.NK.Index && !nilN(n.a) && n.a.kind == ast.NK.Ident && n.a.sym == arrSym) {
+        if (nilN(n.b) || n.b.kind != ast.NK.Ident || nilS(n.b.sym)) return false;
+        if (n.b.sym.id != outerId && n.b.sym.id != innerId) return false;
+        return true;
+    }
+    if (n.kind == ast.NK.Ident && n.sym == arrSym) return false;
+    if (!nodeAllArrRefsDisjoint(n.a, arrSym, outerId, innerId, hasOuterWrite)) return false;
+    if (!nodeAllArrRefsDisjoint(n.b, arrSym, outerId, innerId, hasOuterWrite)) return false;
+    if (!nodeAllArrRefsDisjoint(n.c, arrSym, outerId, innerId, hasOuterWrite)) return false;
+    if (!nodeAllArrRefsDisjoint(n.d, arrSym, outerId, innerId, hasOuterWrite)) return false;
+    for (_, x := range n.list) { if (!nodeAllArrRefsDisjoint(x, arrSym, outerId, innerId, hasOuterWrite)) return false; }
+    for (_, x := range n.list2) { if (!nodeAllArrRefsDisjoint(x, arrSym, outerId, innerId, hasOuterWrite)) return false; }
+    return true;
+}
+
+func tryPromoteLoopInvElem(g *Gen, body *ast.Node, outerSym *ast.Symbol, innerSym *ast.Symbol) PromotedElem {
+    res: PromotedElem;
+    if (g.usesThreads || g.fn.hasDefer || nilS(outerSym) || nilS(innerSym)) return res;
+    if (nodeHasReturn(body) || nodeHasGoto(body) || hasAsm(body)) return res;
+    outerSlot, hasOuter := g.fn.locals[outerSym.id];
+    if (!hasOuter || outerSlot == "") return res;
+
+    cands := make([]*ast.Symbol);
+    seen: map[int]bool;
+    collectOuterIndexedArrs(g, body, outerSym.id, &cands, &seen);
+    for (_, aSym := range cands) {
+        if (aSym.global || aSym.captured) continue;
+        cData, hoisted := g.fn.arrDataCache[aSym.id];
+        if (!hoisted) continue;
+        if (_, already := g.fn.promotedElem[aSym.id]; already) continue;
+        // Require aSym not address-taken before/during this loop (arrInitLen or !addressed).
+        _, isAddr := g.fn.addressed[aSym.id];
+        _, hasInitLen := g.fn.arrInitLen[aSym.id];
+        if (isAddr && !hasInitLen) continue;
+        u := under(sub(g, aSym.ty));
+        if (u.kind != ast.TK.Dyn || owned(g, u.elem)) continue;
+        sz := sizeOf(g, u.elem);
+        if (sz <= 0 || sz > 128) continue;
+        // Require outerSym proven in bounds for aSym so load/store is safe even on 0-trip inner loops.
+        inBounds := false;
+        if (ab, ok := g.fn.varArrBound[outerSym.id]; ok && ab == aSym.id) inBounds = true;
+        if (!inBounds && hasInitLen) {
+            if (cb, ok := g.fn.varConstBound[outerSym.id]; ok && cb <= g.fn.arrInitLen[aSym.id]) inBounds = true;
+        }
+        if (!inBounds) continue;
+        hasOuterWrite := false;
+        if (!nodeAllArrRefsDisjoint(body, aSym, outerSym.id, innerSym.id, &hasOuterWrite) || !hasOuterWrite) continue;
+
+        outerIdx := tmp(g);
+        emit(g, outerIdx + " = load i64, ptr " + outerSlot);
+        elemPtr := gepDyn(g, cData, outerIdx, sz);
+        slot := alloca(g, u.elem);
+        if (isAgg(u.elem)) memcpyPlain(g, slot, elemPtr, sz);
+        else store(g, u.elem, slot, load(g, u.elem, elemPtr));
+        g.fn.promotedElem[aSym.id] = slot;
+        g.fn.promotedIdx[aSym.id] = outerSym.id;
+        res.arrId = aSym.id;
+        res.elemPtr = elemPtr;
+        res.slot = slot;
+        res.elemT = u.elem;
+        res.active = true;
+        return res;
+    }
+    return res;
+}
+
+func restorePromotedElem(g *Gen, pe PromotedElem) {
+    if (!pe.active) return;
+    if (isAgg(pe.elemT)) memcpyPlain(g, pe.elemPtr, pe.slot, sizeOf(g, pe.elemT));
+    else store(g, pe.elemT, pe.elemPtr, load(g, pe.elemT, pe.slot));
+    delete(g.fn.promotedElem, pe.arrId);
+    delete(g.fn.promotedIdx, pe.arrId);
+}

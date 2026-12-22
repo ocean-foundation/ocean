@@ -41,6 +41,7 @@ struct Fn {
     label int;
     frame string;
     hasDefer bool;
+    hasGoto bool;
     terminated bool;
     locals map[int]string;     // symbol id -> storage pointer
     low map[string]bool;       // addresses below their type's alignment (packed fields)
@@ -85,10 +86,24 @@ struct Fn {
     varConstBound map[int]int;   // loop var sym id -> proven constant upper bound (0 <= var < bound)
     varArrBound map[int]int;     // loop var sym id -> array sym id when 0 <= var < len(arr)
     mutated map[int]bool;        // symbol ids assigned, incremented, or mutated by method call
-    borrowed map[int]bool;       // symbol ids holding borrowed (non-owned) dynamic array refs
+    borrowed map[int]bool;       // symbol ids holding borrowed (non-owned) dynamic array or stack string refs
+    stackStrLen map[int]int;     // symbol id -> constant byte length of non-escaping stack string (cap=-1)
+    stackStrData map[int]string; // symbol id -> SSA ptr to bytes of non-escaping stack string (cap=-1)
     constIntVars map[int]int;    // immutable local int sym id -> compile-time constant value
     arrInitLen map[int]int;      // immutable local []T sym id -> constant initial length from [N]T
     lazyFrameName string;        // non-empty when OcFrame push is deferred to cold panic paths
+    lazyFrameSlot string;        // shared OcFrame alloca reused across cold panic paths
+    elemAliasScope map[string]int; // ptr -> 1 (outer loop idx) or 2 (inner loop idx) when j > i proven
+    disjointOuterSym int;        // outer loop var sym id when inner loop proves inner > outer
+    disjointInnerSym int;        // inner loop var sym id when inner loop proves inner > outer
+    disjointArrSym int;          // hoisted array sym id for disjoint outer/inner accesses
+    checkedIdx map[string]bool;  // "arrId:idxId" already bounds-checked in current straight-line region
+    inBranchCond bool;           // true inside short-circuit RHS / ternary / if arms
+    promotedElem map[int]string; // arr sym id -> stack alloca slot for loop-invariant a[outerIdx]
+    promotedIdx map[int]int;     // arr sym id -> outerIdx sym id for loop-invariant a[outerIdx]
+    arrLenVar map[int]int;       // immutable local int sym id -> arr sym id when initialized from len(arr) / len(*arr)
+    nonNegSafe map[int]bool;     // local int sym id proven 0 <= v < 2^62 (cannot be negative)
+    posLenArr map[int]bool;      // arr sym id proven len(arr) > 0 in current branch
 }
 
 struct Gen {
@@ -608,11 +623,51 @@ func memset0(g *Gen, dst string, n int) {
 
 func isCheckedElem(g *Gen, p string) bool { v, ok := g.fn.checkedElem[p]; return ok && v; }
 
+func clearCheckedIdx(g *Gen) {
+    if (len(g.fn.checkedIdx) > 0) g.fn.checkedIdx = zero(map[string]bool);
+}
+
+func isIdxChecked(g *Gen, arrId int, idxNode *ast.Node) bool {
+    if (arrId == 0 || len(g.fn.checkedIdx) == 0 || nilN(idxNode) || idxNode.kind != ast.NK.Ident || nilS(idxNode.sym)) return false;
+    if (!isUnescapedLocal(g, idxNode.sym)) return false;
+    v, ok := g.fn.checkedIdx[itoa(arrId) + ":" + itoa(idxNode.sym.id)];
+    return ok && v;
+}
+
+func markIdxChecked(g *Gen, arrId int, idxNode *ast.Node) {
+    if (g.fn.inBranchCond || arrId == 0 || nilN(idxNode) || idxNode.kind != ast.NK.Ident || nilS(idxNode.sym)) return;
+    if (!isUnescapedLocal(g, idxNode.sym)) return;
+    g.fn.checkedIdx[itoa(arrId) + ":" + itoa(idxNode.sym.id)] = true;
+}
+
+func markElemAliasScope(g *Gen, p string, arrSym *ast.Symbol, idxNode *ast.Node) {
+    if (g.fn.disjointOuterSym == 0 || g.fn.disjointInnerSym == 0) return;
+    if (nilS(arrSym)) return;
+    if (_, hoisted := g.fn.arrDataCache[arrSym.id]; !hoisted) return;
+    if (nilN(idxNode) || idxNode.kind != ast.NK.Ident || nilS(idxNode.sym)) return;
+    if (idxNode.sym.id != g.fn.disjointOuterSym && idxNode.sym.id != g.fn.disjointInnerSym) return;
+    if (g.fn.disjointArrSym == 0) g.fn.disjointArrSym = arrSym.id;
+    else if (g.fn.disjointArrSym != arrSym.id) return;
+    if (idxNode.sym.id == g.fn.disjointOuterSym) g.fn.elemAliasScope[p] = 1;
+    else g.fn.elemAliasScope[p] = 2;
+}
+
+func propagateElemAliasScope(g *Gen, dst string, src string) {
+    if (sc, ok := g.fn.elemAliasScope[src]; ok && sc != 0) g.fn.elemAliasScope[dst] = sc;
+}
+
 func tbaaClause(g *Gen, t *ast.Type, p string) string {
     if (isVol(g, p) || isLow(g, p)) return "";
     u := under(t);
     if (u.kind == ast.TK.Dyn || u.kind == ast.TK.String || u.kind == ast.TK.Map) return ", !tbaa !4";
-    if (isCheckedElem(g, p) && (u.kind == ast.TK.Float || u.kind == ast.TK.Int || u.kind == ast.TK.Bool)) return ", !tbaa !5";
+    if (isCheckedElem(g, p) && (u.kind == ast.TK.Float || u.kind == ast.TK.Int || u.kind == ast.TK.Bool)) {
+        res := ", !tbaa !5";
+        if (sc, ok := g.fn.elemAliasScope[p]; ok) {
+            if (sc == 1) res += ", !alias.scope !13, !noalias !14";
+            else if (sc == 2) res += ", !alias.scope !14, !noalias !13";
+        }
+        return res;
+    }
     return "";
 }
 

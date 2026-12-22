@@ -89,6 +89,9 @@ func indexProvenInBounds(g *Gen, idxNode *ast.Node, u *ast.Type, arrSymId int) b
     }
     if (u.kind == ast.TK.Dyn && arrSymId != 0) {
         if (ab, ok := g.fn.varArrBound[sid]; ok && ab == arrSymId) return true;
+        if (il, hasIl := g.fn.arrInitLen[arrSymId]; hasIl) {
+            if (cb, ok := g.fn.varConstBound[sid]; ok && cb <= il) return true;
+        }
     }
     return false;
 }
@@ -102,12 +105,19 @@ func indexAddr(g *Gen, n *ast.Node, readOnly bool) string {
         cs, _ := indexedDynSym(g, n.a);
         if (!nilS(cs)) {
             if (cData, ok := g.fn.arrDataCache[cs.id]; ok) {
+                if (pSlot, pOk := g.fn.promotedElem[cs.id]; pOk && !nilN(n.b) && n.b.kind == ast.NK.Ident && !nilS(n.b.sym) && n.b.sym.id == g.fn.promotedIdx[cs.id]) {
+                    return pSlot;
+                }
                 cLen := g.fn.arrLenCache[cs.id];
                 idxV := genExpr(g, n.b);
                 idx := toI64Index(g, idxV.r, idxV.t);
-                if (!indexProvenInBounds(g, n.b, u, cs.id)) boundsCheck(g, n, idx, cLen);
+                if (!indexProvenInBounds(g, n.b, u, cs.id) && !isIdxChecked(g, cs.id, n.b)) {
+                    boundsCheck(g, n, idx, cLen);
+                    markIdxChecked(g, cs.id, n.b);
+                }
                 r := gepDyn(g, cData, idx, sizeOf(g, u.elem));
                 g.fn.checkedElem[r] = true;
+                markElemAliasScope(g, r, cs, n.b);
                 return r;
             }
         }
@@ -412,7 +422,10 @@ func resolveLPathMode(g *Gen, lp *LPath, insertMap bool) string {
         if (lp.node.kind == ast.NK.Member && lp.node.sem == ast.Sem.Field) {
             base := lp.fixedPtr != "" ? lp.fixedPtr : resolveLPathMode(g, lp.parent, false);
             fp := fieldAddr(g, base, fieldPlace(g, lp.bitSt, lp.node.ival));
-            if (!check.IsUnion(lp.bitSt) && isCheckedElem(g, base)) g.fn.checkedElem[fp] = true;
+            if (!check.IsUnion(lp.bitSt) && isCheckedElem(g, base)) {
+                g.fn.checkedElem[fp] = true;
+                propagateElemAliasScope(g, fp, base);
+            }
             return fp;
         }
         return lp.fixedPtr;
@@ -435,10 +448,17 @@ func resolveLPathMode(g *Gen, lp *LPath, insertMap bool) string {
         cs, _ := indexedDynSym(g, lp.node.a);
         if (!nilS(cs)) {
             if (cData, ok := g.fn.arrDataCache[cs.id]; ok) {
+                if (pSlot, pOk := g.fn.promotedElem[cs.id]; pOk && !nilN(lp.node.b) && lp.node.b.kind == ast.NK.Ident && !nilS(lp.node.b.sym) && lp.node.b.sym.id == g.fn.promotedIdx[cs.id]) {
+                    return pSlot;
+                }
                 cLen := g.fn.arrLenCache[cs.id];
-                boundsCheck(g, lp.node, lp.keyVal.r, cLen);
+                if (!indexProvenInBounds(g, lp.node.b, u, cs.id) && !isIdxChecked(g, cs.id, lp.node.b)) {
+                    boundsCheck(g, lp.node, lp.keyVal.r, cLen);
+                    markIdxChecked(g, cs.id, lp.node.b);
+                }
                 r := gepDyn(g, cData, lp.keyVal.r, sizeOf(g, u.elem));
                 g.fn.checkedElem[r] = true;
+                markElemAliasScope(g, r, cs, lp.node.b);
                 return r;
             }
         }
@@ -665,10 +685,20 @@ func genIndexStore(g *Gen, target *ast.Node, value *ast.Node, tt *ast.Type) V {
         cs, _ := indexedDynSym(g, target.a);
         if (!nilS(cs)) {
             if (cData, ok := g.fn.arrDataCache[cs.id]; ok) {
+                if (pSlot, pOk := g.fn.promotedElem[cs.id]; pOk && !nilN(target.b) && target.b.kind == ast.NK.Ident && !nilS(target.b.sym) && target.b.sym.id == g.fn.promotedIdx[cs.id]) {
+                    val := conv(g, v, tt);
+                    storeReplace(g, tt, pSlot, val);
+                    dropLPath(g, lp);
+                    return stored(val);
+                }
                 cLen := g.fn.arrLenCache[cs.id];
-                boundsCheck(g, target, lp.keyVal.r, cLen);
+                if (!indexProvenInBounds(g, target.b, u, cs.id) && !isIdxChecked(g, cs.id, target.b)) {
+                    boundsCheck(g, target, lp.keyVal.r, cLen);
+                    markIdxChecked(g, cs.id, target.b);
+                }
                 p := gepDyn(g, cData, lp.keyVal.r, sizeOf(g, u.elem));
                 g.fn.checkedElem[p] = true;
+                markElemAliasScope(g, p, cs, target.b);
                 val := conv(g, v, tt);
                 storeReplace(g, tt, p, val);
                 dropLPath(g, lp);
@@ -993,6 +1023,17 @@ func genCast(g *Gen, n *ast.Node, t *ast.Type) V {
         res.bufLen = cnt.r;
         return res;
     }
+    if (!takeAddr && nilT(n.castWidenTarget) && !n.castOptWrap && ut.kind == ast.TK.String &&
+        !nilN(n.a) && n.a.kind == ast.NK.Slice && nilN(n.a.b) && nilN(n.a.c)) {
+        su := under(typeOf(g, n.a.a));
+        if (su.kind == ast.TK.Array && su.len > 0 && !owned(g, su.elem) && sizeOf(g, su.elem) == 1) {
+            base := genExpr(g, n.a.a);
+            data := gep(g, base.r, g.c.ArrayDataOffset(su.elem));
+            r := tmp(g);
+            emit(g, r + " = call ptr @oc_str_bytes(ptr " + data + ", i64 " + itoa(su.len) + ")");
+            return freshV(g, r, t);
+        }
+    }
     v := takeAddr ? mkV(addrOf(g, n.a), at) : genExpr(g, n.a);
     if (!nilT(n.castWidenTarget)) {
         nv, done := applyWidenTarget(g, v, t, n.castWidenTarget);
@@ -1021,6 +1062,32 @@ func genCast(g *Gen, n *ast.Node, t *ast.Type) V {
         return mkV(numConv(g, v.r, us, ut), t);
     }
     if (us.kind == ast.TK.Int && (ut.kind == ast.TK.Ptr || ut.kind == ast.TK.Buffer || ut.kind == ast.TK.Array)) {
+        // Lower `(p->int + off)->PtrType` directly to `getelementptr i8, ptr %p, i64 %off`
+        // to preserve pointer provenance (noalias/malloc) for LLVM alias analysis and vectorization.
+        if (!takeAddr && !nilN(n.a) && n.a.kind == ast.NK.Binary && (n.a.op == scanner.Kind.Plus || n.a.op == scanner.Kind.Minus) && !nilN(n.a.a) && !nilN(n.a.b)) {
+            pExpr := zero(*ast.Node);
+            offExpr := zero(*ast.Node);
+            isSub := n.a.op == scanner.Kind.Minus;
+            if (n.a.a.kind == ast.NK.Cast && !nilN(n.a.a.a)) {
+                pu := under(typeOf(g, n.a.a.a));
+                if (pu.kind == ast.TK.Ptr || pu.kind == ast.TK.Buffer) { pExpr = n.a.a.a; offExpr = n.a.b; }
+            }
+            if (nilN(pExpr) && !isSub && n.a.b.kind == ast.NK.Cast && !nilN(n.a.b.a)) {
+                pu := under(typeOf(g, n.a.b.a));
+                if (pu.kind == ast.TK.Ptr || pu.kind == ast.TK.Buffer) { pExpr = n.a.b.a; offExpr = n.a.a; }
+            }
+            if (!nilN(pExpr) && !nilN(offExpr)) {
+                pv := genExpr(g, pExpr);
+                ov := genExpr(g, offExpr);
+                oi := intConv(g, ov.r, ov.t, check.TInt());
+                if (isSub) {
+                    neg := tmp(g); emit(g, neg + " = sub i64 0, " + oi);
+                    oi = neg;
+                }
+                r := tmp(g); emit(g, r + " = getelementptr i8, ptr " + pv.r + ", i64 " + oi);
+                return mkV(r, t);
+            }
+        }
         x := intConv(g, v.r, us, check.TInt());
         r := tmp(g); emit(g, r + " = inttoptr i64 " + x + " to ptr");
         if (ut.kind == ast.TK.Array && ut.len >= 0) return mkV(r, t);
