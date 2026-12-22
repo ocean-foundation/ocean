@@ -5,11 +5,161 @@ import "github.com/ocean-foundation/ocean/compiler/scanner";
 import "github.com/ocean-foundation/ocean/compiler/util";
 import "strings";
 
+func nodeMentionsSym(n *ast.Node, s *ast.Symbol) bool {
+    if (nilN(n)) return false;
+    if (n.kind == ast.NK.Ident && n.sym == s) return true;
+    if (nodeMentionsSym(n.a, s) || nodeMentionsSym(n.b, s) || nodeMentionsSym(n.c, s) || nodeMentionsSym(n.d, s)) return true;
+    for (_, x := range n.list) { if (nodeMentionsSym(x, s)) return true; }
+    for (_, x := range n.list2) { if (nodeMentionsSym(x, s)) return true; }
+    return false;
+}
+
+func stmtsMentionSym(stmts []*ast.Node, start int, s *ast.Symbol) bool {
+    for (i := start; i < len(stmts); i++) {
+        if (nodeMentionsSym(stmts[i], s)) return true;
+    }
+    return false;
+}
+
+func nodeMayMutateLocal(g *Gen, n *ast.Node, s *ast.Symbol) bool {
+    if (nilN(n)) return false;
+    switch (n.kind) {
+    case ast.NK.Asm, ast.NK.Defer, ast.NK.Goto, ast.NK.Labeled:
+        return true;
+    case ast.NK.FuncLit:
+        return nodeMentionsSym(n, s);
+    case ast.NK.Assign:
+        if (rootSym(g, n.a) == s) return true;
+    case ast.NK.MultiAssign:
+        for (_, lhs := range n.list) { if (rootSym(g, lhs) == s) return true; }
+    case ast.NK.PostInc:
+        if (rootSym(g, n.a) == s) return true;
+    case ast.NK.Unary:
+        if ((n.op == scanner.Kind.Amp || n.op == scanner.Kind.PlusPlus || n.op == scanner.Kind.MinusMinus) && rootSym(g, n.a) == s) return true;
+    case ast.NK.Call:
+        if (n.text == "len" || n.text == "cap" || (!nilN(n.a) && n.a.kind == ast.NK.Ident && (n.a.name == "len" || n.a.name == "cap"))) {
+            // len(s) and cap(s) are pure reads
+        } else {
+            if (rootSym(g, n.a) == s) return true;
+            for (_, a := range n.list) { if (rootSym(g, a) == s) return true; }
+        }
+    }
+    if (nodeMayMutateLocal(g, n.a, s) || nodeMayMutateLocal(g, n.b, s) || nodeMayMutateLocal(g, n.c, s) || nodeMayMutateLocal(g, n.d, s)) return true;
+    for (_, x := range n.list) { if (nodeMayMutateLocal(g, x, s)) return true; }
+    for (_, x := range n.list2) { if (nodeMayMutateLocal(g, x, s)) return true; }
+    return false;
+}
+
+func stmtsMayMutateLocal(g *Gen, stmts []*ast.Node, start int, s *ast.Symbol) bool {
+    for (i := start; i < len(stmts); i++) {
+        if (nodeMayMutateLocal(g, stmts[i], s)) return true;
+    }
+    return false;
+}
+
+func isUnescapedLocal(g *Gen, s *ast.Symbol) bool {
+    if (nilS(s) || s.global || s.captured || s.addressTaken) return false;
+    _, addr := g.fn.addressed[s.id];
+    return !addr;
+}
+
+func tryGenBorrowedLocal(g *Gen, decl *ast.Node, stmts []*ast.Node, nextIdx int) bool {
+    if (g.fn.hasDefer || decl.kind != ast.NK.VarDecl) return false;
+    if (len(decl.list) != 1 || len(decl.list2) != 1) return false;
+    id := decl.list[0];
+    valNode := decl.list2[0];
+    if (nilS(id.sym) || nilT(id.sym.ty) || !isUnescapedLocal(g, id.sym)) return false;
+    vt := sub(g, id.sym.ty);
+    if (nilT(vt) || under(vt).kind != ast.TK.Dyn) return false;
+    if (valNode.kind != ast.NK.Index) return false;
+    valT := typeOf(g, valNode);
+    if (nilT(valT) || !check.Identical(sub(g, valT), vt)) return false;
+    srcSym := rootSym(g, valNode.a);
+    if (!isUnescapedLocal(g, srcSym)) return false;
+    if (stmtsMayMutateLocal(g, stmts, nextIdx, id.sym)) return false;
+    if (stmtsMayMutateLocal(g, stmts, nextIdx, srcSym)) return false;
+    mark := len(g.fn.temps);
+    v := genExpr(g, valNode);
+    p := localStorage(g, id.sym, vt);
+    store(g, vt, p, v);
+    dropTemps(g, mark, true);
+    return true;
+}
+
+func nodeHasAnyCall(n *ast.Node) bool {
+    if (nilN(n)) return false;
+    if (n.kind == ast.NK.Call || n.kind == ast.NK.Defer || n.kind == ast.NK.Asm) return true;
+    if (nodeHasAnyCall(n.a) || nodeHasAnyCall(n.b) || nodeHasAnyCall(n.c) || nodeHasAnyCall(n.d)) return true;
+    for (_, x := range n.list) { if (nodeHasAnyCall(x)) return true; }
+    for (_, x := range n.list2) { if (nodeHasAnyCall(x)) return true; }
+    return false;
+}
+
+func nodeAppendsSym(n *ast.Node, s *ast.Symbol) bool {
+    if (nilN(n)) return false;
+    if (n.kind == ast.NK.Call && !nilN(n.a) && n.a.kind == ast.NK.Member && n.a.name == "append" &&
+        !nilN(n.a.a) && n.a.a.kind == ast.NK.Ident && n.a.a.sym == s) return true;
+    if (nodeAppendsSym(n.a, s) || nodeAppendsSym(n.b, s) || nodeAppendsSym(n.c, s) || nodeAppendsSym(n.d, s)) return true;
+    for (_, x := range n.list) { if (nodeAppendsSym(x, s)) return true; }
+    for (_, x := range n.list2) { if (nodeAppendsSym(x, s)) return true; }
+    return false;
+}
+
+func tryPreReserveLoop(g *Gen, decl *ast.Node, next *ast.Node) {
+    if (decl.kind != ast.NK.VarDecl || next.kind != ast.NK.For) return;
+    if (len(decl.list) != 1 || len(decl.list2) != 1) return;
+    id := decl.list[0];
+    rhs := decl.list2[0];
+    if (nilS(id.sym) || nilT(id.sym.ty) || rhs.kind != ast.NK.Make) return;
+    vt := under(sub(g, id.sym.ty));
+    if (vt.kind != ast.TK.Dyn || owned(g, vt.elem)) return;
+    slot, ok := g.fn.locals[id.sym.id];
+    if (!ok || slot == "") return;
+    // Check next is `for (k := 0; k < limit; k++)` with pure IntLit/Ident limit and body appending to id.sym.
+    nswSym := safeForIncSym(g, next);
+    if (nilS(nswSym) || nilN(next.a) || next.a.kind != ast.NK.VarDecl || len(next.a.list) != 1 || len(next.a.list2) != 1) return;
+    if (next.a.list[0].sym != nswSym || next.a.list2[0].kind != ast.NK.IntLit || next.a.list2[0].ival != 0) return;
+    bnd := next.b.b;
+    if (nilN(bnd) || (bnd.kind != ast.NK.IntLit && bnd.kind != ast.NK.Ident)) return;
+    if (!nodeAppendsSym(next.d, id.sym)) return;
+    mark := len(g.fn.temps);
+    lim := genI64Index(g, bnd);
+    es := sizeOf(g, vt.elem);
+    al := alignOf(g, vt.elem);
+    emit(g, "call void @oc_arr_reserve_plain(ptr " + slot + ", i64 " + lim.r + ", i64 " + itoa(es) + ", i64 " + itoa(al) + ")");
+    dropTemps(g, mark, true);
+}
+
 func genBlock(g *Gen, n *ast.Node) {
     if (nilN(n)) return;
     if (n.kind != ast.NK.Block) { genStmt(g, n); return; }
     pushScope(g);
-    for (_, s := range n.list) genStmt(g, s);
+    depth := len(g.fn.scopes);
+    for (i, s := range n.list) {
+        if (tryGenBorrowedLocal(g, s, n.list, i + 1)) continue;
+        // Move-on-last-use for `lhs = localOwnedVar` when localOwnedVar was
+        // declared in this scope and never referenced again.
+        if (!g.fn.hasDefer && s.kind == ast.NK.ExprStmt && !nilN(s.a) && s.a.kind == ast.NK.Assign && s.a.op == scanner.Kind.Assign) {
+            rhs := s.a.b;
+            if (!nilN(rhs) && rhs.kind == ast.NK.Ident && !nilS(rhs.sym) && !nilT(rhs.sym.ty) && isUnescapedLocal(g, rhs.sym)) {
+                rs := rhs.sym;
+                rt := sub(g, rs.ty);
+                if (!nilT(rt)) {
+                    u := under(rt);
+                    d, ok := g.fn.declDepth[rs.id];
+                    if (ok && d == depth && (u.kind == ast.TK.Dyn || u.kind == ast.TK.String || u.kind == ast.TK.Map) &&
+                        !nodeMentionsSym(s.a.a, rs) && !stmtsMentionSym(n.list, i + 1, rs)) {
+                        g.fn.moveSym = rs;
+                        genStmt(g, s);
+                        g.fn.moveSym = zero(*ast.Symbol);
+                        continue;
+                    }
+                }
+            }
+        }
+        genStmt(g, s);
+        if (i + 1 < len(n.list)) tryPreReserveLoop(g, s, n.list[i + 1]);
+    }
     popScope(g);
 }
 
@@ -382,6 +532,133 @@ func safeForIncSym(g *Gen, n *ast.Node) *ast.Symbol {
     return s;
 }
 
+struct SavedArrCache { id int; hadLen bool; oldLen string; hadData bool; oldData string; }
+
+func indexedDynSym(g *Gen, base *ast.Node) (*ast.Symbol, bool) {
+    if (nilN(base)) return zero(*ast.Symbol), false;
+    if (base.kind == ast.NK.Ident && !nilS(base.sym)) {
+        s := base.sym;
+        if (!s.global && !s.captured && !nilT(s.ty)) {
+            if (_, ok := g.fn.locals[s.id]; ok && under(sub(g, s.ty)).kind == ast.TK.Dyn) return s, false;
+        }
+        return zero(*ast.Symbol), false;
+    }
+    if (base.kind == ast.NK.Unary && base.op == scanner.Kind.Star && !nilN(base.a) && base.a.kind == ast.NK.Ident && !nilS(base.a.sym)) {
+        s := base.a.sym;
+        if (!s.global && !s.captured && !nilT(s.ty)) {
+            if (_, ok := g.fn.locals[s.id]; ok) {
+                ut := under(sub(g, s.ty));
+                if (ut.kind == ast.TK.Ptr && !nilT(ut.elem) && under(ut.elem).kind == ast.TK.Dyn) return s, true;
+            }
+        }
+    }
+    return zero(*ast.Symbol), false;
+}
+
+func collectIndexedDynSyms(g *Gen, n *ast.Node, seen map[int]bool, out *[]*ast.Symbol, isDeref *[]bool) {
+    if (nilN(n)) return;
+    if (n.kind == ast.NK.Index) {
+        s, deref := indexedDynSym(g, n.a);
+        if (!nilS(s)) {
+            if (_, had := seen[s.id]; !had) {
+                seen[s.id] = true;
+                (*out).append(s);
+                (*isDeref).append(deref);
+            }
+        }
+    }
+    collectIndexedDynSyms(g, n.a, seen, out, isDeref);
+    collectIndexedDynSyms(g, n.b, seen, out, isDeref);
+    collectIndexedDynSyms(g, n.c, seen, out, isDeref);
+    collectIndexedDynSyms(g, n.d, seen, out, isDeref);
+    for (_, x := range n.list) collectIndexedDynSyms(g, x, seen, out, isDeref);
+    for (_, x := range n.list2) collectIndexedDynSyms(g, x, seen, out, isDeref);
+}
+
+func isPureIntrinsicCall(n *ast.Node) bool {
+    if (n.text == "len" || n.text == "cap") return true;
+    if (!nilN(n.a) && n.a.kind == ast.NK.Ident && (n.a.text == "len" || n.a.text == "cap")) return true;
+    if (!nilN(n.a) && n.a.kind == ast.NK.Member && !nilS(n.a.sym) && !nilPkgB(n.a.sym.pkg) && n.a.sym.pkg.std && n.a.sym.pkg.path == "math") {
+        nm := n.a.sym.name;
+        if (nm == "Sqrt" || nm == "Abs" || nm == "Copysign") return true;
+    }
+    return false;
+}
+
+func nodeMayResizeDyn(g *Gen, n *ast.Node, s *ast.Symbol, addressed bool) bool {
+    if (nilN(n)) return false;
+    switch (n.kind) {
+    case ast.NK.Asm, ast.NK.Defer, ast.NK.Goto, ast.NK.Labeled:
+        return true;
+    case ast.NK.FuncLit:
+        return nodeMentionsSym(n, s);
+    case ast.NK.Assign:
+        if (!nilN(n.a) && n.a.kind == ast.NK.Ident && n.a.sym == s) return true;
+        if (addressed && !nilN(n.a) && n.a.kind == ast.NK.Unary && n.a.op == scanner.Kind.Star) return true;
+    case ast.NK.MultiAssign:
+        for (_, lhs := range n.list) {
+            if (!nilN(lhs) && lhs.kind == ast.NK.Ident && lhs.sym == s) return true;
+            if (addressed && !nilN(lhs) && lhs.kind == ast.NK.Unary && lhs.op == scanner.Kind.Star) return true;
+        }
+    case ast.NK.Unary:
+        if (n.op == scanner.Kind.Amp && rootSym(g, n.a) == s) return true;
+    case ast.NK.Call:
+        if (!isPureIntrinsicCall(n)) {
+            if (addressed) return true;
+            if (!nilN(n.a) && n.a.kind == ast.NK.Member && !nilN(n.a.a) && n.a.a.kind == ast.NK.Ident && n.a.a.sym == s) return true;
+        }
+    }
+    if (nodeMayResizeDyn(g, n.a, s, addressed) || nodeMayResizeDyn(g, n.b, s, addressed) || nodeMayResizeDyn(g, n.c, s, addressed) || nodeMayResizeDyn(g, n.d, s, addressed)) return true;
+    for (_, x := range n.list) { if (nodeMayResizeDyn(g, x, s, addressed)) return true; }
+    for (_, x := range n.list2) { if (nodeMayResizeDyn(g, x, s, addressed)) return true; }
+    return false;
+}
+
+func hoistLoopArrs(g *Gen, n *ast.Node) []SavedArrCache {
+    saved := make([]SavedArrCache);
+    seen := make(map[int]bool);
+    cands := make([]*ast.Symbol);
+    derefs := make([]bool);
+    collectIndexedDynSyms(g, n.b, seen, &cands, &derefs);
+    collectIndexedDynSyms(g, n.c, seen, &cands, &derefs);
+    collectIndexedDynSyms(g, n.d, seen, &cands, &derefs);
+    for (ci, s := range cands) {
+        if (_, already := g.fn.arrDataCache[s.id]; already) continue;
+        deref := derefs[ci];
+        _, addr := g.fn.addressed[s.id];
+        addressed := deref || s.addressTaken || addr;
+        if (nodeMayResizeDyn(g, n.b, s, addressed) || nodeMayResizeDyn(g, n.c, s, addressed) || nodeMayResizeDyn(g, n.d, s, addressed)) continue;
+        slot, ok := g.fn.locals[s.id];
+        if (!ok || isVol(g, slot)) continue;
+        st := sub(g, s.ty);
+        bv: V;
+        if (deref) {
+            pv := load(g, st, slot);
+            bv = load(g, under(st).elem, pv.r);
+        } else {
+            bv = load(g, st, slot);
+        }
+        l := collectionLen(g, bv);
+        d := arrayDataPtr(g, bv);
+        sv: SavedArrCache;
+        sv.id = s.id;
+        sv.oldLen, sv.hadLen = g.fn.arrLenCache[s.id];
+        sv.oldData, sv.hadData = g.fn.arrDataCache[s.id];
+        saved.append(sv);
+        g.fn.arrLenCache[s.id] = l;
+        g.fn.arrDataCache[s.id] = d;
+    }
+    return saved;
+}
+
+func restoreLoopArrs(g *Gen, saved []SavedArrCache) {
+    for (i := len(saved) - 1; i >= 0; i--) {
+        sv := saved[i];
+        if (sv.hadLen) g.fn.arrLenCache[sv.id] = sv.oldLen; else delete(g.fn.arrLenCache, sv.id);
+        if (sv.hadData) g.fn.arrDataCache[sv.id] = sv.oldData; else delete(g.fn.arrDataCache, sv.id);
+    }
+}
+
 func genFor(g *Gen, n *ast.Node) {
     if (n.flag3) {
         decl := n.a;
@@ -438,6 +715,30 @@ func genFor(g *Gen, n *ast.Node) {
     }
     if (!nilN(n.a)) genStmt(g, n.a);
     nswSym := safeForIncSym(g, n);
+    savedArrs := hoistLoopArrs(g, n);
+    // Track proven 0 <= nswSym < N (or len(arr)) when initialized to 0.
+    boundSymId := 0;
+    hadConstB := false; oldConstB := 0;
+    hadArrB := false; oldArrB := 0;
+    fullUnroll := false;
+    if (!nilS(nswSym) && !nilN(n.a) && n.a.kind == ast.NK.VarDecl && len(n.a.list) == 1 && len(n.a.list2) == 1 &&
+        n.a.list[0].sym == nswSym && n.a.list2[0].kind == ast.NK.IntLit && n.a.list2[0].ival == 0) {
+        bnd := n.b.b;
+        if (bnd.kind == ast.NK.IntLit && bnd.ival > 0) {
+            boundSymId = nswSym.id;
+            oldConstB, hadConstB = g.fn.varConstBound[boundSymId];
+            g.fn.varConstBound[boundSymId] = bnd.ival;
+            if (bnd.ival <= 16 && countStmts(n.d) <= 8 && !nodeHasAnyCall(n.d)) fullUnroll = true;
+        } else if (bnd.kind == ast.NK.Call && (bnd.text == "len" || (!nilN(bnd.a) && bnd.a.kind == ast.NK.Ident && bnd.a.name == "len")) &&
+                   len(bnd.list) == 1 && !nilN(bnd.list[0]) && bnd.list[0].kind == ast.NK.Ident && !nilS(bnd.list[0].sym)) {
+            arrSym := bnd.list[0].sym;
+            if (_, cached := g.fn.arrLenCache[arrSym.id]; cached) {
+                boundSymId = nswSym.id;
+                oldArrB, hadArrB = g.fn.varArrBound[boundSymId];
+                g.fn.varArrBound[boundSymId] = arrSym.id;
+            }
+        }
+    }
     head := newLabel(g, "for"); body := newLabel(g, "loop"); post := newLabel(g, "post"); done := newLabel(g, "endfor");
     if (n.flag) br(g, body); else br(g, head);
     label(g, head);
@@ -459,8 +760,14 @@ func genFor(g *Gen, n *ast.Node) {
         nxt := tmp(g); emit(g, nxt + " = add nsw i64 " + old + ", 1");
         emit(g, "store i64 " + nxt + ", ptr " + slot);
     } else if (!nilN(n.c)) genCond(g, n.c);
-    br(g, head);
+    if (fullUnroll) term(g, "br label %" + head + ", !llvm.loop !6");
+    else br(g, head);
     label(g, done);
+    if (boundSymId != 0) {
+        if (hadConstB) g.fn.varConstBound[boundSymId] = oldConstB; else delete(g.fn.varConstBound, boundSymId);
+        if (hadArrB) g.fn.varArrBound[boundSymId] = oldArrB; else delete(g.fn.varArrBound, boundSymId);
+    }
+    restoreLoopArrs(g, savedArrs);
 }
 
 // loopNode returns the node break/continue labels refer to (the loop itself).

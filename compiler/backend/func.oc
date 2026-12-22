@@ -210,6 +210,25 @@ func frameOff(g *Gen, field string) int {
     return 0;
 }
 
+func emitLazyFramePush(g *Gen, siteId int) {
+    name := g.fn.lazyFrameName;
+    if (name == "") return;
+    fr := allocaBytes(g, frameOff(g, "size"), 8);
+    prev := tmp(g);
+    emit(g, prev + " = load ptr, ptr @oc_top");
+    emit(g, "store ptr " + prev + ", ptr " + fr);
+    emit(g, "store ptr " + cstr(g, name) + ", ptr " + gep(g, fr, frameOff(g, "name")));
+    emit(g, "store i64 " + itoa(siteId) + ", ptr " + gep(g, fr, frameOff(g, "site")));
+    emit(g, "store ptr null, ptr " + gep(g, fr, frameOff(g, "defers")));
+    emit(g, "store ptr null, ptr " + gep(g, fr, frameOff(g, "active_defers")));
+    emit(g, "store ptr null, ptr " + gep(g, fr, frameOff(g, "jb")));
+    emit(g, "store ptr null, ptr " + gep(g, fr, frameOff(g, "locals")));
+    ind := tmp(g);
+    emit(g, ind + " = load i64, ptr @oc_in_defer");
+    emit(g, "store i64 " + ind + ", ptr " + gep(g, fr, frameOff(g, "in_defer")));
+    emit(g, "store ptr " + fr + ", ptr @oc_top");
+}
+
 func prologue(g *Gen, displayName string) {
     f := g.fn;
     f.frame = allocaBytes(g, frameOff(g, "size"), 8);
@@ -541,6 +560,81 @@ func localStorage(g *Gen, s *ast.Symbol, t *ast.Type) string {
     return p;
 }
 
+func nodeMayPanicOrCall(n *ast.Node) bool {
+    if (nilN(n)) return false;
+    switch (n.kind) {
+    case ast.NK.Block, ast.NK.Return, ast.NK.VarDecl, ast.NK.ExprStmt, ast.NK.If, ast.NK.Empty,
+         ast.NK.Ident, ast.NK.IntLit, ast.NK.FloatLit, ast.NK.PostInc:
+        // safe if children are safe
+    case ast.NK.Unary:
+        if (n.op == scanner.Kind.Star) return true;
+    case ast.NK.Binary:
+        if (n.op == scanner.Kind.Slash || n.op == scanner.Kind.Percent) return true;
+        if ((n.op == scanner.Kind.Shl || n.op == scanner.Kind.Shr) && !nilN(n.b) && !nilT(n.b.ty) && check.Underlying(n.b.ty).signed) return true;
+    case ast.NK.Assign:
+        if (n.op != scanner.Kind.Assign && n.op != scanner.Kind.PlusEq && n.op != scanner.Kind.MinusEq && n.op != scanner.Kind.StarEq) return true;
+    default:
+        return true;
+    }
+    if (nodeMayPanicOrCall(n.a) || nodeMayPanicOrCall(n.b) || nodeMayPanicOrCall(n.c) || nodeMayPanicOrCall(n.d)) return true;
+    for (_, x := range n.list) { if (nodeMayPanicOrCall(x)) return true; }
+    for (_, x := range n.list2) { if (nodeMayPanicOrCall(x)) return true; }
+    return false;
+}
+
+func nodeCanLazyFrame(g *Gen, n *ast.Node, inReturn bool) bool {
+    if (nilN(n)) return true;
+    switch (n.kind) {
+    case ast.NK.Block, ast.NK.ExprStmt, ast.NK.If, ast.NK.For, ast.NK.Break, ast.NK.Continue,
+         ast.NK.Empty, ast.NK.Ident, ast.NK.Blank, ast.NK.IntLit, ast.NK.FloatLit, ast.NK.Null,
+         ast.NK.PostInc, ast.NK.Unary, ast.NK.Binary, ast.NK.Assign, ast.NK.Member, ast.NK.Ternary:
+        // ok if children are ok
+    case ast.NK.Return:
+        for (_, x := range n.list) { if (!nodeCanLazyFrame(g, x, true)) return false; }
+        return true;
+    case ast.NK.VarDecl:
+        if (!nilS(n.sym) && (n.sym.captured || (!nilT(n.sym.ty) && owned(g, sub(g, n.sym.ty))))) return false;
+        for (_, s := range n.syms) { if (!nilS(s) && (s.captured || (!nilT(s.ty) && owned(g, sub(g, s.ty))))) return false; }
+        // n.a is the type node; only check initializer n.b and n.list
+        if (!nodeCanLazyFrame(g, n.b, false)) return false;
+        for (_, x := range n.list) { if (!nodeCanLazyFrame(g, x, false)) return false; }
+        return true;
+    case ast.NK.Index:
+        if (nilN(n.a) || nilT(n.a.ty)) return false;
+        if (under(sub(g, n.a.ty)).kind == ast.TK.Map) return false;
+    case ast.NK.Slice:
+        if (!inReturn && !nilT(n.ty) && owned(g, sub(g, n.ty))) return false;
+    case ast.NK.Cast:
+        if (!inReturn && !nilT(n.ty) && owned(g, sub(g, n.ty))) return false;
+        // n.b is the target type node; only check n.a
+        return nodeCanLazyFrame(g, n.a, inReturn);
+    case ast.NK.Call:
+        if (!nilN(n.a) && n.a.kind == ast.NK.Ident && (n.a.name == "len" || n.a.name == "cap")) {
+            // builtin len/cap
+        } else if (!nilN(n.a) && n.a.kind == ast.NK.Member && (n.a.name == "append" || n.a.name == "pop") && !nilN(n.a.a) && !nilT(n.a.a.ty)) {
+            rt := under(sub(g, n.a.a.ty));
+            if (rt.kind == ast.TK.Ptr) rt = under(rt.elem);
+            if (rt.kind != ast.TK.Dyn || owned(g, rt.elem)) return false;
+        } else {
+            return false;
+        }
+    default:
+        return false;
+    }
+    if (!nodeCanLazyFrame(g, n.a, inReturn) || !nodeCanLazyFrame(g, n.b, false) || !nodeCanLazyFrame(g, n.c, false) || !nodeCanLazyFrame(g, n.d, false)) return false;
+    for (_, x := range n.list) { if (!nodeCanLazyFrame(g, x, false)) return false; }
+    for (_, x := range n.list2) { if (!nodeCanLazyFrame(g, x, false)) return false; }
+    return true;
+}
+
+func countStmts(n *ast.Node) int {
+    if (nilN(n)) return 0;
+    c := 1;
+    c += countStmts(n.c) + countStmts(n.d);
+    for (_, x := range n.list) c += countStmts(x);
+    return c;
+}
+
 func emitInst(g *Gen, inst *Inst) {
     g.env = inst.env;
     if (inst.kind == 2) { emitThunk(g, inst); return; }
@@ -585,14 +679,31 @@ func emitInst(g *Gen, inst *Inst) {
         hdr.Add(")");
     }
     inMode := !nilS(inst.sym) ? inst.sym.inlineMode : "";
+    leafNoFrame := !f.hasDefer && !hasAsm(body) && !g.usesThreads && !inst.cabi && inst.kind == 0 && !nodeMayPanicOrCall(body);
+    if (leafNoFrame) {
+        if (!nilT(recvT) && owned(g, recvT)) leafNoFrame = false;
+        for (_, p := range ft.params) if (owned(g, sub(g, p))) leafNoFrame = false;
+        for (_, rt := range resultTypes) if (owned(g, rt)) leafNoFrame = false;
+    }
+    lazyFrame := false;
+    if (!leafNoFrame && !f.hasDefer && !hasAsm(body) && !g.usesThreads && !inst.cabi && inst.kind == 0) {
+        lazyFrame = nodeCanLazyFrame(g, body, false);
+        if (lazyFrame) {
+            if (!nilT(recvT) && owned(g, recvT)) lazyFrame = false;
+            for (_, p := range ft.params) if (owned(g, sub(g, p))) lazyFrame = false;
+            for (_, r := range results) if (!nilS(r.sym) && r.sym.name != "_" && !nilT(r.sym.ty) && owned(g, sub(g, r.sym.ty))) lazyFrame = false;
+        }
+    }
     if (f.hasDefer || hasAsm(body) || inMode == "never") hdr.Add(" noinline");
-    else if (inMode == "always") hdr.Add(" alwaysinline");
+    else if (inMode == "always" || (leafNoFrame && countStmts(body) <= 8) || (lazyFrame && inst.sym_linkage(g) == "internal " && countStmts(body) <= 20)) hdr.Add(" alwaysinline");
+    else if (!inst.cabi && inst.sym_linkage(g) == "internal " && countStmts(body) <= 40) hdr.Add(" inlinehint");
     if (hasAsm(body)) hdr.Add(" noredzone");
     hdr.Add(" {\n");
     f.envParam = inst.cabi ? "null" : "%env";
     f.cur = "entry";
     if (inst.cabi && g.library) libInitCheck(g);
-    prologue(g, frameName(inst));
+    if (lazyFrame) f.lazyFrameName = frameName(inst);
+    else if (!leafNoFrame) prologue(g, frameName(inst));
     // closure captures
     if (inst.kind == 1) {
         for (i, s := range n.syms) {
@@ -661,11 +772,13 @@ func emitInst(g *Gen, inst *Inst) {
     br(g, "finish");
     if (f.hasDefer) { label(g, recovered); br(g, "finish"); }
     label(g, "finish");
-    prev := tmp(g);
-    emit(g, prev + " = load ptr, ptr " + f.frame);
-    emit(g, "store ptr " + prev + ", ptr @oc_top");
+    if (f.frame != "") {
+        prev := tmp(g);
+        emit(g, prev + " = load ptr, ptr " + f.frame);
+        emit(g, "store ptr " + prev + ", ptr @oc_top");
+    }
     emitReturn(g);
-    emitLocalTable(g);
+    if (f.frame != "") emitLocalTable(g);
     g.mod.AddBuf(&hdr);
     g.mod.Add("entry:\n").AddBuf(f.allocas).AddBuf(f.body).Add("}\n\n");
 }

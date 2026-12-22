@@ -44,6 +44,7 @@ struct Fn {
     terminated bool;
     locals map[int]string;     // symbol id -> storage pointer
     low map[string]bool;       // addresses below their type's alignment (packed fields)
+    checkedElem map[string]bool; // addresses inside checked []T element buffers (disjoint from OcArr header & stack slots)
     backs []string;            // rtSlot write-backs pending: field address, aligned copy, size
     loops []*Loop;
     labels map[string]string;
@@ -78,6 +79,12 @@ struct Fn {
     lastLoop *Loop;
     csig *CSig;            // extern func: its C lowering
     bufLens map[int]string; // symbol id -> i64 slot holding runtime buffer cast length
+    moveSym *ast.Symbol;    // one-shot move-on-last-use hint for owned local
+    arrLenCache map[int]string;  // symbol id -> hoisted SSA i64 length inside a loop
+    arrDataCache map[int]string; // symbol id -> hoisted SSA ptr data inside a loop
+    varConstBound map[int]int;   // loop var sym id -> proven constant upper bound (0 <= var < bound)
+    varArrBound map[int]int;     // loop var sym id -> array sym id when 0 <= var < len(arr)
+    lazyFrameName string;        // non-empty when OcFrame push is deferred to cold panic paths
 }
 
 struct Gen {
@@ -564,7 +571,11 @@ func gepDyn(g *Gen, p string, idx string, scale int) string {
 
 func memcpyFlags(g *Gen, dst string, src string, n int, vol bool) {
     if (n <= 0 || dst == src) return;
-    emit(g, "call void @llvm.memcpy.p0.p0.i64(ptr " + dst + ", ptr " + src + ", i64 " + itoa(n) + ", i1 " + (vol ? "true" : "false") + ")");
+    tb := "";
+    if (!vol && !isLow(g, dst) && !isLow(g, src) && (isCheckedElem(g, dst) || isCheckedElem(g, src))) {
+        tb = ", !tbaa !5";
+    }
+    emit(g, "call void @llvm.memcpy.p0.p0.i64(ptr " + dst + ", ptr " + src + ", i64 " + itoa(n) + ", i1 " + (vol ? "true" : "false") + ")" + tb);
 }
 func memcpy(g *Gen, dst string, src string, n int) {
     memcpyFlags(g, dst, src, n, isVol(g, dst) || isVol(g, src));
@@ -575,13 +586,23 @@ func memset0(g *Gen, dst string, n int) {
     emit(g, "call void @llvm.memset.p0.i64(ptr " + dst + ", i8 0, i64 " + itoa(n) + ", i1 " + (vol ? "true" : "false") + ")");
 }
 
+func isCheckedElem(g *Gen, p string) bool { v, ok := g.fn.checkedElem[p]; return ok && v; }
+
+func tbaaClause(g *Gen, t *ast.Type, p string) string {
+    if (isVol(g, p) || isLow(g, p)) return "";
+    u := under(t);
+    if (u.kind == ast.TK.Dyn || u.kind == ast.TK.String || u.kind == ast.TK.Map) return ", !tbaa !4";
+    if (isCheckedElem(g, p) && (u.kind == ast.TK.Float || u.kind == ast.TK.Int || u.kind == ast.TK.Bool)) return ", !tbaa !5";
+    return "";
+}
+
 // load reads a value of type t stored at p.
 func load(g *Gen, t *ast.Type, p string) V {
     v: V;
     v.t = t;
     if (isAgg(t)) { v.r = p; return v; }
     r := tmp(g);
-    emit(g, r + " = load " + (isVol(g, p) ? "volatile " : "") + ll(t) + ", ptr " + p + lowAlign(g, p));
+    emit(g, r + " = load " + (isVol(g, p) ? "volatile " : "") + ll(t) + ", ptr " + p + lowAlign(g, p) + tbaaClause(g, t, p));
     v.r = r;
     return v;
 }
@@ -593,7 +614,7 @@ func store(g *Gen, t *ast.Type, p string, v V) {
 }
 func storeRaw(g *Gen, t *ast.Type, p string, v V) {
     if (isAgg(t)) { memcpy(g, p, v.r, sizeOf(g, t)); return; }
-    emit(g, "store " + (isVol(g, p) ? "volatile " : "") + ll(t) + " " + v.r + ", ptr " + p + lowAlign(g, p));
+    emit(g, "store " + (isVol(g, p) ? "volatile " : "") + ll(t) + " " + v.r + ", ptr " + p + lowAlign(g, p) + tbaaClause(g, t, p));
 }
 
 // lowAlign gives the alignment clause for an access through p: packed
@@ -709,13 +730,25 @@ func clearTempEntry(g *Gen, tp *Temp) {
     clearUnwindSlot(g, tp.unwindSlot);
 }
 
+func emitDrop(g *Gen, slot string, t *ast.Type) {
+    u := under(t);
+    if (u.kind == ast.TK.String || (u.kind == ast.TK.Dyn && !owned(g, u.elem))) {
+        a := tmp(g);
+        emit(g, a + " = load ptr, ptr " + slot + lowAlign(g, slot));
+        emit(g, "store ptr null, ptr " + slot + lowAlign(g, slot));
+        emit(g, "call void @oc_arr_free_plain(ptr " + a + ")");
+        return;
+    }
+    emit(g, "call void @oc_drop(ptr " + slot + ", ptr " + desc(g, t) + ")");
+}
+
 // dropTemps releases live temporaries registered at index mark or later.
 func dropTemps(g *Gen, mark int, forget bool) {
     if (!g.fn.terminated) {
         for (i := len(g.fn.temps) - 1; i >= mark; i--) {
             tp := g.fn.temps[i];
             if (!tp.dead) {
-                emit(g, "call void @oc_drop(ptr " + tp.slot + ", ptr " + desc(g, tp.t) + ")");
+                emitDrop(g, tp.slot, tp.t);
                 clearTempEntry(g, tp);
             }
         }
@@ -729,7 +762,7 @@ func dropTempsTo(g *Gen, depth int) {
     for (i := len(g.fn.temps) - 1; i >= 0; i--) {
         tp := g.fn.temps[i];
         if (!tp.dead && tp.scopeDepth >= depth) {
-            emit(g, "call void @oc_drop(ptr " + tp.slot + ", ptr " + desc(g, tp.t) + ")");
+            emitDrop(g, tp.slot, tp.t);
             clearTempEntry(g, tp);
         }
     }
@@ -749,7 +782,7 @@ func dropScope(g *Gen, i int) {
         if (g.fn.hasDefer && (sc[k].isCellList || sc[k].isBufList || sc[k].keep)) continue;
         if (sc[k].isBufList) emit(g, "call void @oc_buf_drop(ptr " + sc[k].slot + ")");
         else if (sc[k].isCellList) emit(g, "call void @oc_cell_drop(ptr " + sc[k].slot + ")");
-        else emit(g, "call void @oc_drop(ptr " + sc[k].slot + ", ptr " + desc(g, sc[k].t) + ")");
+        else emitDrop(g, sc[k].slot, sc[k].t);
     }
 }
 // popScope releases a block's locals on normal exit (in a function with defer,
@@ -775,7 +808,7 @@ func dropAllLocals(g *Gen) {
         else if (l.isBufList) emit(g, "call void @oc_buf_drop(ptr " + l.slot + ")");
         else if (l.isCellList) emit(g, "call void @oc_cell_drop(ptr " + l.slot + ")");
         else if (l.isEnvPin) emit(g, "call void @oc_drop(ptr " + l.slot + ", ptr @oc_type_envpin)");
-        else emit(g, "call void @oc_drop(ptr " + l.slot + ", ptr " + desc(g, l.t) + ")");
+        else emitDrop(g, l.slot, l.t);
     }
 }
 func scopeBufList(g *Gen) string {
@@ -890,7 +923,7 @@ func ownedLocal(g *Gen, s *ast.Symbol, t *ast.Type) string {
 
 // storeReplace releases the value held at p, then moves v into it.
 func storeReplace(g *Gen, t *ast.Type, p string, v V) {
-    if (g.trackTemps && owned(g, t)) emit(g, "call void @oc_drop(ptr " + rtView(g, p, t) + ", ptr " + desc(g, t) + ")");
+    if (g.trackTemps && owned(g, t)) emitDrop(g, rtView(g, p, t), t);
     store(g, t, p, v);
 }
 // stored is the value of an assignment expression: it aliases the target.
@@ -907,6 +940,12 @@ func spill(g *Gen, v V) string {
 // zeroInto writes the zero value of t to p.
 func zeroInto(g *Gen, t *ast.Type, p string) {
     if (!isAgg(t)) { emit(g, "store " + (isVol(g, p) ? "volatile " : "") + ll(t) + " " + zeroLit(t) + ", ptr " + p + lowAlign(g, p)); return; }
+    u := under(t);
+    if (u.kind == ast.TK.Array && u.len >= 0 && !needsInit(g, u.elem)) {
+        memset0(g, p, sizeOf(g, t));
+        emit(g, "store i64 " + itoa(u.len * sizeOf(g, u.elem)) + ", ptr " + p + lowAlign(g, p));
+        return;
+    }
     if (needsInit(g, t)) { q := rtSlot(g, p, t); emit(g, "call void @oc_zero(ptr " + q + ", ptr " + desc(g, t) + ")"); rtFlush(g); return; }
     memset0(g, p, sizeOf(g, t));
 }
@@ -1043,6 +1082,7 @@ func lineText(text string, line int) string {
 
 // setSite records the current call site in the frame before a call.
 func setSite(g *Gen, n *ast.Node) {
+    if (g.fn.frame == "") return;
     id := site(g, n);
     if (g.fn.forward > 0) id = id + 1099511627776;
     emit(g, "store i64 " + itoa(id) + ", ptr " + gep(g, g.fn.frame, frameOff(g, "site")));
@@ -1108,9 +1148,13 @@ func emitArrNew(g *Gen, r string, count string, elem *ast.Type, siteID string) {
     if (al > 16) {
         declare(g, "@oc_arr_new_aligned", "declare noalias ptr @oc_arr_new_aligned(i64, i64, i64, i64)");
         emit(g, r + " = call ptr @oc_arr_new_aligned(i64 " + count + ", i64 " + itoa(es) + ", i64 " + itoa(al) + ", i64 " + siteID + ")");
-        return;
+    } else {
+        emit(g, r + " = call ptr @oc_arr_new(i64 " + count + ", i64 " + itoa(es) + ", i64 " + siteID + ")");
     }
-    emit(g, r + " = call ptr @oc_arr_new(i64 " + count + ", i64 " + itoa(es) + ", i64 " + siteID + ")");
+    declare(g, "@llvm.assume", "declare void @llvm.assume(i1)");
+    alReg := tmp(g); emit(g, alReg + " = call i64 @oc_arr_len(ptr " + r + ")");
+    eq := tmp(g); emit(g, eq + " = icmp eq i64 " + alReg + ", " + count);
+    emit(g, "call void @llvm.assume(i1 " + eq + ")");
 }
 
 func emitArrPush(g *Gen, r string, slot string, elem *ast.Type) {

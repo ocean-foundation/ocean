@@ -9,6 +9,7 @@ func boundsCheck(g *Gen, n *ast.Node, idx string, length string) {
     ok := newLabel(g, "inb"); bad := newLabel(g, "oob");
     condBr(g, c, ok, bad);
     label(g, bad);
+    if (g.fn.lazyFrameName != "") emitLazyFramePush(g, site(g, n));
     emit(g, "call void @oc_bounds(i64 " + idx + ", i64 " + length + ", i64 " + itoa(site(g, n)) + ")");
     term(g, "unreachable");
     label(g, ok);
@@ -22,6 +23,7 @@ func lengthCheck(g *Gen, n *ast.Node, length string) {
     bad := newLabel(g, "neglen"); ok := newLabel(g, "lenok");
     condBr(g, c, bad, ok);
     label(g, bad);
+    if (g.fn.lazyFrameName != "") emitLazyFramePush(g, site(g, n));
     emit(g, "call void @oc_negative_length(i64 " + length + ", i64 " + itoa(site(g, n)) + ")");
     term(g, "unreachable");
     label(g, ok);
@@ -79,11 +81,37 @@ func mapGetAddr(g *Gen, n *ast.Node) string {
     return r;
 }
 
+func indexProvenInBounds(g *Gen, idxNode *ast.Node, u *ast.Type, arrSymId int) bool {
+    if (nilN(idxNode) || idxNode.kind != ast.NK.Ident || nilS(idxNode.sym)) return false;
+    sid := idxNode.sym.id;
+    if (u.kind == ast.TK.Array && u.len > 0) {
+        if (cb, ok := g.fn.varConstBound[sid]; ok && cb <= u.len) return true;
+    }
+    if (u.kind == ast.TK.Dyn && arrSymId != 0) {
+        if (ab, ok := g.fn.varArrBound[sid]; ok && ab == arrSymId) return true;
+    }
+    return false;
+}
+
 // indexAddr computes the element address (checked unless the base is a buffer).
 func indexAddr(g *Gen, n *ast.Node, readOnly bool) string {
     bt := typeOf(g, n.a);
     u := under(bt);
     if (u.kind == ast.TK.Map) return readOnly ? mapGetAddr(g, n) : mapSlot(g, n);
+    if (u.kind == ast.TK.Dyn) {
+        cs, _ := indexedDynSym(g, n.a);
+        if (!nilS(cs)) {
+            if (cData, ok := g.fn.arrDataCache[cs.id]; ok) {
+                cLen := g.fn.arrLenCache[cs.id];
+                idxV := genExpr(g, n.b);
+                idx := toI64Index(g, idxV.r, idxV.t);
+                if (!indexProvenInBounds(g, n.b, u, cs.id)) boundsCheck(g, n, idx, cLen);
+                r := gepDyn(g, cData, idx, sizeOf(g, u.elem));
+                g.fn.checkedElem[r] = true;
+                return r;
+            }
+        }
+    }
     base: V;
     idxV: V;
     unstableBase := u.kind == ast.TK.Dyn || (u.kind == ast.TK.Array && u.len < 0) ||
@@ -106,10 +134,14 @@ func indexAddr(g *Gen, n *ast.Node, readOnly bool) string {
         return r;
     }
     elem := u.kind == ast.TK.String ? check.TI8() : u.elem;
-    length := collectionLen(g, base);
-    boundsCheck(g, n, idx, length);
+    if (!indexProvenInBounds(g, n.b, u, 0)) {
+        length := collectionLen(g, base);
+        boundsCheck(g, n, idx, length);
+    }
     data := arrayDataPtr(g, base);
-    return gepDyn(g, data, idx, sizeOf(g, elem));
+    r := gepDyn(g, data, idx, sizeOf(g, elem));
+    if (u.kind == ast.TK.Dyn) g.fn.checkedElem[r] = true;
+    return r;
 }
 
 func mapSlot(g *Gen, n *ast.Node) string {
@@ -209,7 +241,11 @@ func genSlice(g *Gen, n *ast.Node, t *ast.Type) V {
     hi := length;
     if (!nilN(n.c)) hi = genI64Index(g, n.c).r;
     r := tmp(g);
-    emit(g, r + " = call ptr @oc_slice(ptr " + data + ", i64 " + length + ", i64 " + lo + ", i64 " + hi + ", ptr " + desc(g, elem) + ", i64 " + checked + ", i64 " + itoa(site(g, n)) + ")");
+    if (nilN(n.b) && nilN(n.c) && !owned(g, elem) && sizeOf(g, elem) == 1 && u.kind == ast.TK.Array && u.len > 0) {
+        emit(g, r + " = call ptr @oc_str_bytes(ptr " + data + ", i64 " + length + ")");
+    } else {
+        emit(g, r + " = call ptr @oc_slice(ptr " + data + ", i64 " + length + ", i64 " + lo + ", i64 " + hi + ", ptr " + desc(g, elem) + ", i64 " + checked + ", i64 " + itoa(site(g, n)) + ")");
+    }
     return freshV(g, r, t);
 }
 
@@ -375,7 +411,9 @@ func resolveLPathMode(g *Gen, lp *LPath, insertMap bool) string {
     if (!lp.isIdx && !lp.isBit) {
         if (lp.node.kind == ast.NK.Member && lp.node.sem == ast.Sem.Field) {
             base := lp.fixedPtr != "" ? lp.fixedPtr : resolveLPathMode(g, lp.parent, false);
-            return fieldAddr(g, base, fieldPlace(g, lp.bitSt, lp.node.ival));
+            fp := fieldAddr(g, base, fieldPlace(g, lp.bitSt, lp.node.ival));
+            if (!check.IsUnion(lp.bitSt) && isCheckedElem(g, base)) g.fn.checkedElem[fp] = true;
+            return fp;
         }
         return lp.fixedPtr;
     }
@@ -393,6 +431,18 @@ func resolveLPathMode(g *Gen, lp *LPath, insertMap bool) string {
         }
         return mapGetOrPanicSlot(g, slot, lp, lp.node);
     }
+    if (u.kind == ast.TK.Dyn) {
+        cs, _ := indexedDynSym(g, lp.node.a);
+        if (!nilS(cs)) {
+            if (cData, ok := g.fn.arrDataCache[cs.id]; ok) {
+                cLen := g.fn.arrLenCache[cs.id];
+                boundsCheck(g, lp.node, lp.keyVal.r, cLen);
+                r := gepDyn(g, cData, lp.keyVal.r, sizeOf(g, u.elem));
+                g.fn.checkedElem[r] = true;
+                return r;
+            }
+        }
+    }
     bv := load(g, bt, slot);
     if (u.kind == ast.TK.Ptr) {
         lp.rawIndexAddr = gepDyn(g, bv.r, lp.keyVal.r, sizeOf(g, u.elem));
@@ -406,7 +456,9 @@ func resolveLPathMode(g *Gen, lp *LPath, insertMap bool) string {
     elem := u.kind == ast.TK.String ? check.TI8() : u.elem;
     length := collectionLen(g, bv);
     boundsCheck(g, lp.node, lp.keyVal.r, length);
-    return gepDyn(g, arrayDataPtr(g, bv), lp.keyVal.r, sizeOf(g, elem));
+    r := gepDyn(g, arrayDataPtr(g, bv), lp.keyVal.r, sizeOf(g, elem));
+    if (u.kind == ast.TK.Dyn) g.fn.checkedElem[r] = true;
+    return r;
 }
 
 func dropLPath(g *Gen, lp *LPath) {
@@ -609,13 +661,29 @@ func genIndexStore(g *Gen, target *ast.Node, value *ast.Node, tt *ast.Type) V {
     u := under(bt);
     lp := captureLPath(g, target);
     v := genAs(g, value, tt);
+    if (u.kind == ast.TK.Dyn && !homogeneous(u)) {
+        cs, _ := indexedDynSym(g, target.a);
+        if (!nilS(cs)) {
+            if (cData, ok := g.fn.arrDataCache[cs.id]; ok) {
+                cLen := g.fn.arrLenCache[cs.id];
+                boundsCheck(g, target, lp.keyVal.r, cLen);
+                p := gepDyn(g, cData, lp.keyVal.r, sizeOf(g, u.elem));
+                g.fn.checkedElem[p] = true;
+                val := conv(g, v, tt);
+                storeReplace(g, tt, p, val);
+                dropLPath(g, lp);
+                return stored(val);
+            }
+        }
+    }
     slot := lp.fixedPtr != "" ? lp.fixedPtr : resolveLPath(g, lp.parent);
     bv := load(g, bt, slot);
     length2 := collectionLen(g, bv);
-    boundsCheck(g, target, lp.keyVal.r, length2);
+    if (!indexProvenInBounds(g, target.b, u, 0)) boundsCheck(g, target, lp.keyVal.r, length2);
     data2 := arrayDataPtr(g, bv);
     elem := u.kind == ast.TK.String ? check.TI8() : u.elem;
     p := gepDyn(g, data2, lp.keyVal.r, sizeOf(g, elem));
+    if (u.kind == ast.TK.Dyn) g.fn.checkedElem[p] = true;
     val := conv(g, v, tt);
     if (homogeneous(u)) {
         desc := extract(g, val.r, 0);
