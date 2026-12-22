@@ -37,7 +37,7 @@ func nodeMayMutateLocal(g *Gen, n *ast.Node, s *ast.Symbol) bool {
     case ast.NK.Unary:
         if ((n.op == scanner.Kind.Amp || n.op == scanner.Kind.PlusPlus || n.op == scanner.Kind.MinusMinus) && rootSym(g, n.a) == s) return true;
     case ast.NK.Call:
-        if (n.text == "len" || n.text == "cap" || (!nilN(n.a) && n.a.kind == ast.NK.Ident && (n.a.name == "len" || n.a.name == "cap"))) {
+        if (n.sem == ast.Sem.CallBuiltin && (n.text == "len" || n.text == "cap" || (!nilN(n.a) && n.a.kind == ast.NK.Ident && (n.a.name == "len" || n.a.name == "cap")))) {
             // len(s) and cap(s) are pure reads
         } else {
             if (rootSym(g, n.a) == s) return true;
@@ -81,9 +81,26 @@ func tryGenBorrowedLocal(g *Gen, decl *ast.Node, stmts []*ast.Node, nextIdx int)
     mark := len(g.fn.temps);
     v := genExpr(g, valNode);
     p := localStorage(g, id.sym, vt);
+    g.fn.borrowed[id.sym.id] = true;
     store(g, vt, p, v);
     dropTemps(g, mark, true);
     return true;
+}
+
+func blockHasGoto(stmts []*ast.Node) bool {
+    for (_, s := range stmts) {
+        if (nodeHasGoto(s)) return true;
+    }
+    return false;
+}
+
+func nodeHasGoto(n *ast.Node) bool {
+    if (nilN(n)) return false;
+    if (n.kind == ast.NK.Goto || n.kind == ast.NK.Labeled) return true;
+    if (nodeHasGoto(n.a) || nodeHasGoto(n.b) || nodeHasGoto(n.c) || nodeHasGoto(n.d)) return true;
+    for (_, x := range n.list) { if (nodeHasGoto(x)) return true; }
+    for (_, x := range n.list2) { if (nodeHasGoto(x)) return true; }
+    return false;
 }
 
 func nodeHasAnyCall(n *ast.Node) bool {
@@ -95,13 +112,26 @@ func nodeHasAnyCall(n *ast.Node) bool {
     return false;
 }
 
-func nodeAppendsSym(n *ast.Node, s *ast.Symbol) bool {
+func nodeHasLoopExit(n *ast.Node) bool {
     if (nilN(n)) return false;
-    if (n.kind == ast.NK.Call && !nilN(n.a) && n.a.kind == ast.NK.Member && n.a.name == "append" &&
-        !nilN(n.a.a) && n.a.a.kind == ast.NK.Ident && n.a.a.sym == s) return true;
-    if (nodeAppendsSym(n.a, s) || nodeAppendsSym(n.b, s) || nodeAppendsSym(n.c, s) || nodeAppendsSym(n.d, s)) return true;
-    for (_, x := range n.list) { if (nodeAppendsSym(x, s)) return true; }
-    for (_, x := range n.list2) { if (nodeAppendsSym(x, s)) return true; }
+    if (n.kind == ast.NK.Break || n.kind == ast.NK.Return || n.kind == ast.NK.Goto || n.kind == ast.NK.Continue || n.kind == ast.NK.ReturnPanic) return true;
+    if (n.kind == ast.NK.For || n.kind == ast.NK.ForRange || n.kind == ast.NK.Switch || n.kind == ast.NK.FuncLit) return false;
+    if (nodeHasLoopExit(n.a) || nodeHasLoopExit(n.b) || nodeHasLoopExit(n.c) || nodeHasLoopExit(n.d)) return true;
+    for (_, x := range n.list) { if (nodeHasLoopExit(x)) return true; }
+    for (_, x := range n.list2) { if (nodeHasLoopExit(x)) return true; }
+    return false;
+}
+
+func blockUnconditionallyAppends(body *ast.Node, s *ast.Symbol) bool {
+    if (nilN(body) || nodeHasLoopExit(body)) return false;
+    stmts := body.kind == ast.NK.Block ? body.list : []*ast.Node{body};
+    for (_, st := range stmts) {
+        if (st.kind == ast.NK.ExprStmt && !nilN(st.a) && st.a.kind == ast.NK.Call &&
+            !nilN(st.a.a) && st.a.a.kind == ast.NK.Member && st.a.a.name == "append" &&
+            !nilN(st.a.a.a) && st.a.a.a.kind == ast.NK.Ident && st.a.a.a.sym == s) {
+            return true;
+        }
+    }
     return false;
 }
 
@@ -111,17 +141,18 @@ func tryPreReserveLoop(g *Gen, decl *ast.Node, next *ast.Node) {
     id := decl.list[0];
     rhs := decl.list2[0];
     if (nilS(id.sym) || nilT(id.sym.ty) || rhs.kind != ast.NK.Make) return;
-    vt := under(sub(g, id.sym.ty));
+    vt := sub(g, id.sym.ty);
+    // Require unnamed []T (cannot have user-defined .append methods) with non-owned elements.
     if (vt.kind != ast.TK.Dyn || owned(g, vt.elem)) return;
     slot, ok := g.fn.locals[id.sym.id];
     if (!ok || slot == "") return;
-    // Check next is `for (k := 0; k < limit; k++)` with pure IntLit/Ident limit and body appending to id.sym.
+    // Check next is `for (k := 0; k < limit; k++)` with pure IntLit/Ident limit and unconditional append to id.sym.
     nswSym := safeForIncSym(g, next);
     if (nilS(nswSym) || nilN(next.a) || next.a.kind != ast.NK.VarDecl || len(next.a.list) != 1 || len(next.a.list2) != 1) return;
-    if (next.a.list[0].sym != nswSym || next.a.list2[0].kind != ast.NK.IntLit || next.a.list2[0].ival != 0) return;
+    if (next.a.list[0].sym != nswSym || !isZeroIntLit(next.a.list2[0])) return;
     bnd := next.b.b;
     if (nilN(bnd) || (bnd.kind != ast.NK.IntLit && bnd.kind != ast.NK.Ident)) return;
-    if (!nodeAppendsSym(next.d, id.sym)) return;
+    if (!blockUnconditionallyAppends(next.d, id.sym)) return;
     mark := len(g.fn.temps);
     lim := genI64Index(g, bnd);
     es := sizeOf(g, vt.elem);
@@ -147,8 +178,9 @@ func genBlock(g *Gen, n *ast.Node) {
                 if (!nilT(rt)) {
                     u := under(rt);
                     d, ok := g.fn.declDepth[rs.id];
-                    if (ok && d == depth && (u.kind == ast.TK.Dyn || u.kind == ast.TK.String || u.kind == ast.TK.Map) &&
-                        !nodeMentionsSym(s.a.a, rs) && !stmtsMentionSym(n.list, i + 1, rs)) {
+                    _, isBor := g.fn.borrowed[rs.id];
+                    if (ok && !isBor && d == depth && (u.kind == ast.TK.Dyn || u.kind == ast.TK.String || u.kind == ast.TK.Map) &&
+                        !blockHasGoto(n.list) && !nodeMentionsSym(s.a.a, rs) && !stmtsMentionSym(n.list, i + 1, rs)) {
                         g.fn.moveSym = rs;
                         genStmt(g, s);
                         g.fn.moveSym = zero(*ast.Symbol);
@@ -346,11 +378,32 @@ func pushLoop(g *Gen, n *ast.Node, brk string, cont string) {
 }
 func popLoop(g *Gen) { g.fn.loops.pop(); }
 
+func parseIntLitVal(n *ast.Node) (int, bool) {
+    if (nilN(n) || n.kind != ast.NK.IntLit) return 0, false;
+    if (n.flag) return n.ival, true;
+    s := n.text;
+    if (len(s) == 0) return 0, false;
+    val := 0;
+    for (i := 0; i < len(s); i++) {
+        c := s[i];
+        if (c == '_') continue;
+        if (c < '0' || c > '9') return 0, false;
+        if (val > (9223372036854775807 - (c - '0')->int) / 10) return 0, false;
+        val = val * 10 + (c - '0')->int;
+    }
+    return val, true;
+}
+
+func isZeroIntLit(n *ast.Node) bool {
+    v, ok := parseIntLitVal(n);
+    return ok && v == 0;
+}
+
 func evalConstInt(g *Gen, n *ast.Node) (int, bool) {
     if (nilN(n)) return 0, false;
     switch (n.kind) {
     case ast.NK.IntLit:
-        return n.ival, true;
+        return parseIntLitVal(n);
     case ast.NK.Ident:
         if (!nilS(n.sym)) {
             v, ok := g.fn.constIntVars[n.sym.id];
@@ -429,7 +482,7 @@ func genVarDecl(g *Gen, n *ast.Node) {
         _, isAddr := g.fn.addressed[id.sym.id];
         if (!id.sym.global && !id.sym.captured && !isMut && !isAddr) {
             u := under(vt);
-            if (u.kind == ast.TK.Int && u.bits == 64 && u.signed) {
+            if (u.kind == ast.TK.Int && (u.bits == 0 || u.bits == 64) && u.signed) {
                 if (val, ok := evalConstInt(g, values[i]); ok) g.fn.constIntVars[id.sym.id] = val;
             } else if (u.kind == ast.TK.Dyn && values[i].kind == ast.NK.TArray) {
                 if (cnt, ok := evalConstInt(g, values[i].b); ok && cnt > 0) g.fn.arrInitLen[id.sym.id] = cnt;
@@ -609,13 +662,23 @@ func collectIndexedDynSyms(g *Gen, n *ast.Node, seen map[int]bool, out *[]*ast.S
 }
 
 func isPureIntrinsicCall(n *ast.Node) bool {
-    if (n.text == "len" || n.text == "cap") return true;
-    if (!nilN(n.a) && n.a.kind == ast.NK.Ident && (n.a.text == "len" || n.a.text == "cap")) return true;
+    if (n.sem == ast.Sem.CallBuiltin && (n.text == "len" || n.text == "cap" || (!nilN(n.a) && n.a.kind == ast.NK.Ident && (n.a.name == "len" || n.a.name == "cap")))) return true;
     if (!nilN(n.a) && n.a.kind == ast.NK.Member && !nilS(n.a.sym) && !nilPkgB(n.a.sym.pkg) && n.a.sym.pkg.std && n.a.sym.pkg.path == "math") {
         nm := n.a.sym.name;
         if (nm == "Sqrt" || nm == "Abs" || nm == "Copysign") return true;
     }
     return false;
+}
+
+func lhsMayOverwriteDyn(g *Gen, lhs *ast.Node) bool {
+    if (nilN(lhs)) return true;
+    if (lhs.kind == ast.NK.Ident && !nilS(lhs.sym) && isUnescapedLocal(g, lhs.sym)) return false;
+    if (!nilT(lhs.ty)) {
+        u := under(sub(g, lhs.ty));
+        if (u.kind == ast.TK.Int || u.kind == ast.TK.Float || u.kind == ast.TK.Bool) return false;
+        if (!owned(g, u) && u.kind != ast.TK.Ptr && u.kind != ast.TK.Interface && u.kind != ast.TK.Union) return false;
+    }
+    return true;
 }
 
 func nodeMayResizeDyn(g *Gen, n *ast.Node, s *ast.Symbol, addressed bool) bool {
@@ -627,11 +690,11 @@ func nodeMayResizeDyn(g *Gen, n *ast.Node, s *ast.Symbol, addressed bool) bool {
         return nodeMentionsSym(n, s);
     case ast.NK.Assign:
         if (!nilN(n.a) && n.a.kind == ast.NK.Ident && n.a.sym == s) return true;
-        if (addressed && !nilN(n.a) && n.a.kind == ast.NK.Unary && n.a.op == scanner.Kind.Star) return true;
+        if (addressed && lhsMayOverwriteDyn(g, n.a)) return true;
     case ast.NK.MultiAssign:
         for (_, lhs := range n.list) {
             if (!nilN(lhs) && lhs.kind == ast.NK.Ident && lhs.sym == s) return true;
-            if (addressed && !nilN(lhs) && lhs.kind == ast.NK.Unary && lhs.op == scanner.Kind.Star) return true;
+            if (addressed && lhsMayOverwriteDyn(g, lhs)) return true;
         }
     case ast.NK.Unary:
         if (n.op == scanner.Kind.Amp && rootSym(g, n.a) == s) return true;
@@ -667,7 +730,19 @@ func hoistLoopArrs(g *Gen, n *ast.Node) []SavedArrCache {
         bv: V;
         if (deref) {
             pv := load(g, st, slot);
-            bv = load(g, under(st).elem, pv.r);
+            elemT := under(st).elem;
+            // Guard against null pointer deref if the loop executes 0 iterations (SSA phi so GVN folds when non-null).
+            fromLbl := g.fn.cur;
+            nn := tmp(g); emit(g, nn + " = icmp ne ptr " + pv.r + ", null");
+            loadLbl := newLabel(g, "hderef"); doneLbl := newLabel(g, "hdone");
+            condBr(g, nn, loadLbl, doneLbl);
+            label(g, loadLbl);
+            loaded := load(g, elemT, pv.r);
+            loadEnd := g.fn.cur;
+            br(g, doneLbl);
+            label(g, doneLbl);
+            bvR := tmp(g); emit(g, bvR + " = phi ptr [ " + loaded.r + ", %" + loadEnd + " ], [ null, %" + fromLbl + " ]");
+            bv = mkV(bvR, elemT);
         } else {
             bv = load(g, st, slot);
         }
@@ -712,6 +787,20 @@ func matchMulIndex(n *ast.Node, kSym *ast.Symbol) (*ast.Node, bool) {
     return zero(*ast.Node), false;
 }
 
+func isPureIntExpr(g *Gen, n *ast.Node) bool {
+    if (nilN(n)) return false;
+    switch (n.kind) {
+    case ast.NK.IntLit:
+        return true;
+    case ast.NK.Ident:
+        return !nilS(n.sym) && isUnescapedLocal(g, n.sym);
+    case ast.NK.Binary:
+        if (n.op != scanner.Kind.Plus && n.op != scanner.Kind.Minus && n.op != scanner.Kind.Star) return false;
+        return isPureIntExpr(g, n.a) && isPureIntExpr(g, n.b);
+    }
+    return false;
+}
+
 // tryGenInterchangedMatmul detects the canonical IEEE-754-exact matmul (j, k) loop:
 //   for (j := 0; j < J; j++) {
 //       sum := 0.0;
@@ -724,7 +813,7 @@ func tryGenInterchangedMatmul(g *Gen, n *ast.Node) string {
     if (g.fn.hasDefer || g.usesThreads || n.flag) return "";
     jSym := safeForIncSym(g, n);
     if (nilS(jSym) || nilN(n.a) || n.a.kind != ast.NK.VarDecl || len(n.a.list) != 1 || len(n.a.list2) != 1) return "";
-    if (n.a.list[0].sym != jSym || n.a.list2[0].kind != ast.NK.IntLit || n.a.list2[0].ival != 0) return "";
+    if (n.a.list[0].sym != jSym || !isZeroIntLit(n.a.list2[0])) return "";
     jLimNode := n.b.b;
     if (nilN(jLimNode) || nodeMentionsSym(jLimNode, jSym)) return "";
     if (nilN(n.d) || n.d.kind != ast.NK.Block || len(n.d.list) != 3) return "";
@@ -743,7 +832,7 @@ func tryGenInterchangedMatmul(g *Gen, n *ast.Node) string {
     if (s1.kind != ast.NK.For || s1.flag) return "";
     kSym := safeForIncSym(g, s1);
     if (nilS(kSym) || nilN(s1.a) || s1.a.kind != ast.NK.VarDecl || len(s1.a.list) != 1 || len(s1.a.list2) != 1) return "";
-    if (s1.a.list[0].sym != kSym || s1.a.list2[0].kind != ast.NK.IntLit || s1.a.list2[0].ival != 0) return "";
+    if (s1.a.list[0].sym != kSym || !isZeroIntLit(s1.a.list2[0])) return "";
     kLimNode := s1.b.b;
     if (nilN(kLimNode) || nodeMentionsSym(kLimNode, jSym) || nodeMentionsSym(kLimNode, kSym)) return "";
     // Inner body: single statement `sum += a[rowA + k] * b[k * strideB + j]`
@@ -776,6 +865,8 @@ func tryGenInterchangedMatmul(g *Gen, n *ast.Node) string {
     if (cSym == aSym || cSym == bSym) return "";
     rowCNode, cOk := matchAddIndex(s2.a.a.b, jSym);
     if (!cOk || nodeMentionsSym(rowCNode, jSym) || nodeMentionsSym(rowCNode, kSym)) return "";
+
+    if (!isPureIntExpr(g, jLimNode) || !isPureIntExpr(g, kLimNode) || !isPureIntExpr(g, rowANode) || !isPureIntExpr(g, strideBNode) || !isPureIntExpr(g, rowCNode)) return "";
 
     // Verify a, b, c are unescaped local []float (f64) arrays.
     for (_, arrSym := range []*ast.Symbol{aSym, bSym, cSym}) {
@@ -953,14 +1044,15 @@ func genFor(g *Gen, n *ast.Node) {
     hadArrB := false; oldArrB := 0;
     fullUnroll := false;
     if (!nilS(nswSym) && !nilN(n.a) && n.a.kind == ast.NK.VarDecl && len(n.a.list) == 1 && len(n.a.list2) == 1 &&
-        n.a.list[0].sym == nswSym && n.a.list2[0].kind == ast.NK.IntLit && n.a.list2[0].ival == 0) {
+        n.a.list[0].sym == nswSym && isZeroIntLit(n.a.list2[0])) {
         bnd := n.b.b;
         if (bv, bok := evalConstInt(g, bnd); bok && bv > 0) {
             boundSymId = nswSym.id;
             oldConstB, hadConstB = g.fn.varConstBound[boundSymId];
             g.fn.varConstBound[boundSymId] = bv;
             if (bv <= 16 && countStmts(n.d) <= 8 && !nodeHasAnyCall(n.d)) fullUnroll = true;
-        } else if (bnd.kind == ast.NK.Call && (bnd.text == "len" || (!nilN(bnd.a) && bnd.a.kind == ast.NK.Ident && bnd.a.name == "len")) &&
+        } else if (bnd.kind == ast.NK.Call && bnd.sem == ast.Sem.CallBuiltin &&
+                   (bnd.text == "len" || (!nilN(bnd.a) && bnd.a.kind == ast.NK.Ident && bnd.a.name == "len")) &&
                    len(bnd.list) == 1 && !nilN(bnd.list[0]) && bnd.list[0].kind == ast.NK.Ident && !nilS(bnd.list[0].sym)) {
             arrSym := bnd.list[0].sym;
             if (_, cached := g.fn.arrLenCache[arrSym.id]; cached) {

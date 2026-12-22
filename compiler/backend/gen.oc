@@ -85,6 +85,7 @@ struct Fn {
     varConstBound map[int]int;   // loop var sym id -> proven constant upper bound (0 <= var < bound)
     varArrBound map[int]int;     // loop var sym id -> array sym id when 0 <= var < len(arr)
     mutated map[int]bool;        // symbol ids assigned, incremented, or mutated by method call
+    borrowed map[int]bool;       // symbol ids holding borrowed (non-owned) dynamic array refs
     constIntVars map[int]int;    // immutable local int sym id -> compile-time constant value
     arrInitLen map[int]int;      // immutable local []T sym id -> constant initial length from [N]T
     lazyFrameName string;        // non-empty when OcFrame push is deferred to cold panic paths
@@ -574,8 +575,24 @@ func gepDyn(g *Gen, p string, idx string, scale int) string {
 
 func memcpyFlags(g *Gen, dst string, src string, n int, vol bool) {
     if (n <= 0 || dst == src) return;
+    emit(g, "call void @llvm.memcpy.p0.p0.i64(ptr " + dst + ", ptr " + src + ", i64 " + itoa(n) + ", i1 " + (vol ? "true" : "false") + ")");
+}
+func memcpyPlain(g *Gen, dst string, src string, n int) {
+    if (n <= 0 || dst == src) return;
+    vol := isVol(g, dst) || isVol(g, src);
+    srcElem := isCheckedElem(g, src);
+    dstElem := isCheckedElem(g, dst);
+    if (!vol && (n == 8 || n == 16) && (srcElem || dstElem)) {
+        ty := n == 8 ? "i64" : "<2 x i64>";
+        srcTb := !isLow(g, src) && srcElem ? ", !tbaa !5" : "";
+        dstTb := !isLow(g, dst) && dstElem ? ", !tbaa !5" : "";
+        r := tmp(g);
+        emit(g, r + " = load " + ty + ", ptr " + src + ", align 1" + srcTb);
+        emit(g, "store " + ty + " " + r + ", ptr " + dst + ", align 1" + dstTb);
+        return;
+    }
     tb := "";
-    if (!vol && !isLow(g, dst) && !isLow(g, src) && (isCheckedElem(g, dst) || isCheckedElem(g, src))) {
+    if (!vol && !isLow(g, dst) && !isLow(g, src) && (srcElem || dstElem)) {
         tb = ", !tbaa !5";
     }
     emit(g, "call void @llvm.memcpy.p0.p0.i64(ptr " + dst + ", ptr " + src + ", i64 " + itoa(n) + ", i1 " + (vol ? "true" : "false") + ")" + tb);
@@ -616,7 +633,11 @@ func store(g *Gen, t *ast.Type, p string, v V) {
     consume(g, v);
 }
 func storeRaw(g *Gen, t *ast.Type, p string, v V) {
-    if (isAgg(t)) { memcpy(g, p, v.r, sizeOf(g, t)); return; }
+    if (isAgg(t)) {
+        if (!owned(g, t)) memcpyPlain(g, p, v.r, sizeOf(g, t));
+        else memcpy(g, p, v.r, sizeOf(g, t));
+        return;
+    }
     emit(g, "store " + (isVol(g, p) ? "volatile " : "") + ll(t) + " " + v.r + ", ptr " + p + lowAlign(g, p) + tbaaClause(g, t, p));
 }
 
@@ -739,7 +760,8 @@ func emitDrop(g *Gen, slot string, t *ast.Type) {
         a := tmp(g);
         emit(g, a + " = load ptr, ptr " + slot + lowAlign(g, slot));
         emit(g, "store ptr null, ptr " + slot + lowAlign(g, slot));
-        emit(g, "call void @oc_arr_free_plain(ptr " + a + ")");
+        fn := u.kind == ast.TK.String ? "@oc_str_free" : "@oc_arr_free_plain";
+        emit(g, "call void " + fn + "(ptr " + a + ")");
         return;
     }
     emit(g, "call void @oc_drop(ptr " + slot + ", ptr " + desc(g, t) + ")");
@@ -946,7 +968,7 @@ func zeroInto(g *Gen, t *ast.Type, p string) {
     u := under(t);
     if (u.kind == ast.TK.Array && u.len >= 0 && !needsInit(g, u.elem)) {
         memset0(g, p, sizeOf(g, t));
-        emit(g, "store i64 " + itoa(u.len * sizeOf(g, u.elem)) + ", ptr " + p + lowAlign(g, p));
+        emit(g, "store " + (isVol(g, p) ? "volatile " : "") + "i64 " + itoa(u.len * sizeOf(g, u.elem)) + ", ptr " + p + lowAlign(g, p));
         return;
     }
     if (needsInit(g, t)) { q := rtSlot(g, p, t); emit(g, "call void @oc_zero(ptr " + q + ", ptr " + desc(g, t) + ")"); rtFlush(g); return; }
@@ -965,7 +987,7 @@ func copyV(g *Gen, v V) V {
     if (v.fresh || !owned(g, t)) {
         if (isAgg(t) && !v.fresh) {
             p := alloca(g, t);
-            memcpy(g, p, v.r, sizeOf(g, t));
+            memcpyPlain(g, p, v.r, sizeOf(g, t));
             return freshV(g, p, t);
         }
         return v;
