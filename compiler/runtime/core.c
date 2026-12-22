@@ -242,11 +242,18 @@ static void *oc_alloc_aligned_size(size_t n, int64_t align) {
     if (n > (size_t)INT64_MAX) __builtin_trap();
     return oc_alloc_aligned((int64_t)n, align);
 }
+static __attribute__((always_inline)) int alloc_stats_disabled(void) {
+    int s = __atomic_load_n(&alloc_stats, __ATOMIC_RELAXED);
+    if (__builtin_expect(s < 0, 0)) {
+        record_alloc_stat_slow(0);
+        s = __atomic_load_n(&alloc_stats, __ATOMIC_RELAXED);
+    }
+    return s == 0;
+}
 #if !defined(_WIN32) && !defined(__wasm__)
 #define OC_SLAB_CAP ((size_t)32 << 20)
 static char *oc_slab_base;
 static size_t oc_slab_off;
-static int64_t oc_slab_live;
 static int oc_slab_init_done;
 
 static void oc_slab_init_once(void) {
@@ -262,36 +269,51 @@ static void oc_slab_init_once(void) {
 }
 static __thread char *oc_tls_slab_cur;
 static __thread char *oc_tls_slab_end;
-static __attribute__((always_inline)) void *oc_slab_try_alloc(size_t sz, int64_t align) {
-    if (sz > 128 || align > 8 || __atomic_load_n(&alloc_stats, __ATOMIC_RELAXED) > 0) return NULL;
-    size_t step = (sz + 7) & ~(size_t)7;
-    if (step == 0) step = 8;
-    char *cur = oc_tls_slab_cur;
-    if (__builtin_expect(cur + step <= oc_tls_slab_end, 1)) {
-        oc_tls_slab_cur = cur + step;
-        return cur;
-    }
+static __attribute__((noinline, cold)) void *oc_slab_refill_slow(size_t step) {
+    size_t cur_off = __atomic_load_n(&oc_slab_off, __ATOMIC_RELAXED);
+    if (cur_off >= OC_SLAB_CAP) return NULL;
     char *base = __atomic_load_n(&oc_slab_base, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!base, 0)) {
+    if (!base) {
         oc_slab_init_once();
         base = __atomic_load_n(&oc_slab_base, __ATOMIC_ACQUIRE);
         if (!base) return NULL;
     }
     size_t chunk = 65536;
-    size_t off = __atomic_fetch_add(&oc_slab_off, chunk, __ATOMIC_RELAXED);
-    if (__builtin_expect(off + chunk <= OC_SLAB_CAP, 1)) {
-        oc_tls_slab_cur = base + off + step;
-        oc_tls_slab_end = base + off + chunk;
-        return base + off;
+    while (cur_off + chunk <= OC_SLAB_CAP) {
+        if (__atomic_compare_exchange_n(&oc_slab_off, &cur_off, cur_off + chunk, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            oc_tls_slab_cur = base + cur_off + step;
+            oc_tls_slab_end = base + cur_off + chunk;
+            return base + cur_off;
+        }
     }
     return NULL;
+}
+static __attribute__((always_inline)) void *oc_slab_try_alloc(size_t sz, int64_t align) {
+    if (sz > 128 || align > 8 || !alloc_stats_disabled()) return NULL;
+    size_t step = (sz + 7) & ~(size_t)7;
+    if (step == 0) step = 8;
+    char *cur = oc_tls_slab_cur;
+    if (step > 64) {
+        uintptr_t p = ((uintptr_t)cur + 63) & ~(uintptr_t)63;
+        char *aligned = (char *)p;
+        if (__builtin_expect(cur != NULL && aligned >= cur && (size_t)(oc_tls_slab_end - aligned) >= 128, 1)) {
+            oc_tls_slab_cur = aligned + 128;
+            return aligned;
+        }
+        return oc_slab_refill_slow(128);
+    }
+    if (__builtin_expect(cur != NULL && (size_t)(oc_tls_slab_end - cur) >= step, 1)) {
+        oc_tls_slab_cur = cur + step;
+        return cur;
+    }
+    return oc_slab_refill_slow(step);
 }
 #endif
 void oc_free(void *p) {
     if (!p) return;
 #if !defined(_WIN32) && !defined(__wasm__)
     char *base = __atomic_load_n(&oc_slab_base, __ATOMIC_ACQUIRE);
-    if (base && (uintptr_t)((char *)p - base) < OC_SLAB_CAP) {
+    if (base && (uintptr_t)p - (uintptr_t)base < OC_SLAB_CAP) {
         return;
     }
 #endif
@@ -357,7 +379,7 @@ __attribute__((always_inline)) OcArr *oc_str_bytes(const char *p, int64_t n) {
     if (n == 0) return NULL;
     if (!p) __builtin_trap();
     OcArr *a = oc_arr_reuse;
-    if (__builtin_expect(a != NULL && n <= a->cap && __atomic_load_n(&alloc_stats, __ATOMIC_RELAXED) <= 0, 1)) {
+    if (__builtin_expect(a != NULL && n <= a->cap && alloc_stats_disabled(), 1)) {
         oc_arr_reuse = NULL;
         a->len = n;
         memcpy(a->data, p, (size_t)n);
@@ -367,6 +389,9 @@ __attribute__((always_inline)) OcArr *oc_str_bytes(const char *p, int64_t n) {
     a = arr_make_raw_aligned(n, n, 1, 16);
     memcpy(a->data, p, (size_t)n);
     return a;
+}
+__attribute__((always_inline)) void oc_str_terminate(OcArr *a) {
+    if (a && a->cap >= 0) a->data[a->len] = 0;
 }
 OcArr *oc_str_c(const char *s) { return s ? oc_str_bytes(s, (int64_t)strlen(s)) : NULL; }
 static int64_t alen(const OcArr *a) { return a ? a->len : 0; }
@@ -1816,16 +1841,19 @@ void oc_arr_free(OcArr **slot, const OcType *elem) {
     }
     *slot = NULL;
 }
-__attribute__((always_inline)) void oc_arr_free_plain(OcArr *a) {
+__attribute__((always_inline)) void oc_str_free(OcArr *a) {
     if (a && a->cap >= 0) {
         if (__builtin_expect(oc_arr_reuse == NULL && a->cap >= 8 && a->cap <= 64 &&
                              (size_t)(a->data - (char *)a) <= 32 &&
-                             __atomic_load_n(&alloc_stats, __ATOMIC_RELAXED) <= 0, 1)) {
+                             alloc_stats_disabled(), 1)) {
             oc_arr_reuse = a;
             return;
         }
         oc_free(a);
     }
+}
+__attribute__((always_inline)) void oc_arr_free_plain(OcArr *a) {
+    if (a && a->cap >= 0) oc_free(a);
 }
 /* Homogeneous interface arrays: elements [start, start+count) must share the
  * dynamic type of the rest of the array (or of the non-null elements). */
@@ -1902,7 +1930,7 @@ static inline int map_key_eq_fast(const OcMap *m, int64_t i, const void *key, co
         const OcArr *kb = ((OcArr *const *)m->keys)[i];
         if (ka == kb) return 1;
         int64_t la = alen(ka);
-        return la == alen(kb) && bytes_eq_fast(ka->data, kb->data, la);
+        return la == alen(kb) && (!la || bytes_eq_fast(ka->data, kb->data, la));
     }
     if (kt->kind == K_INT && kt->size == 8 && kt->bits == 64) {
         return ((const uint64_t *)m->keys)[i] == *(const uint64_t *)key;
@@ -1934,7 +1962,7 @@ static int64_t map_find_slot(const OcMap *m, const void *key, uint64_t h, int64_
                 if (tomb < 0) tomb = i;
             } else if (c == tag) {
                 const OcArr *kb = keys[i];
-                if (ka == kb || (la == alen(kb) && bytes_eq_fast(ka->data, kb->data, la))) return i;
+                if (ka == kb || (la == alen(kb) && (!la || bytes_eq_fast(ka->data, kb->data, la)))) return i;
             }
             i = (i + 1) & mask;
         }
@@ -2027,7 +2055,7 @@ __attribute__((always_inline)) void *oc_map_get(OcMap *m, const void *key, const
             if (c == 0) return NULL;
             if (c == tag) {
                 const OcArr *kb = keys[i];
-                if (ka == kb || (la == alen(kb) && bytes_eq_fast(ka->data, kb->data, la))) break;
+                if (ka == kb || (la == alen(kb) && (!la || bytes_eq_fast(ka->data, kb->data, la)))) break;
             }
             i = (i + 1) & mask;
         }
@@ -2064,7 +2092,7 @@ static __attribute__((noinline)) void *map_put_slow(OcMap **slot, const void *ke
             oc_destroy(old, vt);
             if (vt->size) memcpy(old, tmp, (size_t)vt->size);
             if (tmp != stack_tmp) oc_free(tmp);
-        } else if (vt->size) memcpy(old, val, (size_t)vt->size);
+        } else if (vt->size && old != val) memmove(old, val, (size_t)vt->size);
         return old;
     }
     if (m->count + m->tombs >= m->cap / 2) {
@@ -2095,7 +2123,7 @@ static __attribute__((always_inline)) void *map_put(OcMap **slot, const void *ke
             char *old = m->vals + ci * vt->size;
             if (!replace) return old;
             if (!owned(vt)) {
-                if (vt->size) memcpy(old, val, (size_t)vt->size);
+                if (vt->size && old != val) memmove(old, val, (size_t)vt->size);
                 return old;
             }
         }
