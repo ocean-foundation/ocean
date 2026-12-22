@@ -58,8 +58,9 @@ def build_matrix(*, use_selfhost_runner=False):
         entry = dict(target, packages=" ".join(packages), toolchain=profile.get("toolchain", ""))
         if use_selfhost_runner and entry.get("selfhost_runner"):
             entry["runner"] = entry["selfhost_runner"]
-            entry.pop("image", None)
-            entry["native_selfhost"] = True
+            if entry.get("selfhost_native", True):
+                entry.pop("image", None)
+                entry["native_selfhost"] = True
         matrix.append(entry)
     return {"include": matrix}
 
