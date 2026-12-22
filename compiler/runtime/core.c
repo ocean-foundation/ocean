@@ -1265,9 +1265,14 @@ int64_t oc_any_equal(const OcType *ta, const void *da, const OcType *tb, const v
 struct OcMap {
     int64_t count, cap, tombs;
     const OcType *kt, *vt;
+    uint8_t *ctrl;      /* 0 empty, 1 tombstone, 0x80|(h>>57) occupied */
     uint64_t *hashes;   /* 0 empty, 1 tombstone, else hash|2 */
     char *keys, *vals;
+    uint64_t ver;
 };
+typedef struct { const OcMap *m; uint64_t ver; int64_t idx; } OcMapCache;
+static uint64_t oc_map_ver_gen;
+static __thread OcMapCache oc_map_tls;
 static void destroy_boxed(const OcType *t, void *data);
 /* Release everything owned by the value stored at slot (slot itself stays). */
 void oc_destroy(void *slot, const OcType *t) {
@@ -1287,7 +1292,7 @@ void oc_destroy(void *slot, const OcType *t) {
             oc_destroy(m->keys + i * m->kt->size, m->kt);
             oc_destroy(m->vals + i * m->vt->size, m->vt);
         }
-        oc_free(m->hashes); oc_free(m->keys); oc_free(m->vals); oc_free(m);
+        oc_free(m->ctrl); oc_free(m->hashes); oc_free(m->keys); oc_free(m->vals); oc_free(m);
         break;
     }
     case K_ARRAY: {
@@ -1763,6 +1768,20 @@ void *oc_arr_to_block(OcArr *a, const OcType *elem) {
 /* Home bucket for a stored hash. Bit 1 is always set (key_hash), so the
  * index comes from the bits above it; otherwise only half the buckets
  * could ever be a key's starting point. */
+static inline uint8_t map_tag(uint64_t h) { return (uint8_t)(0x80U | ((h >> 57) & 0x7fU)); }
+static inline int map_key_eq_fast(const OcMap *m, int64_t i, const void *key, const OcType *kt) {
+    if (kt->kind == K_STRING) {
+        const OcArr *ka = *(OcArr *const *)key;
+        const OcArr *kb = ((OcArr *const *)m->keys)[i];
+        if (ka == kb) return 1;
+        int64_t la = alen(ka);
+        return la == alen(kb) && (!la || !memcmp(ka->data, kb->data, (size_t)la));
+    }
+    if (kt->kind == K_INT && kt->size == 8 && kt->bits == 64) {
+        return ((const uint64_t *)m->keys)[i] == *(const uint64_t *)key;
+    }
+    return (int)oc_equal(m->keys + i * kt->size, key, kt);
+}
 static int64_t map_home(uint64_t h, int64_t cap) { return (int64_t)((h >> 2) & (uint64_t)(cap - 1)); }
 static int64_t map_find_slot(const OcMap *m, const void *key, uint64_t h, int64_t *ins_slot) {
     if (!m || !m->cap) {
@@ -1772,20 +1791,21 @@ static int64_t map_find_slot(const OcMap *m, const void *key, uint64_t h, int64_
     int64_t mask = m->cap - 1, i = map_home(h, m->cap);
     int64_t tomb = -1;
     const OcType *kt = m->kt;
-    const uint64_t *hashes = m->hashes;
+    const uint8_t *ctrl = m->ctrl;
+    uint8_t tag = map_tag(h);
     if (kt->kind == K_STRING) {
         OcArr *const *keys = (OcArr *const *)m->keys;
         const OcArr *ka = *(OcArr *const *)key;
         int64_t la = alen(ka);
         for (;;) {
-            uint64_t s = hashes[i];
-            if (s == 0) {
+            uint8_t c = ctrl[i];
+            if (c == 0) {
                 if (ins_slot) *ins_slot = tomb >= 0 ? tomb : i;
                 return -1;
             }
-            if (s == 1) {
+            if (c == 1) {
                 if (tomb < 0) tomb = i;
-            } else if (s == h) {
+            } else if (c == tag) {
                 const OcArr *kb = keys[i];
                 if (ka == kb || (la == alen(kb) && (!la || !memcmp(ka->data, kb->data, (size_t)la)))) return i;
             }
@@ -1796,29 +1816,30 @@ static int64_t map_find_slot(const OcMap *m, const void *key, uint64_t h, int64_
         const uint64_t *keys = (const uint64_t *)m->keys;
         uint64_t kv = *(const uint64_t *)key;
         for (;;) {
-            uint64_t s = hashes[i];
-            if (s == 0) {
+            uint8_t c = ctrl[i];
+            if (c == 0) {
                 if (ins_slot) *ins_slot = tomb >= 0 ? tomb : i;
                 return -1;
             }
-            if (s == 1) {
+            if (c == 1) {
                 if (tomb < 0) tomb = i;
-            } else if (s == h && keys[i] == kv) {
+            } else if (c == tag && keys[i] == kv) {
                 return i;
             }
             i = (i + 1) & mask;
         }
     }
     int64_t ks = kt->size;
+    const uint64_t *hashes = m->hashes;
     for (;;) {
-        uint64_t s = hashes[i];
-        if (s == 0) {
+        uint8_t c = ctrl[i];
+        if (c == 0) {
             if (ins_slot) *ins_slot = tomb >= 0 ? tomb : i;
             return -1;
         }
-        if (s == 1) {
+        if (c == 1) {
             if (tomb < 0) tomb = i;
-        } else if (s == h && oc_equal(m->keys + i * ks, key, kt)) {
+        } else if (c == tag && hashes[i] == h && oc_equal(m->keys + i * ks, key, kt)) {
             return i;
         }
         i = (i + 1) & mask;
@@ -1838,36 +1859,58 @@ static uint64_t key_hash(const OcType *kt, const void *key) {
     return oc_hash(key, kt) | 2ULL;
 }
 static void map_grow(OcMap *m) {
-    int64_t old = m->cap; uint64_t *oh = m->hashes; char *ok = m->keys, *ov = m->vals;
+    int64_t old = m->cap; uint8_t *oc = m->ctrl; uint64_t *oh = m->hashes; char *ok = m->keys, *ov = m->vals;
     /* Rebuild in place only when clearing tombstones leaves room for churn. */
     int64_t cap = old ? ((m->count + 1) <= old / 4 ? old : checked_i64_mul(old, 2)) : 8;
     while ((m->count + 1) > cap / 2) cap = checked_i64_mul(cap, 2);
     int64_t ks = m->kt->size ? m->kt->size : 1;
     int64_t vs = m->vt->size ? m->vt->size : 1;
     m->cap = cap; m->tombs = 0;
+    m->ver = __atomic_fetch_add(&oc_map_ver_gen, 1, __ATOMIC_RELAXED) + 1;
+    m->ctrl = oc_alloc(cap);
     m->hashes = oc_alloc(checked_i64_mul(cap, 8));
     m->keys = oc_alloc_aligned(checked_i64_mul(cap, ks), m->kt ? m->kt->align : 16);
     m->vals = oc_alloc_aligned(checked_i64_mul(cap, vs), m->vt ? m->vt->align : 16);
     for (int64_t i = 0; i < old; i++) {
         if (oh[i] < 2) continue;
         int64_t j = map_home(oh[i], cap);
-        while (m->hashes[j]) j = (j + 1) & (cap - 1);
+        while (m->ctrl[j]) j = (j + 1) & (cap - 1);
+        m->ctrl[j] = map_tag(oh[i]);
         m->hashes[j] = oh[i];
         if (m->kt->size) memcpy(m->keys + j * m->kt->size, ok + i * m->kt->size, (size_t)m->kt->size);
         if (m->vt->size) memcpy(m->vals + j * m->vt->size, ov + i * m->vt->size, (size_t)m->vt->size);
     }
-    oc_free(oh); oc_free(ok); oc_free(ov);
+    oc_free(oc); oc_free(oh); oc_free(ok); oc_free(ov);
 }
 /* Returns the value slot for key, or NULL when absent. */
 void *oc_map_get(OcMap *m, const void *key, const OcType *kt) {
     if (!m) return NULL;
     int64_t i = map_find(m, key, key_hash(kt, key));
-    return i < 0 ? NULL : m->vals + i * m->vt->size;
+    if (i < 0) return NULL;
+    oc_map_tls.m = m;
+    oc_map_tls.ver = m->ver;
+    oc_map_tls.idx = i;
+    return m->vals + i * m->vt->size;
 }
 /* Insert (or replace when replace != 0) and return the value slot directly. */
 static void *map_put(OcMap **slot, const void *key, const void *val, const OcType *kt, const OcType *vt, int replace) {
     OcMap *m = *slot;
-    if (!m) { m = oc_alloc(sizeof(OcMap)); m->kt = kt; m->vt = vt; *slot = m; }
+    if (!m) {
+        m = oc_alloc(sizeof(OcMap));
+        m->kt = kt; m->vt = vt;
+        m->ver = __atomic_fetch_add(&oc_map_ver_gen, 1, __ATOMIC_RELAXED) + 1;
+        *slot = m;
+    } else if (m->count && oc_map_tls.m == m && oc_map_tls.ver == m->ver) {
+        int64_t ci = oc_map_tls.idx;
+        if (ci >= 0 && ci < m->cap && m->ctrl[ci] >= 0x80 && map_key_eq_fast(m, ci, key, kt)) {
+            char *old = m->vals + ci * vt->size;
+            if (!replace) return old;
+            if (!owned(vt)) {
+                if (vt->size) memcpy(old, val, (size_t)vt->size);
+                return old;
+            }
+        }
+    }
     uint64_t h = key_hash(kt, key);
     int64_t j = -1;
     int64_t i = m->count ? map_find_slot(m, key, h, &j) : -1;
@@ -1883,23 +1926,26 @@ static void *map_put(OcMap **slot, const void *key, const void *val, const OcTyp
             oc_destroy(old, vt);
             if (vt->size) memcpy(old, tmp, (size_t)vt->size);
             if (tmp != stack_tmp) oc_free(tmp);
-        } else oc_copy(old, val, vt);
+        } else if (vt->size) memcpy(old, val, (size_t)vt->size);
         return old;
     }
     if (m->count + m->tombs >= m->cap / 2) {
         map_grow(m); /* at most half full */
         j = map_home(h, m->cap);
-        while (m->hashes[j] >= 2) j = (j + 1) & (m->cap - 1);
+        while (m->ctrl[j] >= 0x80) j = (j + 1) & (m->cap - 1);
     } else if (j < 0) {
         j = map_home(h, m->cap);
-        while (m->hashes[j] >= 2) j = (j + 1) & (m->cap - 1);
+        while (m->ctrl[j] >= 0x80) j = (j + 1) & (m->cap - 1);
     }
-    if (m->hashes[j] == 1) m->tombs--;
+    if (m->ctrl[j] == 1) m->tombs--;
+    m->ctrl[j] = map_tag(h);
     m->hashes[j] = h;
     oc_copy(m->keys + j * kt->size, key, kt);
     char *vslot = m->vals + j * vt->size;
-    if (val) oc_copy(vslot, val, vt);
-    else oc_zero(vslot, vt);
+    if (val) {
+        if (owned(vt)) oc_copy(vslot, val, vt);
+        else if (vt->size) memcpy(vslot, val, (size_t)vt->size);
+    } else oc_zero(vslot, vt);
     m->count++;
     return vslot;
 }
@@ -1916,7 +1962,8 @@ void oc_map_delete(OcMap **slot, const void *key, const OcType *kt) {
     if (!m) return;
     int64_t i = map_find(m, key, key_hash(kt, key));
     if (i < 0) return;
-    m->hashes[i] = 1; m->tombs++; m->count--;
+    m->ctrl[i] = 1; m->hashes[i] = 1; m->tombs++; m->count--;
+    m->ver = __atomic_fetch_add(&oc_map_ver_gen, 1, __ATOMIC_RELAXED) + 1;
     oc_destroy(m->keys + i * m->kt->size, m->kt);
     oc_destroy(m->vals + i * m->vt->size, m->vt);
     memset(m->keys + i * m->kt->size, 0, (size_t)m->kt->size);
