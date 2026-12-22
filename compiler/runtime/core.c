@@ -107,7 +107,7 @@ static void report_allocs(void) {
         (long long)__atomic_load_n(&alloc_count, __ATOMIC_RELAXED),
         (long long)__atomic_load_n(&alloc_total, __ATOMIC_RELAXED));
 }
-static __attribute__((noinline, cold)) void record_alloc_stat_slow(int64_t n) {
+static __attribute__((noinline, cold)) void init_alloc_stats(void) {
     if (__atomic_load_n(&alloc_stats, __ATOMIC_RELAXED) < 0) {
         int enabled = getenv("OC_ALLOC_STATS") != NULL;
         int expected = -1;
@@ -115,6 +115,9 @@ static __attribute__((noinline, cold)) void record_alloc_stat_slow(int64_t n) {
             atexit(report_allocs);
         }
     }
+}
+static __attribute__((noinline, cold)) void record_alloc_stat_slow(int64_t n) {
+    init_alloc_stats();
     if (__atomic_load_n(&alloc_stats, __ATOMIC_RELAXED) > 0) {
         __atomic_fetch_add(&alloc_count, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&alloc_total, n, __ATOMIC_RELAXED);
@@ -245,7 +248,7 @@ static void *oc_alloc_aligned_size(size_t n, int64_t align) {
 static __attribute__((always_inline)) int alloc_stats_disabled(void) {
     int s = __atomic_load_n(&alloc_stats, __ATOMIC_RELAXED);
     if (__builtin_expect(s < 0, 0)) {
-        record_alloc_stat_slow(0);
+        init_alloc_stats();
         s = __atomic_load_n(&alloc_stats, __ATOMIC_RELAXED);
     }
     return s == 0;
