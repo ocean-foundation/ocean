@@ -4,7 +4,7 @@
 Ocean's core design principle is a contract between the programmer and the compiler: use the built-in datatypes, (strings, dynamic arrays, etc.) and you won't leak memory.
 However, the compiler gives the programmer full control and if the programmer takes full control and uses unsafe constructs (like raw heap pointers) then memory safety is on them.
 
-Because of this, Ocean gives you the control and speed of C with the syntax, tooling, and builtins of a modern language.
+Because of this, Ocean gives you the control and speed of C with the syntax, tooling, and builtins of a modern language. See [BENCHMARKS.md](BENCHMARKS.md) for cross-language benchmarks against C, C++, and Rust.
 
 Learn more at [ocean-lang.dev](https://ocean-lang.dev) and learn about how to contribute at [ocean-lang.dev/docs/contribute/compiler/](https://ocean-lang.dev/docs/contribute/compiler/).
 
