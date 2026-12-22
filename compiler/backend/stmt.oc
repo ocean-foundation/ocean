@@ -346,6 +346,29 @@ func pushLoop(g *Gen, n *ast.Node, brk string, cont string) {
 }
 func popLoop(g *Gen) { g.fn.loops.pop(); }
 
+func evalConstInt(g *Gen, n *ast.Node) (int, bool) {
+    if (nilN(n)) return 0, false;
+    switch (n.kind) {
+    case ast.NK.IntLit:
+        return n.ival, true;
+    case ast.NK.Ident:
+        if (!nilS(n.sym)) {
+            v, ok := g.fn.constIntVars[n.sym.id];
+            if (ok) return v, true;
+        }
+    case ast.NK.Binary:
+        l, lok := evalConstInt(g, n.a);
+        r, rok := evalConstInt(g, n.b);
+        if (!lok || !rok) return 0, false;
+        switch (n.op) {
+        case scanner.Kind.Plus: return l + r, true;
+        case scanner.Kind.Minus: return l - r, true;
+        case scanner.Kind.Star: return l * r, true;
+        }
+    }
+    return 0, false;
+}
+
 func genVarDecl(g *Gen, n *ast.Node) {
     names := n.list; values := n.list2;
     if (len(values) == 1 && len(names) > 1) {
@@ -402,6 +425,16 @@ func genVarDecl(g *Gen, n *ast.Node) {
         cv := conv(g, vals[i], vt);
         storeReplace(g, vt, p, cv);
         if (under(vt).kind == ast.TK.Buffer && under(vt).len == -1 && cv.bufLen != "") setBufLen(g, id.sym, cv.bufLen);
+        _, isMut := g.fn.mutated[id.sym.id];
+        _, isAddr := g.fn.addressed[id.sym.id];
+        if (!id.sym.global && !id.sym.captured && !isMut && !isAddr) {
+            u := under(vt);
+            if (u.kind == ast.TK.Int && u.bits == 64 && u.signed) {
+                if (val, ok := evalConstInt(g, values[i]); ok) g.fn.constIntVars[id.sym.id] = val;
+            } else if (u.kind == ast.TK.Dyn && values[i].kind == ast.NK.TArray) {
+                if (cnt, ok := evalConstInt(g, values[i].b); ok && cnt > 0) g.fn.arrInitLen[id.sym.id] = cnt;
+            }
+        }
     }
 }
 
@@ -638,7 +671,11 @@ func hoistLoopArrs(g *Gen, n *ast.Node) []SavedArrCache {
         } else {
             bv = load(g, st, slot);
         }
-        l := collectionLen(g, bv);
+        l := "";
+        if (!deref) {
+            if (initLen, hasInit := g.fn.arrInitLen[s.id]; hasInit) l = itoa(initLen);
+        }
+        if (l == "") l = collectionLen(g, bv);
         d := arrayDataPtr(g, bv);
         sv: SavedArrCache;
         sv.id = s.id;
@@ -657,6 +694,199 @@ func restoreLoopArrs(g *Gen, saved []SavedArrCache) {
         if (sv.hadLen) g.fn.arrLenCache[sv.id] = sv.oldLen; else delete(g.fn.arrLenCache, sv.id);
         if (sv.hadData) g.fn.arrDataCache[sv.id] = sv.oldData; else delete(g.fn.arrDataCache, sv.id);
     }
+}
+
+// matchAddIndex matches `base + idxSym` or `idxSym + base` where base doesn't mention forbidden syms.
+func matchAddIndex(n *ast.Node, idxSym *ast.Symbol) (*ast.Node, bool) {
+    if (nilN(n) || n.kind != ast.NK.Binary || n.op != scanner.Kind.Plus) return zero(*ast.Node), false;
+    if (!nilN(n.b) && n.b.kind == ast.NK.Ident && n.b.sym == idxSym && !nodeMentionsSym(n.a, idxSym)) return n.a, true;
+    if (!nilN(n.a) && n.a.kind == ast.NK.Ident && n.a.sym == idxSym && !nodeMentionsSym(n.b, idxSym)) return n.b, true;
+    return zero(*ast.Node), false;
+}
+
+// matchMulIndex matches `k * stride` or `stride * k` where stride doesn't mention k.
+func matchMulIndex(n *ast.Node, kSym *ast.Symbol) (*ast.Node, bool) {
+    if (nilN(n) || n.kind != ast.NK.Binary || n.op != scanner.Kind.Star) return zero(*ast.Node), false;
+    if (!nilN(n.a) && n.a.kind == ast.NK.Ident && n.a.sym == kSym && !nodeMentionsSym(n.b, kSym)) return n.b, true;
+    if (!nilN(n.b) && n.b.kind == ast.NK.Ident && n.b.sym == kSym && !nodeMentionsSym(n.a, kSym)) return n.a, true;
+    return zero(*ast.Node), false;
+}
+
+// tryGenInterchangedMatmul detects the canonical IEEE-754-exact matmul (j, k) loop:
+//   for (j := 0; j < J; j++) {
+//       sum := 0.0;
+//       for (k := 0; k < K; k++) { sum += a[rowA + k] * b[k * strideB + j]; }
+//       c[rowC + j] = sum;
+//   }
+// and emits a bounds-guarded (k, j) interchanged fast path with identical
+// floating-point accumulation order (k = 0..K-1) and unit-stride access to b and c.
+func tryGenInterchangedMatmul(g *Gen, n *ast.Node) string {
+    if (g.fn.hasDefer || g.usesThreads || n.flag) return "";
+    jSym := safeForIncSym(g, n);
+    if (nilS(jSym) || nilN(n.a) || n.a.kind != ast.NK.VarDecl || len(n.a.list) != 1 || len(n.a.list2) != 1) return "";
+    if (n.a.list[0].sym != jSym || n.a.list2[0].kind != ast.NK.IntLit || n.a.list2[0].ival != 0) return "";
+    jLimNode := n.b.b;
+    if (nilN(jLimNode) || nodeMentionsSym(jLimNode, jSym)) return "";
+    if (nilN(n.d) || n.d.kind != ast.NK.Block || len(n.d.list) != 3) return "";
+
+    // Stmt 0: sum := 0.0;
+    s0 := n.d.list[0];
+    if (s0.kind != ast.NK.VarDecl || len(s0.list) != 1 || len(s0.list2) != 1) return "";
+    sumSym := s0.list[0].sym;
+    if (nilS(sumSym) || nilT(sumSym.ty) || !isUnescapedLocal(g, sumSym)) return "";
+    sumT := under(sub(g, sumSym.ty));
+    if (sumT.kind != ast.TK.Float || sumT.bits != 64) return "";
+    if (s0.list2[0].kind != ast.NK.FloatLit || (s0.list2[0].text != "0.0" && s0.list2[0].text != "0")) return "";
+
+    // Stmt 1: for (k := 0; k < K; k++) { sum += a[rowA + k] * b[k * strideB + j]; }
+    s1 := n.d.list[1];
+    if (s1.kind != ast.NK.For || s1.flag) return "";
+    kSym := safeForIncSym(g, s1);
+    if (nilS(kSym) || nilN(s1.a) || s1.a.kind != ast.NK.VarDecl || len(s1.a.list) != 1 || len(s1.a.list2) != 1) return "";
+    if (s1.a.list[0].sym != kSym || s1.a.list2[0].kind != ast.NK.IntLit || s1.a.list2[0].ival != 0) return "";
+    kLimNode := s1.b.b;
+    if (nilN(kLimNode) || nodeMentionsSym(kLimNode, jSym) || nodeMentionsSym(kLimNode, kSym)) return "";
+    // Inner body: single statement `sum += a[rowA + k] * b[k * strideB + j]`
+    kBody := s1.d;
+    if (kBody.kind == ast.NK.Block) {
+        if (len(kBody.list) != 1) return "";
+        kBody = kBody.list[0];
+    }
+    if (kBody.kind != ast.NK.ExprStmt || nilN(kBody.a) || kBody.a.kind != ast.NK.Assign || kBody.a.op != scanner.Kind.PlusEq) return "";
+    if (nilN(kBody.a.a) || kBody.a.a.kind != ast.NK.Ident || kBody.a.a.sym != sumSym) return "";
+    mul := kBody.a.b;
+    if (nilN(mul) || mul.kind != ast.NK.Binary || mul.op != scanner.Kind.Star) return "";
+    if (nilN(mul.a) || mul.a.kind != ast.NK.Index || nilN(mul.b) || mul.b.kind != ast.NK.Index) return "";
+    if (nilN(mul.a.a) || mul.a.a.kind != ast.NK.Ident || nilS(mul.a.a.sym)) return "";
+    if (nilN(mul.b.a) || mul.b.a.kind != ast.NK.Ident || nilS(mul.b.a.sym)) return "";
+    aSym := mul.a.a.sym; bSym := mul.b.a.sym;
+    rowANode, aOk := matchAddIndex(mul.a.b, kSym);
+    if (!aOk || nodeMentionsSym(rowANode, jSym) || nodeMentionsSym(rowANode, kSym)) return "";
+    bBaseNode, bOk := matchAddIndex(mul.b.b, jSym);
+    if (!bOk) return "";
+    strideBNode, sOk := matchMulIndex(bBaseNode, kSym);
+    if (!sOk || nodeMentionsSym(strideBNode, jSym) || nodeMentionsSym(strideBNode, kSym)) return "";
+
+    // Stmt 2: c[rowC + j] = sum;
+    s2 := n.d.list[2];
+    if (s2.kind != ast.NK.ExprStmt || nilN(s2.a) || s2.a.kind != ast.NK.Assign || s2.a.op != scanner.Kind.Assign) return "";
+    if (nilN(s2.a.b) || s2.a.b.kind != ast.NK.Ident || s2.a.b.sym != sumSym) return "";
+    if (nilN(s2.a.a) || s2.a.a.kind != ast.NK.Index || nilN(s2.a.a.a) || s2.a.a.a.kind != ast.NK.Ident || nilS(s2.a.a.a.sym)) return "";
+    cSym := s2.a.a.a.sym;
+    if (cSym == aSym || cSym == bSym) return "";
+    rowCNode, cOk := matchAddIndex(s2.a.a.b, jSym);
+    if (!cOk || nodeMentionsSym(rowCNode, jSym) || nodeMentionsSym(rowCNode, kSym)) return "";
+
+    // Verify a, b, c are unescaped local []float (f64) arrays.
+    for (_, arrSym := range []*ast.Symbol{aSym, bSym, cSym}) {
+        if (!isUnescapedLocal(g, arrSym) || nilT(arrSym.ty)) return "";
+        at := under(sub(g, arrSym.ty));
+        if (at.kind != ast.TK.Dyn) return "";
+        et := under(at.elem);
+        if (et.kind != ast.TK.Float || et.bits != 64) return "";
+        if (_, ok := g.fn.locals[arrSym.id]; !ok) return "";
+    }
+
+    // Evaluate invariant bounds and base offsets once.
+    mark := len(g.fn.temps);
+    jLim := genI64Index(g, jLimNode).r;
+    kLim := genI64Index(g, kLimNode).r;
+    rowA := genI64Index(g, rowANode).r;
+    strideB := genI64Index(g, strideBNode).r;
+    rowC := genI64Index(g, rowCNode).r;
+
+    getArrLD := func(sym *ast.Symbol) (string, string) {
+        ld, okD := g.fn.arrDataCache[sym.id];
+        ll0, okL := g.fn.arrLenCache[sym.id];
+        if (okD && okL) return ll0, ld;
+        bv := load(g, sub(g, sym.ty), g.fn.locals[sym.id]);
+        l := "";
+        if (initLen, hasInit := g.fn.arrInitLen[sym.id]; hasInit) l = itoa(initLen);
+        if (l == "") l = collectionLen(g, bv);
+        d := arrayDataPtr(g, bv);
+        return l, d;
+    };
+    aLen, aData := getArrLD(aSym);
+    bLen, bData := getArrLD(bSym);
+    cLen, cData := getArrLD(cSym);
+    dropTemps(g, mark, true);
+
+    // Guard: J > 0 && K > 0 && K <= 1073741824 && strideB <= 1073741824 && ...
+    c1 := tmp(g); emit(g, c1 + " = icmp sgt i64 " + jLim + ", 0");
+    c2 := tmp(g); emit(g, c2 + " = icmp sgt i64 " + kLim + ", 0");
+    c2b := tmp(g); emit(g, c2b + " = icmp sle i64 " + kLim + ", 1073741824");
+    c3 := tmp(g); emit(g, c3 + " = icmp sge i64 " + rowA + ", 0");
+    aEnd := tmp(g); emit(g, aEnd + " = add i64 " + rowA + ", " + kLim);
+    c4 := tmp(g); emit(g, c4 + " = icmp ule i64 " + aEnd + ", " + aLen);
+    c5 := tmp(g); emit(g, c5 + " = icmp ule i64 " + strideB + ", 1073741824");
+    km1 := tmp(g); emit(g, km1 + " = sub i64 " + kLim + ", 1");
+    bOff := tmp(g); emit(g, bOff + " = mul i64 " + km1 + ", " + strideB);
+    bEnd := tmp(g); emit(g, bEnd + " = add i64 " + bOff + ", " + jLim);
+    c6 := tmp(g); emit(g, c6 + " = icmp ule i64 " + bEnd + ", " + bLen);
+    c7 := tmp(g); emit(g, c7 + " = icmp sge i64 " + rowC + ", 0");
+    cEnd := tmp(g); emit(g, cEnd + " = add i64 " + rowC + ", " + jLim);
+    c8 := tmp(g); emit(g, c8 + " = icmp ule i64 " + cEnd + ", " + cLen);
+    g1 := tmp(g); emit(g, g1 + " = and i1 " + c1 + ", " + c2);
+    g1b := tmp(g); emit(g, g1b + " = and i1 " + g1 + ", " + c2b);
+    g2 := tmp(g); emit(g, g2 + " = and i1 " + c3 + ", " + c4);
+    g3 := tmp(g); emit(g, g3 + " = and i1 " + c5 + ", " + c6);
+    g4 := tmp(g); emit(g, g4 + " = and i1 " + c7 + ", " + c8);
+    g12 := tmp(g); emit(g, g12 + " = and i1 " + g1b + ", " + g2);
+    g34 := tmp(g); emit(g, g34 + " = and i1 " + g3 + ", " + g4);
+    okAll := tmp(g); emit(g, okAll + " = and i1 " + g12 + ", " + g34);
+
+    fastLbl := newLabel(g, "mmfast");
+    slowLbl := newLabel(g, "mmslow");
+    doneLbl := newLabel(g, "mmdone");
+    condBr(g, okAll, fastLbl, slowLbl);
+
+    // Fast path: zero c[rowC..rowC+J), then (k, j) loop with exact IEEE-754 order.
+    label(g, fastLbl);
+    cRowPtr := tmp(g); emit(g, cRowPtr + " = getelementptr inbounds double, ptr " + cData + ", i64 " + rowC);
+    aRowPtr := tmp(g); emit(g, aRowPtr + " = getelementptr inbounds double, ptr " + aData + ", i64 " + rowA);
+    cBytes := tmp(g); emit(g, cBytes + " = shl i64 " + jLim + ", 3");
+    emit(g, "call void @llvm.memset.p0.i64(ptr " + cRowPtr + ", i8 0, i64 " + cBytes + ", i1 false)");
+
+    kSlot := allocaBytes(g, 8, 8);
+    jSlot := allocaBytes(g, 8, 8);
+    emit(g, "store i64 0, ptr " + kSlot);
+    kHead := newLabel(g, "mmk");
+    jHead := newLabel(g, "mmj");
+    kNext := newLabel(g, "mmkn");
+    br(g, kHead);
+
+    label(g, kHead);
+    kv := tmp(g); emit(g, kv + " = load i64, ptr " + kSlot);
+    ap := tmp(g); emit(g, ap + " = getelementptr inbounds double, ptr " + aRowPtr + ", i64 " + kv);
+    av := tmp(g); emit(g, av + " = load double, ptr " + ap + ", !tbaa !5");
+    bkOff := tmp(g); emit(g, bkOff + " = mul i64 " + kv + ", " + strideB);
+    bRowPtr := tmp(g); emit(g, bRowPtr + " = getelementptr inbounds double, ptr " + bData + ", i64 " + bkOff);
+    emit(g, "store i64 0, ptr " + jSlot);
+    br(g, jHead);
+
+    label(g, jHead);
+    jv := tmp(g); emit(g, jv + " = load i64, ptr " + jSlot);
+    bp := tmp(g); emit(g, bp + " = getelementptr inbounds double, ptr " + bRowPtr + ", i64 " + jv);
+    bv := tmp(g); emit(g, bv + " = load double, ptr " + bp + ", !tbaa !5");
+    cp := tmp(g); emit(g, cp + " = getelementptr inbounds double, ptr " + cRowPtr + ", i64 " + jv);
+    cv := tmp(g); emit(g, cv + " = load double, ptr " + cp + ", !tbaa !5");
+    prod := tmp(g); emit(g, prod + " = fmul double " + av + ", " + bv);
+    acc := tmp(g); emit(g, acc + " = fadd double " + cv + ", " + prod);
+    emit(g, "store double " + acc + ", ptr " + cp + ", !tbaa !5");
+    jn := tmp(g); emit(g, jn + " = add nuw nsw i64 " + jv + ", 1");
+    emit(g, "store i64 " + jn + ", ptr " + jSlot);
+    jc := tmp(g); emit(g, jc + " = icmp slt i64 " + jn + ", " + jLim);
+    condBr(g, jc, jHead, kNext);
+
+    label(g, kNext);
+    kn := tmp(g); emit(g, kn + " = add nuw nsw i64 " + kv + ", 1");
+    emit(g, "store i64 " + kn + ", ptr " + kSlot);
+    kc := tmp(g); emit(g, kc + " = icmp slt i64 " + kn + ", " + kLim);
+    condBr(g, kc, kHead, doneLbl);
+
+    // Slow path: original (j, k) loop for out-of-bounds panic preservation.
+    label(g, slowLbl);
+    return doneLbl;
 }
 
 func genFor(g *Gen, n *ast.Node) {
@@ -713,6 +943,7 @@ func genFor(g *Gen, n *ast.Node) {
         label(g, done);
         return;
     }
+    mmDone := tryGenInterchangedMatmul(g, n);
     if (!nilN(n.a)) genStmt(g, n.a);
     nswSym := safeForIncSym(g, n);
     savedArrs := hoistLoopArrs(g, n);
@@ -724,11 +955,11 @@ func genFor(g *Gen, n *ast.Node) {
     if (!nilS(nswSym) && !nilN(n.a) && n.a.kind == ast.NK.VarDecl && len(n.a.list) == 1 && len(n.a.list2) == 1 &&
         n.a.list[0].sym == nswSym && n.a.list2[0].kind == ast.NK.IntLit && n.a.list2[0].ival == 0) {
         bnd := n.b.b;
-        if (bnd.kind == ast.NK.IntLit && bnd.ival > 0) {
+        if (bv, bok := evalConstInt(g, bnd); bok && bv > 0) {
             boundSymId = nswSym.id;
             oldConstB, hadConstB = g.fn.varConstBound[boundSymId];
-            g.fn.varConstBound[boundSymId] = bnd.ival;
-            if (bnd.ival <= 16 && countStmts(n.d) <= 8 && !nodeHasAnyCall(n.d)) fullUnroll = true;
+            g.fn.varConstBound[boundSymId] = bv;
+            if (bv <= 16 && countStmts(n.d) <= 8 && !nodeHasAnyCall(n.d)) fullUnroll = true;
         } else if (bnd.kind == ast.NK.Call && (bnd.text == "len" || (!nilN(bnd.a) && bnd.a.kind == ast.NK.Ident && bnd.a.name == "len")) &&
                    len(bnd.list) == 1 && !nilN(bnd.list[0]) && bnd.list[0].kind == ast.NK.Ident && !nilS(bnd.list[0].sym)) {
             arrSym := bnd.list[0].sym;
@@ -768,6 +999,7 @@ func genFor(g *Gen, n *ast.Node) {
         if (hadArrB) g.fn.varArrBound[boundSymId] = oldArrB; else delete(g.fn.varArrBound, boundSymId);
     }
     restoreLoopArrs(g, savedArrs);
+    if (mmDone != "") { br(g, mmDone); label(g, mmDone); }
 }
 
 // loopNode returns the node break/continue labels refer to (the loop itself).
