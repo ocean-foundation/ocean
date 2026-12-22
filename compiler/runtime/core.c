@@ -252,21 +252,36 @@ static int oc_slab_init_done;
 static void oc_slab_init_once(void) {
     if (__atomic_exchange_n(&oc_slab_init_done, 1, __ATOMIC_ACQ_REL) == 0) {
         void *p = mmap(NULL, OC_SLAB_CAP, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (p != MAP_FAILED) __atomic_store_n(&oc_slab_base, (char *)p, __ATOMIC_RELEASE);
+        if (p != MAP_FAILED) {
+#ifdef MADV_HUGEPAGE
+            madvise(p, OC_SLAB_CAP, MADV_HUGEPAGE);
+#endif
+            __atomic_store_n(&oc_slab_base, (char *)p, __ATOMIC_RELEASE);
+        }
     }
 }
+static __thread char *oc_tls_slab_cur;
+static __thread char *oc_tls_slab_end;
 static __attribute__((always_inline)) void *oc_slab_try_alloc(size_t sz, int64_t align) {
     if (sz > 128 || align > 8 || __atomic_load_n(&alloc_stats, __ATOMIC_RELAXED) > 0) return NULL;
+    size_t step = (sz + 7) & ~(size_t)7;
+    if (step == 0) step = 8;
+    char *cur = oc_tls_slab_cur;
+    if (__builtin_expect(cur + step <= oc_tls_slab_end, 1)) {
+        oc_tls_slab_cur = cur + step;
+        return cur;
+    }
     char *base = __atomic_load_n(&oc_slab_base, __ATOMIC_ACQUIRE);
     if (__builtin_expect(!base, 0)) {
         oc_slab_init_once();
         base = __atomic_load_n(&oc_slab_base, __ATOMIC_ACQUIRE);
         if (!base) return NULL;
     }
-    size_t step = (sz + 7) & ~(size_t)7;
-    if (step == 0) step = 8;
-    size_t off = __atomic_fetch_add(&oc_slab_off, step, __ATOMIC_RELAXED);
-    if (__builtin_expect(off + step <= OC_SLAB_CAP, 1)) {
+    size_t chunk = 65536;
+    size_t off = __atomic_fetch_add(&oc_slab_off, chunk, __ATOMIC_RELAXED);
+    if (__builtin_expect(off + chunk <= OC_SLAB_CAP, 1)) {
+        oc_tls_slab_cur = base + off + step;
+        oc_tls_slab_end = base + off + chunk;
         return base + off;
     }
     return NULL;
