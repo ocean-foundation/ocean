@@ -348,7 +348,8 @@ func tryGenMapUpsert(g *Gen, s0 *ast.Node, s1 *ast.Node, stmts []*ast.Node, next
         kLo := tmp(g); emit(g, kLo + " = load i64, ptr " + dataPtr + ", align 1");
         emit(g, valPtr + " = call ptr @oc_map_entry_str8(ptr " + mSlot + ", i64 " + kLo + ", i64 8, ptr " + desc(g, mt.key) + ", ptr " + desc(g, mt.elem) + ", ptr " + foundSlot + ")");
     } else {
-        kSlot := lvalueAddr(g, idx.b);
+        kVal := genAsBorrow(g, idx.b, mt.key);
+        kSlot := spill(g, kVal);
         emit(g, valPtr + " = call ptr @oc_map_entry(ptr " + mSlot + ", ptr " + kSlot + ", ptr " + desc(g, mt.key) + ", ptr " + desc(g, mt.elem) + ", ptr " + foundSlot + ")");
     }
     // Branchless counter-increment fast path: `if (ok) { m[k] = c + 1; } else { m[k] = 1; }`
@@ -681,7 +682,9 @@ func genStmt1(g *Gen, n *ast.Node) {
         if (!g.fn.terminated && g.fn.frame != "") setSite(g, n);
     case ast.NK.Defer: genDefer(g, n);
     case ast.NK.Labeled:
-        invalidateAllMutBounds(g);
+        clearCheckedIdx(g);
+        g.fn.varArrBound = zero(map[int]int);
+        g.fn.nonNegSafe = zero(map[int]bool);
         g.fn.arrLenVar = zero(map[int]int);
         g.fn.posLenArr = zero(map[int]bool);
         for (sid, _ := range g.fn.arrInitLen) {
@@ -1025,8 +1028,12 @@ func genIf(g *Gen, n *ast.Node) {
             br(g, yes);
         }
 
+        preArrB := copyIntMap(g.fn.varArrBound);
+        preNN := copyBoolMap(g.fn.nonNegSafe);
         label(g, yes);
         genStmt(g, n.c);
+        thenArrB := g.fn.varArrBound;
+        thenNN := g.fn.nonNegSafe;
         if (!g.fn.terminated) dropScope(g, len(g.fn.scopes) - 1);
         br(g, done);
 
@@ -1039,7 +1046,17 @@ func genIf(g *Gen, n *ast.Node) {
         if (len(g.fn.scopeBufs) > 0) g.fn.scopeBufs.pop();
         if (len(g.fn.scopeCells) > 0) g.fn.scopeCells.pop();
 
-        if (!nilN(n.d)) { label(g, no); genStmt(g, n.d); br(g, done); }
+        if (!nilN(n.d)) {
+            g.fn.varArrBound = copyIntMap(preArrB);
+            g.fn.nonNegSafe = copyBoolMap(preNN);
+            label(g, no); genStmt(g, n.d); br(g, done);
+            g.fn.varArrBound = intersectIntMap(thenArrB, g.fn.varArrBound);
+            g.fn.nonNegSafe = intersectBoolMap(thenNN, g.fn.nonNegSafe);
+        } else {
+            g.fn.varArrBound = intersectIntMap(preArrB, thenArrB);
+            g.fn.nonNegSafe = intersectBoolMap(preNN, thenNN);
+        }
+        clearCheckedIdx(g);
         label(g, done);
         return;
     }
@@ -1050,6 +1067,8 @@ func genIf(g *Gen, n *ast.Node) {
     condBr(g, c.r, yes, nilN(n.d) ? done : no);
     savedInBranch := g.fn.inBranchCond;
     g.fn.inBranchCond = true;
+    preArrBound := copyIntMap(g.fn.varArrBound);
+    preNonNeg := copyBoolMap(g.fn.nonNegSafe);
     label(g, yes);
     posArrId := 0;
     if (!nilN(n.b) && n.b.kind == ast.NK.Binary && n.b.op == scanner.Kind.Gt &&
@@ -1062,8 +1081,6 @@ func genIf(g *Gen, n *ast.Node) {
     // In `if (v < lenVar && ...) { ... }`, `v` is proven in bounds for `arr` inside the `then` arm
     // provided `v` is non-negative and `n.b` does not mutate `v` or `lenVar`.
     ifBoundSym := 0;
-    hadIfBound := false;
-    oldIfBound := 0;
     if (!nilN(n.b) && !nodeHasAnyWrite(n.b)) {
         cmp := n.b;
         if (cmp.kind == ast.NK.Binary && cmp.op == scanner.Kind.AndAnd && !nilN(cmp.a)) cmp = cmp.a;
@@ -1074,7 +1091,6 @@ func genIf(g *Gen, n *ast.Node) {
                 if (_, hoisted := g.fn.arrDataCache[aid]; hoisted) {
                     if (nn, isNN := g.fn.nonNegSafe[cmp.a.sym.id]; isNN && nn) {
                         ifBoundSym = cmp.a.sym.id;
-                        oldIfBound, hadIfBound = g.fn.varArrBound[ifBoundSym];
                         g.fn.varArrBound[ifBoundSym] = aid;
                     }
                 }
@@ -1083,12 +1099,23 @@ func genIf(g *Gen, n *ast.Node) {
     }
     genStmt(g, n.c);
     if (ifBoundSym != 0) {
-        if (hadIfBound) g.fn.varArrBound[ifBoundSym] = oldIfBound;
+        if (oldV, had := preArrBound[ifBoundSym]; had && !nodeAssignsSymId(n.c, ifBoundSym)) g.fn.varArrBound[ifBoundSym] = oldV;
         else delete(g.fn.varArrBound, ifBoundSym);
     }
     if (posArrId != 0) delete(g.fn.posLenArr, posArrId);
+    thenArrBound := g.fn.varArrBound;
+    thenNonNeg := g.fn.nonNegSafe;
     br(g, done);
-    if (!nilN(n.d)) { label(g, no); genStmt(g, n.d); br(g, done); }
+    if (!nilN(n.d)) {
+        g.fn.varArrBound = copyIntMap(preArrBound);
+        g.fn.nonNegSafe = copyBoolMap(preNonNeg);
+        label(g, no); genStmt(g, n.d); br(g, done);
+        g.fn.varArrBound = intersectIntMap(thenArrBound, g.fn.varArrBound);
+        g.fn.nonNegSafe = intersectBoolMap(thenNonNeg, g.fn.nonNegSafe);
+    } else {
+        g.fn.varArrBound = intersectIntMap(preArrBound, thenArrBound);
+        g.fn.nonNegSafe = intersectBoolMap(preNonNeg, thenNonNeg);
+    }
     g.fn.inBranchCond = savedInBranch;
     if (nodeHasAnyWrite(n.b) || nodeHasAnyWrite(n.c) || nodeHasAnyWrite(n.d)) clearCheckedIdx(g);
     label(g, done);
@@ -1747,6 +1774,8 @@ func nodeAssignsAnySym(n *ast.Node, syms map[int]bool) bool {
 // isSafeInBoundsAssigns checks that every write to `sid` (or any derived symbol in `safeSyms`/`nonNegSyms`)
 // in `body` preserves `0 <= sid < len(arrId)`.
 func isSafeInBoundsAssigns(g *Gen, body *ast.Node, sid int, arrId int) bool {
+    if (_, hoisted := g.fn.arrDataCache[arrId]; !hoisted) return false;
+    if (nodeHasGoto(body)) return false;
     if (!nodeAssignsSymId(body, sid)) return true;
     if (body.kind != ast.NK.Block) return false;
     safeSyms: map[int]bool;
@@ -1757,6 +1786,7 @@ func isSafeInBoundsAssigns(g *Gen, body *ast.Node, sid int, arrId int) bool {
         if (st.kind == ast.NK.VarDecl && len(st.list) == 1 && len(st.list2) == 1 && !nilS(st.list[0].sym)) {
             if (nodeAssignsAnySym(st.list2[0], nonNegSyms)) return false;
             vSym := st.list[0].sym;
+            if (!isI64Type(g, vSym.ty)) continue;
             rhs := st.list2[0];
             if (rhs.kind == ast.NK.Ident && !nilS(rhs.sym)) {
                 if (_, ok := safeSyms[rhs.sym.id]; ok) { safeSyms[vSym.id] = true; nonNegSyms[vSym.id] = true; continue; }
@@ -1809,20 +1839,25 @@ func isSafeInBoundsAssigns(g *Gen, body *ast.Node, sid int, arrId int) bool {
     return true;
 }
 
-func invalidateLoopVarBounds(g *Gen, body *ast.Node, skipSymId int) {
+func invalidateLoopVarBounds(g *Gen, loop *ast.Node, skipSymId int) {
     for (sid, aid := range g.fn.varArrBound) {
         if (sid == skipSymId) continue;
-        if (!isSafeInBoundsAssigns(g, body, sid, aid)) delete(g.fn.varArrBound, sid);
+        if (nodeAssignsSymId(loop.b, sid) || nodeAssignsSymId(loop.c, sid) || !isSafeInBoundsAssigns(g, loop.d, sid, aid)) {
+            delete(g.fn.varArrBound, sid);
+        }
     }
     for (sid, _ := range g.fn.nonNegSafe) {
         if (sid == skipSymId) continue;
-        if (nodeAssignsSymId(body, sid)) delete(g.fn.nonNegSafe, sid);
+        if (nodeAssignsSymId(loop.b, sid) || nodeAssignsSymId(loop.c, sid) || nodeAssignsSymId(loop.d, sid)) {
+            delete(g.fn.nonNegSafe, sid);
+        }
     }
 }
 
 func genFor(g *Gen, n *ast.Node) {
     invalidateLoopArrInitLens(g, n);
     if (n.flag3) {
+        invalidateAllMutBounds(g);
         decl := n.a;
         call := decl.list2[0];
         head := newLabel(g, "for"); matchLbl := newLabel(g, "formatch"); noLbl := newLabel(g, "forno");
@@ -1874,6 +1909,7 @@ func genFor(g *Gen, n *ast.Node) {
         label(g, post);
         br(g, head);
         label(g, done);
+        invalidateAllMutBounds(g);
         return;
     }
     if (tryGenSimdAccumLoop(g, n)) return;
@@ -1979,8 +2015,8 @@ func genFor(g *Gen, n *ast.Node) {
         _, isConstBnd := evalConstInt(g, n.b.b);
         if (!isConstInit && !isConstBnd) noUnroll = true;
     }
-    invalidateLoopVarBounds(g, n.d, boundSymId);
-    pe := tryPromoteLoopInvElem(g, n.d, disjointOuter, nswSym);
+    invalidateLoopVarBounds(g, n, boundSymId);
+    pe := tryPromoteLoopInvElem(g, n, disjointOuter, nswSym);
     head := newLabel(g, "for"); body := newLabel(g, "loop"); post := newLabel(g, "post"); done := newLabel(g, "endfor");
     if (n.flag) br(g, body); else br(g, head);
     label(g, head);
