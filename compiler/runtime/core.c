@@ -104,7 +104,7 @@ static void report_allocs(void) {
         (long long)__atomic_load_n(&alloc_count, __ATOMIC_RELAXED),
         (long long)__atomic_load_n(&alloc_total, __ATOMIC_RELAXED));
 }
-static void record_alloc_stat(int64_t n) {
+static __attribute__((noinline, cold)) void record_alloc_stat_slow(int64_t n) {
     if (__atomic_load_n(&alloc_stats, __ATOMIC_RELAXED) < 0) {
         int enabled = getenv("OC_ALLOC_STATS") != NULL;
         int expected = -1;
@@ -112,9 +112,14 @@ static void record_alloc_stat(int64_t n) {
             atexit(report_allocs);
         }
     }
-    if (__atomic_load_n(&alloc_stats, __ATOMIC_RELAXED)) {
+    if (__atomic_load_n(&alloc_stats, __ATOMIC_RELAXED) > 0) {
         __atomic_fetch_add(&alloc_count, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&alloc_total, n, __ATOMIC_RELAXED);
+    }
+}
+static inline void record_alloc_stat(int64_t n) {
+    if (__builtin_expect(__atomic_load_n(&alloc_stats, __ATOMIC_RELAXED) != 0, 0)) {
+        record_alloc_stat_slow(n);
     }
 }
 #ifdef _WIN32
@@ -204,6 +209,28 @@ void *oc_alloc_aligned(int64_t n, int64_t align) {
     return p;
 #endif
 }
+static void *oc_alloc_raw_aligned_size(size_t n, int64_t align) {
+    if (n > (size_t)INT64_MAX) __builtin_trap();
+    size_t sz = n == 0 ? 1 : n;
+    record_alloc_stat((int64_t)n);
+    if (align <= 16) {
+        void *p = malloc(sz);
+        if (!p) __builtin_trap();
+        return p;
+    }
+    size_t a = (size_t)align;
+    if (a < sizeof(void *)) a = sizeof(void *);
+#ifdef _WIN32
+    void *p = _aligned_malloc(sz, a);
+    if (!p) __builtin_trap();
+    win_al_add(p);
+    return p;
+#else
+    void *p = NULL;
+    if (posix_memalign(&p, a, sz) != 0 || !p) __builtin_trap();
+    return p;
+#endif
+}
 static void *oc_alloc_size(size_t n) {
     if (n > (size_t)INT64_MAX) __builtin_trap();
     return oc_alloc((int64_t)n);
@@ -245,6 +272,19 @@ static OcArr *arr_make_aligned(int64_t len, int64_t cap, int64_t es, int64_t ali
     a->align = align > 16 ? align : 16;
     return a;
 }
+static OcArr *arr_make_raw_aligned(int64_t len, int64_t cap, int64_t es, int64_t align) {
+    if (len < 0 || cap < 0 || es < 0) __builtin_trap();
+    size_t hdr = arr_hdr(align);
+    size_t payload = 0;
+    if (cap && es) payload = checked_mul(checked_i64_size(cap), checked_i64_size(es));
+    size_t total = checked_add(hdr, checked_add(payload, 1));
+    OcArr *a = oc_alloc_raw_aligned_size(total, align);
+    a->len = len; a->cap = cap;
+    a->data = (char *)a + hdr;
+    a->align = align > 16 ? align : 16;
+    a->data[payload] = 0;
+    return a;
+}
 static OcArr *arr_make(int64_t len, int64_t cap, int64_t es) {
     return arr_make_aligned(len, cap, es, 16);
 }
@@ -252,7 +292,7 @@ OcArr *oc_str_bytes(const char *p, int64_t n) {
     if (n < 0) __builtin_trap();
     if (n == 0) return NULL;
     if (!p) __builtin_trap();
-    OcArr *a = arr_make(n, n, 1);
+    OcArr *a = arr_make_raw_aligned(n, n, 1, 16);
     memcpy(a->data, p, (size_t)n);
     return a;
 }
@@ -396,10 +436,13 @@ static int owned(const OcType *t) { return t && (t->flags & F_OWNED); }
 OcArr *oc_arr_copy(OcArr *a, const OcType *elem) {
     if (!a || !a->len) return NULL;
     int64_t es = elem->size;
-    OcArr *r = arr_make_aligned(a->len, a->len, es, elem ? elem->align : 16);
+    int is_owned = owned(elem);
+    OcArr *r = is_owned
+        ? arr_make_aligned(a->len, a->len, es, elem ? elem->align : 16)
+        : arr_make_raw_aligned(a->len, a->len, es, elem ? elem->align : 16);
     size_t bytes = checked_mul(checked_i64_size(a->len), checked_i64_size(es));
     if (bytes && a->data) memcpy(r->data, a->data, bytes);
-    if (owned(elem)) for (int64_t i = 0; i < a->len; i++) oc_copy(r->data + i * es, a->data + i * es, elem);
+    if (is_owned) for (int64_t i = 0; i < a->len; i++) oc_copy(r->data + i * es, a->data + i * es, elem);
     return r;
 }
 static int64_t array_elems_offset(const OcType *elem) { int64_t a = elem->align; return a > 8 ? a : 8; }
@@ -898,9 +941,29 @@ static int is_number(const OcType *t) { return t && (t->kind == K_INT || t->kind
 
 static uint64_t mix(uint64_t h) { h ^= h >> 33; h *= 0xff51afd7ed558ccdULL; h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ULL; h ^= h >> 33; return h; }
 static uint64_t hash_bytes(const void *p, int64_t n) {
-    uint64_t h = 1469598103934665603ULL;
-    for (int64_t i = 0; i < n; i++) { h ^= ((const unsigned char *)p)[i]; h *= 1099511628211ULL; }
-    return h;
+    const unsigned char *b = (const unsigned char *)p;
+    uint64_t h = (uint64_t)n * 0x9e3779b97f4a7c15ULL;
+    if (n == 8) {
+        uint64_t w;
+        memcpy(&w, b, 8);
+        return mix(w ^ h);
+    }
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        memcpy(&w, b + i, 8);
+        h = (h ^ w) * 0x517cc1b727220a95ULL;
+        h = (h << 31) | (h >> 33);
+    }
+    if (i < n) {
+        uint64_t tail = 0;
+        int64_t rem = n - i;
+        if (rem >= 4) { uint32_t w4; memcpy(&w4, b + i, 4); tail = w4; i += 4; rem -= 4; }
+        if (rem >= 2) { uint16_t w2; memcpy(&w2, b + i, 2); tail = (tail << 16) | w2; i += 2; rem -= 2; }
+        if (rem == 1) { tail = (tail << 8) | b[i]; }
+        h = (h ^ tail) * 0x517cc1b727220a95ULL;
+    }
+    return mix(h);
 }
 static uint64_t hash_twos_comp(const unsigned char *b, int64_t n, int neg) {
     int64_t used = n;
@@ -1546,10 +1609,17 @@ void oc_arr_insert_from(OcArr **slot, int64_t index, const void *src, int64_t co
     if (owned(elem)) for (int64_t i = 0; i < count; i++) oc_copy(dst + i * es, dst + i * es, elem);
 }
 void *oc_arr_push_aligned(OcArr **slot, int64_t es, int64_t align) {
-    int64_t len = alen(*slot);
+    OcArr *a = *slot;
+    if (__builtin_expect(a != NULL && a->len < a->cap, 1)) {
+        int64_t len = a->len;
+        a->len = len + 1;
+        return a->data + (size_t)len * (size_t)es;
+    }
+    int64_t len = alen(a);
     reserve_aligned(slot, checked_i64_add(len, 1), es, align);
-    (*slot)->len = len + 1;
-    return (*slot)->data + checked_i64_mul(len, es);
+    a = *slot;
+    a->len = len + 1;
+    return a->data + checked_i64_mul(len, es);
 }
 void *oc_arr_push(OcArr **slot, int64_t es) {
     return oc_arr_push_aligned(slot, es, 16);
@@ -1565,9 +1635,17 @@ void oc_arr_remove(OcArr **slot, int64_t index, int64_t es, void *out, int64_t s
     if (ses) memset(a->data + checked_i64_mul(a->len, es), 0, ses);
 }
 void oc_arr_pop(OcArr **slot, int64_t es, void *out, int64_t site) {
-    int64_t len = alen(*slot);
-    if (len == 0) oc_bounds(-1, 0, site);
-    oc_arr_remove(slot, len - 1, es, out, site);
+    OcArr *a = *slot;
+    int64_t len = alen(a);
+    if (__builtin_expect(len == 0, 0)) oc_bounds(-1, 0, site);
+    int64_t last = len - 1;
+    a->len = last;
+    size_t ses = (size_t)es;
+    if (ses) {
+        char *p = a->data + (size_t)last * ses;
+        memcpy(out, p, ses);
+        memset(p, 0, ses);
+    }
 }
 OcArr *oc_arr_new_aligned(int64_t len, int64_t es, int64_t align, int64_t site) {
     if (len < 0) oc_negative_length(len, site);
@@ -1594,7 +1672,10 @@ OcArr *oc_slice(const void *data, int64_t len, int64_t lo, int64_t hi, const OcT
     if (!checked && (lo < 0 || lo > hi)) oc_slice_bounds(lo, hi, len, site);
     int64_t n = hi - lo;
     if (n <= 0) return NULL;
-    OcArr *a = arr_make_aligned(n, n, elem->size, elem->align);
+    int is_owned = owned(elem);
+    OcArr *a = is_owned
+        ? arr_make_aligned(n, n, elem->size, elem->align)
+        : arr_make_raw_aligned(n, n, elem->size, elem->align);
     size_t bytes = checked_mul(checked_i64_size(n), checked_i64_size(elem->size));
     if (bytes) {
         if (!data) __builtin_trap();
@@ -1746,7 +1827,16 @@ static int64_t map_find_slot(const OcMap *m, const void *key, uint64_t h, int64_
 static int64_t map_find(const OcMap *m, const void *key, uint64_t h) {
     return map_find_slot(m, key, h, NULL);
 }
-static uint64_t key_hash(const OcType *kt, const void *key) { return oc_hash(key, kt) | 2; }
+static uint64_t key_hash(const OcType *kt, const void *key) {
+    if (kt->kind == K_STRING) {
+        const OcArr *a = *(OcArr *const *)key;
+        return ((!a || !a->len) ? 3ULL : hash_bytes(a->data, a->len)) | 2ULL;
+    }
+    if (kt->kind == K_INT && kt->size == 8 && kt->bits == 64) {
+        return mix(*(const uint64_t *)key) | 2ULL;
+    }
+    return oc_hash(key, kt) | 2ULL;
+}
 static void map_grow(OcMap *m) {
     int64_t old = m->cap; uint64_t *oh = m->hashes; char *ok = m->keys, *ov = m->vals;
     /* Rebuild in place only when clearing tombstones leaves room for churn. */
