@@ -362,10 +362,11 @@ func compileProgram(p *Program, ir string, output string, staticLink bool) bool 
         if (!util.WriteFile(irPath, ir)) { util.Stderr("ocean: could not create IR file\n"); util.RemoveAll(dir); return false; }
         parts := make([]string);
         all := make([]string);
-        all.append(irPath);
         rts, rok := runtimeSources(p, dir);
         if (!rok) { util.RemoveAll(dir); return false; }
-        all.append(rts...);
+        mainIR, restRts, _ := mergeCoreBitcode(dir, irPath, rts, target, true);
+        all.append(mainIR);
+        all.append(restRts...);
         for (i, f := range all) {
             o := dir + "/part" + strconv.Itoa(i) + ".o";
             rtKey := "";
@@ -378,9 +379,10 @@ func compileProgram(p *Program, ir string, output string, staticLink bool) bool 
                     }
                 }
             }
-            cargs := clangArgs([]string{optLevel(), "-w", "-Wno-override-module", "-c"});
+            opt := optLevel();
+            cargs := clangArgs(opt == "-O0" ? []string{opt, "-w", "-Wno-override-module", "-c"} : []string{opt, "-funroll-loops", "-w", "-Wno-override-module", "-c"});
             cargs.append(customClangFlags...);
-            if (strings.HasSuffix(f, ".ll")) cargs.append("-x", "ir"); else cargs.append("-x", "c");
+            if (strings.HasSuffix(f, ".ll") || strings.HasSuffix(f, ".bc")) cargs.append("-x", "ir"); else cargs.append("-x", "c");
             cargs.append(f, "-o", o);
             if (!clangRun(p, cargs)) { util.RemoveAll(dir); return false; }
             if (rtKey != "") cacheStore(rtKey, o);
@@ -553,7 +555,8 @@ func compileUncachedChecked(p *Program, ir string, output string, staticLink boo
     staged, sok := util.CreateStagingPath(output, p.isLibrary || target.Wasm() ? 420 : 493,
         p.isLibrary ? "" : target.ExeSuffix());
     if (!sok) { util.Stderr("could not create output: " + util.OutputError(output, false) + "\n"); util.RemoveAll(dir); return false, false; }
-    args := clangArgs([]string{optLevel(), "-w", "-Wno-override-module"});
+    opt := optLevel();
+    args := clangArgs(opt == "-O0" ? []string{opt, "-w", "-Wno-override-module"} : []string{opt, "-funroll-loops", "-w", "-Wno-override-module"});
     if (targetWasm()) {
         args = clangArgs([]string{"-O1", "-w", "-Wno-override-module"});
         args.append(wasmCompileFlags(dir)...);
@@ -596,8 +599,9 @@ func compileUncachedChecked(p *Program, ir string, output string, staticLink boo
             util.Stderr("note: " + output + " keeps the Ocean runtime's symbols global (llvm-link and opt were not found), so it cannot share a C program with another Ocean library\n");
         }
     } else {
-        args.append("-x", "ir", irPath);
-        for (_, f := range rts) args.append("-x", strings.HasSuffix(f, ".ll") ? "ir" : "c", f);
+        mainIR, restRts, _ := mergeCoreBitcode(dir, irPath, rts, target, false);
+        args.append("-x", "ir", mainIR);
+        for (_, f := range restRts) args.append("-x", (strings.HasSuffix(f, ".ll") || strings.HasSuffix(f, ".bc")) ? "ir" : "c", f);
         args.append("-x", "none", "-o", staged);
         if (targetWasm()) { if (!appendLinkInputs(p, &args)) { util.RemoveAll(dir); util.Remove(staged); return false, false; } }
         else if (!appendLinkFlags(p, dir, &args, staticLink)) { util.RemoveAll(dir); util.Remove(staged); return false, false; }
@@ -910,6 +914,42 @@ func privateLibrary(p *Program, dir string, ir string, rts []string, staged stri
     if (!util.WriteFileAtomic(staged, "!<arch>\n", 420)) return false;
     st, _ := util.RunCapture([]string{targetTool(managedTargetRoot(target), "llvm-ar"), "rcs", staged, obj}.array());
     return !st.Failed && st.Code == 0;
+}
+
+// mergeCoreBitcode compiles ocean_core.c to LLVM bitcode and merges it with
+// the program IR via llvm-link so LLVM can inline hot runtime helpers (such as
+// oc_arr_len, oc_arr_data, oc_arr_push, oc_str_eq, and oc_map_*) directly into
+// Ocean functions without duplicating C struct layouts in the backend. Falls
+// back to the original unmerged inputs if llvm-link is unavailable or fails.
+func mergeCoreBitcode(dir string, irPath string, rts []string, target util.Target, useCache bool) (string, []string, bool) {
+    if (len(rts) == 0 || !strings.HasSuffix(rts[0], "/ocean_core.c")) return irPath, rts, false;
+    link := llvmTool(target, "llvm-link");
+    if (link == "") return irPath, rts, false;
+    corePath := rts[0];
+    coreBC := dir + "/ocean_core.bc";
+    cached := false;
+    bcKey := "";
+    if (useCache) {
+        if (src, rok := util.ReadFile(corePath); rok) {
+            bcKey = runtimeBitcodeCacheKey(filepath.Base(corePath), src);
+            cached = cacheLookup(bcKey, coreBC, 420);
+        }
+    }
+    if (!cached) {
+        coreOpt := optLevel() == "-O0" ? "-O0" : "-O2";
+        cargs := clangArgs([]string{coreOpt, "-w", "-Wno-override-module", "-c", "-emit-llvm"});
+        if (targetWasm()) cargs.append(wasmCompileFlags(dir)...);
+        cargs.append(nonLTOClangFlags()...);
+        cargs.append("-x", "c", corePath, "-o", coreBC);
+        if (!clangQuiet(cargs)) return irPath, rts, false;
+        if (bcKey != "") cacheStore(bcKey, coreBC);
+    }
+    merged := dir + "/program_merged.bc";
+    largs := []string{link, "-o", merged, irPath, coreBC};
+    if (st, _ := util.RunCapture(largs.array()); st.Failed || st.Code != 0) return irPath, rts, false;
+    rest := make([]string);
+    for (i := 1; i < len(rts); i++) rest.append(rts[i]);
+    return merged, rest, true;
 }
 
 // clangQuiet runs a Clang command, reporting only success.
