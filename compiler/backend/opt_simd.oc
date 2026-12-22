@@ -84,6 +84,7 @@ func genVec2FloatExpr(g *Gen, n *ast.Node, vSlots map[int]string, sSlots map[str
     case ast.NK.FloatLit:
         return splatF64(g, floatConst(g, n.text, check.TFloat()));
     case ast.NK.IntLit:
+        if (iv, ok := parseIntLitVal(n); ok) return splatF64(g, floatConst(g, itoa(iv) + ".0", check.TFloat()));
         return splatF64(g, floatConst(g, n.text + ".0", check.TFloat()));
     case ast.NK.Ident:
         slot := vSlots[n.sym.id];
@@ -135,6 +136,28 @@ func allocVec2Slot(g *Gen) string {
     return s;
 }
 
+func isPureOuterSimdExpr(g *Gen, n *ast.Node, forbidSym *ast.Symbol) bool {
+    if (nilN(n)) return false;
+    switch (n.kind) {
+    case ast.NK.FloatLit, ast.NK.IntLit:
+        return true;
+    case ast.NK.Ident:
+        return !nilS(n.sym) && n.sym != forbidSym && !n.sym.global;
+    case ast.NK.Cast:
+        if (n.castOptWrap || !nilT(n.castWidenTarget)) return false;
+        ut := under(typeOf(g, n));
+        if (ut.kind != ast.TK.Float && ut.kind != ast.TK.Int) return false;
+        return isPureOuterSimdExpr(g, n.a, forbidSym);
+    case ast.NK.Unary:
+        return (n.op == scanner.Kind.Plus || n.op == scanner.Kind.Minus) && isPureOuterSimdExpr(g, n.a, forbidSym);
+    case ast.NK.Binary:
+        if (n.op == scanner.Kind.Percent || n.op == scanner.Kind.Shl || n.op == scanner.Kind.Shr) return false;
+        if (n.op == scanner.Kind.Slash && under(typeOf(g, n)).kind != ast.TK.Float) return false;
+        return isPureOuterSimdExpr(g, n.a, forbidSym) && isPureOuterSimdExpr(g, n.b, forbidSym);
+    }
+    return false;
+}
+
 func tryGenSimdAccumLoop(g *Gen, n *ast.Node) bool {
     if (g.usesThreads || g.fn.hasDefer || n.flag || nilN(n.a) || nilN(n.b) || nilN(n.c) || nilN(n.d)) return false;
     // Match outer `for (x := lo; x < hi; x++)`
@@ -154,19 +177,23 @@ func tryGenSimdAccumLoop(g *Gen, n *ast.Node) bool {
 
     // Outer preamble statements: pure float local decls; final stmt: `acc += fn(args...)`
     nPre := len(n.d.list) - 1;
-    for (k := 0; k < nPre; k++) {
-        ps := n.d.list[k];
-        if (ps.kind != ast.NK.VarDecl || len(ps.list) != 1 || len(ps.list2) != 1) return false;
-        if (nilS(ps.list[0].sym) || !isUnescapedLocal(g, ps.list[0].sym) || !isF64Type(g, ps.list[0].sym.ty)) return false;
-        if (nodeHasAnyCall(ps.list2[0])) return false;
-    }
     last := n.d.list[nPre];
     if (last.kind != ast.NK.ExprStmt || nilN(last.a) || last.a.kind != ast.NK.Assign || last.a.op != scanner.Kind.PlusEq) return false;
     if (nilN(last.a.a) || last.a.a.kind != ast.NK.Ident || nilS(last.a.a.sym)) return false;
     accSym := last.a.a.sym;
     if (accSym == xSym || !isUnescapedLocal(g, accSym) || !isI64Type(g, accSym.ty)) return false;
+    if (nodeMentionsSym(hiExpr, accSym) || nodeHasAnyWrite(hiExpr) || nodeHasAnyWrite(loExpr)) return false;
+    for (k := 0; k < nPre; k++) {
+        ps := n.d.list[k];
+        if (ps.kind != ast.NK.VarDecl || len(ps.list) != 1 || len(ps.list2) != 1) return false;
+        if (nilS(ps.list[0].sym) || !isUnescapedLocal(g, ps.list[0].sym) || !isF64Type(g, ps.list[0].sym.ty)) return false;
+        if (!isPureOuterSimdExpr(g, ps.list2[0], accSym)) return false;
+    }
     call := last.a.b;
     if (nilN(call) || call.kind != ast.NK.Call || call.sem != ast.Sem.CallFunc || len(call.targs) != 0) return false;
+    for (_, a := range call.list) {
+        if (!isPureOuterSimdExpr(g, a, accSym)) return false;
+    }
     fnSym := call.sym;
     if (nilS(fnSym) || nilN(fnSym.node) || !nilS(fnSym.owner) || fnSym.ty.variadic) return false;
     if (len(fnSym.ty.results) != 1 || !isI64Type(g, fnSym.ty.results[0])) return false;
@@ -280,7 +307,7 @@ func tryGenSimdAccumLoop(g *Gen, n *ast.Node) bool {
         if (limParamIdx < 0 || nodeMentionsSym(call.list[limParamIdx], xSym)) return false;
     }
 
-    // ---- Emit 2-wide <2 x double> vectorized loop + scalar fallback ----
+    // ---- Emit 2-wide <2 x double> vectorized loop + scalar tail ----
     mark := len(g.fn.temps);
     loV := genAs(g, loExpr, check.TInt());
     hiV := genAs(g, hiExpr, check.TInt());
@@ -288,6 +315,16 @@ func tryGenSimdAccumLoop(g *Gen, n *ast.Node) bool {
     xSlot := ownedLocal(g, xSym, check.TInt());
     emit(g, "store i64 " + loV.r + ", ptr " + xSlot);
 
+    vStart := newLabel(g, "sv_start");
+    vHead := newLabel(g, "sv_head");
+    vChkPair := newLabel(g, "sv_chk");
+    vBody := newLabel(g, "sv_body");
+    vTail := newLabel(g, "sv_tail");
+    vDone := newLabel(g, "sv_done");
+    hasAny := tmp(g); emit(g, hasAny + " = icmp slt i64 " + loV.r + ", " + hiV.r);
+    condBr(g, hasAny, vStart, vDone);
+
+    label(g, vStart);
     limVal := "";
     if (limParamIdx >= 0) limVal = genAs(g, call.list[limParamIdx], check.TInt()).r;
     else limVal = limNode.text;
@@ -321,7 +358,7 @@ func tryGenSimdAccumLoop(g *Gen, n *ast.Node) bool {
     actSlot := tmp(g); g.fn.allocas.Add("  ").Add(actSlot).Add(" = alloca <2 x i1>, align 4\n");
     resSlot := tmp(g); g.fn.allocas.Add("  ").Add(resSlot).Add(" = alloca <2 x i64>, align 16\n");
 
-    // Pre-splat loop-invariant float arguments once before the outer loop.
+    // Pre-splat loop-invariant float arguments once before the outer loop (guarded by lo < hi).
     preDecls := make([]*ast.Symbol);
     for (k := 0; k < nPre; k++) preDecls.append(n.d.list[k].list[0].sym);
     argVaries := make([]bool);
@@ -338,16 +375,16 @@ func tryGenSimdAccumLoop(g *Gen, n *ast.Node) bool {
     // Build <lim, lim> vector constant/value.
     limV1 := tmp(g); emit(g, limV1 + " = insertelement <2 x i64> poison, i64 " + limVal + ", i32 0");
     limVec := tmp(g); emit(g, limVec + " = shufflevector <2 x i64> " + limV1 + ", <2 x i64> poison, <2 x i32> zeroinitializer");
-
-    vHead := newLabel(g, "sv_head");
-    vBody := newLabel(g, "sv_body");
-    vTail := newLabel(g, "sv_tail");
-    vDone := newLabel(g, "sv_done");
     br(g, vHead);
 
     label(g, vHead);
     xv := tmp(g); emit(g, xv + " = load i64, ptr " + xSlot);
-    xp1 := tmp(g); emit(g, xp1 + " = add nsw i64 " + xv + ", 1");
+    ltHi := tmp(g); emit(g, ltHi + " = icmp slt i64 " + xv + ", " + hiV.r);
+    condBr(g, ltHi, vChkPair, vDone);
+
+    label(g, vChkPair);
+    // Since xv < hiV.r <= INT64_MAX, xv + 1 cannot overflow signed i64.
+    xp1 := tmp(g); emit(g, xp1 + " = add i64 " + xv + ", 1");
     canVec := tmp(g); emit(g, canVec + " = icmp slt i64 " + xp1 + ", " + hiV.r);
     condBr(g, canVec, vBody, vTail);
 
@@ -454,22 +491,16 @@ func tryGenSimdAccumLoop(g *Gen, n *ast.Node) bool {
     oldAcc := tmp(g); emit(g, oldAcc + " = load i64, ptr " + accSlot);
     newAcc := tmp(g); emit(g, newAcc + " = add i64 " + oldAcc + ", " + pairSum);
     emit(g, "store i64 " + newAcc + ", ptr " + accSlot);
-    xp2 := tmp(g); emit(g, xp2 + " = add nsw i64 " + xv + ", 2");
+    xp2 := tmp(g); emit(g, xp2 + " = add i64 " + xv + ", 2");
     emit(g, "store i64 " + xp2 + ", ptr " + xSlot);
     br(g, vHead);
 
-    // Scalar tail for odd remainder (at most 1 iteration).
+    // Scalar tail for odd remainder (at most 1 iteration; xv < hiV.r is already proven).
     label(g, vTail);
-    xt := tmp(g); emit(g, xt + " = load i64, ptr " + xSlot);
-    hasTail := tmp(g); emit(g, hasTail + " = icmp slt i64 " + xt + ", " + hiV.r);
-    tailBody := newLabel(g, "sv_tb");
-    condBr(g, hasTail, tailBody, vDone);
-
-    label(g, tailBody);
     for (k := 0; k < len(n.d.list); k++) genStmt(g, n.d.list[k]);
     br(g, vDone);
 
-    dropTemps(g, mark, false);
     label(g, vDone);
+    dropTemps(g, mark, false);
     return true;
 }

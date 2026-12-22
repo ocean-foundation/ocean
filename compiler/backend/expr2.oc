@@ -515,6 +515,20 @@ func mapGetOrPanicSlot(g *Gen, mapSlot string, lp *LPath, target *ast.Node) stri
 }
 
 func genAssign(g *Gen, n *ast.Node) V {
+    if (!nilN(n.a) && n.a.kind == ast.NK.Ident && !nilS(n.a.sym)) {
+        rhsBound := 0;
+        if (n.op == scanner.Kind.Assign && !nilN(n.b) && n.b.kind == ast.NK.Ident && !nilS(n.b.sym)) {
+            if (b, ok := g.fn.varArrBound[n.b.sym.id]; ok) rhsBound = b;
+        }
+        invalidateIdxVar(g, n.a.sym);
+        if (rhsBound != 0 && isUnescapedLocal(g, n.a.sym)) g.fn.varArrBound[n.a.sym.id] = rhsBound;
+    } else {
+        clearCheckedIdx(g);
+        if (!nilN(n.a) && n.a.kind == ast.NK.Unary && n.a.op == scanner.Kind.Star) {
+            if (len(g.fn.arrLenVar) > 0) g.fn.arrLenVar = zero(map[int]int);
+            if (len(g.fn.posLenArr) > 0) g.fn.posLenArr = zero(map[int]bool);
+        }
+    }
     target := n.a;
     tt := typeOf(g, target);
     if (target.kind == ast.NK.Member && target.sem == ast.Sem.ArrayData) { genDataAssign(g, n); return mkV("", check.TVoid()); }
@@ -725,6 +739,10 @@ func genIndexStore(g *Gen, target *ast.Node, value *ast.Node, tt *ast.Type) V {
 }
 
 func genMultiAssign(g *Gen, n *ast.Node) {
+    clearCheckedIdx(g);
+    for (_, lhs := range n.list) {
+        if (!nilN(lhs) && lhs.kind == ast.NK.Ident && !nilS(lhs.sym)) invalidateIdxVar(g, lhs.sym);
+    }
     targets := n.list; values := n.list2;
     vals := make([]V);
     if (len(values) == 1 && len(targets) > 1) {
@@ -1034,6 +1052,35 @@ func genCast(g *Gen, n *ast.Node, t *ast.Type) V {
             return freshV(g, r, t);
         }
     }
+    if (!takeAddr && nilT(n.castWidenTarget) && !n.castOptWrap &&
+        under(at).kind == ast.TK.Int && (under(at).bits == 0 || under(at).bits == 64) &&
+        (ut.kind == ast.TK.Ptr || ut.kind == ast.TK.Buffer || ut.kind == ast.TK.Array) &&
+        !nilN(n.a) && n.a.kind == ast.NK.Binary && (n.a.op == scanner.Kind.Plus || n.a.op == scanner.Kind.Minus) && !nilN(n.a.a) && !nilN(n.a.b)) {
+        // Lower `(p->int + off)->PtrType` directly to `getelementptr i8, ptr %p, i64 %off`
+        // before evaluating `n.a` so side effects are not duplicated and pointer provenance is preserved.
+        pExpr := zero(*ast.Node);
+        offExpr := zero(*ast.Node);
+        isSub := n.a.op == scanner.Kind.Minus;
+        if (n.a.a.kind == ast.NK.Cast && !nilN(n.a.a.a)) {
+            pu := under(typeOf(g, n.a.a.a));
+            if (pu.kind == ast.TK.Ptr || pu.kind == ast.TK.Buffer) { pExpr = n.a.a.a; offExpr = n.a.b; }
+        }
+        if (nilN(pExpr) && !isSub && n.a.b.kind == ast.NK.Cast && !nilN(n.a.b.a)) {
+            pu := under(typeOf(g, n.a.b.a));
+            if (pu.kind == ast.TK.Ptr || pu.kind == ast.TK.Buffer) { pExpr = n.a.b.a; offExpr = n.a.a; }
+        }
+        if (!nilN(pExpr) && !nilN(offExpr)) {
+            pv := genExpr(g, pExpr);
+            ov := genExpr(g, offExpr);
+            oi := intConv(g, ov.r, ov.t, check.TInt());
+            if (isSub) {
+                neg := tmp(g); emit(g, neg + " = sub i64 0, " + oi);
+                oi = neg;
+            }
+            r := tmp(g); emit(g, r + " = getelementptr i8, ptr " + pv.r + ", i64 " + oi);
+            return mkV(r, t);
+        }
+    }
     v := takeAddr ? mkV(addrOf(g, n.a), at) : genExpr(g, n.a);
     if (!nilT(n.castWidenTarget)) {
         nv, done := applyWidenTarget(g, v, t, n.castWidenTarget);
@@ -1062,32 +1109,6 @@ func genCast(g *Gen, n *ast.Node, t *ast.Type) V {
         return mkV(numConv(g, v.r, us, ut), t);
     }
     if (us.kind == ast.TK.Int && (ut.kind == ast.TK.Ptr || ut.kind == ast.TK.Buffer || ut.kind == ast.TK.Array)) {
-        // Lower `(p->int + off)->PtrType` directly to `getelementptr i8, ptr %p, i64 %off`
-        // to preserve pointer provenance (noalias/malloc) for LLVM alias analysis and vectorization.
-        if (!takeAddr && !nilN(n.a) && n.a.kind == ast.NK.Binary && (n.a.op == scanner.Kind.Plus || n.a.op == scanner.Kind.Minus) && !nilN(n.a.a) && !nilN(n.a.b)) {
-            pExpr := zero(*ast.Node);
-            offExpr := zero(*ast.Node);
-            isSub := n.a.op == scanner.Kind.Minus;
-            if (n.a.a.kind == ast.NK.Cast && !nilN(n.a.a.a)) {
-                pu := under(typeOf(g, n.a.a.a));
-                if (pu.kind == ast.TK.Ptr || pu.kind == ast.TK.Buffer) { pExpr = n.a.a.a; offExpr = n.a.b; }
-            }
-            if (nilN(pExpr) && !isSub && n.a.b.kind == ast.NK.Cast && !nilN(n.a.b.a)) {
-                pu := under(typeOf(g, n.a.b.a));
-                if (pu.kind == ast.TK.Ptr || pu.kind == ast.TK.Buffer) { pExpr = n.a.b.a; offExpr = n.a.a; }
-            }
-            if (!nilN(pExpr) && !nilN(offExpr)) {
-                pv := genExpr(g, pExpr);
-                ov := genExpr(g, offExpr);
-                oi := intConv(g, ov.r, ov.t, check.TInt());
-                if (isSub) {
-                    neg := tmp(g); emit(g, neg + " = sub i64 0, " + oi);
-                    oi = neg;
-                }
-                r := tmp(g); emit(g, r + " = getelementptr i8, ptr " + pv.r + ", i64 " + oi);
-                return mkV(r, t);
-            }
-        }
         x := intConv(g, v.r, us, check.TInt());
         r := tmp(g); emit(g, r + " = inttoptr i64 " + x + " to ptr");
         if (ut.kind == ast.TK.Array && ut.len >= 0) return mkV(r, t);

@@ -308,7 +308,9 @@ func isPureScalarExpr(n *ast.Node) bool {
     if (nilN(n)) return false;
     switch (n.kind) {
     case ast.NK.Ident, ast.NK.IntLit, ast.NK.FloatLit: return true;
-    case ast.NK.Unary: return isPureScalarExpr(n.a);
+    case ast.NK.Unary:
+        if (n.op != scanner.Kind.Plus && n.op != scanner.Kind.Minus && n.op != scanner.Kind.Tilde && n.op != scanner.Kind.Bang) return false;
+        return isPureScalarExpr(n.a);
     case ast.NK.Binary:
         if (n.op == scanner.Kind.Slash || n.op == scanner.Kind.Percent || n.op == scanner.Kind.Shl || n.op == scanner.Kind.Shr) return false;
         return isPureScalarExpr(n.a) && isPureScalarExpr(n.b);
@@ -529,13 +531,14 @@ func tryGenStackString(g *Gen, decl *ast.Node, stmts []*ast.Node, nextIdx int) b
     retStmt := body.list[len(body.list) - 1];
     if (nilN(retStmt) || retStmt.kind != ast.NK.Return || len(retStmt.list) != 1) return false;
     bufNode, su, ok := matchFixedByteArraySliceCast(g, retStmt.list[0]);
-    if (!ok) return false;
+    if (!ok || bufNode.sym.global || bufNode.sym.captured) return false;
 
     mark := len(g.fn.temps);
     argVals := make([]V);
     for (k, a := range rhs.list) argVals.append(genAs(g, a, sub(g, fnSym.ty.params[k])));
     pushScope(g);
     collectMutated(g.fn, body);
+    collectAddressed(g, g.fn, body);
     for (k, pn := range params) {
         if (!nilS(pn.sym)) {
             pt := sub(g, pn.sym.ty);
@@ -655,9 +658,9 @@ func genStmt1(g *Gen, n *ast.Node) {
     case ast.NK.VarDecl: genVarDecl(g, n); if (nodeHasAnyWrite(n)) clearCheckedIdx(g);
     case ast.NK.ExprStmt: genExpr(g, n.a); if (nodeHasAnyWrite(n.a)) clearCheckedIdx(g);
     case ast.NK.If, ast.NK.For: genWithInit(g, n);
-    case ast.NK.Switch, ast.NK.TypeSwitch: clearCheckedIdx(g); genWithInit(g, n); clearCheckedIdx(g);
-    case ast.NK.ForRange: clearCheckedIdx(g); genRange(g, n); clearCheckedIdx(g);
-    case ast.NK.Match: clearCheckedIdx(g); genMatch(g, n); clearCheckedIdx(g);
+    case ast.NK.Switch, ast.NK.TypeSwitch: invalidateAllMutBounds(g); genWithInit(g, n); invalidateAllMutBounds(g);
+    case ast.NK.ForRange: invalidateAllMutBounds(g); genRange(g, n); invalidateAllMutBounds(g);
+    case ast.NK.Match: invalidateAllMutBounds(g); genMatch(g, n); invalidateAllMutBounds(g);
     case ast.NK.Return: genReturn(g, n);
     case ast.NK.ReturnPanic:
         m := genAs(g, n.a, check.TString());
@@ -678,7 +681,9 @@ func genStmt1(g *Gen, n *ast.Node) {
         if (!g.fn.terminated && g.fn.frame != "") setSite(g, n);
     case ast.NK.Defer: genDefer(g, n);
     case ast.NK.Labeled:
-        clearCheckedIdx(g);
+        invalidateAllMutBounds(g);
+        g.fn.arrLenVar = zero(map[int]int);
+        g.fn.posLenArr = zero(map[int]bool);
         for (sid, _ := range g.fn.arrInitLen) {
             if (_, isAddr := g.fn.addressed[sid]; isAddr) delete(g.fn.arrInitLen, sid);
         }
@@ -1038,8 +1043,9 @@ func genIf(g *Gen, n *ast.Node) {
         label(g, done);
         return;
     }
-    if (!nilN(n.a)) { clearCheckedIdx(g); genStmt(g, n.a); }
+    if (!nilN(n.a)) { invalidateAllMutBounds(g); genStmt(g, n.a); }
     c := genCond(g, n.b);
+    if (nodeHasAnyWrite(n.b)) clearCheckedIdx(g);
     yes := newLabel(g, "if"); no := newLabel(g, "else"); done := newLabel(g, "fi");
     condBr(g, c.r, yes, nilN(n.d) ? done : no);
     savedInBranch := g.fn.inBranchCond;
@@ -1053,12 +1059,38 @@ func genIf(g *Gen, n *ast.Node) {
             g.fn.posLenArr[aid] = true;
         }
     }
+    // In `if (v < lenVar && ...) { ... }`, `v` is proven in bounds for `arr` inside the `then` arm
+    // provided `v` is non-negative and `n.b` does not mutate `v` or `lenVar`.
+    ifBoundSym := 0;
+    hadIfBound := false;
+    oldIfBound := 0;
+    if (!nilN(n.b) && !nodeHasAnyWrite(n.b)) {
+        cmp := n.b;
+        if (cmp.kind == ast.NK.Binary && cmp.op == scanner.Kind.AndAnd && !nilN(cmp.a)) cmp = cmp.a;
+        if (cmp.kind == ast.NK.Binary && cmp.op == scanner.Kind.Lt &&
+            !nilN(cmp.a) && cmp.a.kind == ast.NK.Ident && !nilS(cmp.a.sym) &&
+            !nilN(cmp.b) && cmp.b.kind == ast.NK.Ident && !nilS(cmp.b.sym)) {
+            if (aid, isL := g.fn.arrLenVar[cmp.b.sym.id]; isL && aid != 0) {
+                if (_, hoisted := g.fn.arrDataCache[aid]; hoisted) {
+                    if (nn, isNN := g.fn.nonNegSafe[cmp.a.sym.id]; isNN && nn) {
+                        ifBoundSym = cmp.a.sym.id;
+                        oldIfBound, hadIfBound = g.fn.varArrBound[ifBoundSym];
+                        g.fn.varArrBound[ifBoundSym] = aid;
+                    }
+                }
+            }
+        }
+    }
     genStmt(g, n.c);
+    if (ifBoundSym != 0) {
+        if (hadIfBound) g.fn.varArrBound[ifBoundSym] = oldIfBound;
+        else delete(g.fn.varArrBound, ifBoundSym);
+    }
     if (posArrId != 0) delete(g.fn.posLenArr, posArrId);
     br(g, done);
     if (!nilN(n.d)) { label(g, no); genStmt(g, n.d); br(g, done); }
     g.fn.inBranchCond = savedInBranch;
-    if (nodeHasAnyWrite(n.c) || nodeHasAnyWrite(n.d)) clearCheckedIdx(g);
+    if (nodeHasAnyWrite(n.b) || nodeHasAnyWrite(n.c) || nodeHasAnyWrite(n.d)) clearCheckedIdx(g);
     label(g, done);
 }
 
@@ -1493,11 +1525,11 @@ func tryGenBoolCountLoop(g *Gen, n *ast.Node) string {
     it := under(sub(g, iSym.ty));
     if (it.kind != ast.TK.Int || !it.signed || (it.bits != 0 && it.bits != 64)) return "";
     loExpr := n.a.list2[0];
-    if (nilN(loExpr) || nodeHasAnyCall(loExpr)) return "";
+    if (nilN(loExpr) || nodeHasAnyCall(loExpr) || nodeHasAnyWrite(loExpr)) return "";
     if (n.b.kind != ast.NK.Binary || (n.b.op != scanner.Kind.Lt && n.b.op != scanner.Kind.LtEq)) return "";
     if (nilN(n.b.a) || n.b.a.kind != ast.NK.Ident || n.b.a.sym != iSym) return "";
     hiExpr := n.b.b;
-    if (nilN(hiExpr) || nodeHasAnyCall(hiExpr) || nodeMentionsSym(hiExpr, iSym)) return "";
+    if (nilN(hiExpr) || nodeHasAnyCall(hiExpr) || nodeHasAnyWrite(hiExpr) || nodeMentionsSym(hiExpr, iSym)) return "";
     ht := under(typeOf(g, hiExpr));
     if (ht.kind != ast.TK.Int || !ht.signed || (ht.bits != 0 && ht.bits != 64)) return "";
     if ((n.c.kind != ast.NK.PostInc && n.c.kind != ast.NK.Unary) || n.c.op != scanner.Kind.PlusPlus || nilN(n.c.a) || n.c.a.kind != ast.NK.Ident || n.c.a.sym != iSym) return "";
@@ -1563,12 +1595,12 @@ func tryGenBoolCountLoop(g *Gen, n *ast.Node) string {
     condBr(g, okGuard, fastL, slowL);
 
     label(g, fastL);
-    totalLen := tmp(g); emit(g, totalLen + " = sub i64 " + endV + ", " + loV.r);
-    hasAny := tmp(g); emit(g, hasAny + " = icmp sgt i64 " + totalLen + ", 0");
+    hasAny := tmp(g); emit(g, hasAny + " = icmp slt i64 " + loV.r + ", " + endV);
     runL := newLabel(g, "bc_run");
     condBr(g, hasAny, runL, doneL);
 
     label(g, runL);
+    totalLen := tmp(g); emit(g, totalLen + " = sub i64 " + endV + ", " + loV.r);
     declare(g, "@llvm.vector.reduce.add.v16i32", "declare i32 @llvm.vector.reduce.add.v16i32(<16 x i32>)");
     basePtr := tmp(g); emit(g, basePtr + " = getelementptr inbounds i8, ptr " + arrData + ", i64 " + loV.r);
     outerHead := newLabel(g, "bc_ohead");
@@ -1683,25 +1715,52 @@ func nodeAssignsSymId(n *ast.Node, sid int) bool {
     return false;
 }
 
-// isSafeLoopInBoundsVar checks that every write to `sid` in `body` preserves `0 <= sid < len(arrId)`:
-// specifically, `sid = src` where `src` is only ever initialized to `sid` or assigned `v` inside
-// `if (v < lenVar && ...)` where `arrLenVar[lenVar] == arrId` and `v` is a bounded non-negative affine expr.
+func nodeAssignsAnySym(n *ast.Node, syms map[int]bool) bool {
+    if (nilN(n)) return false;
+    switch (n.kind) {
+    case ast.NK.Assign:
+        if (!nilN(n.a) && n.a.kind == ast.NK.Ident && !nilS(n.a.sym)) {
+            if (_, ok := syms[n.a.sym.id]; ok) return true;
+        }
+    case ast.NK.MultiAssign:
+        for (_, lhs := range n.list) {
+            if (!nilN(lhs) && lhs.kind == ast.NK.Ident && !nilS(lhs.sym)) {
+                if (_, ok := syms[lhs.sym.id]; ok) return true;
+            }
+        }
+    case ast.NK.PostInc:
+        if (!nilN(n.a) && n.a.kind == ast.NK.Ident && !nilS(n.a.sym)) {
+            if (_, ok := syms[n.a.sym.id]; ok) return true;
+        }
+    case ast.NK.Unary:
+        if ((n.op == scanner.Kind.PlusPlus || n.op == scanner.Kind.MinusMinus || n.op == scanner.Kind.Amp) &&
+            !nilN(n.a) && n.a.kind == ast.NK.Ident && !nilS(n.a.sym)) {
+            if (_, ok := syms[n.a.sym.id]; ok) return true;
+        }
+    }
+    if (nodeAssignsAnySym(n.a, syms) || nodeAssignsAnySym(n.b, syms) || nodeAssignsAnySym(n.c, syms) || nodeAssignsAnySym(n.d, syms)) return true;
+    for (_, x := range n.list) { if (nodeAssignsAnySym(x, syms)) return true; }
+    for (_, x := range n.list2) { if (nodeAssignsAnySym(x, syms)) return true; }
+    return false;
+}
+
+// isSafeInBoundsAssigns checks that every write to `sid` (or any derived symbol in `safeSyms`/`nonNegSyms`)
+// in `body` preserves `0 <= sid < len(arrId)`.
 func isSafeInBoundsAssigns(g *Gen, body *ast.Node, sid int, arrId int) bool {
     if (!nodeAssignsSymId(body, sid)) return true;
     if (body.kind != ast.NK.Block) return false;
-    // Collect candidate local `src` initialized from `sid` and updated only under `v < n && ...`.
     safeSyms: map[int]bool;
     safeSyms[sid] = true;
     nonNegSyms: map[int]bool;
     nonNegSyms[sid] = true;
     for (_, st := range body.list) {
         if (st.kind == ast.NK.VarDecl && len(st.list) == 1 && len(st.list2) == 1 && !nilS(st.list[0].sym)) {
+            if (nodeAssignsAnySym(st.list2[0], nonNegSyms)) return false;
             vSym := st.list[0].sym;
             rhs := st.list2[0];
             if (rhs.kind == ast.NK.Ident && !nilS(rhs.sym)) {
                 if (_, ok := safeSyms[rhs.sym.id]; ok) { safeSyms[vSym.id] = true; nonNegSyms[vSym.id] = true; continue; }
             }
-            // Check bounded affine `a * c1 + c2` or `a + c2`
             if (rhs.kind == ast.NK.Binary && rhs.op == scanner.Kind.Plus && !nilN(rhs.a) && !nilN(rhs.b)) {
                 if (c2, ok2 := evalConstInt(g, rhs.b); ok2 && c2 >= 0 && c2 <= 8) {
                     if (rhs.a.kind == ast.NK.Ident && !nilS(rhs.a.sym)) {
@@ -1713,12 +1772,10 @@ func isSafeInBoundsAssigns(g *Gen, body *ast.Node, sid int, arrId int) bool {
                     }
                 }
             }
-            if (nodeAssignsSymId(st, sid)) return false;
             continue;
         }
         if (st.kind == ast.NK.If && nilN(st.a) && nilN(st.d) && !nilN(st.b) && !nilN(st.c)) {
-            if (nodeAssignsSymId(st.b, sid)) return false;
-            // Check `if (v < n && ...) { s = v; }`
+            if (nodeAssignsAnySym(st.b, nonNegSyms)) return false;
             arm := st.c;
             if (arm.kind == ast.NK.Block && len(arm.list) == 1) arm = arm.list[0];
             if (arm.kind == ast.NK.Break) continue;
@@ -1728,7 +1785,6 @@ func isSafeInBoundsAssigns(g *Gen, body *ast.Node, sid int, arrId int) bool {
                 lhsId := arm.a.a.sym.id;
                 rhsId := arm.a.b.sym.id;
                 if (_, isSafeLhs := safeSyms[lhsId]; isSafeLhs && lhsId != sid) {
-                    // Verify condition guards `rhsId < lenVar` where `arrLenVar[lenVar] == arrId` and `rhsId` is in `nonNegSyms`.
                     cmp := st.b;
                     if (cmp.kind == ast.NK.Binary && cmp.op == scanner.Kind.AndAnd && !nilN(cmp.a)) cmp = cmp.a;
                     if (cmp.kind == ast.NK.Binary && cmp.op == scanner.Kind.Lt &&
@@ -1748,7 +1804,7 @@ func isSafeInBoundsAssigns(g *Gen, body *ast.Node, sid int, arrId int) bool {
             if (_, ok := safeSyms[st.a.b.sym.id]; ok) continue;
             return false;
         }
-        if (nodeAssignsSymId(st, sid)) return false;
+        if (nodeAssignsAnySym(st, nonNegSyms)) return false;
     }
     return true;
 }
@@ -1853,6 +1909,9 @@ func genFor(g *Gen, n *ast.Node) {
                 g.fn.disjointOuterSym = outerSym.id;
                 g.fn.disjointInnerSym = nswSym.id;
                 disjointOuter = outerSym;
+                declare(g, "@llvm.experimental.noalias.scope.decl", "declare void @llvm.experimental.noalias.scope.decl(metadata)");
+                emit(g, "call void @llvm.experimental.noalias.scope.decl(metadata !13)");
+                emit(g, "call void @llvm.experimental.noalias.scope.decl(metadata !14)");
             }
         }
         bnd := n.b.b;
