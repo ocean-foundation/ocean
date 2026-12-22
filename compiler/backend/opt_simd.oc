@@ -1,0 +1,524 @@
+package backend;
+import "github.com/ocean-foundation/ocean/compiler/ast";
+import "github.com/ocean-foundation/ocean/compiler/check";
+import "github.com/ocean-foundation/ocean/compiler/scanner";
+
+// ---- General 2-Wide <2 x double> Whole-Function SIMD Vectorization ----
+// Vectorizes counted loops of the form:
+//   for (x := lo; x < hi; x++) {
+//       [pure float local decls...]
+//       acc += pureIterFn(args...);
+//   }
+// where `pureIterFn` is a pure leaf function containing a counted loop over
+// float / struct-of-float state with early `if (cmp) return iter;` exit(s)
+// and final `return lim;`. Evaluates 2 consecutive outer iterations in lockstep
+// using standard SSE2/NEON <2 x double> instructions with bit-exact IEEE-754
+// semantics (no FMA reassociation), falling back to scalar for odd remainder.
+
+func isF64Type(g *Gen, t *ast.Type) bool {
+    if (nilT(t)) return false;
+    u := under(sub(g, t));
+    return u.kind == ast.TK.Float && u.bits == 64;
+}
+
+func isI64Type(g *Gen, t *ast.Type) bool {
+    if (nilT(t)) return false;
+    u := under(sub(g, t));
+    return u.kind == ast.TK.Int && u.signed && (u.bits == 0 || u.bits == 64);
+}
+
+func isAllF64Struct(g *Gen, t *ast.Type) bool {
+    if (nilT(t)) return false;
+    u := under(sub(g, t));
+    if (u.kind != ast.TK.Struct || check.IsUnion(u)) return false;
+    fs := g.c.FieldsOf(u);
+    if (len(fs) == 0 || len(fs) > 8) return false;
+    for (_, f := range fs) {
+        if (!isF64Type(g, f.ty)) return false;
+    }
+    return true;
+}
+
+func isPureSimdFloatExpr(g *Gen, n *ast.Node, allowedSyms map[int]bool) bool {
+    if (nilN(n)) return false;
+    switch (n.kind) {
+    case ast.NK.FloatLit, ast.NK.IntLit:
+        return true;
+    case ast.NK.Ident:
+        if (nilS(n.sym)) return false;
+        _, ok := allowedSyms[n.sym.id];
+        return ok && isF64Type(g, n.sym.ty);
+    case ast.NK.Member:
+        if (n.sem == ast.Sem.Field && !nilN(n.a) && n.a.kind == ast.NK.Ident && !nilS(n.a.sym)) {
+            _, ok := allowedSyms[n.a.sym.id];
+            return ok && isAllF64Struct(g, n.a.sym.ty);
+        }
+        return false;
+    case ast.NK.Unary:
+        if (!isF64Type(g, typeOf(g, n))) return false;
+        return (n.op == scanner.Kind.Minus || n.op == scanner.Kind.Plus) && isPureSimdFloatExpr(g, n.a, allowedSyms);
+    case ast.NK.Binary:
+        if (!isF64Type(g, typeOf(g, n))) return false;
+        if (n.op != scanner.Kind.Plus && n.op != scanner.Kind.Minus && n.op != scanner.Kind.Star && n.op != scanner.Kind.Slash) return false;
+        return isPureSimdFloatExpr(g, n.a, allowedSyms) && isPureSimdFloatExpr(g, n.b, allowedSyms);
+    }
+    return false;
+}
+
+func isPureSimdStructLit(g *Gen, n *ast.Node, st *ast.Type, allowedSyms map[int]bool) bool {
+    if (nilN(n) || n.kind != ast.NK.Composite) return false;
+    fs := g.c.FieldsOf(under(sub(g, st)));
+    for (_, e := range n.list) {
+        if (e.ival < 0 || e.ival >= len(fs)) return false;
+        if (!isPureSimdFloatExpr(g, e.b, allowedSyms)) return false;
+    }
+    return true;
+}
+
+func splatF64(g *Gen, scalar string) string {
+    v1 := tmp(g); emit(g, v1 + " = insertelement <2 x double> poison, double " + scalar + ", i32 0");
+    v2 := tmp(g); emit(g, v2 + " = shufflevector <2 x double> " + v1 + ", <2 x double> poison, <2 x i32> zeroinitializer");
+    return v2;
+}
+
+func genVec2FloatExpr(g *Gen, n *ast.Node, vSlots map[int]string, sSlots map[string]string) string {
+    switch (n.kind) {
+    case ast.NK.FloatLit:
+        return splatF64(g, floatConst(g, n.text, check.TFloat()));
+    case ast.NK.IntLit:
+        if (iv, ok := parseIntLitVal(n); ok) return splatF64(g, floatConst(g, itoa(iv) + ".0", check.TFloat()));
+        return splatF64(g, floatConst(g, n.text + ".0", check.TFloat()));
+    case ast.NK.Ident:
+        slot := vSlots[n.sym.id];
+        r := tmp(g); emit(g, r + " = load <2 x double>, ptr " + slot + ", align 16");
+        return r;
+    case ast.NK.Member:
+        key := itoa(n.a.sym.id) + ":" + itoa(n.ival);
+        slot := sSlots[key];
+        r := tmp(g); emit(g, r + " = load <2 x double>, ptr " + slot + ", align 16");
+        return r;
+    case ast.NK.Unary:
+        a := genVec2FloatExpr(g, n.a, vSlots, sSlots);
+        if (n.op == scanner.Kind.Minus) {
+            r := tmp(g); emit(g, r + " = fneg <2 x double> " + a);
+            return r;
+        }
+        return a;
+    case ast.NK.Binary:
+        a := genVec2FloatExpr(g, n.a, vSlots, sSlots);
+        b := genVec2FloatExpr(g, n.b, vSlots, sSlots);
+        op := "fadd";
+        switch (n.op) {
+        case scanner.Kind.Minus: op = "fsub";
+        case scanner.Kind.Star: op = "fmul";
+        case scanner.Kind.Slash: op = "fdiv";
+        }
+        r := tmp(g); emit(g, r + " = " + op + " <2 x double> " + a + ", " + b);
+        return r;
+    }
+    return "zeroinitializer";
+}
+
+func genVec2StructStore(g *Gen, symId int, st *ast.Type, lit *ast.Node, vSlots map[int]string, sSlots map[string]string) {
+    u := under(sub(g, st));
+    fs := g.c.FieldsOf(u);
+    vals := make([]string);
+    for (k := 0; k < len(fs); k++) vals.append("zeroinitializer");
+    for (_, e := range lit.list) {
+        if (e.ival >= 0 && e.ival < len(fs)) vals[e.ival] = genVec2FloatExpr(g, e.b, vSlots, sSlots);
+    }
+    for (k := 0; k < len(fs); k++) {
+        emit(g, "store <2 x double> " + vals[k] + ", ptr " + sSlots[itoa(symId) + ":" + itoa(k)] + ", align 16");
+    }
+}
+
+func allocVec2Slot(g *Gen) string {
+    s := tmp(g);
+    g.fn.allocas.Add("  ").Add(s).Add(" = alloca <2 x double>, align 16\n");
+    return s;
+}
+
+func isPureOuterSimdExpr(g *Gen, n *ast.Node, forbidSym *ast.Symbol) bool {
+    if (nilN(n)) return false;
+    switch (n.kind) {
+    case ast.NK.FloatLit, ast.NK.IntLit:
+        return true;
+    case ast.NK.Ident:
+        return !nilS(n.sym) && n.sym != forbidSym && !n.sym.global;
+    case ast.NK.Cast:
+        if (n.castOptWrap || !nilT(n.castWidenTarget)) return false;
+        ut := under(typeOf(g, n));
+        if (ut.kind != ast.TK.Float && ut.kind != ast.TK.Int) return false;
+        return isPureOuterSimdExpr(g, n.a, forbidSym);
+    case ast.NK.Unary:
+        return (n.op == scanner.Kind.Plus || n.op == scanner.Kind.Minus) && isPureOuterSimdExpr(g, n.a, forbidSym);
+    case ast.NK.Binary:
+        if (n.op == scanner.Kind.Percent || n.op == scanner.Kind.Shl || n.op == scanner.Kind.Shr) return false;
+        if (n.op == scanner.Kind.Slash && under(typeOf(g, n)).kind != ast.TK.Float) return false;
+        return isPureOuterSimdExpr(g, n.a, forbidSym) && isPureOuterSimdExpr(g, n.b, forbidSym);
+    }
+    return false;
+}
+
+func tryGenSimdAccumLoop(g *Gen, n *ast.Node) bool {
+    if (g.usesThreads || g.fn.hasDefer || n.flag || nilN(n.a) || nilN(n.b) || nilN(n.c) || nilN(n.d)) return false;
+    // Match outer `for (x := lo; x < hi; x++)`
+    if (n.a.kind != ast.NK.VarDecl || len(n.a.list) != 1 || len(n.a.list2) != 1) return false;
+    xSym := n.a.list[0].sym;
+    if (nilS(xSym) || !isUnescapedLocal(g, xSym) || !isI64Type(g, xSym.ty)) return false;
+    loExpr := n.a.list2[0];
+    if (nilN(loExpr) || nodeHasAnyCall(loExpr)) return false;
+    if (n.b.kind != ast.NK.Binary || n.b.op != scanner.Kind.Lt || !isIdentSym(n.b.a, xSym)) return false;
+    hiExpr := n.b.b;
+    if (nilN(hiExpr) || nodeHasAnyCall(hiExpr) || nodeMentionsSym(hiExpr, xSym)) return false;
+    if (!isI64Type(g, typeOf(g, hiExpr))) return false;
+    if ((n.c.kind != ast.NK.PostInc && n.c.kind != ast.NK.Unary) || n.c.op != scanner.Kind.PlusPlus || !isIdentSym(n.c.a, xSym)) return false;
+
+    if (n.d.kind != ast.NK.Block || len(n.d.list) < 1 || len(n.d.list) > 6) return false;
+    if (hasDefer(n.d) || hasAsm(n.d) || nodeHasGoto(n.d) || nodeHasReturn(n.d)) return false;
+
+    // Outer preamble statements: pure float local decls; final stmt: `acc += fn(args...)`
+    nPre := len(n.d.list) - 1;
+    last := n.d.list[nPre];
+    if (last.kind != ast.NK.ExprStmt || nilN(last.a) || last.a.kind != ast.NK.Assign || last.a.op != scanner.Kind.PlusEq) return false;
+    if (nilN(last.a.a) || last.a.a.kind != ast.NK.Ident || nilS(last.a.a.sym)) return false;
+    accSym := last.a.a.sym;
+    if (accSym == xSym || !isUnescapedLocal(g, accSym) || !isI64Type(g, accSym.ty)) return false;
+    if (nodeMentionsSym(hiExpr, accSym) || nodeHasAnyWrite(hiExpr) || nodeHasAnyWrite(loExpr)) return false;
+    for (k := 0; k < nPre; k++) {
+        ps := n.d.list[k];
+        if (ps.kind != ast.NK.VarDecl || len(ps.list) != 1 || len(ps.list2) != 1) return false;
+        if (nilS(ps.list[0].sym) || !isUnescapedLocal(g, ps.list[0].sym) || !isF64Type(g, ps.list[0].sym.ty)) return false;
+        if (!isPureOuterSimdExpr(g, ps.list2[0], accSym)) return false;
+    }
+    call := last.a.b;
+    if (nilN(call) || call.kind != ast.NK.Call || call.sem != ast.Sem.CallFunc || len(call.targs) != 0) return false;
+    for (_, a := range call.list) {
+        if (!isPureOuterSimdExpr(g, a, accSym)) return false;
+    }
+    fnSym := call.sym;
+    if (nilS(fnSym) || nilN(fnSym.node) || !nilS(fnSym.owner) || fnSym.ty.variadic) return false;
+    if (len(fnSym.ty.results) != 1 || !isI64Type(g, fnSym.ty.results[0])) return false;
+    params := fnSym.node.list;
+    fBody := fnSym.node.b;
+    if (len(params) != len(call.list) || nilN(fBody) || fBody.kind != ast.NK.Block || len(fBody.list) < 2) return false;
+    if (hasDefer(fBody) || hasAsm(fBody) || nodeHasGoto(fBody) || nodeHasAnyCall(fBody)) return false;
+
+    // Validate fn parameters: only f64 and i64.
+    allowed: map[int]bool;
+    for (k, pn := range params) {
+        if (nilS(pn.sym)) return false;
+        pt := sub(g, fnSym.ty.params[k]);
+        if (isF64Type(g, pt)) {
+            allowed[pn.sym.id] = true;
+        } else if (!isI64Type(g, pt)) {
+            return false;
+        }
+    }
+
+    // Validate fn body: [init VarDecls...] ; for (iter := 0; iter < lim; iter++) { ... } ; return lim;
+    fLoopIdx := len(fBody.list) - 2;
+    fLoop := fBody.list[fLoopIdx];
+    fRet := fBody.list[len(fBody.list) - 1];
+    if (fLoop.kind != ast.NK.For || fLoop.flag || nilN(fLoop.a) || nilN(fLoop.b) || nilN(fLoop.c) || nilN(fLoop.d)) return false;
+    if (fLoop.a.kind != ast.NK.VarDecl || len(fLoop.a.list) != 1 || len(fLoop.a.list2) != 1) return false;
+    iterSym := fLoop.a.list[0].sym;
+    if (nilS(iterSym) || !isI64Type(g, iterSym.ty) || !isZeroIntLit(fLoop.a.list2[0])) return false;
+    if (fLoop.b.kind != ast.NK.Binary || fLoop.b.op != scanner.Kind.Lt || !isIdentSym(fLoop.b.a, iterSym)) return false;
+    limNode := fLoop.b.b;
+    if (nilN(limNode) || (limNode.kind != ast.NK.IntLit && limNode.kind != ast.NK.Ident)) return false;
+    if ((fLoop.c.kind != ast.NK.PostInc && fLoop.c.kind != ast.NK.Unary) || fLoop.c.op != scanner.Kind.PlusPlus || !isIdentSym(fLoop.c.a, iterSym)) return false;
+    if (fRet.kind != ast.NK.Return || len(fRet.list) != 1) return false;
+    // Verify final return matches limNode (same ident or same int literal).
+    if (limNode.kind == ast.NK.Ident) {
+        if (!isIdentSym(fRet.list[0], limNode.sym)) return false;
+    } else if (fRet.list[0].kind != ast.NK.IntLit || fRet.list[0].text != limNode.text) {
+        return false;
+    }
+
+    // Validate init VarDecls before fLoop.
+    for (k := 0; k < fLoopIdx; k++) {
+        ds := fBody.list[k];
+        if (ds.kind != ast.NK.VarDecl || len(ds.list) != 1 || len(ds.list2) != 1) return false;
+        id := ds.list[0];
+        if (nilS(id.sym)) return false;
+        if (isF64Type(g, id.sym.ty)) {
+            if (!isPureSimdFloatExpr(g, ds.list2[0], allowed)) return false;
+            allowed[id.sym.id] = true;
+        } else if (isAllF64Struct(g, id.sym.ty)) {
+            if (!isPureSimdStructLit(g, ds.list2[0], id.sym.ty, allowed)) return false;
+            allowed[id.sym.id] = true;
+        } else {
+            return false;
+        }
+    }
+
+    // Validate inner loop body statements.
+    if (fLoop.d.kind != ast.NK.Block || len(fLoop.d.list) == 0) return false;
+    hasExit := false;
+    for (_, st := range fLoop.d.list) {
+        if (st.kind == ast.NK.VarDecl && len(st.list) == 1 && len(st.list2) == 1 && !nilS(st.list[0].sym)) {
+            id := st.list[0];
+            if (isF64Type(g, id.sym.ty) && isPureSimdFloatExpr(g, st.list2[0], allowed)) {
+                allowed[id.sym.id] = true;
+                continue;
+            }
+            if (isAllF64Struct(g, id.sym.ty) && isPureSimdStructLit(g, st.list2[0], id.sym.ty, allowed)) {
+                allowed[id.sym.id] = true;
+                continue;
+            }
+            return false;
+        }
+        if (st.kind == ast.NK.ExprStmt && !nilN(st.a) && st.a.kind == ast.NK.Assign && st.a.op == scanner.Kind.Assign) {
+            lhs := st.a.a;
+            if (!nilN(lhs) && lhs.kind == ast.NK.Ident && !nilS(lhs.sym)) {
+                if (_, ok := allowed[lhs.sym.id]; !ok) return false;
+                if (isF64Type(g, lhs.sym.ty) && isPureSimdFloatExpr(g, st.a.b, allowed)) continue;
+                if (isAllF64Struct(g, lhs.sym.ty) && isPureSimdStructLit(g, st.a.b, lhs.sym.ty, allowed)) continue;
+            }
+            if (!nilN(lhs) && lhs.kind == ast.NK.Member && lhs.sem == ast.Sem.Field && !nilN(lhs.a) && lhs.a.kind == ast.NK.Ident && !nilS(lhs.a.sym)) {
+                if (_, ok := allowed[lhs.a.sym.id]; !ok) return false;
+                if (isAllF64Struct(g, lhs.a.sym.ty) && isPureSimdFloatExpr(g, st.a.b, allowed)) continue;
+            }
+            return false;
+        }
+        if (st.kind == ast.NK.If && nilN(st.a) && nilN(st.d) && !nilN(st.b) && !nilN(st.c)) {
+            if (st.b.kind != ast.NK.Binary) return false;
+            op := st.b.op;
+            if (op != scanner.Kind.Gt && op != scanner.Kind.GtEq && op != scanner.Kind.Lt && op != scanner.Kind.LtEq) return false;
+            if (!isF64Type(g, typeOf(g, st.b.a)) || !isF64Type(g, typeOf(g, st.b.b))) return false;
+            if (!isPureSimdFloatExpr(g, st.b.a, allowed) || !isPureSimdFloatExpr(g, st.b.b, allowed)) return false;
+            arm := st.c;
+            if (arm.kind == ast.NK.Block) {
+                if (len(arm.list) != 1) return false;
+                arm = arm.list[0];
+            }
+            if (arm.kind != ast.NK.Return || len(arm.list) != 1 || !isIdentSym(arm.list[0], iterSym)) return false;
+            hasExit = true;
+            continue;
+        }
+        return false;
+    }
+    if (!hasExit) return false;
+
+    // Also verify limNode is either a literal or one of fn's i64 params (invariant across outer x).
+    limParamIdx := -1;
+    limLitStr := "";
+    if (limNode.kind == ast.NK.Ident) {
+        for (k, pn := range params) {
+            if (pn.sym == limNode.sym) { limParamIdx = k; break; }
+        }
+        if (limParamIdx < 0 || nodeMentionsSym(call.list[limParamIdx], xSym)) return false;
+        for (k := 0; k < nPre; k++) {
+            if (nodeMentionsSym(call.list[limParamIdx], n.d.list[k].list[0].sym)) return false;
+        }
+    } else {
+        lv, lok := parseIntLitVal(limNode);
+        if (!lok) return false;
+        limLitStr = itoa(lv);
+    }
+
+    // ---- Emit 2-wide <2 x double> vectorized loop + scalar tail ----
+    mark := len(g.fn.temps);
+    loV := genAs(g, loExpr, check.TInt());
+    hiV := genAs(g, hiExpr, check.TInt());
+    accSlot := lvalueAddr(g, last.a.a);
+    xSlot := ownedLocal(g, xSym, check.TInt());
+    emit(g, "store i64 " + loV.r + ", ptr " + xSlot);
+
+    vStart := newLabel(g, "sv_start");
+    vHead := newLabel(g, "sv_head");
+    vChkPair := newLabel(g, "sv_chk");
+    vBody := newLabel(g, "sv_body");
+    vTail := newLabel(g, "sv_tail");
+    vDone := newLabel(g, "sv_done");
+    hasAny := tmp(g); emit(g, hasAny + " = icmp slt i64 " + loV.r + ", " + hiV.r);
+    condBr(g, hasAny, vStart, vDone);
+
+    label(g, vStart);
+    limVal := "";
+    if (limParamIdx >= 0) limVal = genAs(g, call.list[limParamIdx], check.TInt()).r;
+    else limVal = limLitStr;
+
+    // Pre-allocate <2 x double> slots for fn params and locals in entry block.
+    vSlots: map[int]string;
+    sSlots: map[string]string;
+    for (k, pn := range params) {
+        if (isF64Type(g, fnSym.ty.params[k])) vSlots[pn.sym.id] = allocVec2Slot(g);
+    }
+    for (k := 0; k < fLoopIdx; k++) {
+        id := fBody.list[k].list[0];
+        if (isF64Type(g, id.sym.ty)) vSlots[id.sym.id] = allocVec2Slot(g);
+        else {
+            fs := g.c.FieldsOf(under(sub(g, id.sym.ty)));
+            for (fi := 0; fi < len(fs); fi++) sSlots[itoa(id.sym.id) + ":" + itoa(fi)] = allocVec2Slot(g);
+        }
+    }
+    for (_, st := range fLoop.d.list) {
+        if (st.kind == ast.NK.VarDecl) {
+            id := st.list[0];
+            if (isF64Type(g, id.sym.ty)) vSlots[id.sym.id] = allocVec2Slot(g);
+            else {
+                fs := g.c.FieldsOf(under(sub(g, id.sym.ty)));
+                for (fi := 0; fi < len(fs); fi++) sSlots[itoa(id.sym.id) + ":" + itoa(fi)] = allocVec2Slot(g);
+            }
+        }
+    }
+
+    iterSlot := alloca(g, check.TInt());
+    actSlot := tmp(g); g.fn.allocas.Add("  ").Add(actSlot).Add(" = alloca <2 x i1>, align 4\n");
+    resSlot := tmp(g); g.fn.allocas.Add("  ").Add(resSlot).Add(" = alloca <2 x i64>, align 16\n");
+
+    // Pre-splat loop-invariant float arguments once before the outer loop (guarded by lo < hi),
+    // and restore them into parameter slots at the start of each vector pair in case the helper mutates them.
+    preDecls := make([]*ast.Symbol);
+    for (k := 0; k < nPre; k++) preDecls.append(n.d.list[k].list[0].sym);
+    argVaries := make([]bool);
+    invArgs := make([]string);
+    for (k, a := range call.list) {
+        varies := nodeMentionsSym(a, xSym);
+        for (_, ps := range preDecls) { if (nodeMentionsSym(a, ps)) varies = true; }
+        argVaries.append(varies);
+        if (!varies && isF64Type(g, fnSym.ty.params[k])) {
+            av := genAs(g, a, check.TFloat());
+            invArgs.append(splatF64(g, av.r));
+        } else {
+            invArgs.append("");
+        }
+    }
+
+    // Build <lim, lim> vector constant/value.
+    limV1 := tmp(g); emit(g, limV1 + " = insertelement <2 x i64> poison, i64 " + limVal + ", i32 0");
+    limVec := tmp(g); emit(g, limVec + " = shufflevector <2 x i64> " + limV1 + ", <2 x i64> poison, <2 x i32> zeroinitializer");
+    br(g, vHead);
+
+    label(g, vHead);
+    xv := tmp(g); emit(g, xv + " = load i64, ptr " + xSlot);
+    ltHi := tmp(g); emit(g, ltHi + " = icmp slt i64 " + xv + ", " + hiV.r);
+    condBr(g, ltHi, vChkPair, vDone);
+
+    label(g, vChkPair);
+    // Since xv < hiV.r <= INT64_MAX, xv + 1 cannot overflow signed i64.
+    xp1 := tmp(g); emit(g, xp1 + " = add i64 " + xv + ", 1");
+    canVec := tmp(g); emit(g, canVec + " = icmp slt i64 " + xp1 + ", " + hiV.r);
+    condBr(g, canVec, vBody, vTail);
+
+    label(g, vBody);
+    for (k := 0; k < len(invArgs); k++) {
+        if (invArgs[k] != "") emit(g, "store <2 x double> " + invArgs[k] + ", ptr " + vSlots[params[k].sym.id] + ", align 16");
+    }
+    // Evaluate x-dependent outer preamble + call arguments for lane 0 (x) and lane 1 (x+1).
+    lane0Args := make([]string);
+    lane1Args := make([]string);
+    for (k := 0; k < len(call.list); k++) { lane0Args.append(""); lane1Args.append(""); }
+    for (k := 0; k < nPre; k++) genStmt(g, n.d.list[k]);
+    for (k, a := range call.list) {
+        if (argVaries[k] && isF64Type(g, fnSym.ty.params[k])) lane0Args[k] = genAs(g, a, check.TFloat()).r;
+    }
+    emit(g, "store i64 " + xp1 + ", ptr " + xSlot);
+    for (k := 0; k < nPre; k++) genStmt(g, n.d.list[k]);
+    for (k, a := range call.list) {
+        if (argVaries[k] && isF64Type(g, fnSym.ty.params[k])) {
+            lane1Args[k] = genAs(g, a, check.TFloat()).r;
+            p0 := tmp(g); emit(g, p0 + " = insertelement <2 x double> poison, double " + lane0Args[k] + ", i32 0");
+            p1 := tmp(g); emit(g, p1 + " = insertelement <2 x double> " + p0 + ", double " + lane1Args[k] + ", i32 1");
+            emit(g, "store <2 x double> " + p1 + ", ptr " + vSlots[params[k].sym.id] + ", align 16");
+        }
+    }
+
+    // Initialize fn locals before inner loop.
+    for (k := 0; k < fLoopIdx; k++) {
+        ds := fBody.list[k];
+        id := ds.list[0];
+        if (isF64Type(g, id.sym.ty)) {
+            iv := genVec2FloatExpr(g, ds.list2[0], vSlots, sSlots);
+            emit(g, "store <2 x double> " + iv + ", ptr " + vSlots[id.sym.id] + ", align 16");
+        } else {
+            genVec2StructStore(g, id.sym.id, id.sym.ty, ds.list2[0], vSlots, sSlots);
+        }
+    }
+
+    emit(g, "store i64 0, ptr " + iterSlot);
+    emit(g, "store <2 x i1> <i1 true, i1 true>, ptr " + actSlot + ", align 4");
+    emit(g, "store <2 x i64> " + limVec + ", ptr " + resSlot + ", align 16");
+
+    iHead := newLabel(g, "sv_ih");
+    iBody := newLabel(g, "sv_ib");
+    iEnd := newLabel(g, "sv_ie");
+    br(g, iHead);
+
+    label(g, iHead);
+    itV := tmp(g); emit(g, itV + " = load i64, ptr " + iterSlot);
+    itOk := tmp(g); emit(g, itOk + " = icmp slt i64 " + itV + ", " + limVal);
+    condBr(g, itOk, iBody, iEnd);
+
+    label(g, iBody);
+    for (_, st := range fLoop.d.list) {
+        if (st.kind == ast.NK.VarDecl) {
+            id := st.list[0];
+            if (isF64Type(g, id.sym.ty)) {
+                vv := genVec2FloatExpr(g, st.list2[0], vSlots, sSlots);
+                emit(g, "store <2 x double> " + vv + ", ptr " + vSlots[id.sym.id] + ", align 16");
+            } else {
+                genVec2StructStore(g, id.sym.id, id.sym.ty, st.list2[0], vSlots, sSlots);
+            }
+        } else if (st.kind == ast.NK.ExprStmt) {
+            lhs := st.a.a;
+            if (lhs.kind == ast.NK.Ident) {
+                if (isF64Type(g, lhs.sym.ty)) {
+                    vv := genVec2FloatExpr(g, st.a.b, vSlots, sSlots);
+                    emit(g, "store <2 x double> " + vv + ", ptr " + vSlots[lhs.sym.id] + ", align 16");
+                } else {
+                    genVec2StructStore(g, lhs.sym.id, lhs.sym.ty, st.a.b, vSlots, sSlots);
+                }
+            } else if (lhs.kind == ast.NK.Member) {
+                vv := genVec2FloatExpr(g, st.a.b, vSlots, sSlots);
+                emit(g, "store <2 x double> " + vv + ", ptr " + sSlots[itoa(lhs.a.sym.id) + ":" + itoa(lhs.ival)] + ", align 16");
+            }
+        } else if (st.kind == ast.NK.If) {
+            va := genVec2FloatExpr(g, st.b.a, vSlots, sSlots);
+            vb := genVec2FloatExpr(g, st.b.b, vSlots, sSlots);
+            pred := fcmpPred(st.b.op);
+            cmp := tmp(g); emit(g, cmp + " = fcmp " + pred + " <2 x double> " + va + ", " + vb);
+            act := tmp(g); emit(g, act + " = load <2 x i1>, ptr " + actSlot + ", align 4");
+            hit := tmp(g); emit(g, hit + " = and <2 x i1> " + act + ", " + cmp);
+            it1 := tmp(g); emit(g, it1 + " = insertelement <2 x i64> poison, i64 " + itV + ", i32 0");
+            itVec := tmp(g); emit(g, itVec + " = shufflevector <2 x i64> " + it1 + ", <2 x i64> poison, <2 x i32> zeroinitializer");
+            curR := tmp(g); emit(g, curR + " = load <2 x i64>, ptr " + resSlot + ", align 16");
+            newR := tmp(g); emit(g, newR + " = select <2 x i1> " + hit + ", <2 x i64> " + itVec + ", <2 x i64> " + curR);
+            emit(g, "store <2 x i64> " + newR + ", ptr " + resSlot + ", align 16");
+            notHit := tmp(g); emit(g, notHit + " = xor <2 x i1> " + hit + ", <i1 true, i1 true>");
+            newAct := tmp(g); emit(g, newAct + " = and <2 x i1> " + act + ", " + notHit);
+            emit(g, "store <2 x i1> " + newAct + ", ptr " + actSlot + ", align 4");
+            msk := tmp(g); emit(g, msk + " = bitcast <2 x i1> " + newAct + " to i2");
+            allDone := tmp(g); emit(g, allDone + " = icmp eq i2 " + msk + ", 0");
+            contL := newLabel(g, "sv_ic");
+            condBr(g, allDone, iEnd, contL);
+            label(g, contL);
+        }
+    }
+    itNxt := tmp(g); emit(g, itNxt + " = add nuw nsw i64 " + itV + ", 1");
+    emit(g, "store i64 " + itNxt + ", ptr " + iterSlot);
+    br(g, iHead);
+
+    label(g, iEnd);
+    finR := tmp(g); emit(g, finR + " = load <2 x i64>, ptr " + resSlot + ", align 16");
+    r0 := tmp(g); emit(g, r0 + " = extractelement <2 x i64> " + finR + ", i32 0");
+    r1 := tmp(g); emit(g, r1 + " = extractelement <2 x i64> " + finR + ", i32 1");
+    pairSum := tmp(g); emit(g, pairSum + " = add i64 " + r0 + ", " + r1);
+    oldAcc := tmp(g); emit(g, oldAcc + " = load i64, ptr " + accSlot);
+    newAcc := tmp(g); emit(g, newAcc + " = add i64 " + oldAcc + ", " + pairSum);
+    emit(g, "store i64 " + newAcc + ", ptr " + accSlot);
+    xp2 := tmp(g); emit(g, xp2 + " = add i64 " + xv + ", 2");
+    emit(g, "store i64 " + xp2 + ", ptr " + xSlot);
+    br(g, vHead);
+
+    // Scalar tail for odd remainder (at most 1 iteration; xv < hiV.r is already proven).
+    label(g, vTail);
+    for (k := 0; k < len(n.d.list); k++) genStmt(g, n.d.list[k]);
+    br(g, vDone);
+
+    label(g, vDone);
+    dropTemps(g, mark, false);
+    return true;
+}
