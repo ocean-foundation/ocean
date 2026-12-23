@@ -163,6 +163,16 @@ func copyFreed(state map[int]bool) map[int]bool {
     return copy;
 }
 
+func applyFreedDelta(c *Checker, before map[int]bool, after map[int]bool) {
+    if (nilF(c.fn)) return;
+    for (id, _ := range after) {
+        if (_, was := before[id]; !was) c.fn.freed[id] = true;
+    }
+    for (id, _ := range before) {
+        if (_, still := after[id]; !still) delete(c.fn.freed, id);
+    }
+}
+
 func nodeHasGoto(n *ast.Node) bool {
     if (nilN(n) || n.kind == ast.NK.FuncLit) return false;
     if (n.kind == ast.NK.Goto) return true;
@@ -1297,25 +1307,31 @@ func switchStmt(c *Checker, n *ast.Node) {
     c.fn.switchDepth++;
     c.fn.branchTargets.append(n);
     before := copyFreed(c.fn.freed);
+    condFreed := copyFreed(before);
     outFreed := make(map[int]bool);
     hasDefault := false;
-    prevFellThrough := false;
-    fallFreed := make(map[int]bool);
-    for (ci, cl := range n.list) {
-        if (cl.flag) hasDefault = true;
-        c.fn.freed = copyFreed(before);
+    caseEntries := make([]map[int]bool);
+    for (_, cl := range n.list) {
+        if (cl.flag) {
+            hasDefault = true;
+            caseEntries.append(make(map[int]bool));
+            continue;
+        }
+        c.fn.freed = copyFreed(condFreed);
+        entryFreed := make(map[int]bool);
         for (_, e := range cl.list) {
-            if (nilT(tag)) { condition(c, e); continue; }
+            if (nilT(tag)) { condition(c, e); mergeFreed(&entryFreed, c.fn.freed); continue; }
             et := expr(c, e, tag);
             if ((tag.kind == ast.TK.Enum || tag.kind == ast.TK.Family || tag.kind == ast.TK.Param) &&
                 (e.kind == ast.NK.Member || e.kind == ast.NK.Ident || e.kind == ast.NK.DotVariant) &&
                 (e.sem == ast.Sem.EnumSelector || ((e.sem == ast.Sem.EnumUnit || e.sem == ast.Sem.EnumFixed) &&
                     (tag.kind == ast.TK.Family ? et.sym == tag.sym : (tag.kind == ast.TK.Enum && Identical(et, tag)))))) {
                 if (!comparableNodes(c, e, n.b, e, tag, et)) mismatch(c, e, tag, et);
+                mergeFreed(&entryFreed, c.fn.freed);
                 continue;
             }
-            if (!checkValue(c, e)) continue;
-            if (isUntyped(et)) { coerce(c, e, tag, e); continue; }
+            if (!checkValue(c, e)) { mergeFreed(&entryFreed, c.fn.freed); continue; }
+            if (isUntyped(et)) { coerce(c, e, tag, e); mergeFreed(&entryFreed, c.fn.freed); continue; }
             if (c.Assignable(et, tag)) {
                 if (!assignableNoOptWrap(c, et, tag)) {
                     e.optWrap = true;
@@ -1323,7 +1339,16 @@ func switchStmt(c *Checker, n *ast.Node) {
                 }
                 checkBufferToPointer(c, e, et, tag, e);
             } else if (!comparableNodes(c, e, n.b, e, tag, et)) mismatch(c, e, tag, et);
+            mergeFreed(&entryFreed, c.fn.freed);
         }
+        if (len(cl.list) == 0) entryFreed = copyFreed(condFreed);
+        condFreed = copyFreed(c.fn.freed);
+        caseEntries.append(entryFreed);
+    }
+    prevFellThrough := false;
+    fallFreed := make(map[int]bool);
+    for (ci, cl := range n.list) {
+        c.fn.freed = cl.flag ? copyFreed(condFreed) : copyFreed(caseEntries[ci]);
         endsFallthrough := false;
         if (ci < len(n.list) - 1) {
             last := -1;
@@ -1352,7 +1377,7 @@ func switchStmt(c *Checker, n *ast.Node) {
             if (!branchExits(c, clBlock)) mergeFreed(&outFreed, c.fn.freed);
         }
     }
-    if (!hasDefault) mergeFreed(&outFreed, before);
+    if (!hasDefault) mergeFreed(&outFreed, condFreed);
     breaks, hasBreaks := c.fn.freedAtBreak[nodeKey(n)];
     if (hasBreaks) mergeFreed(&outFreed, breaks);
     c.fn.freed = outFreed;
@@ -1375,7 +1400,6 @@ func typeSwitch(c *Checker, n *ast.Node) {
     hasDefault := false;
     for (_, cl := range n.list) {
         if (cl.flag) hasDefault = true;
-        c.fn.freed = copyFreed(before);
         cl.types = make([]*ast.Type);
         for (_, e := range cl.list) {
             ct := resolveTypeOrUnion(c, e);
@@ -1388,6 +1412,18 @@ func typeSwitch(c *Checker, n *ast.Node) {
             cl.types.append(ct);
         }
         for (_, s := range cl.list2) { if (s.kind == ast.NK.Fallthrough) err(c, s, "fallthrough is not allowed in a type switch"); }
+    }
+    anyClause := typeSwitchAnyClause(n);
+    swKey := nodeKey(n);
+    for (ci, cl := range n.list) {
+        shadowed := anyClause >= 0 && (ci > anyClause || cl.flag);
+        c.fn.freed = copyFreed(before);
+        savedBrk: map[int]bool;
+        hadBrk := false;
+        if (shadowed) {
+            sb, ok := c.fn.freedAtBreak[swKey];
+            if (ok) { savedBrk = copyFreed(sb); hadBrk = true; }
+        }
         push(c);
         span(c, cl);
         if (n.name != "" && n.name != "_") {
@@ -1405,12 +1441,17 @@ func typeSwitch(c *Checker, n *ast.Node) {
         for (i, s := range cl.list2) { c.indexStack[len(c.indexStack) - 1] = i; stmt(c, s); }
         c.blockStack.pop(); c.indexStack.pop();
         pop(c);
+        if (shadowed) {
+            if (hadBrk) c.fn.freedAtBreak[swKey] = savedBrk;
+            else delete(c.fn.freedAtBreak, swKey);
+            continue;
+        }
         clBlock := new(ast.Node);
         clBlock.kind = ast.NK.Block;
         clBlock.list = cl.list2;
         if (!branchExits(c, clBlock)) mergeFreed(&outFreed, c.fn.freed);
     }
-    if (!hasDefault && typeSwitchAnyClause(n) < 0) mergeFreed(&outFreed, before);
+    if (!hasDefault && anyClause < 0) mergeFreed(&outFreed, before);
     breaks, hasBreaks := c.fn.freedAtBreak[nodeKey(n)];
     if (hasBreaks) mergeFreed(&outFreed, breaks);
     c.fn.freed = outFreed;
