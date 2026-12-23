@@ -514,7 +514,7 @@ func implementsInner(c *Checker, t *ast.Type, iface *ast.Type, seen *map[string]
         if (nilT(t.sym.constraint)) return false;
         terms := constraintTermInfos(c, t);
         if (len(terms) == 1 && !terms[0].tilde && terms[0].ty.kind != ast.TK.Interface && terms[0].ty.kind != ast.TK.Union) {
-            return implementsWalk(c, terms[0].ty, iface, seen);
+            return implementsParamTermWalk(c, terms[0].ty, iface, seen);
         }
         return implementsWalk(c, t.sym.constraint, iface, seen);
     }
@@ -927,23 +927,145 @@ func isCovariantTypeParamInstance(t *ast.Type) bool {
     return false;
 }
 
-// isUnsafeCovariantExtract reports a concrete type that cannot be safely
-// materialized out of a covariantly constrained type parameter because it is
-// either a representation-changing family composite (e.g. []array<int>) or a
-// mutable handle/container carrying a covariant type (e.g. **const int,
-// *Box<*const int>, *[]*const int, buffer<*const int>, []any).
-func isUnsafeCovariantExtract(c *Checker, t *ast.Type, allowTopArray bool) bool {
+// hasCovariantType reports whether t contains any type position that can match
+// a narrower/distinct concrete type via familyMatch or interface/const covariance.
+func hasCovariantTypeWalk(c *Checker, t *ast.Type, seen *map[int]bool) bool {
     if (nilT(t)) return false;
     u := Underlying(t);
-    if (isCompositeFamilyTerm(c, u) || hasNestedConstPtr(u)) return true;
-    if (u.kind == ast.TK.Family) return true;
-    if (u.kind == ast.TK.Dyn && (u.isMixed || IsInterface(u.elem))) return true;
-    if (u.kind == ast.TK.Buffer && !u.ro && !nilT(u.elem) && (IsInterface(u.elem) || familyMatchNonIdentical(u.elem))) return true;
-    if (u.kind == ast.TK.Array && u.len == -2) {
-        if (!allowTopArray) return true;
-        return matchTermNonIdentical(u.elem);
+    k := u -> int;
+    if (_, dup := (*seen)[k]; dup) return false;
+    (*seen)[k] = true;
+    switch (u.kind) {
+    case ast.TK.Family: return true;
+    case ast.TK.Ptr: return u.ro || hasCovariantTypeWalk(c, u.elem, seen);
+    case ast.TK.Array: return u.len == -2 || hasCovariantTypeWalk(c, u.elem, seen);
+    case ast.TK.Buffer: return nilT(u.elem) || u.len == -2 || hasCovariantTypeWalk(c, u.elem, seen);
+    case ast.TK.Dyn: return u.isMixed || IsInterface(u.elem) || hasCovariantTypeWalk(c, u.elem, seen);
+    case ast.TK.Map: return hasCovariantTypeWalk(c, u.key, seen) || hasCovariantTypeWalk(c, u.elem, seen);
+    case ast.TK.Func, ast.TK.Tuple:
+        for (_, p := range u.params) { if (hasCovariantTypeWalk(c, p, seen)) return true; }
+        for (_, r := range u.results) { if (hasCovariantTypeWalk(c, r, seen)) return true; }
+    case ast.TK.Struct:
+        for (_, a := range u.args) { if (hasCovariantTypeWalk(c, a, seen)) return true; }
+        if (!nilS(u.sym) && u.sym.anon) {
+            for (_, f := range u.sym.fields) { if (hasCovariantTypeWalk(c, f.ty, seen)) return true; }
+        }
+    case ast.TK.Enum:
+        for (_, a := range u.args) { if (hasCovariantTypeWalk(c, a, seen)) return true; }
+    case ast.TK.Interface:
+        for (_, a := range u.args) { if (hasCovariantTypeWalk(c, a, seen)) return true; }
+        if (nilS(u.sym)) {
+            for (_, m := range u.methods) {
+                if (hasCovariantTypeWalk(c, m.ty, seen)) return true;
+                for (_, tp := range m.typeParams) {
+                    if (hasCovariantTypeWalk(c, tp.constraint, seen) || hasCovariantTypeWalk(c, tp.defaultType, seen)) return true;
+                }
+            }
+            for (_, term := range u.terms) { if (hasCovariantTypeWalk(c, term, seen)) return true; }
+        }
+    case ast.TK.Union:
+        for (_, term := range u.terms) { if (hasCovariantTypeWalk(c, term, seen)) return true; }
     }
     return false;
+}
+
+func hasCovariantType(c *Checker, t *ast.Type) bool {
+    seen := make(map[int]bool);
+    return hasCovariantTypeWalk(c, t, &seen);
+}
+
+// isUnsafeCovariantExtract reports a concrete type that cannot be safely
+// materialized out of a covariantly constrained type parameter because it is
+// either a representation-changing family composite (e.g. []array<int>, buffer<int>)
+// or a mutable handle/container/function/interface carrying a covariant type
+// (e.g. **const int, *Box<*const int>, map[int]*const int, func(*const int)).
+func isUnsafeCovariantExtractWalk(c *Checker, t *ast.Type, allowTopArray bool, seen *map[int]bool) bool {
+    if (nilT(t)) return false;
+    u := Underlying(t);
+    k := u -> int;
+    if (_, dup := (*seen)[k]; dup) return false;
+    (*seen)[k] = true;
+    switch (u.kind) {
+    case ast.TK.Family: return true;
+    case ast.TK.Ptr: return hasCovariantType(c, u.elem);
+    case ast.TK.Array:
+        if (u.len == -2) return !allowTopArray || matchTermNonIdentical(u.elem) || isUnsafeCovariantExtractWalk(c, u.elem, false, seen);
+        return isUnsafeCovariantExtractWalk(c, u.elem, false, seen);
+    case ast.TK.Dyn: return u.isMixed || IsInterface(u.elem) || hasCovariantType(c, u.elem);
+    case ast.TK.Buffer:
+        if (nilT(u.elem) || u.len == -2) return true;
+        return IsInterface(u.elem) || hasCovariantType(c, u.elem);
+    case ast.TK.Map: return hasCovariantType(c, u.key) || hasCovariantType(c, u.elem);
+    case ast.TK.Func:
+        for (_, p := range u.params) { if (hasCovariantType(c, p)) return true; }
+        for (_, r := range u.results) { if (isUnsafeCovariantExtractWalk(c, r, false, seen)) return true; }
+    case ast.TK.Tuple:
+        for (_, r := range u.results) { if (isUnsafeCovariantExtractWalk(c, r, false, seen)) return true; }
+    case ast.TK.Struct:
+        for (_, a := range u.args) { if (hasCovariantType(c, a)) return true; }
+        if (!nilS(u.sym) && u.sym.anon) {
+            for (_, f := range u.sym.fields) { if (isUnsafeCovariantExtractWalk(c, f.ty, false, seen)) return true; }
+        }
+    case ast.TK.Enum:
+        for (_, a := range u.args) { if (hasCovariantType(c, a)) return true; }
+    case ast.TK.Interface:
+        if (len(methodsOf(c, u)) > 0) {
+            for (_, a := range u.args) { if (hasCovariantType(c, a)) return true; }
+            if (nilS(u.sym)) {
+                for (_, m := range u.methods) {
+                    if (hasCovariantType(c, m.ty)) return true;
+                    for (_, tp := range m.typeParams) {
+                        if (hasCovariantType(c, tp.constraint) || hasCovariantType(c, tp.defaultType)) return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+func isUnsafeCovariantExtract(c *Checker, t *ast.Type, allowTopArray bool) bool {
+    seen := make(map[int]bool);
+    return isUnsafeCovariantExtractWalk(c, t, allowTopArray, &seen);
+}
+
+func methodMentionsCovariantArg(m *ast.Symbol, base *ast.Type) bool {
+    if (nilS(m) || nilT(base) || len(m.recvParams) == 0 || len(m.recvParams) != len(base.args)) return false;
+    used := make([]*ast.Symbol);
+    if (!nilT(m.ty)) {
+        for (_, pt := range m.ty.params) collectParams(pt, &used, 0);
+        for (_, rt := range m.ty.results) collectParams(rt, &used, 0);
+    }
+    for (_, tp := range m.typeParams) {
+        collectParams(tp.constraint, &used, 0);
+        collectParams(tp.defaultType, &used, 0);
+    }
+    for (j, rp := range m.recvParams) {
+        if (symInList(rp, used) && familyMatchNonIdentical(base.args[j])) return true;
+    }
+    return false;
+}
+
+func implementsParamTermWalk(c *Checker, term *ast.Type, iface *ast.Type, seen *map[string]bool) bool {
+    if (!implementsWalk(c, term, iface, seen)) return false;
+    reqs := methodsOf(c, iface);
+    if (len(reqs) == 0) return true;
+    base := term;
+    if (!nilT(base) && base.kind == ast.TK.Ptr) base = base.elem;
+    if (nilT(base) || (base.kind != ast.TK.Struct && base.kind != ast.TK.Enum) || len(base.args) == 0) return true;
+    hasCov := false;
+    for (_, a := range base.args) { if (familyMatchNonIdentical(a)) { hasCov = true; break; } }
+    if (!hasCov) return true;
+    for (_, r := range reqs) {
+        m := c.FindMethod(base, r.name);
+        if (!m.ok || methodMentionsCovariantArg(m.sym, base)) return false;
+    }
+    return true;
+}
+
+func implementsParamTerm(c *Checker, term *ast.Type, iface *ast.Type) bool {
+    seen: map[string]bool;
+    return implementsParamTermWalk(c, term, iface, &seen);
 }
 
 // constraintAdmitsString reports a type parameter whose constraint admits string
