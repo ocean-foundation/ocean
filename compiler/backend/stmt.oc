@@ -95,6 +95,7 @@ func tryGenBorrowedLocal(g *Gen, decl *ast.Node, stmts []*ast.Node, nextIdx int)
     v := genExpr(g, valNode);
     p := localStorage(g, id.sym, vt);
     g.fn.borrowed[id.sym.id] = true;
+    g.fn.borrowedFrom[srcSym.id] = true;
     store(g, vt, p, v);
     dropTemps(g, mark, true);
     return true;
@@ -127,7 +128,7 @@ func nodeHasAnyCall(n *ast.Node) bool {
 
 func nodeHasLoopExit(n *ast.Node) bool {
     if (nilN(n)) return false;
-    if (n.kind == ast.NK.Break || n.kind == ast.NK.Return || n.kind == ast.NK.Goto || n.kind == ast.NK.Continue || n.kind == ast.NK.ReturnPanic) return true;
+    if (n.kind == ast.NK.Break || n.kind == ast.NK.Return || n.kind == ast.NK.Goto || n.kind == ast.NK.Continue || n.kind == ast.NK.ReturnPanic || n.kind == ast.NK.Panic || n.kind == ast.NK.Try) return true;
     if (n.kind == ast.NK.FuncLit) return false;
     if (n.kind == ast.NK.For || n.kind == ast.NK.ForRange || n.kind == ast.NK.Switch) return true;
     if (nodeHasLoopExit(n.a) || nodeHasLoopExit(n.b) || nodeHasLoopExit(n.c) || nodeHasLoopExit(n.d)) return true;
@@ -136,8 +137,22 @@ func nodeHasLoopExit(n *ast.Node) bool {
     return false;
 }
 
+func nodeMayPanicCall(n *ast.Node, appendTarget *ast.Symbol) bool {
+    if (nilN(n)) return false;
+    if (n.kind == ast.NK.FuncLit) return false;
+    if (n.kind == ast.NK.Call) {
+        isTargetAppend := !nilN(n.a) && n.a.kind == ast.NK.Member && n.a.name == "append" &&
+            !nilN(n.a.a) && n.a.a.kind == ast.NK.Ident && n.a.a.sym == appendTarget;
+        if (!isTargetAppend && !isPurePromotedCall(n)) return true;
+    }
+    if (nodeMayPanicCall(n.a, appendTarget) || nodeMayPanicCall(n.b, appendTarget) || nodeMayPanicCall(n.c, appendTarget) || nodeMayPanicCall(n.d, appendTarget)) return true;
+    for (_, x := range n.list) { if (nodeMayPanicCall(x, appendTarget)) return true; }
+    for (_, x := range n.list2) { if (nodeMayPanicCall(x, appendTarget)) return true; }
+    return false;
+}
+
 func blockUnconditionallyAppends(body *ast.Node, s *ast.Symbol) bool {
-    if (nilN(body) || nodeHasLoopExit(body)) return false;
+    if (nilN(body) || nodeHasLoopExit(body) || nodeMayPanicCall(body, s)) return false;
     stmts := body.kind == ast.NK.Block ? body.list : []*ast.Node{body};
     for (_, st := range stmts) {
         if (st.kind == ast.NK.ExprStmt && !nilN(st.a) && st.a.kind == ast.NK.Call &&
@@ -251,8 +266,13 @@ func isLenOfDynCall(g *Gen, n *ast.Node) (*ast.Symbol, bool) {
     if (bname != "len") return zero(*ast.Symbol), false;
     arg := n.list[0];
     if (nilN(arg)) return zero(*ast.Symbol), false;
-    if (arg.kind == ast.NK.Ident && !nilS(arg.sym) && under(typeOf(g, arg)).kind == ast.TK.Dyn) return arg.sym, true;
+    if (arg.kind == ast.NK.Ident && !nilS(arg.sym) && under(typeOf(g, arg)).kind == ast.TK.Dyn) {
+        if (sizeOf(g, under(typeOf(g, arg)).elem) == 0) g.fn.zstArr[arg.sym.id] = true;
+        return arg.sym, true;
+    }
     if (arg.kind == ast.NK.Unary && arg.op == scanner.Kind.Star && !nilN(arg.a) && arg.a.kind == ast.NK.Ident && !nilS(arg.a.sym) && under(typeOf(g, arg)).kind == ast.TK.Dyn) {
+        g.fn.ptrDynArr[arg.a.sym.id] = true;
+        if (sizeOf(g, under(typeOf(g, arg)).elem) == 0) g.fn.zstArr[arg.a.sym.id] = true;
         return arg.a.sym, true;
     }
     return zero(*ast.Symbol), false;
@@ -262,7 +282,7 @@ func isBoundedNonNegExpr(g *Gen, n *ast.Node) bool {
     if (nilN(n)) return false;
     if (cv, ok := evalConstInt(g, n); ok && cv >= 0 && cv <= 1048576) return true;
     if (n.kind == ast.NK.Ident && !nilS(n.sym)) {
-        if (_, ok := g.fn.varArrBound[n.sym.id]; ok) return true;
+        if (isNonZstArrBound(g, n.sym.id)) return true;
         if (nn, ok := g.fn.nonNegSafe[n.sym.id]; ok && nn) return true;
         return false;
     }
@@ -278,18 +298,16 @@ func isBoundedNonNegExpr(g *Gen, n *ast.Node) bool {
 func isBoundedNonNegTerm(g *Gen, n *ast.Node) bool {
     if (nilN(n)) return false;
     if (n.kind == ast.NK.Ident && !nilS(n.sym)) {
-        if (_, ok := g.fn.varArrBound[n.sym.id]; ok) return true;
+        if (isNonZstArrBound(g, n.sym.id)) return true;
         if (nn, ok := g.fn.nonNegSafe[n.sym.id]; ok && nn) return true;
         return false;
     }
     if (n.kind == ast.NK.Binary && n.op == scanner.Kind.Star && !nilN(n.a) && !nilN(n.b)) {
         if (cv, ok := evalConstInt(g, n.b); ok && cv >= 1 && cv <= 8 && n.a.kind == ast.NK.Ident && !nilS(n.a.sym)) {
-            _, okB := g.fn.varArrBound[n.a.sym.id];
-            return okB;
+            return isNonZstArrBound(g, n.a.sym.id);
         }
         if (cv, ok := evalConstInt(g, n.a); ok && cv >= 1 && cv <= 8 && n.b.kind == ast.NK.Ident && !nilS(n.b.sym)) {
-            _, okB := g.fn.varArrBound[n.b.sym.id];
-            return okB;
+            return isNonZstArrBound(g, n.b.sym.id);
         }
     }
     return false;
@@ -536,7 +554,11 @@ func tryGenStackString(g *Gen, decl *ast.Node, stmts []*ast.Node, nextIdx int) b
     if (len(params) != len(rhs.list) || nilN(body) || body.kind != ast.NK.Block || len(body.list) < 2) return false;
     if (stmtsMentionSym(stmts, nextIdx, fnSym)) return false;
     if (hasDefer(body) || hasAsm(body) || nodeHasGoto(body) || nodeHasAnyCall(body)) return false;
-    for (_, p := range fnSym.ty.params) { if (owned(g, sub(g, p))) return false; }
+    for (_, rn := range fnSym.node.list2) { if (!nilS(rn.sym)) return false; }
+    for (_, p := range fnSym.ty.params) {
+        pt := sub(g, p);
+        if (owned(g, pt) || isSizedBuffer(pt)) return false;
+    }
     for (k := 0; k < len(body.list) - 1; k++) { if (nodeHasReturn(body.list[k])) return false; }
     retStmt := body.list[len(body.list) - 1];
     if (nilN(retStmt) || retStmt.kind != ast.NK.Return || len(retStmt.list) != 1) return false;
@@ -600,7 +622,8 @@ func genBlock(g *Gen, n *ast.Node) {
                     u := under(rt);
                     d, ok := g.fn.declDepth[rs.id];
                     _, isBor := g.fn.borrowed[rs.id];
-                    if (ok && !isBor && d == depth && (u.kind == ast.TK.Dyn || u.kind == ast.TK.String || u.kind == ast.TK.Map) &&
+                    _, isBorFrom := g.fn.borrowedFrom[rs.id];
+                    if (ok && !isBor && !isBorFrom && d == depth && (u.kind == ast.TK.Dyn || u.kind == ast.TK.String || u.kind == ast.TK.Map) &&
                         !blockHasGoto(n.list) && !nodeMentionsSym(s.a.a, rs) && !stmtsMentionSym(n.list, i + 1, rs)) {
                         canMove := true;
                         if (u.kind == ast.TK.Dyn) {
@@ -720,7 +743,10 @@ func genStmt1(g *Gen, n *ast.Node) {
     case ast.NK.Fallthrough:
         // leaves the clause's scope (the clause's last statement)
         if (len(g.fn.fallLabels) > 0) { dropScopesTo(g, len(g.fn.scopes) - 1); br(g, g.fn.fallLabels[len(g.fn.fallLabels) - 1]); }
-    case ast.NK.Asm: genAsm(g, n);
+    case ast.NK.Asm:
+        genAsm(g, n);
+        invalidateAllMutBounds(g);
+        clearCheckedIdx(g);
     case ast.NK.Func: fail(g, n, "nested named functions are not supported");
     default: fail(g, n, "unsupported statement");
     }
@@ -843,13 +869,13 @@ func isNonNegLoopInit(g *Gen, n *ast.Node) bool {
         if (!nilN(n.a) && n.a.kind == ast.NK.Ident && !nilS(n.a.sym)) {
             if (c, ok := evalConstInt(g, n.b); ok && c >= 0 && c <= 1024) {
                 if (cb, hasC := g.fn.varConstBound[n.a.sym.id]; hasC && cb < 9223372036854775807 - c) return true;
-                if (_, hasA := g.fn.varArrBound[n.a.sym.id]; hasA) return true;
+                if (isNonZstArrBound(g, n.a.sym.id)) return true;
             }
         }
         if (!nilN(n.b) && n.b.kind == ast.NK.Ident && !nilS(n.b.sym)) {
             if (c, ok := evalConstInt(g, n.a); ok && c >= 0 && c <= 1024) {
                 if (cb, hasC := g.fn.varConstBound[n.b.sym.id]; hasC && cb < 9223372036854775807 - c) return true;
-                if (_, hasA := g.fn.varArrBound[n.b.sym.id]; hasA) return true;
+                if (isNonZstArrBound(g, n.b.sym.id)) return true;
             }
         }
     }
@@ -965,7 +991,7 @@ func genVarDecl(g *Gen, n *ast.Node) {
         }
         if (!id.sym.global && !id.sym.captured && under(vt).kind == ast.TK.Dyn && values[i].kind == ast.NK.TArray) {
             if (g.fn.inst != zero(*Inst) && !nilN(g.fn.inst.node) && !nodeDirectlyResizesDyn(g.fn.inst.node, id.sym)) {
-                if (cnt, ok := evalConstInt(g, values[i].b); ok && cnt > 0) g.fn.arrInitLen[id.sym.id] = cnt;
+                if (cnt, ok := evalConstInt(g, values[i].b); ok && cnt > 0 && cnt <= 281474976710656) g.fn.arrInitLen[id.sym.id] = cnt;
             }
         }
     }
@@ -1336,6 +1362,8 @@ func hoistLoopArrs(g *Gen, n *ast.Node) []SavedArrCache {
         } else {
             bv = load(g, st, slot);
         }
+        if (deref) g.fn.ptrDynArr[s.id] = true;
+        if (under(bv.t).kind == ast.TK.Dyn && sizeOf(g, under(bv.t).elem) == 0) g.fn.zstArr[s.id] = true;
         l := "";
         if (!deref) {
             if (initLen, hasInit := g.fn.arrInitLen[s.id]; hasInit) l = itoa(initLen);
@@ -1574,7 +1602,7 @@ func tryGenInterchangedMatmul(g *Gen, n *ast.Node) string {
 // whose body is `if (!arr[i]) { cnt++; }` (or `if (arr[i])`) for a []bool array,
 // and emits a bounds-guarded <16 x i8> SIMD fast path with fallback to the scalar loop.
 func tryGenBoolCountLoop(g *Gen, n *ast.Node) string {
-    if (g.usesThreads || n.flag || nilN(n.a) || nilN(n.b) || nilN(n.c) || nilN(n.d)) return "";
+    if (g.usesThreads || g.fn.hasDefer || n.flag || nilN(n.a) || nilN(n.b) || nilN(n.c) || nilN(n.d)) return "";
     if (n.a.kind != ast.NK.VarDecl || len(n.a.list) != 1 || len(n.a.list2) != 1) return "";
     iSym := n.a.list[0].sym;
     if (nilS(iSym) || iSym.global || iSym.captured) return "";
@@ -1760,6 +1788,7 @@ func invalidateLoopArrInitLens(g *Gen, n *ast.Node) {
 func nodeAssignsSymId(n *ast.Node, sid int) bool {
     if (nilN(n)) return false;
     switch (n.kind) {
+    case ast.NK.Asm: return true;
     case ast.NK.Assign:
         op := unwrapComma(n.a);
         if (!nilN(op) && op.kind == ast.NK.Ident && !nilS(op.sym) && op.sym.id == sid) return true;
@@ -1786,6 +1815,7 @@ func nodeAssignsSymId(n *ast.Node, sid int) bool {
 func nodeAssignsAnySym(n *ast.Node, syms map[int]bool) bool {
     if (nilN(n)) return false;
     switch (n.kind) {
+    case ast.NK.Asm: return true;
     case ast.NK.Assign:
         op := unwrapComma(n.a);
         if (!nilN(op) && op.kind == ast.NK.Ident && !nilS(op.sym)) {
@@ -1821,6 +1851,7 @@ func nodeAssignsAnySym(n *ast.Node, syms map[int]bool) bool {
 // in `body` preserves `0 <= sid < len(arrId)`.
 func isSafeInBoundsAssigns(g *Gen, body *ast.Node, sid int, arrId int) bool {
     if (_, hoisted := g.fn.arrDataCache[arrId]; !hoisted) return false;
+    if (_, zst := g.fn.zstArr[arrId]; zst) return false;
     if (nodeHasGoto(body)) return false;
     if (!nodeAssignsSymId(body, sid)) return true;
     if (body.kind != ast.NK.Block) return false;

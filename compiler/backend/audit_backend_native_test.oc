@@ -608,3 +608,129 @@ func TestOpsIndexingConversionsAndAsm(t *testing.T) {
     }
     if (aliasValue != (os.Arch() == "x86_64" ? 9 : 1)) t.Error("asm lost a direct store through an alias");
 }
+
+// ---- 8. Compiler audit backend & optimization regression tests ----
+
+interface AuditSpeaker { Speak() int; }
+struct AuditDog {}
+func (d AuditDog) Speak() int { return 7; }
+type AuditSpeakerPtr *AuditSpeaker;
+type AuditArrPtr *[]int;
+
+enum AuditBufEnum { A(string), B }
+
+func auditMutateAndStr(b buffer<i8, 4>) string {
+    b[0] = 'X';
+    out: [4]i8 = {'a', 'b', 'c', 'd'};
+    return out[:]->string;
+}
+
+func auditNamedResStr(x i8) (res string) {
+    res = "tmp";
+    buf := [4]i8{x, x, x, x};
+    return buf[:]->string;
+}
+
+func auditCountWithDefer(arr []bool) (cnt int) {
+    defer func() { _ = recover(); }();
+    n := len(arr);
+    for (i := 0; i < n; i++) {
+        if (arr[i]) cnt++;
+    }
+    panic "boom";
+}
+
+struct AuditZST {}
+
+func auditReservePanic(limit int) int {
+    a := make([]int);
+    for (k := 0; k < limit; k++) {
+        panic "stop";
+        a.append(k);
+    }
+    _ = a;
+    return 0;
+}
+
+@test
+func TestAuditBackendAndOptFixes(t *testing.T) {
+    // 1. p.remove(i) on *[]T
+    rmArr := []int{10, 20, 30};
+    rmPtr := &rmArr;
+    if (rmPtr.remove(1) != 20 || len(rmArr) != 2 || rmArr[1] != 30) t.Error("p.remove on *[]int failed");
+
+    // 2. Defined pointer auto-deref for interfaces and dynamic arrays
+    spk: AuditSpeaker = AuditDog{};
+    sp := (&spk) -> AuditSpeakerPtr;
+    if (sp.Speak() != 7) t.Error("defined pointer interface call failed");
+    da := []int{1, 2, 3};
+    dp := (&da) -> AuditArrPtr;
+    if (dp.length != 3) t.Error("defined pointer .length failed: ", dp.length);
+    dp.append(4);
+    if (len(da) != 4 || da[3] != 4) t.Error("defined pointer .append failed");
+
+    // 3. match expression returning scope-owned buffer<string>
+    ev := AuditBufEnum.A("hello world from ocean");
+    mb: buffer<string> = match (ev) {
+        .A(x) => buffer<string>{x, "second string value"},
+        .B    => buffer<string>{"a", "b"}
+    };
+    junk := []string{"xxxxxxxxxxxxxxxxxxxxxx", "yyyyyyyyyyyyyyyyyyyyyy"};
+    _ = junk;
+    if (mb[0] != "hello world from ocean") t.Error("match expr buffer UAF");
+
+    // 4. append evaluation order: receiver before pure arguments
+    evalX := 1;
+    evalArr := []int{};
+    getEvalArr := func() *[]int { evalX = 42; return &evalArr; };
+    getEvalArr().append(evalX);
+    if (len(evalArr) != 1 || evalArr[0] != 42) t.Error("append eval order wrong: ", evalArr);
+
+    // 5. unionUnary preserves ~T dynamic type
+    tx: TilIntUnion = 5 -> MyInt;
+    tx++;
+    tv, tok := tx.(MyInt);
+    if (!tok || (tv -> int) != 6) t.Error("unionUnary lost ~T dynamic type");
+
+    // 6. homogeneous compound assignment keeping the same dynamic type succeeds
+    // (mismatched dynamic type traps via @oc_hom_store_check, verified in opt_ir_test.oc)
+    ha := []NumUnion{1, 2};
+    ha[0] += 5;
+    hv, hok := ha[0].(int);
+    if (!hok || hv != 6) t.Error("homogeneous += same type failed");
+
+    // 7. Borrowed local + move-on-last-use must not alias or UAF
+    mat := [][]int{[]int{42, 99}};
+    row := mat[0];
+    other := [][]int{};
+    other = mat;
+    other[0][0] = 999;
+    if (row[0] != 42) t.Error("borrow + move-on-last-use aliased: ", row[0]);
+
+    // 8. tryPromoteLoopInvElem must not serve stale heap value to v, ok := a[i]
+    pa := []int{1, 10, 20};
+    pn := len(pa);
+    pFirst := 0;
+    for (i := 0; i < len(pa); i++) {
+        for (j := i + 1; j < pn; j++) {
+            pa[i] = pa[i] + pa[j];
+            v, ok := pa[i];
+            if (ok && i == 0) pFirst = v;
+        }
+    }
+    if (pFirst != 31) t.Error("promoted element indexOk stale read: ", pFirst);
+
+    // 9. tryGenStackString Case B preserves sized-buffer writes and named results
+    sb: buffer<i8, 4>;
+    sb[0] = 'A';
+    s1 := auditMutateAndStr(sb);
+    if (len(s1) != 4 || sb[0] != 'X') t.Error("tryGenStackString dropped sized-buffer mutation: ", sb[0]);
+    if (len(auditNamedResStr(65)) != 4) t.Error("tryGenStackString named result failed");
+
+    // 10. tryGenBoolCountLoop with defer recover preserves named return
+    barr := []bool{true, false, true, true, true, false, true, true, true, true, true, true, true, true, true, true, true, true};
+    if (auditCountWithDefer(barr) != 16) t.Error("bool count with defer lost cnt");
+
+    // 11. tryPreReserveLoop must not OOM before panic
+    if (!mustPanic(func() { _ = auditReservePanic(1000000000000); })) t.Error("pre-reserve panic did not recover");
+}
