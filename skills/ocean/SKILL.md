@@ -53,7 +53,8 @@ libraries for one build (`ocean build -ldflags "-lraylib -L/opt/raylib/lib"`).
 (`-O0`–`-O3`/`-Os`/`-Oz`/`-Ofast`, `-march=`/`-mcpu=`/`-mtune=`/`-mfpu=`/`-mfloat-abi=`/`-m<feature>`,
 `-flto[=thin|full]`, `-ffp-contract=`, `-ffast-math`, `-f[no-]vectorize`,
 `-f[no-]slp-vectorize`, `-f[no-]unroll-loops`, `-f[no-]omit-frame-pointer`,
-`-f[no-]strict-aliasing`, `-f[no-]PIC`/`-f[no-]PIE`, and `-g[0-3]`).
+`-f[no-]strict-aliasing`, `-f[no-]PIC`/`-f[no-]PIE`, and `-g[0-3]`). Default
+native `-O1` builds enable `-fvectorize` and `-fslp-vectorize` automatically.
 `SOURCE_DATE_EPOCH` can fix the build timestamp
 for reproducible builds. The top-level `-v` does not change `ocean test -v` (verbose test reporting).
 
@@ -2170,7 +2171,8 @@ dynamically load OpenSSL (`libssl`) at runtime with no extra link flags.
   case-insensitive.
 - **Request/Response & helpers:** `Request` has `Method`, `URL`, `Header`,
   `Body`, `Cancel`, `Deadline`, `ResponseLimit`, `Proto`, `Host`, `RemoteAddr`,
-  `Path`, `RawQuery`, `TLS Optional<ConnectionState>`, and helpers `PathValue`,
+  `Path`, `RawQuery`, `TLS Optional<ConnectionState>`, and helpers `(*Request).PathValue`
+  (pointer receiver; handlers receive `*Request` and addressable locals auto-borrow),
   `Query`, `QueryValue`, `FormValue`, `Cookies`, `Cookie`, `SetBasicAuth`,
   `BasicAuth`. `Response` has `Status`, `StatusCode`, `Header`, `Trailer`,
   `Body`, `TLS`, `Cookies()`, `Cookie(name)`. URL/encoding/cookie helpers:
