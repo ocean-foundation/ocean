@@ -111,6 +111,84 @@ struct Checker {
     inDeprecated bool;
     depWarned map[string]bool;
     inFixedVariantPayload bool;
+    genericInstChecks []GenericInstCheck;
+    bodyInstTypes map[int][]*ast.Type;
+    bodyInstCalls map[int][]GenericInstCheck;
+}
+
+struct GenericInstCheck {
+    at *ast.Node;
+    sym *ast.Symbol;
+    env *Env;
+    pkg *ast.Package;
+}
+
+func recordBodyInstType(c *Checker, t *ast.Type) {
+    if (nilF(c.fn) || nilS(c.fn.sym) || nilT(t) || !HasParams(t)) return;
+    if (len(c.fn.sym.typeParams) == 0 && len(c.fn.sym.recvParams) == 0) return;
+    list, ok := c.bodyInstTypes[c.fn.sym.id];
+    if (!ok) list = make([]*ast.Type);
+    k := TypeKey(t);
+    for (_, existing := range list) { if (TypeKey(existing) == k) return; }
+    list.append(t);
+    c.bodyInstTypes[c.fn.sym.id] = list;
+}
+
+func recordGenericInst(c *Checker, at *ast.Node, sym *ast.Symbol, env *Env) {
+    if (nilS(sym) || nilE(env) || len(env.params) == 0) return;
+    item := GenericInstCheck{at: at, sym: sym, env: env, pkg: c.pkg};
+    if (!nilF(c.fn) && !nilS(c.fn.sym) && (len(c.fn.sym.typeParams) > 0 || len(c.fn.sym.recvParams) > 0)) {
+        list, ok := c.bodyInstCalls[c.fn.sym.id];
+        if (!ok) list = make([]GenericInstCheck);
+        list.append(item);
+        c.bodyInstCalls[c.fn.sym.id] = list;
+        return;
+    }
+    c.genericInstChecks.append(item);
+}
+
+func envKey(env *Env) string {
+    if (nilE(env)) return "";
+    out := "";
+    for (i := 0; i < len(env.params) && i < len(env.args); i++) {
+        if (i > 0) out += ",";
+        out += itoa(env.params[i].id) + "=" + TypeKey(env.args[i]);
+    }
+    return out;
+}
+
+func checkDeferredGenericInsts(c *Checker) {
+    if (len(c.genericInstChecks) == 0) return;
+    prevPkg := c.pkg;
+    seen := make(map[string]bool);
+    work := make([]GenericInstCheck);
+    for (_, x := range c.genericInstChecks) work.append(x);
+    for (wi := 0; wi < len(work) && wi < 4096; wi++) {
+        item := work[wi];
+        if (nilS(item.sym) || nilE(item.env)) continue;
+        key := itoa(item.sym.id) + ":" + envKey(item.env);
+        if (_, dup := seen[key]; dup) continue;
+        seen[key] = true;
+        if (!nilPkg(item.pkg)) c.pkg = item.pkg;
+        if (types, ok := c.bodyInstTypes[item.sym.id]; ok) {
+            for (_, bt := range types) {
+                st := Subst(bt, item.env);
+                if (!nilT(st) && !HasParams(st)) {
+                    c.CheckLayoutSize(item.at, st);
+                    checkInstanceBitfields(c, item.at, st);
+                }
+            }
+        }
+        if (calls, ok := c.bodyInstCalls[item.sym.id]; ok) {
+            for (_, sub := range calls) {
+                if (nilS(sub.sym) || nilE(sub.env)) continue;
+                nextArgs := make([]*ast.Type);
+                for (_, a := range sub.env.args) nextArgs.append(Subst(a, item.env));
+                work.append(GenericInstCheck{at: item.at, sym: sub.sym, env: makeEnv(sub.env.params, nextArgs), pkg: sub.pkg});
+            }
+        }
+    }
+    c.pkg = prevPkg;
 }
 
 func newSym(c *Checker, k ast.SK, name string, node *ast.Node) *ast.Symbol {
@@ -446,6 +524,14 @@ func attachDeferredMethods(c *Checker, p *ast.Package) {
             continue;
         }
         if (!nilS(t.sym) && (t.kind == ast.TK.Struct || t.kind == ast.TK.Enum || t.kind == ast.TK.Named || t.kind == ast.TK.Family)) {
+            if (t.sym.anon) {
+                err(c, dm.recv, "cannot define a method on an anonymous struct or union");
+                continue;
+            }
+            if (len(t.args) > 0) {
+                err(c, dm.recv, "cannot define a method on a specialized generic type; use the unspecialized type name");
+                continue;
+            }
             attachMethod(c, p, dm.src, dm.decl, t.sym, dm.base, dm.alias, dm.ptr);
             if (!nilS(dm.decl.sym)) dm.decl.sym.useOrder = dm.declOrder;
         } else {
@@ -609,6 +695,7 @@ func (c *Checker) Check(order []*ast.Package, stdRoot string) int {
     for (_, p := range all) resolveDecls(c, p);
     checkExternFuncs(c, all);
     for (_, p := range all) checkBodies(c, p);
+    checkDeferredGenericInsts(c);
     activeChecker = zero(*Checker);
     return c.errors;
 }
