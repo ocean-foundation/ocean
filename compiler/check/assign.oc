@@ -90,54 +90,56 @@ func onlyOptionalTypes(c *Checker, t *ast.Type) bool {
     return len(terms) > 0;
 }
 
-// For a representation cast, both V and ~V preserve the tag of V.
-// Check the symbolic constraint before losing V in a list of concrete types.
-func representsParam(c *Checker, src *ast.Type, dst *ast.Type, active *map[int]bool) bool {
-    src = Underlying(src);
-    if (src.kind != ast.TK.Param) return false;
-    if (src.sym == dst.sym) return true;
-    key := src.sym -> int;
-    if (_, cycle := (*active)[key]; cycle) return false;
-    bound := src.sym.constraint;
-    if (nilT(bound)) return false;
-    (*active)[key] = true;
-    ok := false;
+// Follow parameter-only bounds before expanding concrete alternatives.
+// For <V int | string, T V, D V | T>, both branches of D refer to V.
+// Only a representation cast may follow ~V or a definition over V.
+func paramOriginWalk(c *Checker, t *ast.Type, representation bool, memo *map[int]*ast.Type) *ast.Type {
+    if (representation) t = Underlying(t);
+    if (t.kind != ast.TK.Param) return zero(*ast.Type);
+    key := t.sym -> int;
+    if (prev, ok := (*memo)[key]; ok) return prev;
+    (*memo)[key] = t;
+    bound := t.sym.constraint;
+    if (nilT(bound)) return t;
+    root := zero(*ast.Type);
     if (isTypeList(bound)) {
-        terms := typeListOwnTerms(c, bound);
-        ok = len(terms) > 0;
-        for (_, term := range terms) {
-            if (!representsParam(c, term.ty, dst, active)) { ok = false; break; }
+        for (_, term := range typeListOwnTerms(c, bound)) {
+            if (term.tilde && !representation) return t;
+            next := paramOriginWalk(c, term.ty, representation, memo);
+            if (nilT(next) || (!nilT(root) && root.sym != next.sym)) return t;
+            root = next;
         }
     } else {
-        ok = representsParam(c, bound, dst, active);
+        root = paramOriginWalk(c, bound, representation, memo);
     }
-    delete(*active, key);
-    return ok;
+    if (nilT(root)) return t;
+    (*memo)[key] = root;
+    return root;
 }
 
-// In <V Optional<A> | Optional<B>, T V, D V>, T and D refer to the
-// same specialization of V. Expanding the two lists independently would
-// compare unrelated alternatives and could turn identity into a wrap.
-func sameOptionalParam(c *Checker, src *ast.Type, dst *ast.Type, forCast bool) bool {
-    if (src.kind != ast.TK.Param || dst.kind != ast.TK.Param || !onlyOptionalTypes(c, dst)) return false;
-    seen: map[int]bool;
-    for (;;) {
-        if (forCast) {
-            active: map[int]bool;
-            if (representsParam(c, src, dst, &active)) return true;
-        } else if (satisfies(c, src, dst)) return true;
-        key := dst.sym -> int;
-        if (_, cycle := seen[key]; cycle) return false;
-        seen[key] = true;
-        bound := dst.sym.constraint;
-        if (!nilT(bound) && isTypeList(bound)) {
-            terms := typeListOwnTerms(c, bound);
-            if (len(terms) != 1 || terms[0].tilde) return false;
-            bound = terms[0].ty;
-        }
-        if (nilT(bound) || bound.kind != ast.TK.Param) return false;
-        dst = bound;
+// T V establishes identity only when matching the substituted V cannot
+// select a different concrete type (as an interface or *const bound can).
+func exactParamOrigin(c *Checker, t *ast.Type) *ast.Type {
+    memo: map[int]*ast.Type;
+    root := paramOriginWalk(c, t, false, &memo);
+    if (root.sym == t.sym || onlyOptionalTypes(c, root)) return root;
+    terms := expandedConcreteTerms(c, root);
+    if (len(terms) == 0) return t;
+    for (_, term := range terms) {
+        if (matchTermNonIdentical(term.ty)) return t;
     }
+    return root;
+}
+
+func sameParamChoice(c *Checker, a *ast.Type, b *ast.Type) bool {
+    if (a.kind != ast.TK.Param || b.kind != ast.TK.Param) return false;
+    return a.sym == b.sym || exactParamOrigin(c, a).sym == exactParamOrigin(c, b).sym;
+}
+
+func sameOptionalRepresentation(c *Checker, src *ast.Type, dst *ast.Type) bool {
+    if (src.kind != ast.TK.Param || dst.kind != ast.TK.Param || !onlyOptionalTypes(c, dst)) return false;
+    memo: map[int]*ast.Type;
+    return paramOriginWalk(c, src, true, &memo).sym == exactParamOrigin(c, dst).sym;
 }
 
 func assignableNoOptWrap(c *Checker, a *ast.Type, d *ast.Type) bool {
@@ -148,7 +150,7 @@ func assignableNoOptWrap(c *Checker, a *ast.Type, d *ast.Type) bool {
     if (a.kind == ast.TK.Float && d.kind == ast.TK.Float) return FloatWidens(a, d);
     if (d.kind == ast.TK.Param) {
         // Preserve the declared dependency (T V) before expanding V's choices.
-        if (a.kind == ast.TK.Param && (satisfies(c, a, d) || sameOptionalParam(c, a, d, false))) return true;
+        if (a.kind == ast.TK.Param && (satisfies(c, a, d) || sameParamChoice(c, a, d))) return true;
         if (a.kind == ast.TK.Null && onlyOptionalTypes(c, d)) return true;
         terms := expandedConcreteTerms(c, d);
         if (len(terms) == 0) return false;
@@ -1033,7 +1035,7 @@ func stringElemKinds(c *Checker, t *ast.Type, active *map[int]bool) (bool, bool)
 func stringPtrOrBufConflict(c *Checker, ua *ast.Type, ud *ast.Type) bool {
     if (IsVoidPtr(ua) || IsVoidPtr(ud)) return false;
     if (nilT(ua.elem) || nilT(ud.elem)) return false;
-    if (Identical(ua.elem, ud.elem)) return false;
+    if (Identical(ua.elem, ud.elem) || sameParamChoice(c, ua.elem, ud.elem)) return false;
     active: map[int]bool;
     srcString, srcOther := stringElemKinds(c, ua.elem, &active);
     dstString, dstOther := stringElemKinds(c, ud.elem, &active);
@@ -1158,7 +1160,7 @@ func (c *Checker) Convertible(a *ast.Type, d *ast.Type) bool {
     fbMode := fixedBufCastMode(c, a, d);
     if (fbMode < 0) return false;
     ua := Underlying(a); ud := Underlying(d);
-    if (sameOptionalParam(c, ua, d, true)) return true;
+    if (sameOptionalRepresentation(c, ua, d)) return true;
     if (!hasRuntimeLength(d) && !isDirectFixedBuf(d)) {
         if (c.Assignable(a, d)) return true;
         if (Identical(ua, ud)) return true;
