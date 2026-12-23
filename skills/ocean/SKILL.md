@@ -250,7 +250,8 @@ package's `extern func` definitions; bare-name completion omits `extern func`s,
 since they can only be called as `extern.name(...)`. Names are filtered by the
 typed prefix and lexical scope.
 Completing an unimported package name supplies `additionalTextEdits` to insert
-its import after the package declaration. Candidates come from installed standard
+its import after a blank line following the package declaration (or directly into
+the existing import block). Candidates come from installed standard
 packages, the current module, local replacements, and cached declared dependencies;
 discovery does not download packages. Existing imports and visible bindings
 suppress conflicting suggestions. Package suggestions require a nonempty prefix.
@@ -291,7 +292,8 @@ Individual missing or corrupt entries remain cache misses.
 
 ## Modules and packages
 
-Every `.oc` file starts with `package name;`. All non-test `.oc` files in one directory
+Every `.oc` file starts with `package name;`. It is idiomatic to leave a blank
+line between the `package` declaration and `import` declarations. All non-test `.oc` files in one directory
 form one package, share ordinary declarations, and must agree on the package name.
 Put independent programs in separate directories. Only a root package named
 `main` gets an executable entry point: `func main()` or `func main() int`.
@@ -334,6 +336,7 @@ Library builds ignore `link`.
 
 ```ocean
 package main;
+
 import "codeberg.org/example/application/helper";
 import "codeberg.org/example/collections/list" as lists;
 
@@ -1712,6 +1715,7 @@ nonreadable files. Copies share native cursor, close state and EOF state.
 
 ```oc
 package main;
+
 import "io";
 import "os";
 
@@ -1891,6 +1895,7 @@ extraction first, then applies `try` to its result.
 
 ```ocean
 package main;
+
 import "io";
 
 func parsePair(a, b string) Result<int> {
@@ -2377,6 +2382,7 @@ on `extern func` are compile errors:
 ```ocean
 // arithmetic_test.oc
 package arithmetic;
+
 import "testing";
 
 @test
