@@ -714,10 +714,7 @@ func stmt(c *Checker, n *ast.Node) {
     case ast.NK.VarDecl: localVar(c, n);
     case ast.NK.ExprStmt:
         t := expr(c, n.a, zero(*ast.Type));
-        defaultType(c, n.a, t);
-        if (n.a.kind == ast.NK.Member && (n.a.sem == ast.Sem.Method || n.a.sem == ast.Sem.IfaceMethod)) err(c, n.a, "bound method values are not supported");
-        else if (n.a.kind == ast.NK.Member && n.a.sem == ast.Sem.CallEnumExtract) err(c, n.a, "enum variant extraction must be called: use ." + n.a.name + "()");
-        else if ((n.a.kind == ast.NK.Member || n.a.kind == ast.NK.Ident || n.a.kind == ast.NK.DotVariant) && n.a.sem == ast.Sem.EnumSelector) err(c, n.a, enumSelectorErr(c, n.a));
+        if (checkValue(c, n.a)) defaultType(c, n.a, t);
     case ast.NK.If:
         push(c);
         span(c, n);
@@ -1186,6 +1183,7 @@ func localVar(c *Checker, n *ast.Node) {
             for (_, v := range values) {
                 if (v.kind == ast.NK.Composite && nilN(v.a)) allowContext(c, v);
                 vt := expr(c, v, t);
+                if (!checkValue(c, v)) continue;
                 if (Underlying(t).kind == ast.TK.Ptr && (vt.kind == ast.TK.UntypedInt || IsInteger(vt))) { defaultType(c, v, v.ty); continue; }
                 coerce(c, v, t, n);
             }
@@ -1298,7 +1296,14 @@ func switchStmt(c *Checker, n *ast.Node) {
     }
     c.fn.switchDepth++;
     c.fn.branchTargets.append(n);
+    before := copyFreed(c.fn.freed);
+    outFreed := make(map[int]bool);
+    hasDefault := false;
+    prevFellThrough := false;
+    fallFreed := make(map[int]bool);
     for (ci, cl := range n.list) {
+        if (cl.flag) hasDefault = true;
+        c.fn.freed = copyFreed(before);
         for (_, e := range cl.list) {
             if (nilT(tag)) { condition(c, e); continue; }
             et := expr(c, e, tag);
@@ -1319,11 +1324,16 @@ func switchStmt(c *Checker, n *ast.Node) {
                 checkBufferToPointer(c, e, et, tag, e);
             } else if (!comparableNodes(c, e, n.b, e, tag, et)) mismatch(c, e, tag, et);
         }
+        endsFallthrough := false;
         if (ci < len(n.list) - 1) {
             last := -1;
             for (k := 0; k < len(cl.list2); k++) { if (cl.list2[k].kind != ast.NK.Empty) last = k; }
-            if (last >= 0 && cl.list2[last].kind == ast.NK.Fallthrough) cl.list2[last].flag2 = true;
+            if (last >= 0 && cl.list2[last].kind == ast.NK.Fallthrough) {
+                cl.list2[last].flag2 = true;
+                endsFallthrough = true;
+            }
         }
+        if (prevFellThrough) mergeFreed(&c.fn.freed, fallFreed);
         push(c);
         span(c, cl);
         predeclare(c, cl.list2);
@@ -1331,9 +1341,21 @@ func switchStmt(c *Checker, n *ast.Node) {
         for (i, s := range cl.list2) { c.indexStack[len(c.indexStack) - 1] = i; stmt(c, s); }
         c.blockStack.pop(); c.indexStack.pop();
         pop(c);
+        if (endsFallthrough) {
+            fallFreed = copyFreed(c.fn.freed);
+            prevFellThrough = true;
+        } else {
+            prevFellThrough = false;
+            clBlock := new(ast.Node);
+            clBlock.kind = ast.NK.Block;
+            clBlock.list = cl.list2;
+            if (!branchExits(c, clBlock)) mergeFreed(&outFreed, c.fn.freed);
+        }
     }
+    if (!hasDefault) mergeFreed(&outFreed, before);
     breaks, hasBreaks := c.fn.freedAtBreak[nodeKey(n)];
-    if (hasBreaks) mergeFreed(&c.fn.freed, breaks);
+    if (hasBreaks) mergeFreed(&outFreed, breaks);
+    c.fn.freed = outFreed;
     delete(c.fn.freedAtBreak, nodeKey(n));
     c.fn.branchTargets.pop();
     c.fn.switchDepth--;
@@ -1348,12 +1370,18 @@ func typeSwitch(c *Checker, n *ast.Node) {
     if (t.kind == ast.TK.Enum) err(c, n, "type-guard switches do not support enums; use match");
     c.fn.switchDepth++;
     c.fn.branchTargets.append(n);
+    before := copyFreed(c.fn.freed);
+    outFreed := make(map[int]bool);
+    hasDefault := false;
     for (_, cl := range n.list) {
+        if (cl.flag) hasDefault = true;
+        c.fn.freed = copyFreed(before);
         cl.types = make([]*ast.Type);
         for (_, e := range cl.list) {
             ct := resolveTypeOrUnion(c, e);
             if (ct.kind == ast.TK.Void) { err(c, e, "void is not a valid type switch case"); ct = tInvalid; }
             if (hasInferredArray(ct)) { err(c, e, "Inferred array length requires a literal body"); ct = tInvalid; }
+            if (typeContainsTry(ct)) { err(c, e, "try is not allowed in type switch case"); ct = tInvalid; }
             checkLenNodes(c, ct);
             checkNestedRuntimeLen(c, e, ct);
             e.tyAlt = ct;
@@ -1377,9 +1405,15 @@ func typeSwitch(c *Checker, n *ast.Node) {
         for (i, s := range cl.list2) { c.indexStack[len(c.indexStack) - 1] = i; stmt(c, s); }
         c.blockStack.pop(); c.indexStack.pop();
         pop(c);
+        clBlock := new(ast.Node);
+        clBlock.kind = ast.NK.Block;
+        clBlock.list = cl.list2;
+        if (!branchExits(c, clBlock)) mergeFreed(&outFreed, c.fn.freed);
     }
+    if (!hasDefault && typeSwitchAnyClause(n) < 0) mergeFreed(&outFreed, before);
     breaks, hasBreaks := c.fn.freedAtBreak[nodeKey(n)];
-    if (hasBreaks) mergeFreed(&c.fn.freed, breaks);
+    if (hasBreaks) mergeFreed(&outFreed, breaks);
+    c.fn.freed = outFreed;
     delete(c.fn.freedAtBreak, nodeKey(n));
     c.fn.branchTargets.pop();
     c.fn.switchDepth--;
@@ -1759,14 +1793,16 @@ func checkGlobal(c *Checker, d *ast.Node) {
     c.curDeclSym = gs; c.inDeprecated = gs.deprecated;
     defer func() { c.curDeclSym = prevDecl; c.inDeprecated = prevDep; }();
     if (len(d.list2) == 1 && len(d.list) > 1) {
-        vt := valueExpr(c, d.list2[0]);
+        vt := multiValue(c, d, d.list2[0], len(d.list));
         if (vt.kind == ast.TK.Tuple && len(vt.results) == len(d.list)) {
             d.optWraps = make([]bool);
+            d.widenTargets = make([]*ast.Type);
             for (i, r := range vt.results) {
                 gt := d.list[i].sym.ty;
                 if (bufferAsPointerOpt(r, gt)) err(c, d, "cannot use a non-addressable fixed buffer as a pointer or unsized buffer");
                 else if (!c.Assignable(r, gt)) mismatch(c, d, gt, r);
                 d.optWraps.append(!assignableNoOptWrap(c, r, gt) && c.Assignable(r, gt));
+                d.widenTargets.append(computeWidenTarget(c, r, gt));
             }
         } else if (vt.kind != ast.TK.Invalid) {
             err(c, d, "initializer count mismatch");
@@ -1782,6 +1818,7 @@ func checkGlobal(c *Checker, d *ast.Node) {
         gt := i < len(d.list) ? d.list[i].sym.ty : t;
         if (v.kind == ast.NK.Composite && nilN(v.a)) allowContext(c, v);
         vt := expr(c, v, gt);
+        if (!checkValue(c, v)) continue;
         if (Underlying(gt).kind == ast.TK.Ptr && (vt.kind == ast.TK.UntypedInt || IsInteger(vt))) { defaultType(c, v, v.ty); continue; }
         coerce(c, v, gt, d);
     }
