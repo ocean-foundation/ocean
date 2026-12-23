@@ -1086,12 +1086,86 @@ func implementsParamTerm(c *Checker, term *ast.Type, iface *ast.Type) bool {
     return implementsParamTermWalk(c, term, iface, &seen);
 }
 
-func isCovariantSubstTarget(c *Checker, sub *ast.Type) bool {
+func isCovariantSubstTargetWalk(c *Checker, sub *ast.Type, seen *map[int]bool) bool {
     if (nilT(sub)) return false;
     u := Underlying(sub);
-    if (u.kind == ast.TK.Interface || u.kind == ast.TK.Union || u.kind == ast.TK.Family || u.kind == ast.TK.Param) return false;
+    k := u -> int;
+    if (_, dup := (*seen)[k]; dup) return false;
+    (*seen)[k] = true;
+    if (u.kind == ast.TK.Family || u.kind == ast.TK.Param) return false;
+    if (u.kind == ast.TK.Buffer) return nilT(u.elem) || u.len == -2;
     if (u.kind == ast.TK.Dyn && (u.isMixed || IsInterface(u.elem))) return true;
+    if (u.kind == ast.TK.Union || (u.kind == ast.TK.Interface && len(u.terms) > 0 && !isMethodOnlyInterface(c, u))) {
+        for (_, term := range u.terms) {
+            if (isCovariantSubstTargetWalk(c, term, seen) || isUnsafeCovariantExtract(c, term, false)) return true;
+        }
+        return false;
+    }
+    if (u.kind == ast.TK.Interface) return false;
     return isCompositeFamilyTerm(c, u) || hasNestedConstPtr(u);
+}
+
+func isCovariantSubstTarget(c *Checker, sub *ast.Type) bool {
+    seen := make(map[int]bool);
+    return isCovariantSubstTargetWalk(c, sub, &seen);
+}
+
+func rawConsAdmitsAnyWalk(c *Checker, rawCons *ast.Type, env *Env, seen *map[int]bool) bool {
+    if (nilT(rawCons) || IsAny(rawCons)) return true;
+    k := rawCons -> int;
+    if (_, dup := (*seen)[k]; dup) return false;
+    (*seen)[k] = true;
+    if (IsAny(Subst(rawCons, env))) return true;
+    if (rawCons.kind == ast.TK.Union || (rawCons.kind == ast.TK.Interface && len(rawCons.terms) > 0 && len(methodsOf(c, rawCons)) == 0)) {
+        for (_, rt := range rawCons.terms) {
+            if (rawConsAdmitsAnyWalk(c, rt, env, seen)) return true;
+        }
+    }
+    return false;
+}
+
+func rawConsAdmitsAny(c *Checker, rawCons *ast.Type, env *Env) bool {
+    seen := make(map[int]bool);
+    return rawConsAdmitsAnyWalk(c, rawCons, env, &seen);
+}
+
+func checkTildeRawConstraintInvariance(c *Checker, term *ast.Type, rawCons *ast.Type, env *Env, seen *map[string]bool) bool {
+    if (rawConsAdmitsAny(c, rawCons, env)) return true;
+    uterm := Underlying(term);
+    if (rawCons.kind == ast.TK.Param) {
+        sub := env.lookup(rawCons.sym);
+        if (nilT(sub)) return false;
+        seenT: map[string]bool;
+        if (!satisfiesTilde(c, term, sub, &seenT, true)) return false;
+        seenP := make(map[int]bool);
+        cur := rawCons.sym;
+        for (!nilS(cur)) {
+            pid := cur -> int;
+            if (_, dup := seenP[pid]; dup) break;
+            seenP[pid] = true;
+            cc := cur.constraint;
+            if (nilT(cc) || IsAny(cc)) break;
+            if (!checkTildeRawConstraintInvariance(c, term, cc, env, seen)) return false;
+            if (cc.kind == ast.TK.Param) cur = cc.sym;
+            else break;
+        }
+        return true;
+    }
+    if (rawCons.kind == ast.TK.Union || (rawCons.kind == ast.TK.Interface && len(rawCons.terms) > 0 && len(methodsOf(c, rawCons)) == 0)) {
+        for (i, rawTerm := range rawCons.terms) {
+            rtilde := i < len(rawCons.tilde) && rawCons.tilde[i];
+            if (rawConsAdmitsAny(c, rawTerm, env)) return true;
+            if (rtilde) {
+                subTerm := Subst(rawTerm, env);
+                if (!matchTerm(c, uterm, subTerm, true)) continue;
+                if (checkRawConstraintInvarianceWalk(c, uterm, Underlying(rawTerm), env, seen)) return true;
+            } else if (rawTerm.kind == ast.TK.Union || (rawTerm.kind == ast.TK.Interface && len(rawTerm.terms) > 0 && len(methodsOf(c, rawTerm)) == 0) || rawTerm.kind == ast.TK.Param) {
+                if (checkTildeRawConstraintInvariance(c, term, rawTerm, env, seen)) return true;
+            }
+        }
+        return false;
+    }
+    return false;
 }
 
 // checkRawConstraintInvarianceWalk ensures dependent type-parameter constraints
@@ -1101,7 +1175,8 @@ func isCovariantSubstTarget(c *Checker, sub *ast.Type) bool {
 func checkRawConstraintInvarianceWalk(c *Checker, arg *ast.Type, rawCons *ast.Type, env *Env, seen *map[string]bool) bool {
     if (nilT(rawCons) || IsAny(rawCons) || nilT(arg) || arg.kind == ast.TK.Invalid) return true;
     if (!HasParams(rawCons)) return true;
-    if (Identical(arg, Subst(rawCons, env))) return true;
+    subCons := Subst(rawCons, env);
+    if (IsAny(subCons) || Identical(arg, subCons)) return true;
     vk := "R:" + visitKey(arg, rawCons);
     vv, vok := (*seen)[vk];
     if ((vok && vv) || len(*seen) > 256) return true;
@@ -1113,6 +1188,7 @@ func checkRawConstraintInvarianceWalk(c *Checker, arg *ast.Type, rawCons *ast.Ty
 
 func checkRawConstraintInvarianceInner(c *Checker, arg *ast.Type, rawCons *ast.Type, env *Env, seen *map[string]bool) bool {
     if (arg.kind == ast.TK.Param) {
+        if (rawConsAdmitsAny(c, rawCons, env)) return true;
         if (rawCons.kind == ast.TK.Param) {
             sub := env.lookup(rawCons.sym);
             if (!nilT(sub) && Identical(arg, sub)) return true;
@@ -1123,9 +1199,7 @@ func checkRawConstraintInvarianceInner(c *Checker, arg *ast.Type, rawCons *ast.T
             for (i, term := range tc.terms) {
                 tilde := i < len(tc.tilde) && tc.tilde[i];
                 if (tilde) {
-                    sub := Subst(rawCons, env);
-                    seenT: map[string]bool;
-                    if (!satisfiesTilde(c, term, sub, &seenT, true)) return false;
+                    if (!checkTildeRawConstraintInvariance(c, term, rawCons, env, seen)) return false;
                 } else if (!checkRawConstraintInvarianceWalk(c, term, rawCons, env, seen)) {
                     return false;
                 }
@@ -1138,9 +1212,7 @@ func checkRawConstraintInvarianceInner(c *Checker, arg *ast.Type, rawCons *ast.T
         for (i, term := range arg.terms) {
             tilde := i < len(arg.tilde) && arg.tilde[i];
             if (tilde) {
-                sub := Subst(rawCons, env);
-                seenT: map[string]bool;
-                if (!satisfiesTilde(c, term, sub, &seenT, true)) return false;
+                if (!checkTildeRawConstraintInvariance(c, term, rawCons, env, seen)) return false;
             } else if (!checkRawConstraintInvarianceWalk(c, term, rawCons, env, seen)) {
                 return false;
             }
