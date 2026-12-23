@@ -34,6 +34,84 @@ func validTarget(n *ast.Node) bool {
     return k == ast.NK.Ident || k == ast.NK.Blank || k == ast.NK.Index || k == ast.NK.Member || (k == ast.NK.Unary && n.op == scanner.Kind.Star) || k == ast.NK.Inst;
 }
 
+// exprFrom parses the remainder of a full expression after an already-parsed
+// primary expression (used for attributed anonymous record literal statements).
+func exprFrom(p *Parser, primaryNode *ast.Node) *ast.Node {
+    first := assignExprFrom(p, postfix(p, primaryNode));
+    if (!is(p, scanner.Kind.Comma)) return first;
+    items := make([]*ast.Node);
+    items.append(first);
+    for (accept(p, scanner.Kind.Comma)) items.append(assignExpr(p));
+    for (i := 0; i < len(items); i++) {
+        it := items[i];
+        if (it.kind == ast.NK.Assign && !it.paren && it.op == scanner.Kind.Assign && i > 0) {
+            ok := true;
+            for (j := 0; j < i; j++) { if (!validTarget(items[j])) ok = false; }
+            if (!ok || !validTarget(it.a)) break;
+            m := nodeAt(p, ast.NK.MultiAssign, items[0]);
+            for (j := 0; j < i; j++) m.list.append(items[j]);
+            m.list.append(it.a);
+            m.list2.append(it.b);
+            for (j := i + 1; j < len(items); j++) m.list2.append(items[j]);
+            m.end = items[len(items) - 1].end;
+            return m;
+        }
+    }
+    c := nodeAt(p, ast.NK.Comma, first);
+    c.list = items;
+    return finish(p, c);
+}
+
+func assignExprFrom(p *Parser, lhs *ast.Node) *ast.Node {
+    c := ternaryFrom(p, binaryFrom(p, lhs, 1));
+    if (isAssignOp(tk(p))) {
+        n := nodeAt(p, ast.NK.Assign, c);
+        n.op = tk(p);
+        n.line = tok(p).line; n.col = tok(p).col;
+        n.nameLine = c.line; n.nameCol = c.col;
+        next(p);
+        n.a = c;
+        n.b = assignExpr(p);
+        return finish(p, n);
+    }
+    return c;
+}
+
+func ternaryFrom(p *Parser, c *ast.Node) *ast.Node {
+    if (!is(p, scanner.Kind.Question)) return c;
+    n := nodeAt(p, ast.NK.Ternary, c);
+    n.line = tok(p).line; n.col = tok(p).col;
+    next(p);
+    n.a = c;
+    first := assignExpr(p);
+    if (is(p, scanner.Kind.Comma)) {
+        cm := nodeAt(p, ast.NK.Comma, first);
+        cm.list.append(first);
+        for (accept(p, scanner.Kind.Comma)) cm.list.append(assignExpr(p));
+        first = finish(p, cm);
+    }
+    n.b = first;
+    if (!accept(p, scanner.Kind.Colon)) { err(p, "Expected colon for else case in ternary expression"); return n; }
+    n.c = ternary(p);
+    return finish(p, n);
+}
+
+func binaryFrom(p *Parser, lhs *ast.Node, minPrec int) *ast.Node {
+    for (!p.failed) {
+        op := tk(p);
+        prec := precedence(op);
+        if (prec == 0 || prec < minPrec) break;
+        n := node(p, ast.NK.Binary);
+        n.op = op;
+        next(p);
+        n.a = lhs;
+        n.b = binary(p, prec + 1);
+        n.off = lhs.off;
+        lhs = finish(p, n);
+    }
+    return lhs;
+}
+
 // expr parses a full expression including comma lists, rewriting
 // `a, b = x, y` into a simultaneous assignment.
 func expr(p *Parser) *ast.Node {
@@ -195,10 +273,20 @@ func tryTypeArgs(p *Parser) ([]*ast.Node, bool) {
     return args, false;
 }
 
+func followsBufferAlloc(p *Parser) bool {
+    if (p.split > 0) return false;
+    k := tk(p);
+    return k == scanner.Kind.LBrace || k == scanner.Kind.LBrack || k == scanner.Kind.Arrow ||
+        k == scanner.Kind.Semi || k == scanner.Kind.Comma || k == scanner.Kind.RParen ||
+        k == scanner.Kind.RBrack || k == scanner.Kind.RBrace || k == scanner.Kind.Colon ||
+        k == scanner.Kind.Dot || k == scanner.Kind.EqEq || k == scanner.Kind.NotEq ||
+        k == scanner.Kind.FatArrow || k == scanner.Kind.EOF;
+}
+
 // fixEligible: expression-level T[n] is rewritten for built-in types, known
 // declared/imported types, enclosing type parameters, and generic instances.
 func fixEligible(p *Parser, n *ast.Node) bool {
-    if (n.kind == ast.NK.Inst || n.kind == ast.NK.TBuffer || n.kind == ast.NK.TVarint) return true;
+    if (n.kind == ast.NK.Inst || n.kind == ast.NK.TVarint) return true;
     if (n.kind == ast.NK.Ident) {
         if (isShadowed(p, n.name)) return false;
         if (isBuiltinTypeName(n.name)) return true;
@@ -285,7 +373,7 @@ func postfix1(p *Parser, n *ast.Node) *ast.Node {
                 else err(p, "Unexpected ']', expected expression");
                 return n;
             }
-            if ((n.kind == ast.NK.Ident && isBuiltinTypeName(n.name) && !isShadowed(p, n.name)) || n.kind == ast.NK.Inst || n.kind == ast.NK.TBuffer || n.kind == ast.NK.TVarint) {
+            if ((n.kind == ast.NK.Ident && isBuiltinTypeName(n.name) && !isShadowed(p, n.name)) || n.kind == ast.NK.Inst || n.kind == ast.NK.TVarint) {
                 r := legacy.TypeRewrite(&p.toks, indexOfNodeStart(p, n), p.src.text, true);
                 if (r.ok) { errNode(p, n, legacy.Message(r.text, r.kinds)); return n; }
             }
@@ -569,7 +657,7 @@ func primary1(p *Parser) *ast.Node {
                 m := save(p);
                 p.trial++;
                 b := bufferType(p);
-                ok := !p.failed && (!ast.Nil(b.b) || is(p, scanner.Kind.LBrace));
+                ok := !p.failed && p.split == 0 && (is(p, scanner.Kind.LBrace) || (!ast.Nil(b.b) && followsBufferAlloc(p)));
                 p.trial--;
                 if (ok) {
                     if (is(p, scanner.Kind.LBrace)) {
