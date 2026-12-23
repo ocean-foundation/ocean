@@ -1,12 +1,12 @@
 # Ocean Cross-Language Benchmarks
 
-Single-core runtime benchmarks comparing **Ocean v0.9.3** (`-O1`), **Ocean v0.9.4** (`-O1` default and `-O2`), **C** (`clang -O2`), **C++** (`clang++ -O2 -std=c++20`), and **Rust** (`rustc -C opt-level=2`) across 8 algorithmic workloads in both **idiomatic** and **super-optimized** forms.
+Single-core runtime benchmarks comparing **Ocean v0.9.2** (`-O1`), **Ocean v0.9.4** (`-O1` default and `-O2`), **C** (`clang -O2`), **C++** (`clang++ -O2 -std=c++20`), and **Rust** (`rustc -C opt-level=2`) across 8 algorithmic workloads in both **idiomatic** and **super-optimized** forms.
 
 ## Methodology
 
 - **Execution**: 1 warmup run (verifying exact stdout match against the C reference binary) followed by **20 timed trials** pinned to P-core 0 (`taskset -c 0`) to eliminate P-core/E-core scheduling variance. Reported values are **medians in milliseconds** (lower is better).
 - **Compilation**:
-  - Ocean v0.9.3: `ocean build` (default `-O1`)
+  - Ocean v0.9.2: `ocean build` (default `-O1`)
   - Ocean v0.9.4 `-O1`: `ocean build` (default `-O1`)
   - Ocean v0.9.4 `-O2`: `OCEAN_OPT=2 ocean build`
   - C: `clang -O2 -lm`
@@ -22,7 +22,7 @@ Single-core runtime benchmarks comparing **Ocean v0.9.3** (`-O1`), **Ocean v0.9.
 | **Caches** | L1d 544 KiB (14 instances), L2 20 MiB (8 instances), L3 24 MiB (shared) |
 | **RAM** | 32 GiB (31 GiB usable) |
 | **OS / Kernel** | Moha Linux — Linux `7.3.7-arch1-1` (`x86_64`) |
-| **Ocean v0.9.3** | `v0.9.3` (commit `61b7672`) |
+| **Ocean v0.9.2** | `v0.9.2` (commit `98af928`) |
 | **Ocean v0.9.4** | `v0.9.4` (commit `4ba3dbf`) |
 | **Clang / Clang++** | `clang version 23.1.5` (LLVM `23.1.5`) |
 | **Rust** | `rustc 1.100.1 (20ddd0171 2026-11-25)` |
@@ -31,33 +31,33 @@ Single-core runtime benchmarks comparing **Ocean v0.9.3** (`-O1`), **Ocean v0.9.
 
 ![Idiomatic Benchmarks](docs/benchmarks/idiomatic.svg)
 
-| Benchmark | Ocean v0.9.3 `-O1` | **Ocean v0.9.4 `-O1`** | **Ocean v0.9.4 `-O2`** | C `-O2` | C++ `-O2` | Rust `-O2` | `-O1` vs v0.9.3 |
+| Benchmark | Ocean v0.9.2 `-O1` | **Ocean v0.9.4 `-O1`** | **Ocean v0.9.4 `-O2`** | C `-O2` | C++ `-O2` | Rust `-O2` | `-O1` vs v0.9.2 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **01_sieve** | 42.31 ms | **37.81 ms** | **37.73 ms** | 39.06 ms | 39.74 ms | 42.31 ms | 1.12× |
-| **02_matmul** | 34.95 ms | **18.75 ms** | **18.76 ms** | 143.77 ms | 65.12 ms | 88.69 ms | 1.86× |
-| **03_nbody** | 22.24 ms | **18.94 ms** | **18.90 ms** | 19.29 ms | 19.93 ms | 22.66 ms | 1.17× |
-| **04_mandelbrot** | 92.38 ms | **62.24 ms** | **62.15 ms** | 91.45 ms | 98.67 ms | 93.46 ms | 1.48× |
-| **05_sort** | 28.94 ms | **26.99 ms** | **26.54 ms** | 88.70 ms | 49.92 ms | 17.33 ms | 1.07× |
-| **06_wordfreq** | 11.91 ms | **5.12 ms** | **5.21 ms** | 6.03 ms | 12.55 ms | 14.17 ms | 2.33× |
-| **07_dijkstra** | 23.46 ms | **22.54 ms** | **22.03 ms** | 22.61 ms | 24.77 ms | 22.16 ms | 1.04× |
-| **08_sha256** | 81.72 ms | **80.07 ms** | **77.50 ms** | 83.91 ms | 87.40 ms | 86.08 ms | 1.02× |
-| **GeoMean** | **34.50 ms** | **25.99 ms** | **25.80 ms** | **42.20 ms** | **40.26 ms** | **37.27 ms** | **1.33×** |
+| **01_sieve** | 66.05 ms | **37.81 ms** | **37.73 ms** | 39.06 ms | 39.74 ms | 42.31 ms | 1.75× |
+| **02_matmul** | 258.21 ms | **18.75 ms** | **18.76 ms** | 143.77 ms | 65.12 ms | 88.69 ms | 13.77× |
+| **03_nbody** | 89.36 ms | **18.94 ms** | **18.90 ms** | 19.29 ms | 19.93 ms | 22.66 ms | 4.72× |
+| **04_mandelbrot** | 92.26 ms | **62.24 ms** | **62.15 ms** | 91.45 ms | 98.67 ms | 93.46 ms | 1.48× |
+| **05_sort** | 61.85 ms | **26.99 ms** | **26.54 ms** | 88.70 ms | 49.92 ms | 17.33 ms | 2.29× |
+| **06_wordfreq** | 53.12 ms | **5.12 ms** | **5.21 ms** | 6.03 ms | 12.55 ms | 14.17 ms | 10.38× |
+| **07_dijkstra** | 58.14 ms | **22.54 ms** | **22.03 ms** | 22.61 ms | 24.77 ms | 22.16 ms | 2.58× |
+| **08_sha256** | 116.89 ms | **80.07 ms** | **77.50 ms** | 83.91 ms | 87.40 ms | 86.08 ms | 1.46× |
+| **GeoMean** | **86.52 ms** | **25.99 ms** | **25.80 ms** | **42.20 ms** | **40.26 ms** | **37.27 ms** | **3.33×** |
 
 ## Super-Optimized Benchmarks
 
 ![Super-Optimized Benchmarks](docs/benchmarks/optimized.svg)
 
-| Benchmark | Ocean v0.9.3 `-O1` | **Ocean v0.9.4 `-O1`** | **Ocean v0.9.4 `-O2`** | C `-O2` | C++ `-O2` | Rust `-O2` | `-O1` vs v0.9.3 |
+| Benchmark | Ocean v0.9.2 `-O1` | **Ocean v0.9.4 `-O1`** | **Ocean v0.9.4 `-O2`** | C `-O2` | C++ `-O2` | Rust `-O2` | `-O1` vs v0.9.2 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **01_sieve** | 11.73 ms | **11.66 ms** | **11.77 ms** | 11.63 ms | 11.90 ms | 11.74 ms | 1.01× |
-| **02_matmul** | 33.81 ms | **42.49 ms** | **42.62 ms** | 42.29 ms | 42.90 ms | 42.53 ms | 0.80× |
-| **03_nbody** | 25.18 ms | **24.89 ms** | **24.09 ms** | 22.12 ms | 22.49 ms | 24.65 ms | 1.01× |
-| **04_mandelbrot** | 16.13 ms | **16.10 ms** | **16.11 ms** | 15.91 ms | 16.25 ms | 15.88 ms | 1.00× |
-| **05_sort** | 14.98 ms | **13.87 ms** | **14.10 ms** | 15.02 ms | 16.00 ms | 13.82 ms | 1.08× |
-| **06_wordfreq** | 4.22 ms | **4.27 ms** | **4.19 ms** | 4.16 ms | 4.41 ms | 4.21 ms | 0.99× |
-| **07_dijkstra** | 10.25 ms | **9.76 ms** | **10.17 ms** | 10.78 ms | 13.41 ms | 11.01 ms | 1.05× |
-| **08_sha256** | 78.97 ms | **75.36 ms** | **73.26 ms** | 72.81 ms | 70.36 ms | 75.95 ms | 1.05× |
-| **GeoMean** | **17.36 ms** | **17.46 ms** | **17.44 ms** | **17.42 ms** | **18.27 ms** | **17.67 ms** | **0.99×** |
+| **02_matmul** | 33.48 ms | **42.49 ms** | **42.62 ms** | 42.29 ms | 42.90 ms | 42.53 ms | 0.79× |
+| **03_nbody** | 24.59 ms | **24.89 ms** | **24.09 ms** | 22.12 ms | 22.49 ms | 24.65 ms | 0.99× |
+| **04_mandelbrot** | 16.12 ms | **16.10 ms** | **16.11 ms** | 15.91 ms | 16.25 ms | 15.88 ms | 1.00× |
+| **05_sort** | 16.36 ms | **13.87 ms** | **14.10 ms** | 15.02 ms | 16.00 ms | 13.82 ms | 1.18× |
+| **06_wordfreq** | 6.17 ms | **4.27 ms** | **4.19 ms** | 4.16 ms | 4.41 ms | 4.21 ms | 1.44× |
+| **07_dijkstra** | 9.23 ms | **9.76 ms** | **10.17 ms** | 10.78 ms | 13.41 ms | 11.01 ms | 0.95× |
+| **08_sha256** | 80.20 ms | **75.36 ms** | **73.26 ms** | 72.81 ms | 70.36 ms | 75.95 ms | 1.06× |
+| **GeoMean** | **18.12 ms** | **17.46 ms** | **17.44 ms** | **17.42 ms** | **18.27 ms** | **17.67 ms** | **1.04×** |
 
 ## Benchmark Programs
 
