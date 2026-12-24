@@ -1140,8 +1140,11 @@ w := b -> complex128;            // part by part; also from a real number
 
 ### 6.3 Strings
 
-`string` is an immutable sequence of bytes. It is a heap-backed dynamic array
-of `i8` (§6.6) whose capacity always equals its length.
+`string` is an immutable sequence of bytes. A string value occupies 16 bytes
+with 8-byte alignment, including on wasm32. It stores up to 15 bytes inline.
+Longer strings refer to separately stored bytes. The compiler may borrow
+storage when it can prove that the bytes remain valid and unchanged throughout
+the string's lifetime. The capacity always equals the length.
 
 - `len(s)`, `s.length`, `s.capacity`, `s.size` all give the byte count.
 - `s[i]` reads the byte at `i` as an `i8` (signed), with bounds checking.
