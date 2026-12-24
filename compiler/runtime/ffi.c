@@ -33,9 +33,9 @@ static ffi_type *slot_type(int64_t k) {
     }
     return &ffi_type_void;
 }
-extern void *oc_str_cdata(OcArr *a);
-extern OcArr *oc_str_c(const char *s);
-extern void oc_panic(OcArr *msg, int64_t site);
+extern const char *oc_str_cdata(const void *s);
+extern int64_t oc_str_len(const void *s);
+extern void oc_panic_c(const char *why);
 static void *ffi_calloc(size_t count, size_t sz) {
     size_t tot;
     if (__builtin_mul_overflow(count, sz, &tot)) __builtin_trap();
@@ -66,7 +66,7 @@ static void pool_free(Pool *p) {
 }
 static _Noreturn void bad_struct(Pool *p, const char *why) {
     pool_free(p);
-    oc_panic(oc_str_c(why), 0);
+    oc_panic_c(why);
     __builtin_trap();
 }
 static ffi_type *member_type(const OcType *t, Pool *pool, int depth);
@@ -210,7 +210,10 @@ static void promote(const OcAny *a, int64_t *kind, uint64_t *value, Pool *pool) 
     }
     if (t->kind == K_STRING) {
         *kind = 5;
-        store_slot(5, (uint64_t)(uintptr_t)oc_str_cdata(*(OcArr *const *)a->data), value);
+        size_t n = oc_str_len(a->data);
+        char *copy = pool_alloc(pool, n + 1, 1);
+        memcpy(copy, oc_str_cdata(a->data), n);
+        store_slot(5, (uint64_t)(uintptr_t)copy, value);
         return;
     }
     /* what the checker accepts statically (§11.6): an Ocean closure, array,
