@@ -3578,8 +3578,8 @@ as a constant length.
   `i32`, `varuint(8) + u8` is `u8`).
 - Mixed signedness: not allowed for `+`, `-`, `*`, `/`, `%`, `&`, `|`, or `^`
   but allowed with `<<` and `>>`. `i64 + u64`, `i8 ^ u32`, `i32 % u16` are all
-  errors; cast explicitly first, such as `u8->i8 + i8`. Meanwhile, `i8 >> u8`
-  and `i8 << u8` yield the type of the first operand.
+  errors; cast explicitly first, such as `u8->i8 + i8`. Meanwhile, bitshifts
+  always yield the type of the first operand.
 - Results wrap at their width: `u16` 65535 + `u8` 1 is 0, and an `u64->i64`
   cast reinterprets the unsigned operand's bits as signed.
 - `==`/`!=` and ordering comparisons compare as the wider type and on values
@@ -3654,12 +3654,12 @@ Otherwise the operation is a compile-time error. For example, with
 `T i16 | i32` and `y: i8`, `x + y` produces `T` (rule 3); likewise
 `z * s` and `s * z` for `z: complex<V>`, `s: V` (`V f32 | f128`) produce
 `complex<V>`, and `p + n` for `p: *T`, `n: I` (`I i32 | int`) produces `*T`.
-With `T u8 | f32`, `x + -1` is an error because `u8 + int` yields `int`
-while `f32 + int` yields `f32`; with `T i8 | varint(128)`, `x + 128` is an
-error because `i8 + int` yields `int` while `varint(128) + int` yields
-`varint(128)`. Outside §9.3.3 array/string `+` where an operand's static
-type is a fixed or dynamic array or `string`, if either operand is a boxed
-type-list value—even when the other is or contains a type parameter—§7.3
+With `T u8 | f32`, `x + -1` is an error because `u8 + int` is an error.
+With `T i8 | varint(128)`, `x + 128` is an error because `i8 + int` yields
+`int` while `varint(128) + int` yields `varint(128)`. Outside §9.3.3
+array/string `+` where an operand's static type is a fixed or dynamic
+array or `string`, if either operand is a boxed type-list value—even
+when the other is or contains a type parameter—§7.3
 applies instead.
 
 ### 9.3 Comparison operators
