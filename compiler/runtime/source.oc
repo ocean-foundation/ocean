@@ -341,10 +341,10 @@ void *oc_realloc(void *p, int64_t n) {
 }
 void oc_trap(void) { __builtin_trap(); }
 
-/* ---------------- strings ---------------- */
+/* ---------------- arrays and strings ---------------- */
 /* An array is one allocation: a 32-byte header (or the element alignment, when
  * larger, so elements stay aligned) followed by the elements and one zero
- * byte (so string data is always NUL-terminated). */
+ * byte for byte arrays. */
 static size_t arr_hdr(int64_t align) {
     if (align <= 8) return 24;
     if (align <= 32) return 32;
@@ -1402,7 +1402,7 @@ int64_t oc_any_equal(const OcType *ta, const void *da, const OcType *tb, const v
 
 /* ---------------- destruction ---------------- */
 typedef struct {
-    uint64_t k_lo;      /* inline 0..8 bytes (zero-padded), or (uintptr_t)OcArr* when ctrl == 0xFF */
+    OcStr key;
     uint64_t val;       /* inline value (up to 8 bytes, !owned(vt)) */
 } OcStr8Bucket;
 struct OcMap {
@@ -1433,8 +1433,7 @@ void oc_destroy(void *slot, const OcType *t) {
             uint8_t *ctrl = m->ctrl;
             for (int64_t i = 0; i < m->cap; i++) {
                 if (ctrl[i] == 0xFF) {
-                    OcArr *a = (OcArr *)(uintptr_t)bs[i].k_lo;
-                    if (a && a->cap >= 0) oc_free(a);
+                    oc_str_free(&bs[i].key);
                 }
             }
             oc_free(m->ctrl); oc_free(m->keys); oc_free(m);
@@ -1976,39 +1975,18 @@ static inline int map_key_eq_fast(const OcMap *m, int64_t i, const void *key, co
     }
     return (int)oc_equal(m->keys + i * kt->size, key, kt);
 }
-/* Flat 16-byte string-key buckets: ctrl[i] is 0=empty, 1=tomb, 2..10=inline len 0..8, 0xFF=heap OcArr*. */
-static __attribute__((always_inline)) uint64_t str_pack8(const OcStr *a, int64_t la) {
-    if (la == 8) {
-        uint64_t lo;
-        memcpy(&lo, oc_str_cdata(a), 8);
-        return lo;
-    }
-    uint64_t lo = 0;
-    if (la > 0) memcpy(&lo, oc_str_cdata(a), (size_t)la);
-    return lo;
+/* Flat string buckets: ctrl is 0=empty, 1=tomb, 2..10=len+2, 0xFF=longer.
+ * Inline bytes are zero-padded, so the first word handles keys up to 8 bytes. */
+static inline uint64_t str_pack8(const OcStr *a, int64_t la) {
+    return la ? a->addr : 0;
 }
-static __attribute__((always_inline)) int str8_bucket_eq(uint8_t c, const OcStr8Bucket *b, const OcStr *ka, int64_t la, uint64_t k_lo) {
-    if (la <= 8) return c == (uint8_t)(la + 2) && b->k_lo == k_lo;
-    if (c != 0xFF) return 0;
-    const OcArr *kb = (const OcArr *)(uintptr_t)b->k_lo;
-    return la == alen(kb) && bytes_eq_fast(oc_str_cdata(ka), kb->data, la);
+static inline int str8_bucket_eq(uint8_t c, const OcStr8Bucket *b, const OcStr *ka, int64_t la, uint64_t k_lo) {
+    if (la <= 8) return c == (uint8_t)(la + 2) && b->key.addr == k_lo;
+    return c == 0xFF && oc_str_eq(ka, &b->key);
 }
-static uint64_t str8_bucket_hash(uint8_t c, const OcStr8Bucket *b) {
-    if (c == 0xFF) {
-        const OcArr *a = (const OcArr *)(uintptr_t)b->k_lo;
-        return ((!a || !a->len) ? 3ULL : hash_bytes(a->data, a->len)) | 2ULL;
-    }
-    int64_t n = (int64_t)c - 2;
-    if (n <= 0) return 3ULL;
-    return hash_bytes(&b->k_lo, n) | 2ULL;
-}
-static OcStr str8_bucket_materialize(uint8_t c, const OcStr8Bucket *b) {
-    OcStr s;
-    if (c == 0xFF) {
-        const OcArr *a = (const OcArr *)(uintptr_t)b->k_lo;
-        oc_str_bytes(&s, a->data, a->len);
-    } else oc_str_bytes(&s, (const char *)&b->k_lo, c - 2);
-    return s;
+static uint64_t str8_bucket_hash(const OcStr8Bucket *b) {
+    int64_t n = oc_str_len(&b->key);
+    return n ? hash_bytes(oc_str_cdata(&b->key), n) | 2ULL : 3ULL;
 }
 static int64_t map_home(uint64_t h, int64_t cap) { return (int64_t)((h >> 2) & (uint64_t)(cap - 1)); }
 static int64_t map_find_slot(const OcMap *m, const void *key, uint64_t h, int64_t *ins_slot) {
@@ -2123,7 +2101,7 @@ static void map_grow(OcMap *m) {
         for (int64_t i = 0; i < old; i++) {
             uint8_t c = oc[i];
             if (c < 2) continue;
-            uint64_t h = str8_bucket_hash(c, &ob[i]);
+            uint64_t h = str8_bucket_hash(&ob[i]);
             int64_t j = map_home(h, cap);
             while (nc[j]) j = (j + 1) & mask;
             nc[j] = c;
@@ -2238,11 +2216,11 @@ static __attribute__((noinline)) void *map_put_slow(OcMap **slot, const void *ke
         if (la <= 8) {
             uint64_t kl = str_pack8(ka, la);
             m->ctrl[j] = (uint8_t)(la + 2);
-            b->k_lo = kl;
+            b->key = *ka;
             if (la != 8 || kl == 0) m->str8_only = 0;
         } else {
             m->ctrl[j] = 0xFF;
-            b->k_lo = (uint64_t)(uintptr_t)oc_str_array(ka);
+            b->key = str_copy(ka);
             m->str8_only = 0;
         }
         b->val = 0;
@@ -2335,7 +2313,7 @@ __attribute__((always_inline)) void *oc_map_entry(OcMap **slot, const void *key,
     if (__builtin_expect(m != NULL && m->cap != 0 && m->str_flat, 1)) {
         const OcStr *ka = key;
         int64_t la = oc_str_len(ka);
-        uint64_t h = ((!ka || !la) ? 3ULL : hash_bytes(oc_str_cdata(ka), la)) | 2ULL;
+        uint64_t h = (!la ? 3ULL : hash_bytes(oc_str_cdata(ka), la)) | 2ULL;
         uint64_t k_lo = la <= 8 ? str_pack8(ka, la) : 0;
         int64_t mask = m->cap - 1;
         uint8_t *ctrl = m->ctrl;
@@ -2351,11 +2329,11 @@ __attribute__((always_inline)) void *oc_map_entry(OcMap **slot, const void *key,
                     OcStr8Bucket *ins = &bs[j];
                     if (la <= 8) {
                         ctrl[j] = (uint8_t)(la + 2);
-                        ins->k_lo = k_lo;
+                        ins->key = *ka;
                         if (la != 8 || k_lo == 0) m->str8_only = 0;
                     } else {
                         ctrl[j] = 0xFF;
-                        ins->k_lo = (uint64_t)(uintptr_t)oc_str_array(ka);
+                        ins->key = str_copy(ka);
                         m->str8_only = 0;
                     }
                     ins->val = 0;
@@ -2392,7 +2370,7 @@ __attribute__((always_inline)) void *oc_map_entry_str8(OcMap **slot, uint64_t k_
         int64_t i = map_home(h, m->cap);
         if (__builtin_expect(m->str8_only && la == 8 && k_lo != 0, 1)) {
             for (;;) {
-                uint64_t bk = bs[i].k_lo;
+                uint64_t bk = bs[i].key.addr;
                 if (bk == k_lo) {
                     *found = 1;
                     return (void *)&bs[i].val;
@@ -2400,7 +2378,7 @@ __attribute__((always_inline)) void *oc_map_entry_str8(OcMap **slot, uint64_t k_
                 if (bk == 0) {
                     if (__builtin_expect(m->count < m->cap / 2, 1)) {
                         m->ctrl[i] = 10;
-                        bs[i].k_lo = k_lo;
+                        bs[i].key = (OcStr){k_lo, UINT64_C(8) << 56};
                         bs[i].val = 0;
                         m->count++;
                         *found = 0;
@@ -2421,7 +2399,7 @@ __attribute__((always_inline)) void *oc_map_entry_str8(OcMap **slot, uint64_t k_
                         int64_t j = tomb >= 0 ? tomb : i;
                         if (tomb >= 0) m->tombs--;
                         ctrl[j] = tag;
-                        bs[j].k_lo = k_lo;
+                        bs[j].key = (OcStr){k_lo, (uint64_t)la << 56};
                         bs[j].val = 0;
                         if (la != 8 || k_lo == 0) m->str8_only = 0;
                         m->count++;
@@ -2430,7 +2408,7 @@ __attribute__((always_inline)) void *oc_map_entry_str8(OcMap **slot, uint64_t k_
                     }
                     break;
                 }
-                if (c == tag && bs[i].k_lo == k_lo) {
+                if (c == tag && bs[i].key.addr == k_lo) {
                     *found = 1;
                     return (void *)&bs[i].val;
                 }
@@ -2451,10 +2429,9 @@ void oc_map_delete(OcMap **slot, const void *key, const OcType *kt) {
     if (m->str_flat) {
         OcStr8Bucket *b = &((OcStr8Bucket *)m->keys)[i];
         if (m->ctrl[i] == 0xFF) {
-            OcArr *a = (OcArr *)(uintptr_t)b->k_lo;
-            if (a && a->cap >= 0) oc_free(a);
+            oc_str_free(&b->key);
         }
-        m->ctrl[i] = 1; b->k_lo = 0; b->val = 0;
+        m->ctrl[i] = 1; b->key = (OcStr){0}; b->val = 0;
         m->str8_only = 0;
         m->tombs++; m->count--;
         m->ver = __atomic_fetch_add(&oc_map_ver_gen, 1, __ATOMIC_RELAXED) + 1;
@@ -2476,9 +2453,7 @@ OcMap *oc_map_copy(OcMap *m) {
         const OcStr8Bucket *bs = (const OcStr8Bucket *)m->keys;
         for (int64_t i = 0; i < m->cap; i++) {
             if (ctrl[i] < 2) continue;
-            OcStr kv = str8_bucket_materialize(ctrl[i], &bs[i]);
-            oc_map_set(&r, &kv, &bs[i].val, m->kt, m->vt);
-            oc_str_free(&kv);
+            oc_map_set(&r, &bs[i].key, &bs[i].val, m->kt, m->vt);
         }
         return r;
     }
@@ -2494,9 +2469,7 @@ int64_t oc_map_equal(OcMap *a, OcMap *b) {
         const OcStr8Bucket *bs = (const OcStr8Bucket *)a->keys;
         for (int64_t i = 0; i < a->cap; i++) {
             if (ctrl[i] < 2) continue;
-            OcStr kv = str8_bucket_materialize(ctrl[i], &bs[i]);
-            void *v = oc_map_get(b, &kv, a->kt);
-            oc_str_free(&kv);
+            void *v = oc_map_get(b, &bs[i].key, a->kt);
             if (!v || !oc_equal(&bs[i].val, v, a->vt)) return 0;
         }
         return 1;
@@ -2523,7 +2496,7 @@ void oc_map_snapshot(OcMap *m, const OcType *kt, const OcType *vt, OcArr **keys,
         char *vdst = vals ? (*vals)->data : NULL;
         for (int64_t i = 0; i < m->cap; i++) {
             if (ctrl[i] < 2) continue;
-            if (kdst) kdst[n] = str8_bucket_materialize(ctrl[i], &bs[i]);
+            if (kdst) kdst[n] = str_copy(&bs[i].key);
             if (vdst && vt->size) memcpy(vdst + n * vt->size, &bs[i].val, (size_t)vt->size);
             n++;
         }
@@ -2554,7 +2527,7 @@ static OcArr *map_side(OcMap *m, const OcType *t, int64_t keys) {
         const OcStr8Bucket *bs = (const OcStr8Bucket *)m->keys;
         for (int64_t i = 0; i < m->cap; i++) {
             if (ctrl[i] < 2) continue;
-            if (keys) ((OcStr *)a->data)[n] = str8_bucket_materialize(ctrl[i], &bs[i]);
+            if (keys) ((OcStr *)a->data)[n] = str_copy(&bs[i].key);
             else if (t->size) memcpy(a->data + n * sz, &bs[i].val, (size_t)t->size);
             n++;
         }
