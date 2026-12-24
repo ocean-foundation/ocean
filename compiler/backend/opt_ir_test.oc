@@ -124,3 +124,90 @@ import "testing";
         t.Error("expected @llvm.sqrt.f64 in touch IR:\n", ir);
     }
 }
+
+@test func testHomogeneousCompoundAssignIR(t *testing.T) {
+    src :=
+        "package lib;\n" +
+        "interface Num { int | float }\n" +
+        "extern func bump(i int) {\n" +
+        "    a := []Num{1, 2};\n" +
+        "    a[i] -= 0.5;\n" +
+        "}\n";
+    ir := targetIR(t, "linux", "x86_64", src);
+    bIdx := strings.Index(ir, "call void @oc_bounds(");
+    hIdx := strings.Index(ir, "call void @oc_hom_store_check(");
+    if (hIdx < 0) {
+        t.Error("expected @oc_hom_store_check for homogeneous compound assignment:\n", ir);
+    }
+    if (bIdx < 0 || bIdx > hIdx) {
+        t.Error("expected @oc_bounds before @oc_hom_store_check:\n", ir);
+    }
+}
+
+@test func testAuditBoundsChecksNotElidedIR(t *testing.T) {
+    // 1. Stale arrLenVar on *[]T after direct reassignment of aliased local must keep @oc_bounds.
+    ptrSrc :=
+        "package lib;\n" +
+        "extern func stalePtrLen() int {\n" +
+        "    a := []int{10, 20, 30};\n" +
+        "    p := &a;\n" +
+        "    n := len(*p);\n" +
+        "    a = []int{};\n" +
+        "    i := 0;\n" +
+        "    for (k := 0; k < 1; k++) {\n" +
+        "        if (i < n) return (*p)[i];\n" +
+        "    }\n" +
+        "    return 0;\n" +
+        "}\n";
+    if (!strings.Contains(targetIR(t, "linux", "x86_64", ptrSrc), "call void @oc_bounds(")) {
+        t.Error("stale arrLenVar on *[]T elided @oc_bounds");
+    }
+
+    // 2. NK.Asm mutating constIntVars must not elide @oc_bounds.
+    asmSrc :=
+        "package lib;\n" +
+        "extern func asmMut() int {\n" +
+        "    a: [2]int = {10, 20};\n" +
+        "    n := 2;\n" +
+        "    asm x86_64 { mov qword ptr ${n}, 100 };\n" +
+        "    sum := 0;\n" +
+        "    for (i := 0; i < n; i++) sum += a[i];\n" +
+        "    return sum;\n" +
+        "}\n";
+    if (!strings.Contains(targetIR(t, "linux", "x86_64", asmSrc), "call void @oc_bounds(")) {
+        t.Error("NK.Asm mutation of n elided @oc_bounds");
+    }
+
+    // 3. Reassignment of a global dynamic array must invalidate arrLenVar on *[]T.
+    globSrc :=
+        "package lib;\n" +
+        "Arr: []int;\n" +
+        "extern func readViaPtr(p *[]int) int {\n" +
+        "    n := len(*p);\n" +
+        "    Arr = []int{};\n" +
+        "    i := 0;\n" +
+        "    for (k := 0; k < 1; k++) {\n" +
+        "        if (i < n) return (*p)[i];\n" +
+        "    }\n" +
+        "    return 0;\n" +
+        "}\n";
+    if (!strings.Contains(targetIR(t, "linux", "x86_64", globSrc), "call void @oc_bounds(")) {
+        t.Error("global dynamic array reassignment elided @oc_bounds on *[]T");
+    }
+
+    // 4. Reassignment of a struct field, array element, or .data view containing []T must invalidate *[]T bounds & block hoisting.
+    for (_, tc := range []string{
+        "package lib;\nstruct Box { arr []int; }\nG: Box;\nextern func readField(p *[]int) int {\n    n := len(*p);\n    G.arr = []int{};\n    i := 0;\n    for (k := 0; k < 1; k++) { if (i < n) return (*p)[i]; }\n    return 0;\n}\n",
+        "package lib;\nextern func readElem() int {\n    xs := [][]int{[]int{10, 20}};\n    p := &xs[0];\n    n := len(*p);\n    xs[0] = []int{};\n    i := 0;\n    for (k := 0; k < 1; k++) { if (i < n) return (*p)[i]; }\n    return 0;\n}\n",
+        "package lib;\nextern func readData() int {\n    xs: [1][]int = {[]int{10, 20}};\n    p := &xs[0];\n    n := len(*p);\n    xs.data = {[]int{}};\n    i := 0;\n    for (k := 0; k < 1; k++) { if (i < n) return (*p)[i]; }\n    return 0;\n}\n",
+        "package lib;\nextern func hoistData() int {\n    xs: [1][]int = {[]int{10, 20}};\n    p := &xs[0];\n    if (len(*p) < 1) return 0;\n    sum := 0;\n    for (k := 0; k < 2; k++) {\n        sum += (*p)[0];\n        xs.data = {[]int{}};\n    }\n    return sum;\n}\n",
+        "package lib;\nstruct Box { arr []int; }\nfunc (b *Box) ArrPtr() *[]int { return &b.arr; }\nextern func capturedAlias() int {\n    b := Box{arr: []int{10, 20}};\n    p := b.ArrPtr();\n    fn := func(p *[]int) int {\n        n := len(*p);\n        b = Box{arr: []int{}};\n        i := 0;\n        for (k := 0; k < 1; k++) { if (i < n) return (*p)[i]; }\n        return 0;\n    };\n    return fn(p);\n}\n",
+    }) {
+        ir := targetIR(t, "linux", "x86_64", tc);
+        loopStart := strings.Index(ir, "\nloop");
+        loopEnd := strings.Index(ir, "\nendfor");
+        if (loopStart < 0 || loopEnd <= loopStart || !strings.Contains(ir[loopStart:loopEnd], "call void @oc_bounds(")) {
+            t.Error("aliased *[]T container write elided in-loop @oc_bounds for:\n", tc);
+        }
+    }
+}

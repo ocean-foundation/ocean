@@ -125,7 +125,7 @@ func expr1(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
 func checkF32Literal(c *Checker, n *ast.Node, t *ast.Type) {
     if (nilT(t)) return;
     if (t.kind == ast.TK.Param) {
-        for (_, ti := range constraintTermInfos(c, t)) {
+        for (_, ti := range expandedConcreteTerms(c, t)) {
             if (!ti.tilde) checkF32Literal(c, n, IsComplex(ti.ty) ? ComplexElem(ti.ty) : ti.ty);
         }
         return;
@@ -264,8 +264,14 @@ func identExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
             if (allParamsDefaulted(s.typeParams)) {
                 args, ok := completeTypeArgs(c, n, s.typeParams, make([]*ast.Type));
                 if (!ok || !checkTypeArgConstraints(c, n, s.typeParams, args)) return tInvalid;
+                for (_, a := range args) {
+                    c.CheckLayoutSize(n, a);
+                    checkInstanceBitfields(c, n, a);
+                }
                 n.targs = args;
-                ft := Subst(s.ty, makeEnv(s.typeParams, args));
+                env := makeEnv(s.typeParams, args);
+                recordGenericInst(c, n, s, env);
+                ft := Subst(s.ty, env);
                 if (c.CheckLayoutSize(n, ft)) return tInvalid;
                 checkInstanceBitfields(c, n, ft);
                 return ft;
@@ -447,8 +453,14 @@ func memberExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
                     if (allParamsDefaulted(s.typeParams)) {
                         args, ok := completeTypeArgs(c, n, s.typeParams, make([]*ast.Type));
                         if (!ok || !checkTypeArgConstraints(c, n, s.typeParams, args)) return tInvalid;
+                        for (_, a := range args) {
+                            c.CheckLayoutSize(n, a);
+                            checkInstanceBitfields(c, n, a);
+                        }
                         n.targs = args;
-                        ft := Subst(s.ty, makeEnv(s.typeParams, args));
+                        env := makeEnv(s.typeParams, args);
+                        recordGenericInst(c, n, s, env);
+                        ft := Subst(s.ty, env);
                         if (c.CheckLayoutSize(n, ft)) return tInvalid;
                         checkInstanceBitfields(c, n, ft);
                         return ft;
@@ -513,7 +525,14 @@ func memberExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
             n.sem = n.name == "length" ? ast.Sem.ArrayLength : (n.name == "capacity" ? ast.Sem.ArrayCapacity : ast.Sem.ArraySize);
             return tInt;
         }
-        if (n.name == "data") { n.sem = ast.Sem.ArrayData; return dataType(c, n, b.kind == ast.TK.String, b.kind == ast.TK.String ? tI8 : b.elem); }
+        if (n.name == "data") {
+            if (isCovariantElemTarget(c, n.a.ty) || isCovariantFieldTarget(c, n.a)) {
+                err(c, n, "cannot take .data view of a covariantly constrained collection type parameter");
+                return tInvalid;
+            }
+            n.sem = ast.Sem.ArrayData;
+            return dataType(c, n, b.kind == ast.TK.String, b.kind == ast.TK.String ? tI8 : b.elem);
+        }
         if (n.name == "append" || n.name == "prepend" || n.name == "add" || n.name == "remove" || n.name == "pop" || n.name == "array") {
             n.sem = ast.Sem.Method; n.text = n.name; return tVoid;
         }
@@ -525,6 +544,10 @@ func memberExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     if (b.kind == ast.TK.Array) {
         if (n.name == "size") { n.sem = ast.Sem.ArraySize; return tInt; }
         if (n.name == "data") {
+            if (isCovariantElemTarget(c, n.a.ty) || isCovariantFieldTarget(c, n.a)) {
+                err(c, n, "cannot take .data view of a covariantly constrained collection type parameter");
+                return tInvalid;
+            }
             n.sem = ast.Sem.ArrayData;
             if (rs := rootSym(c, n.a); !nilS(rs)) rs.addressTaken = true;
             if (b.len >= 0 && c.dataOK != n && lowField(c, n.a) != "") {
@@ -542,6 +565,10 @@ func memberExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
                 refField(c, n.src, n.nameLine, n.nameCol, b.sym, f.name, f.ty, false);
                 n.sem = f.bits > 0 ? ast.Sem.BitField : ast.Sem.Field;
                 n.ival = i;
+                if (isCovariantFieldTarget(c, n) && isUnsafeCovariantExtract(c, f.ty, false)) {
+                    err(c, n, "cannot access a covariantly constrained field whose type is a mutable handle or family composite");
+                    return tInvalid;
+                }
                 return f.ty;
             }
         }
@@ -711,7 +738,8 @@ func isTypeList(t *ast.Type) bool {
 }
 
 func operandTermInfos(c *Checker, t *ast.Type) []TermInfo {
-    if (t.kind == ast.TK.Param || isTypeList(t)) return constraintTermInfos(c, t);
+    if (t.kind == ast.TK.Param) return expandedConcreteTerms(c, t);
+    if (isTypeList(t)) return constraintTermInfos(c, t);
     out := make([]TermInfo);
     ti: TermInfo; ti.ty = t; ti.tilde = false;
     out.append(ti);
@@ -822,7 +850,7 @@ func unifyLiteral(c *Checker, lit *ast.Node, other *ast.Type) *ast.Type {
     if (lit.ty.kind == ast.TK.UntypedInt) {
         o := other;
         if (o.kind == ast.TK.Param) {
-            infos := constraintTermInfos(c, o);
+            infos := expandedConcreteTerms(c, o);
             l := intLiteral(c, lit);
             ok := len(infos) > 0;
             for (_, ti := range infos) {
@@ -863,7 +891,7 @@ func unifyLiteral(c *Checker, lit *ast.Node, other *ast.Type) *ast.Type {
     if (lit.ty.kind == ast.TK.UntypedFloat) {
         if (other.kind == ast.TK.Float) { setLitType(c, lit, other); return other; }
         if (other.kind == ast.TK.Param) {
-            infos := constraintTermInfos(c, other);
+            infos := expandedConcreteTerms(c, other);
             ok := len(infos) > 0;
             for (_, ti := range infos) {
                 if (ti.tilde || (ti.ty.kind != ast.TK.Float && !(ti.ty.kind != ast.TK.Named && IsComplex(ti.ty)))) { ok = false; break; }
@@ -893,7 +921,15 @@ func unifyLiteral(c *Checker, lit *ast.Node, other *ast.Type) *ast.Type {
 func binaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     op := n.op;
     if (op == scanner.Kind.AndAnd || op == scanner.Kind.OrOr) {
-        a := valueExpr(c, n.a); b := valueExpr(c, n.b);
+        a := valueExpr(c, n.a);
+        before := !nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool);
+        b := valueExpr(c, n.b);
+        if (!nilF(c.fn)) {
+            alwaysRuns := (op == scanner.Kind.AndAnd && isTrueLit(n.a)) || (op == scanner.Kind.OrOr && isFalseLit(n.a));
+            neverRuns := (op == scanner.Kind.AndAnd && isFalseLit(n.a)) || (op == scanner.Kind.OrOr && isTrueLit(n.a));
+            if (neverRuns) c.fn.freed = before;
+            else if (!alwaysRuns) mergeFreed(&c.fn.freed, before);
+        }
         if ((Underlying(a).kind != ast.TK.Bool && a.kind != ast.TK.Invalid) || (Underlying(b).kind != ast.TK.Bool && b.kind != ast.TK.Invalid)) { err(c, n, "invalid operands"); return tInvalid; }
         if (a.kind != ast.TK.Invalid && b.kind != ast.TK.Invalid && !Identical(a, b)) { err(c, n, "invalid operands"); return tInvalid; }
         return a;
@@ -994,9 +1030,15 @@ func binaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
                             c.diags.items.append(it);
                             if (it.severity == "warning") c.diags.warnings++;
                         }
+                        rightFreed: map[int]bool;
+                        if (!nilF(c.fn)) {
+                            rightFreed = copyFreed(c.fn.freed);
+                            c.fn.freed = copyFreed(snap.freed);
+                        }
                         resetProbeState(cand);
                         ta1, ok1 := probeArrayAddOperand(c, tb0, cand);
                         if (ok1) {
+                            if (!nilF(c.fn)) applyFreedDelta(c, snap2.freed, rightFreed);
                             commitProbe(c, snap);
                             ta = ta1; tb = tb0;
                             handled = true;
@@ -1037,9 +1079,15 @@ func binaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
                     c.diags.items.append(it);
                     if (it.severity == "warning") c.diags.warnings++;
                 }
+                rightFreed: map[int]bool;
+                if (!nilF(c.fn)) {
+                    rightFreed = copyFreed(c.fn.freed);
+                    c.fn.freed = copyFreed(snap.freed);
+                }
                 resetProbeState(cand);
                 ta1, ok1 := probeArrayAddOperand(c, tb0, cand);
                 if (ok1) {
+                    if (!nilF(c.fn)) applyFreedDelta(c, snap2.freed, rightFreed);
                     commitProbe(c, snap);
                     ta = ta1; tb = tb0;
                     handled = true;
@@ -1079,6 +1127,11 @@ func binaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
             ta = specializeFamilySelector(c, n.a, tb);
         }
     }
+    isEnumSelA := isCompare(op) && (n.a.kind == ast.NK.Member || n.a.kind == ast.NK.Ident || n.a.kind == ast.NK.DotVariant) && n.a.sem == ast.Sem.EnumSelector;
+    isEnumSelB := isCompare(op) && (n.b.kind == ast.NK.Member || n.b.kind == ast.NK.Ident || n.b.kind == ast.NK.DotVariant) && n.b.sem == ast.Sem.EnumSelector;
+    okValA := isEnumSelA || checkValue(c, n.a);
+    okValB := isEnumSelB || checkValue(c, n.b);
+    if (!okValA || !okValB) return isCompare(op) || isOrder(op) ? tBool : tInvalid;
     // literal unification
     if (isUntyped(ta) && isUntyped(tb)) {
         if (ta.kind == ast.TK.UntypedFloat || tb.kind == ast.TK.UntypedFloat) {
@@ -1177,7 +1230,7 @@ func probeArrayAddOperand(c *Checker, arrType *ast.Type, operand *ast.Node) (*as
     if (!untypedLiteral(operand)) {
         snap := beginProbe(c);
         t0 := expr(c, operand, zero(*ast.Type));
-        if (c.diags.errors == snap.diagErrs && !nilT(t0) && t0.kind != ast.TK.Invalid) {
+        if (checkValue(c, operand) && c.diags.errors == snap.diagErrs && !nilT(t0) && t0.kind != ast.TK.Invalid) {
             if ((u.kind == ast.TK.Dyn && Identical(t0, arrType)) ||
                 (u.kind == ast.TK.Array && t0.kind == ast.TK.Array && Identical(t0.elem, u.elem))) {
                 commitProbe(c, snap);
@@ -1204,7 +1257,7 @@ func probeArrayAddOperand(c *Checker, arrType *ast.Type, operand *ast.Node) (*as
         if (isConcat && u.kind == ast.TK.Dyn && Identical(u.elem, tI8)) c.noStrByteConcat = true;
         if (untypedLiteral(operand)) allowContext(c, operand);
         vt := expr(c, operand, dest);
-        if (c.diags.errors == snap.diagErrs && !nilT(vt) && vt.kind != ast.TK.Invalid) {
+        if (checkValue(c, operand) && c.diags.errors == snap.diagErrs && !nilT(vt) && vt.kind != ast.TK.Invalid) {
             if (isUntyped(vt)) {
                 if (coerce(c, operand, dest, operand) && c.diags.errors == snap.diagErrs) {
                     c.noStrByteConcat = prevNoStr;
@@ -1274,7 +1327,7 @@ func isEnumSelector(c *Checker, n *ast.Node) bool {
 }
 
 func paramAdmitsOnlyIdentical(c *Checker, p *ast.Type, target *ast.Type) bool {
-    infos := constraintTermInfos(c, p);
+    infos := expandedConcreteTerms(c, p);
     if (len(infos) == 0) return false;
     for (_, ti := range infos) {
         if (ti.tilde || !Identical(ti.ty, target)) return false;
@@ -1397,7 +1450,7 @@ func isDynConcatOperand(c *Checker, vt *ast.Type, arrType *ast.Type) bool {
         return !Identical(u.elem, vt) && c.Assignable(vt, arrType);
     }
     if (vt.kind == ast.TK.Param) {
-        terms := constraintTermInfos(c, vt);
+        terms := expandedConcreteTerms(c, vt);
         if (len(terms) == 0) return false;
         for (_, ti := range terms) {
             if (ti.tilde || ti.ty.kind != ast.TK.Dyn) return false;
@@ -1489,8 +1542,9 @@ func collectionAdd(c *Checker, n *ast.Node, ta *ast.Type, tb *ast.Type) *ast.Typ
 
 // paramBinary checks an operator over generic operands for every admitted type.
 func paramBinary(c *Checker, n *ast.Node, op scanner.Kind, ta *ast.Type, tb *ast.Type) *ast.Type {
-    same := ta.kind == ast.TK.Param && tb.kind == ast.TK.Param && ta.sym == tb.sym;
-    termsA := operandTermInfos(c, ta); termsB := operandTermInfos(c, tb);
+    same := sameParamChoice(c, ta, tb);
+    termsA := operandTermInfos(c, ta);
+    termsB := same ? termsA : operandTermInfos(c, tb);
     if (len(termsA) == 0 || len(termsB) == 0) { err(c, n, "operator is not supported by every possible operand type"); return tInvalid; }
     res := zero(*ast.Type);
     allSame := true;
@@ -1502,11 +1556,29 @@ func paramBinary(c *Checker, n *ast.Node, op scanner.Kind, ta *ast.Type, tb *ast
             if (!same && (x.tilde || y.tilde)) { err(c, n, "operator is not supported by every possible operand type"); return tInvalid; }
             if (!validConcreteOp(c, op, x.ty, y.ty)) { err(c, n, "operator is not supported by every possible operand type"); return tInvalid; }
             ux := Underlying(x.ty); uy := Underlying(y.ty);
+            if (!same) {
+                if (op == scanner.Kind.Plus && (ux.kind == ast.TK.Dyn || ux.kind == ast.TK.Array) &&
+                    ((ta.kind == ast.TK.Param && isCovariantContainer(x.ty, x.tilde)) || (tb.kind == ast.TK.Param && isCovariantContainer(y.ty, y.tilde)))) {
+                    err(c, n, "operator is not supported by every possible operand type");
+                    return tInvalid;
+                }
+                if (op == scanner.Kind.Minus && ux.kind == ast.TK.Ptr && uy.kind == ast.TK.Ptr &&
+                    ((ta.kind == ast.TK.Param && matchTermNonIdentical(x.ty)) || (tb.kind == ast.TK.Param && matchTermNonIdentical(y.ty)))) {
+                    err(c, n, "operator is not supported by every possible operand type");
+                    return tInvalid;
+                }
+            }
             changesArray := op == scanner.Kind.Plus && ux.kind == ast.TK.Array;
+            if (changesArray && ((ta.kind == ast.TK.Param && isCovariantContainer(x.ty, x.tilde)) || (tb.kind == ast.TK.Param && isCovariantContainer(y.ty, y.tilde)))) {
+                err(c, n, "operator is not supported by every possible operand type");
+                return tInvalid;
+            }
             if (!isOrder(op)) {
                 rt := x.ty;
                 if (changesArray) {
                     rt = ArrayConcatType(ux, uy);
+                    alwaysA = false;
+                    alwaysB = false;
                 } else if (op == scanner.Kind.Minus && ux.kind == ast.TK.Ptr && uy.kind == ast.TK.Ptr) {
                     ptrArith(c, n, ux);
                     rt = tInt;
@@ -1533,10 +1605,9 @@ func paramBinary(c *Checker, n *ast.Node, op scanner.Kind, ta *ast.Type, tb *ast
         }
     }
     if (isOrder(op)) return tBool;
-    if (same && alwaysA) return ta;
-    if (allSame && !nilT(res)) return res;
     if (alwaysA) return ta;
     if (alwaysB) return tb;
+    if (allSame && !nilT(res)) return res;
     err(c, n, "operator is not supported by every possible operand type");
     return tInvalid;
 }
@@ -1581,34 +1652,32 @@ struct BoundTerm { ty *ast.Type; tilde bool; paramSym *ast.Symbol; paramIdx int;
 func boundOperandTerms(c *Checker, t *ast.Type) []BoundTerm {
     out := make([]BoundTerm);
     if (t.kind == ast.TK.Param) {
-        for (i, ti := range constraintTermInfos(c, t)) {
-            out.append(BoundTerm{ty: ti.ty, tilde: ti.tilde, paramSym: t.sym, paramIdx: i});
+        root := exactParamOrigin(c, t);
+        for (i, ti := range expandedConcreteTerms(c, root)) {
+            out.append(BoundTerm{ty: ti.ty, tilde: ti.tilde, paramSym: root.sym, paramIdx: i});
         }
         return out;
     }
     if (t.kind != ast.TK.Named && IsComplex(t) && ComplexElem(t).kind == ast.TK.Param) {
         elem := ComplexElem(t);
-        for (i, pti := range constraintTermInfos(c, elem)) {
+        root := exactParamOrigin(c, elem);
+        for (i, pti := range expandedConcreteTerms(c, root)) {
             ct := Subst(t, makeEnv([]*ast.Symbol{elem.sym}, []*ast.Type{pti.ty}));
-            out.append(BoundTerm{ty: ct, tilde: pti.tilde, paramSym: elem.sym, paramIdx: i});
+            out.append(BoundTerm{ty: ct, tilde: pti.tilde, paramSym: root.sym, paramIdx: i});
         }
         return out;
     }
     if (isTypeList(t)) {
         for (_, ti := range typeListOwnTerms(c, t)) {
-            if (!ti.tilde && ti.ty.kind == ast.TK.Param) {
-                for (i, pti := range constraintTermInfos(c, ti.ty)) {
-                    out.append(BoundTerm{ty: pti.ty, tilde: pti.tilde, paramSym: ti.ty.sym, paramIdx: i});
-                }
-            } else if (!ti.tilde && ti.ty.kind != ast.TK.Named && IsComplex(ti.ty) && ComplexElem(ti.ty).kind == ast.TK.Param) {
-                elem := ComplexElem(ti.ty);
-                for (i, pti := range constraintTermInfos(c, elem)) {
-                    ct := Subst(ti.ty, makeEnv([]*ast.Symbol{elem.sym}, []*ast.Type{pti.ty}));
-                    out.append(BoundTerm{ty: ct, tilde: pti.tilde, paramSym: elem.sym, paramIdx: i});
-                }
-            } else {
-                out.append(BoundTerm{ty: ti.ty, tilde: ti.tilde, paramSym: zero(*ast.Symbol), paramIdx: -1});
+            if (ti.tilde) {
+                out.append(BoundTerm{ty: ti.ty, tilde: true, paramIdx: -1});
+                continue;
             }
+            // An unbounded alternative cannot be dropped from the set
+            // of operand pairs the operator must support.
+            terms := boundOperandTerms(c, ti.ty);
+            if (len(terms) == 0) return make([]BoundTerm);
+            for (_, term := range terms) out.append(term);
         }
         return out;
     }
@@ -1625,6 +1694,7 @@ func unionBinary(c *Checker, n *ast.Node, op scanner.Kind, ta *ast.Type, tb *ast
     oneBoxed := isTypeList(ta) != isTypeList(tb);
     boxedLeft := isTypeList(ta);
     allMatchNonBoxed := oneBoxed;
+    hasCovParamRes := false;
     for (_, a := range termsA) {
         x := a.ty;
         for (_, b := range termsB) {
@@ -1632,11 +1702,29 @@ func unionBinary(c *Checker, n *ast.Node, op scanner.Kind, ta *ast.Type, tb *ast
             if (a.tilde || b.tilde) { err(c, n, "operator is not supported by every possible operand type: " + scanner.KindText(op)); return tInvalid; }
             y := b.ty;
             if (!validConcreteOp(c, op, x, y)) { err(c, n, "operator is not supported by every possible operand type: " + scanner.KindText(op)); return tInvalid; }
+            sameParam := !nilS(a.paramSym) && a.paramSym == b.paramSym;
+            ux := Underlying(x); uy := Underlying(y);
+            if (!sameParam) {
+                if (op == scanner.Kind.Plus && (ux.kind == ast.TK.Dyn || ux.kind == ast.TK.Array) &&
+                    ((!nilS(a.paramSym) && isCovariantContainer(x, a.tilde)) || (!nilS(b.paramSym) && isCovariantContainer(y, b.tilde)))) {
+                    err(c, n, "operator is not supported by every possible operand type: " + scanner.KindText(op));
+                    return tInvalid;
+                }
+                if (op == scanner.Kind.Minus && ux.kind == ast.TK.Ptr && uy.kind == ast.TK.Ptr &&
+                    ((!nilS(a.paramSym) && matchTermNonIdentical(x)) || (!nilS(b.paramSym) && matchTermNonIdentical(y)))) {
+                    err(c, n, "operator is not supported by every possible operand type: " + scanner.KindText(op));
+                    return tInvalid;
+                }
+            }
+            if (op == scanner.Kind.Plus && ux.kind == ast.TK.Array &&
+                ((!nilS(a.paramSym) && isCovariantContainer(x, a.tilde)) || (!nilS(b.paramSym) && isCovariantContainer(y, b.tilde)))) {
+                err(c, n, "operator is not supported by every possible operand type: " + scanner.KindText(op));
+                return tInvalid;
+            }
             r := tBool;
             if (!isOrder(op)) {
-                ux := Underlying(x); uy := Underlying(y);
                 if (ux.kind == ast.TK.String) r = x;
-                else if (ux.kind == ast.TK.Array) r = ArrayConcatType(ux, uy);
+                else if (ux.kind == ast.TK.Array) { r = ArrayConcatType(ux, uy); allMatchNonBoxed = false; }
                 else if (ux.kind == ast.TK.Dyn) r = x;
                 else if (op == scanner.Kind.Minus && ux.kind == ast.TK.Ptr && uy.kind == ast.TK.Ptr) { ptrArith(c, n, ux); r = tInt; }
                 else if (ux.kind == ast.TK.Ptr && uy.kind == ast.TK.Int) { ptrArith(c, n, ux); r = x; }
@@ -1646,6 +1734,10 @@ func unionBinary(c *Checker, n *ast.Node, op scanner.Kind, ta *ast.Type, tb *ast
                 else r = c.NumericResult(x, y);
                 if (ux.kind == ast.TK.Int && uy.kind == ast.TK.Int && (nilT(r) || r.kind == ast.TK.Invalid)) { err(c, n, "operator is not supported by every possible operand type: " + scanner.KindText(op)); return tInvalid; }
                 if (allMatchNonBoxed && !Identical(r, boxedLeft ? y : x)) allMatchNonBoxed = false;
+                if ((!nilS(a.paramSym) || !nilS(b.paramSym)) &&
+                    (isCovariantContainer(r, false) || isUnsafeCovariantExtract(c, r, false) || (r.kind == ast.TK.Ptr && familyMatchNonIdentical(r.elem)))) {
+                    hasCovParamRes = true;
+                }
             }
             if (hasRuntimeLength(r) || (r.kind == ast.TK.Array && r.len < 0) || (r.kind == ast.TK.Dyn && r.autoMixed)) anyResult = true;
             dup := false;
@@ -1654,6 +1746,10 @@ func unionBinary(c *Checker, n *ast.Node, op scanner.Kind, ta *ast.Type, tb *ast
         }
     }
     if (isOrder(op)) return tBool;
+    // Preserve a non-boxed type parameter when every substitution yields it so covariant
+    // type parameters (e.g. T *Box<*const int> + (int | i32)) are not stripped.
+    if (allMatchNonBoxed && (boxedLeft ? tb : ta).kind == ast.TK.Param) return boxedLeft ? tb : ta;
+    if (hasCovParamRes) { err(c, n, "operator is not supported by every possible operand type: " + scanner.KindText(op)); return tInvalid; }
     // §7.3 rule 1: single concrete result across all substitutions
     if (len(results) == 1) return results[0];
     // §7.3 rule 2: non-boxed operand's static type when every member preserves it
@@ -1771,7 +1867,7 @@ func comparableNodes(c *Checker, n *ast.Node, na *ast.Node, nb *ast.Node, ta *as
         return c.Assignable(ta, tb);
     }
     if (ta.kind == ast.TK.Param && tb.kind == ast.TK.Param) {
-        if (ta.sym == tb.sym) return true;
+        if (sameParamChoice(c, ta, tb)) return true;
         infosA := constraintTermInfos(c, ta);
         infosB := constraintTermInfos(c, tb);
         if (len(infosA) == 0 || len(infosB) == 0) return false;
@@ -1866,11 +1962,25 @@ func literalOperand(op scanner.Kind, other *ast.Type, lit *ast.Node) *ast.Type {
 // untypedLiteral reports a {...} literal without a type prefix.
 func untypedLiteral(n *ast.Node) bool { return !nilN(n) && n.kind == ast.NK.Composite && nilN(n.a); }
 
+func finishTernaryFreed(c *Checker, cond *ast.Node, freedB map[int]bool, freedC map[int]bool) {
+    if (nilF(c.fn)) return;
+    if (isTrueLit(cond)) c.fn.freed = freedB;
+    else if (isFalseLit(cond)) c.fn.freed = freedC;
+    else {
+        out := copyFreed(freedB);
+        mergeFreed(&out, freedC);
+        c.fn.freed = out;
+    }
+}
+
 func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     lookupOnly := c.lookupOnly;
     c.lookupOnly = false;
     ct := valueExpr(c, n.a);
     if (Underlying(ct).kind != ast.TK.Bool && ct.kind != ast.TK.Invalid) err(c, n.a, "type mismatch: expected bool, got " + TypeString(ct));
+    beforeFreed := !nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool);
+    freedB := make(map[int]bool);
+    freedC := make(map[int]bool);
     // With an assignment destination (§9.11), check each branch independently against it.
     expLit := !nilT(expected) && (literalType(expected) || (IsOptional(expected) && len(expected.args) == 1 && literalType(expected.args[0])));
     if (!nilT(expected) && !lookupOnly && expected.kind != ast.TK.Invalid && expected.kind != ast.TK.Void) {
@@ -1878,8 +1988,12 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         expC := (untypedLiteral(n.c) && !expLit) ? zero(*ast.Type) : expected;
         if (untypedLiteral(n.b) && expLit) allowContext(c, n.b);
         if (untypedLiteral(n.c) && expLit) allowContext(c, n.c);
+        if (!nilF(c.fn)) c.fn.freed = copyFreed(beforeFreed);
         expr(c, n.b, expB);
+        if (!nilF(c.fn)) { freedB = c.fn.freed; c.fn.freed = copyFreed(beforeFreed); }
         expr(c, n.c, expC);
+        if (!nilF(c.fn)) freedC = c.fn.freed;
+        finishTernaryFreed(c, n.a, freedB, freedC);
         validA := checkValue(c, n.b);
         validB := checkValue(c, n.c);
         if (!validA || !validB) return tInvalid;
@@ -1891,21 +2005,37 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     ta := zero(*ast.Type); tb := zero(*ast.Type);
     outerLookup := lookupOnly ? expected : zero(*ast.Type);
     if (nilT(expected) && isDefaultDeferring(c, n.b) && !isDefaultDeferring(c, n.c)) {
+        if (!nilF(c.fn)) c.fn.freed = copyFreed(beforeFreed);
         tb = expr(c, n.c, zero(*ast.Type));
+        if (!nilF(c.fn)) { freedC = c.fn.freed; c.fn.freed = copyFreed(beforeFreed); }
         svL := c.lookupOnly; c.lookupOnly = true;
         ta = expr(c, n.b, tb.kind == ast.TK.Enum ? tb : zero(*ast.Type));
         c.lookupOnly = svL;
+        if (!nilF(c.fn)) freedB = c.fn.freed;
+        finishTernaryFreed(c, n.a, freedB, freedC);
     } else if (nilT(expected) && isDefaultDeferring(c, n.b) && isDefaultDeferring(c, n.c) && hasDotVariantRoot(n.b) && !hasDotVariantRoot(n.c)) {
+        if (!nilF(c.fn)) c.fn.freed = copyFreed(beforeFreed);
         tb = expr(c, n.c, zero(*ast.Type));
+        if (!nilF(c.fn)) { freedC = c.fn.freed; c.fn.freed = copyFreed(beforeFreed); }
         svL := c.lookupOnly; c.lookupOnly = true;
         ta = expr(c, n.b, tb.kind == ast.TK.Enum ? tb : zero(*ast.Type));
         c.lookupOnly = svL;
+        if (!nilF(c.fn)) freedB = c.fn.freed;
+        finishTernaryFreed(c, n.a, freedB, freedC);
     } else if (untypedLiteral(n.b) && !untypedLiteral(n.c)) {
+        if (!nilF(c.fn)) c.fn.freed = copyFreed(beforeFreed);
         tb = expr(c, n.c, expected);
-        if (tb.kind == ast.TK.Invalid) return tInvalid;
+        if (!nilF(c.fn)) { freedC = c.fn.freed; c.fn.freed = copyFreed(beforeFreed); }
+        if (!checkValue(c, n.c) || tb.kind == ast.TK.Invalid) {
+            if (!nilF(c.fn)) freedB = copyFreed(beforeFreed);
+            finishTernaryFreed(c, n.a, freedB, freedC);
+            return tInvalid;
+        }
         if (IsOptional(tb) && len(tb.args) == 1 && literalType(tb.args[0])) {
             allowContext(c, n.b);
             ta = expr(c, n.b, tb.args[0]);
+            if (!nilF(c.fn)) freedB = c.fn.freed;
+            finishTernaryFreed(c, n.a, freedB, freedC);
             coerce(c, n.b, tb, n.b);
             return tb;
         }
@@ -1915,12 +2045,16 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         } else {
             ta = expr(c, n.b, zero(*ast.Type));
         }
+        if (!nilF(c.fn)) freedB = c.fn.freed;
+        finishTernaryFreed(c, n.a, freedB, freedC);
         coerce(c, n.b, tb, n.b);
         return tb;
     } else {
+        if (!nilF(c.fn)) c.fn.freed = copyFreed(beforeFreed);
         c.lookupOnly = lookupOnly;
         ta = expr(c, n.b, lookupOnly ? outerLookup : expected);
         c.lookupOnly = false;
+        if (!nilF(c.fn)) { freedB = c.fn.freed; c.fn.freed = copyFreed(beforeFreed); }
         wantB := lookupOnly ? zero(*ast.Type) : expected;
         if (untypedLiteral(n.c)) {
             if (!nilT(ta) && ta.kind != ast.TK.Invalid && (literalType(ta) || (IsOptional(ta) && len(ta.args) == 1 && literalType(ta.args[0])))) {
@@ -1948,6 +2082,8 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
                     c.lookupOnly = false;
                     bVoidOK, bRo = voidPtrCompat(c, tb);
                 }
+                if (!nilF(c.fn)) freedC = c.fn.freed;
+                finishTernaryFreed(c, n.a, freedB, freedC);
                 validA := checkValue(c, n.b);
                 validB := checkValue(c, n.c);
                 if (!validA || !validB) return tInvalid;
@@ -1967,6 +2103,8 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         }
         tb = expr(c, n.c, wantB);
         c.lookupOnly = false;
+        if (!nilF(c.fn)) freedC = c.fn.freed;
+        finishTernaryFreed(c, n.a, freedB, freedC);
     }
     validA := checkValue(c, n.b);
     validB := checkValue(c, n.c);
@@ -2022,7 +2160,7 @@ func isTernaryRule5Type(c *Checker, t *ast.Type) bool {
     if (nilT(t)) return false;
     if (isBuiltinNumericOrComplexTerm(t)) return true;
     if (t.kind == ast.TK.Param) {
-        terms := constraintTermInfos(c, t);
+        terms := expandedConcreteTerms(c, t);
         if (len(terms) == 0) return false;
         for (_, ti := range terms) {
             if (ti.tilde || !isBuiltinNumericOrComplexTerm(ti.ty)) return false;
@@ -2079,7 +2217,7 @@ func constPath(n *ast.Node) bool {
         if (u.kind == ast.TK.Ptr) return u.ro;
         // an unsized buffer is a pointer, except array.data indexed directly
         if (u.kind == ast.TK.Buffer && u.len == -2) return u.ro || (n.a.kind == ast.NK.Member && n.a.sem == ast.Sem.ArrayData && constPath(n.a));
-        if (u.kind == ast.TK.Param && constraintHasReadOnly(u, 0)) return true;
+        if (u.kind == ast.TK.Param && constraintHasReadOnly(u)) return true;
         return constPath(n.a);
     case ast.NK.Unary:
         return n.op == scanner.Kind.Star && !nilT(n.a.ty) && IsReadOnly(Underlying(paramBound(n.a.ty)));
@@ -2092,18 +2230,23 @@ func constPath(n *ast.Node) bool {
     return false;
 }
 
-func constraintHasReadOnly(t *ast.Type, depth int) bool {
-    if (nilT(t) || depth > 16) return false;
+func constraintHasReadOnly(t *ast.Type) bool {
+    seen: map[int]bool;
+    return constraintHasReadOnlyWalk(t, &seen);
+}
+
+func constraintHasReadOnlyWalk(t *ast.Type, seen *map[int]bool) bool {
+    if (nilT(t)) return false;
     u := Underlying(t);
     if (IsReadOnly(u)) return true;
-    if (u.kind == ast.TK.Param && !nilS(u.sym) && !nilT(u.sym.constraint)) return constraintHasReadOnly(u.sym.constraint, depth + 1);
-    if (u.kind == ast.TK.Union) {
-        for (_, term := range u.terms) { if (constraintHasReadOnly(term, depth + 1)) return true; }
-    }
-    if (u.kind == ast.TK.Interface) {
+    key := u -> int;
+    if (_, visited := (*seen)[key]; visited) return false;
+    (*seen)[key] = true;
+    if (u.kind == ast.TK.Param && !nilS(u.sym)) return constraintHasReadOnlyWalk(u.sym.constraint, seen);
+    if (IsInterface(u)) {
         terms := u.terms;
         if (len(terms) == 0 && !nilS(u.sym) && !nilT(u.sym.self)) terms = u.sym.self.terms;
-        for (_, term := range terms) { if (constraintHasReadOnly(term, depth + 1)) return true; }
+        for (_, term := range terms) { if (constraintHasReadOnlyWalk(term, seen)) return true; }
     }
     return false;
 }
@@ -2244,7 +2387,7 @@ func constRoot(n *ast.Node) string {
                 if (n.a.kind == ast.NK.Ident) return what + n.a.name + " (a " + TypeString(pt) + ")";
                 return what + "a " + TypeString(pt);
             }
-            if (pt.kind == ast.TK.Param && constraintHasReadOnly(pt, 0)) {
+            if (pt.kind == ast.TK.Param && constraintHasReadOnly(pt)) {
                 what := n.kind == ast.NK.Index ? "an element of " : "the pointee of ";
                 if (n.a.kind == ast.NK.Ident) return what + n.a.name + " (a " + TypeString(n.a.ty) + ")";
                 return what + "a " + TypeString(n.a.ty);
@@ -2263,8 +2406,61 @@ func dataType(c *Checker, n *ast.Node, isString bool, elem *ast.Type) *ast.Type 
     return ConstBufferOf(elem);
 }
 
+// isCovariantFieldTarget reports an expression that derives a field or element
+// from a covariantly constrained type parameter (e.g., (*b).v on T Box<*const int>,
+// (*b).xs on T Box<array<any>>, xs[0] on T []array<any>, or xs[0].v on T []*Box<*const int>).
+func isCovariantFieldTarget(c *Checker, n *ast.Node) bool {
+    if (nilN(n)) return false;
+    if (n.kind == ast.NK.Comma && len(n.list) > 0) return isCovariantFieldTarget(c, n.list[len(n.list) - 1]);
+    if (n.kind == ast.NK.Unary && n.op == scanner.Kind.Star) return isCovariantFieldTarget(c, n.a);
+    if (n.kind == ast.NK.Index) return !nilN(n.a) && (isCovariantElemTarget(c, n.a.ty) || isCovariantFieldTarget(c, n.a));
+    if (n.kind != ast.NK.Member || (n.sem != ast.Sem.Field && n.sem != ast.Sem.BitField) || nilN(n.a) || nilT(n.a.ty)) return false;
+    t := n.a.ty;
+    seen := make(map[int]bool);
+    for (!nilT(t) && Underlying(t).kind == ast.TK.Ptr) {
+        id := t -> int;
+        if (_, dup := seen[id]; dup) break;
+        seen[id] = true;
+        t = Underlying(t).elem;
+    }
+    if (!nilT(t) && t.kind == ast.TK.Param) {
+        bt := paramBound(t);
+        seen2 := make(map[int]bool);
+        for (!nilT(bt) && bt.kind == ast.TK.Ptr) {
+            id := bt -> int;
+            if (_, dup := seen2[id]; dup) return false;
+            seen2[id] = true;
+            bt = bt.elem;
+        }
+        if (!nilT(bt) && bt.kind == ast.TK.Struct && !nilS(bt.sym) && len(bt.args) > 0 && len(bt.args) == len(bt.sym.typeParams)) {
+            resolveSymType(c, bt.sym);
+            if (n.ival >= 0 && n.ival < len(bt.sym.fields)) {
+                rawTy := bt.sym.fields[n.ival].ty;
+                used := make([]*ast.Symbol);
+                collectParams(rawTy, &used, 0);
+                for (j, tp := range bt.sym.typeParams) {
+                    if (symInList(tp, used) && familyMatchNonIdentical(bt.args[j])) return true;
+                }
+            }
+        }
+    }
+    return isCovariantFieldTarget(c, n.a);
+}
+
+func isCovariantReceiver(c *Checker, recv *ast.Node) bool {
+    if (nilN(recv)) return false;
+    if (recv.kind == ast.NK.Comma && len(recv.list) > 0) return isCovariantReceiver(c, recv.list[len(recv.list) - 1]);
+    if (isCovariantTypeParamInstance(recv.ty)) return true;
+    if (isCovariantElemTarget(c, recv.ty)) return true;
+    return isCovariantFieldTarget(c, recv);
+}
+
 // checkWritable verifies an assignment target (§10.2).
 func checkWritable(c *Checker, n *ast.Node, msg string) bool {
+    return checkWritableOpts(c, n, msg, true);
+}
+
+func checkWritableOpts(c *Checker, n *ast.Node, msg string, checkCov bool) bool {
     if (constPath(n)) { err(c, n, "cannot modify " + constRoot(n)); return false; }
     switch (n.kind) {
     case ast.NK.Ident:
@@ -2277,6 +2473,7 @@ func checkWritable(c *Checker, n *ast.Node, msg string) bool {
     case ast.NK.Member:
         if (n.sem == ast.Sem.PkgMember && !nilS(n.sym) && n.sym.kind == ast.SK.Var) return true;
         if (n.sem == ast.Sem.Field || n.sem == ast.Sem.BitField) {
+            if (checkCov && isCovariantFieldTarget(c, n)) { err(c, n, "cannot modify a covariantly constrained field of a type parameter"); return false; }
             bt := paramBound(n.a.ty);
             deref := false;
             for (!nilT(bt) && Underlying(bt).kind == ast.TK.Ptr) { bt = Underlying(bt).elem; deref = true; }
@@ -2289,26 +2486,30 @@ func checkWritable(c *Checker, n *ast.Node, msg string) bool {
                 }
             }
             if (deref) return true;
-            return checkWritable(c, n.a, msg);
+            return checkWritableOpts(c, n.a, msg, checkCov);
         }
         if (n.sem == ast.Sem.ArrayData) {
             if (!nilT(n.a.ty) && Underlying(paramBound(n.a.ty)).kind == ast.TK.Ptr) return true;
-            return checkWritable(c, n.a, msg);
+            return checkWritableOpts(c, n.a, msg, checkCov);
         }
         if (n.sem == ast.Sem.ArrayLength || n.sem == ast.Sem.ArrayCapacity || n.sem == ast.Sem.ArraySize) { err(c, n, "cannot modify immutable struct parameter or field"); return false; }
         err(c, n, msg); return false;
     case ast.NK.Index:
+        if (checkCov && (isCovariantElemTarget(c, n.a.ty) || isCovariantFieldTarget(c, n.a))) { err(c, n, "cannot modify elements of a covariantly constrained collection type parameter"); return false; }
         at := paramBound(n.a.ty);
         if (!nilT(at)) {
             u := Underlying(at);
-            if (u.kind == ast.TK.String) { err(c, n, "strings are immutable; reassign the string instead"); return false; }
+            if (u.kind == ast.TK.String || constraintAdmitsString(c, n.a.ty)) { err(c, n, "strings are immutable; reassign the string instead"); return false; }
             if (u.kind == ast.TK.Ptr || (u.kind == ast.TK.Buffer && u.len <= 0)) return true;
         }
-        return checkWritable(c, n.a, msg);
+        return checkWritableOpts(c, n.a, msg, checkCov);
     case ast.NK.Cast:
         if (n.flag2 && allDirectFixedBuf(c, n.ty)) return true;
     case ast.NK.Unary:
-        if (n.op == scanner.Kind.Star) return true;
+        if (n.op == scanner.Kind.Star) {
+            if (checkCov && isCovariantFieldTarget(c, n.a)) { err(c, n, "cannot modify through a covariantly constrained field of a type parameter"); return false; }
+            return true;
+        }
     }
     err(c, n, msg);
     return false;
@@ -2373,6 +2574,7 @@ func checkAddressable(c *Checker, n *ast.Node, mutable bool) bool {
             return false;
         }
         if (n.sem == ast.Sem.Field) {
+            if (isCovariantFieldTarget(c, n)) { err(c, n, "cannot take the address of a covariantly constrained field of a type parameter"); return false; }
             bt := paramBound(n.a.ty);
             deref := false;
             for (!nilT(bt) && Underlying(bt).kind == ast.TK.Ptr) { bt = Underlying(bt).elem; deref = true; }
@@ -2385,22 +2587,26 @@ func checkAddressable(c *Checker, n *ast.Node, mutable bool) bool {
             if (deref) return true;
             return checkAddressable(c, n.a, mutable);
         }
-        if (n.sem == ast.Sem.PkgMember && !nilS(n.sym) && n.sym.kind == ast.SK.Var) return true;
+        if (n.sem == ast.Sem.PkgMember && !nilS(n.sym) && n.sym.kind == ast.SK.Var) { if (mutable) n.sym.addressTaken = true; return true; }
         err(c, n, "cannot take the address of this expression");
         return false;
     case ast.NK.Index:
+        if (isCovariantElemTarget(c, n.a.ty) || isCovariantFieldTarget(c, n.a)) { err(c, n, "cannot take the address of an element of a covariantly constrained collection type parameter"); return false; }
         at := paramBound(n.a.ty);
         if (!nilT(at)) {
             u := Underlying(at);
             if (u.kind == ast.TK.Map) { err(c, n, "cannot take the address of a map entry"); return false; }
-            if (u.kind == ast.TK.String) { err(c, n, "cannot take a mutable address of an immutable struct parameter or field"); return false; }
+            if (u.kind == ast.TK.String || constraintAdmitsString(c, n.a.ty)) { err(c, n, "cannot take a mutable address of an immutable struct parameter or field"); return false; }
             if (u.kind == ast.TK.Ptr || (u.kind == ast.TK.Buffer && u.len <= 0)) return true;
         }
         return checkAddressable(c, n.a, mutable);
     case ast.NK.Cast:
         if (n.flag2 && allDirectFixedBuf(c, n.ty)) return true;
     case ast.NK.Unary:
-        if (n.op == scanner.Kind.Star) return true;
+        if (n.op == scanner.Kind.Star) {
+            if (isCovariantFieldTarget(c, n.a)) { err(c, n, "cannot take the address through a covariantly constrained field of a type parameter"); return false; }
+            return true;
+        }
     }
     err(c, n, "cannot take the address of this expression");
     return false;
@@ -2437,9 +2643,15 @@ func instExpr(c *Checker, n *ast.Node) *ast.Type {
         args, ok := completeTypeArgs(c, n, fs.typeParams, typeArgsOf(c, n.list));
         if (!ok) return tInvalid;
         if (!checkTypeArgConstraints(c, n, fs.typeParams, args)) return tInvalid;
+        for (_, a := range args) {
+            c.CheckLayoutSize(n, a);
+            checkInstanceBitfields(c, n, a);
+        }
         n.targs = args;
         n.sem = ast.Sem.FuncValue;
-        ft := Subst(fs.ty, makeEnv(fs.typeParams, args));
+        env := makeEnv(fs.typeParams, args);
+        recordGenericInst(c, n, fs, env);
+        ft := Subst(fs.ty, env);
         if (c.CheckLayoutSize(n, ft)) return tInvalid;
         checkInstanceBitfields(c, n, ft);
         return ft;

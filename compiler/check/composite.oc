@@ -270,6 +270,7 @@ func assertExpr(c *Checker, n *ast.Node) *ast.Type {
     if (xt.kind == ast.TK.Invalid) return tInvalid;
     target := resolveTypeOrUnion(c, n.b);
     n.tyAlt = target;
+    if (typeContainsTry(target)) { err(c, n, "try is not allowed in type assertion target"); return tInvalid; }
     checkLenNodes(c, target);
     checkNestedRuntimeLen(c, n, target);
     if (target.kind == ast.TK.Void) { err(c, n, "void is not a valid type assertion target"); return tInvalid; }
@@ -287,6 +288,7 @@ func assertExpr(c *Checker, n *ast.Node) *ast.Type {
 func castExpr(c *Checker, n *ast.Node) *ast.Type {
     target := resolveTypeOrFamily(c, n.b);
     n.tyAlt = target;
+    if (typeContainsTry(target)) { err(c, n, "try is not allowed in type assertion target"); return tInvalid; }
     checkLenNodes(c, target);
     checkNestedRuntimeLen(c, n, target);
     if ((target.kind == ast.TK.Array || target.kind == ast.TK.Buffer) && !nilT(target.elem) && hasRuntimeLength(target.elem)) {
@@ -295,17 +297,20 @@ func castExpr(c *Checker, n *ast.Node) *ast.Type {
     c.CheckLayoutSize(n, target);
     checkInstanceBitfields(c, n, target);
     st := expr(c, n.a, zero(*ast.Type));
+    if (!checkValue(c, n.a)) return target;
     if (target.kind == ast.TK.Invalid || st.kind == ast.TK.Invalid) return target;
     fbMode := fixedBufCastMode(c, st, target);
     if (fbMode == 2) n.flag2 = true;
     if (!Identical(st, target) && admitsDirectFixedBuf(c, st)) {
         needAddr := false;
         needMut := false;
-        for (_, td := range paramConvertibleTerms(c, target)) {
+        for (_, tdi := range expandedConcreteTerms(c, target)) {
+            td := tdi.ty;
             utd := Underlying(td);
             if (utd.kind == ast.TK.Ptr || (utd.kind == ast.TK.Buffer && !nilT(utd.elem) && utd.len == -2)) {
                 needAddr = true;
-                if (!IsReadOnly(td)) needMut = true;
+                // Non-tilde *const T / buffer<const T> constraints admit mutable *T / buffer<T>.
+                if (!IsReadOnly(td) || (target.kind == ast.TK.Param && !tdi.tilde && td.kind != ast.TK.Named && utd.ro)) needMut = true;
             } else if ((isDirectFixedBuf(td) && fbMode == 2) || (utd.kind == ast.TK.Buffer && !nilT(utd.elem) && utd.len == -1)) {
                 needAddr = true;
                 needMut = true;
@@ -319,7 +324,8 @@ func castExpr(c *Checker, n *ast.Node) *ast.Type {
     }
     // Casts to Optional<U> or a type parameter D admitting only built-in optionals (§7.5)
     if (target.kind == ast.TK.Param) {
-        tdList := constraintTermInfos(c, target);
+        if (sameOptionalRepresentation(c, Underlying(st), target)) return target;
+        tdList := expandedConcreteTerms(c, target);
         allTargetOpt := len(tdList) > 0;
         for (_, td := range tdList) {
             if (td.tilde || !IsOptional(td.ty) || len(td.ty.args) != 1) { allTargetOpt = false; break; }
@@ -344,17 +350,30 @@ func castExpr(c *Checker, n *ast.Node) *ast.Type {
             }
             if (st.kind == ast.TK.Null || Identical(st, target)) return target;
             taList: []TermInfo;
-            if (st.kind == ast.TK.Param) {
-                taList = paramTermInfos(c, st);
+            repList: []TermInfo;
+            if (Underlying(st).kind == ast.TK.Param) {
+                taList = convertibleParamTerms(c, st);
                 if (len(taList) == 0) taList.append(TermInfo{ty: st, tilde: false});
+                repList = expandedConcreteTerms(c, st);
             } else {
                 taList.append(TermInfo{ty: st, tilde: false});
+                repList.append(TermInfo{ty: st, tilde: false});
             }
-            allRep := len(taList) > 0;
+            allRep := len(repList) > 0;
             allWrap := len(taList) > 0;
             for (_, td := range tdList) {
                 if (st.kind == ast.TK.Param && (isTypeList(td.ty.args[0]) || (td.ty.args[0].kind == ast.TK.Dyn && isTypeList(td.ty.args[0].elem)))) {
                     if (!assignableNoOptWrap(c, st, td.ty.args[0])) allWrap = false;
+                }
+            }
+            for (_, ta := range repList) {
+                for (_, td := range tdList) {
+                    inner := td.ty.args[0];
+                    if (isNestedFamilyConstraintTerm(c, inner) || hasConstPtrConstraint(inner)) {
+                        if (ta.ty.kind != ast.TK.Null) allRep = false;
+                    } else if (!Identical(Underlying(ta.ty), td.ty) && ta.ty.kind != ast.TK.Null) {
+                        allRep = false;
+                    }
                 }
             }
             for (_, ta := range taList) {
@@ -362,11 +381,9 @@ func castExpr(c *Checker, n *ast.Node) *ast.Type {
                     inner := td.ty.args[0];
                     if (isNestedFamilyConstraintTerm(c, inner)) {
                         allWrap = false;
-                        if (ta.ty.kind != ast.TK.Null) allRep = false;
                         continue;
                     }
                     if (hasConstPtrConstraint(inner)) {
-                        if (ta.ty.kind != ast.TK.Null) allRep = false;
                         if (ta.ty.kind == ast.TK.Null) allWrap = false;
                         else if (inner.kind == ast.TK.Ptr && inner.ro && !hasConstPtrConstraint(inner.elem)) {
                             mutPtr := ast.NewType(ast.TK.Ptr); mutPtr.elem = inner.elem; mutPtr.ro = false;
@@ -376,19 +393,27 @@ func castExpr(c *Checker, n *ast.Node) *ast.Type {
                         }
                         continue;
                     }
-                    if (!Identical(Underlying(ta.ty), td.ty) && ta.ty.kind != ast.TK.Null) allRep = false;
                     if (ta.ty.kind == ast.TK.Null) allWrap = false;
-                    else if (st.kind == ast.TK.Param && (isTypeList(inner) || (inner.kind == ast.TK.Dyn && isTypeList(inner.elem)))) {
+                    else if (assignableNoOptWrap(c, st, inner)) {
+                        // directly assignable to inner (covers T -> Optional<T> and MyT -> Optional<MyT>)
+                    } else if (st.kind == ast.TK.Param && (isTypeList(inner) || (inner.kind == ast.TK.Dyn && isTypeList(inner.elem)))) {
                         // already checked uniformly above
                     } else if (ta.tilde) {
                         seen: map[string]bool;
-                        if (!IsAny(inner) && !(isTypeList(inner) && satisfiesTilde(c, ta.ty, inner, &seen))) allWrap = false;
+                        if (!IsAny(inner) && !(isTypeList(inner) && satisfiesTilde(c, ta.ty, inner, &seen, Underlying(st).kind == ast.TK.Param))) allWrap = false;
                     } else if (!paramTermAssignable(c, ta.ty, inner)) allWrap = false;
                 }
             }
             if (allRep) return target;
             if (allWrap) {
-                for (_, td := range tdList) checkBufferToPointer(c, n.a, st, td.ty.args[0], n);
+                for (_, td := range tdList) {
+                    inner := td.ty.args[0];
+                    checkBufferToPointer(c, n.a, st, inner, n);
+                    if (!td.tilde && inner.kind == ast.TK.Ptr && inner.ro) {
+                        mutPtr := ast.NewType(ast.TK.Ptr); mutPtr.elem = inner.elem; mutPtr.ro = false;
+                        checkBufferToPointer(c, n.a, st, mutPtr, n);
+                    }
+                }
                 recordCastWidenTarget(c, n, st, target);
                 n.castOptWrap = true;
                 return target;
@@ -418,22 +443,24 @@ func castExpr(c *Checker, n *ast.Node) *ast.Type {
         // Case 2: representation cast from a defined type over Optional<U> (preserves tag)
         if (Identical(Underlying(st), target)) return target;
         // Uniform generic check
-        if (st.kind == ast.TK.Param) {
-            taList := paramTermInfos(c, st);
+        if (Underlying(st).kind == ast.TK.Param) {
+            taList := convertibleParamTerms(c, st);
             if (len(taList) == 0) taList.append(TermInfo{ty: st, tilde: false});
-            allRep := len(taList) > 0;
+            repList := expandedConcreteTerms(c, st);
+            allRep := len(repList) > 0;
+            for (_, ta := range repList) {
+                if ((!ta.tilde && (isCompositeFamilyTerm(c, ta.ty) || hasNestedConstPtr(ta.ty))) || (!Identical(Underlying(ta.ty), target) && ta.ty.kind != ast.TK.Null)) allRep = false;
+            }
             allWrap := len(taList) > 0;
-            if (isTypeList(inner) || (inner.kind == ast.TK.Dyn && isTypeList(inner.elem))) {
-                allWrap = assignableNoOptWrap(c, st, inner);
-                for (_, ta := range taList) {
-                    if ((!ta.tilde && (isCompositeFamilyTerm(c, ta.ty) || hasNestedConstPtr(ta.ty))) || (!Identical(Underlying(ta.ty), target) && ta.ty.kind != ast.TK.Null)) allRep = false;
-                }
+            if (assignableNoOptWrap(c, st, inner)) {
+                allWrap = true;
+            } else if (st.kind == ast.TK.Param && (isTypeList(inner) || (inner.kind == ast.TK.Dyn && isTypeList(inner.elem)))) {
+                allWrap = false;
             } else {
                 for (_, ta := range taList) {
-                    if ((!ta.tilde && (isCompositeFamilyTerm(c, ta.ty) || hasNestedConstPtr(ta.ty))) || (!Identical(Underlying(ta.ty), target) && ta.ty.kind != ast.TK.Null)) allRep = false;
                     if (ta.tilde) {
                         seen: map[string]bool;
-                        if (!IsAny(inner) && !(isTypeList(inner) && satisfiesTilde(c, ta.ty, inner, &seen))) allWrap = false;
+                        if (!IsAny(inner) && !(isTypeList(inner) && satisfiesTilde(c, ta.ty, inner, &seen, true))) allWrap = false;
                     } else if (!paramTermAssignable(c, ta.ty, inner)) allWrap = false;
                 }
             }
@@ -607,6 +634,7 @@ func arrayAllocExpr(c *Checker, n *ast.Node) *ast.Type {
     if (hasRuntimeLength(e)) { err(c, n, "dynamic array allocation element type cannot contain runtime lengths; use new([n][m]T) or a local [n][m]T"); return tInvalid; }
     checkLenNodes(c, e);
     lt := expr(c, n.b, tInt);
+    if (!checkValue(c, n.b)) return DynOf(e);
     if (isUntyped(lt)) defaultType(c, n.b, lt);
     if (!IsInteger(n.b.ty) && n.b.ty.kind != ast.TK.Invalid) err(c, n.b, "invalid allocation length");
     l := intLiteral(c, n.b);
@@ -625,6 +653,7 @@ func bufferAllocExpr(c *Checker, n *ast.Node) *ast.Type {
     if (hasRuntimeLength(e)) { err(c, n, "buffer element type cannot contain runtime lengths"); return tInvalid; }
     checkLenNodes(c, e);
     lt := expr(c, n.b, tInt);
+    if (!checkValue(c, n.b)) return tInvalid;
     if (isUntyped(lt)) defaultType(c, n.b, lt);
     if (!IsInteger(n.b.ty) && n.b.ty.kind != ast.TK.Invalid) err(c, n.b, "invalid runtime buffer size");
     cv, cok := constLength(c, n.b, 0);
