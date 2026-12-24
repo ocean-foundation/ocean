@@ -3576,21 +3576,18 @@ as a constant length.
 - Same signedness and width but distinct types (only a parameterized integer
   and the fixed type of that width): the fixed type (`varint(32) + i32` is
   `i32`, `varuint(8) + u8` is `u8`).
-- Mixed signedness: a signed result of the wider operand's width
-  (`i64 + u64` is `i64`, `i8 + u32` is `i32`, `i32 + u16` is `i32`). Only when
-  **both** operands are parameterized integers does the result grow to hold
-  both ranges, with `max(signed width, unsigned width + 1)` bits
-  (`varint(64) + varuint(64)` is `varint(65)`, `varint(64) + varuint(63)` is
-  `varint(64)`, `varint(100) + varuint(128)` is `varint(129)`); it is an error
-  if that exceeds 8,388,608 bits. The signed operand keeps its own type when it
-  already has the result width; otherwise the result is the fixed type of that
-  width when it is 8, 16, 32, or 64 bits, and `varint(w)` otherwise
-  (`i8 + varuint(12)` is `varint(12)`, `varint(4) + varuint(7)` is `i8`).
-- Results wrap at their width: `u16` 65535 + `u8` 1 is 0, and an `i64 + u64`
-  result reinterprets the unsigned operand's bits as signed.
-- These rules also apply to `==`/`!=` and ordering comparisons, which compare
-  in the result type: an `i64` holding −1 equals a `u64` holding
-  18446744073709551615, and is not less than it.
+- Mixed signedness: not allowed for `+`, `-`, `*`, `/`, `%`, `&`, `|`, or `^`
+  but allowed with `<<` and `>>`. `i64 + u64`, `i8 ^ u32`, `i32 % u16` are all
+  errors; cast explicitly first, such as `u8->i8 + i8`. Meanwhile, `i8 >> u8`
+  and `i8 << u8` yield the type of the first operand.
+- Results wrap at their width: `u16` 65535 + `u8` 1 is 0, and an `u64->i64`
+  cast reinterprets the unsigned operand's bits as signed.
+- `==`/`!=` and ordering comparisons compare as the wider type and on values
+  with mixed-signedness the two values are compared as signed: an `i64` holding
+  −1 equals a `u64` holding 18446744073709551615, and is not less than it. In
+  `i8 == u32`, the i8 is sign-extended to i32 then compared to the u32
+  reinterpreted as an i32 (§7.5). In `i64 == u64` the two operands are compared
+  as i64.
 - Defined numeric types: both operands must be the identical defined type; the
   result has that type.
 
@@ -3617,7 +3614,7 @@ Subject to the collection and pointer rules below, it is valid exactly when
 result is stored in `x`. So `x: i32` accepts `x += y` for `y: i16` (`i32 + i16`
 is `i32`), and `x: u16` accepts `x += y` for `y: u8`, but `x: u8` rejects
 `x += y` for `y: u16` (`u8 + u16` is `u16`), as does `x: varint(64)` with
-`y: varuint(64)` (the result is `varint(65)`) and `x: f32` with `y: float`.
+`y: varuint(64)` (mixed signedness) and `x: f32` with `y: float`.
 String, array, and pointer compound assignments follow §6.3, §9.3.3, and §6.4.
 
 **Increment/decrement** `x++`, `x--`, `++x`, `--x` require a writable numeric
@@ -4050,11 +4047,9 @@ inference does not evaluate either branch.
 4. If both `a` and `b` are direct untyped numeric or character literals
    (preserving parentheses and unary `-` on numbers, §7.4), type both as
    `float` if either is a floating literal; otherwise default each per §2.5
-   and use their identical type or §9.2 numeric result type (rejecting if
-   the result exceeds 8,388,608 bits), converting each defaulted branch to
-   that result type using §9.2's integer widening and mixed-signedness
-   bit-reinterpretation rules rather than §7.2 assignability. Thus
-   `false ? 1 : 18446744073709551615` has type `int` and value `-1`.
+   and use their identical type or §9.2 numeric result type (rejecting mixed
+   signedness). Thus `false ? 1 : 18446744073709551615` is an error unless
+   given an outer type or explicit cast.
 5. If only `a` is a direct untyped numeric or character literal and `b`
    independently has a built-in integer, floating or `complex<U>` type (or
    a type parameter admitting only such types), use `b`'s type as the

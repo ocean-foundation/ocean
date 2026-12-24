@@ -749,7 +749,35 @@ func fixedInt(bits int, signed bool) *ast.Type {
     return varintType(bits, signed);
 }
 
-// NumericResult implements §9.2 result typing for concrete operands. nil if invalid.
+// CompareResult implements §9.2 result typing for comparisons. nil if invalid.
+func (c *Checker) CompareResult(a *ast.Type, b *ast.Type) *ast.Type {
+    if (a.kind == ast.TK.Named || b.kind == ast.TK.Named) {
+        if (Identical(a, b)) return a;
+        return zero(*ast.Type);
+    }
+    if (a.kind == ast.TK.Float || b.kind == ast.TK.Float) {
+        if (a.kind == ast.TK.Float && b.kind == ast.TK.Float) {
+            // the wider of the two, or f32 for f16 with bf16 (each widens to it)
+            if (FloatWidens(a, b)) return Identical(a, b) ? a : b;
+            if (FloatWidens(b, a)) return a;
+            return tF32;
+        }
+        if (a.kind == ast.TK.Float && b.kind == ast.TK.Int) return a;
+        if (b.kind == ast.TK.Float && a.kind == ast.TK.Int) return b;
+        return zero(*ast.Type);
+    }
+    if (a.kind != ast.TK.Int || b.kind != ast.TK.Int) return zero(*ast.Type);
+    if (Identical(a, b)) return a;
+    if (a.signed != b.signed) {
+        w := a.bits > b.bits ? a.bits : b.bits;
+        return fixedInt(w, true);
+    }
+    if (a.bits > b.bits) return a;
+    if (b.bits > a.bits) return b;
+    return a.varw ? b : a;
+}
+
+// NumericResult implements §9.2 result typing for concrete operands. nil if invalid. tInvalid if the operands have mixed signedness
 func (c *Checker) NumericResult(a *ast.Type, b *ast.Type) *ast.Type {
     if (a.kind == ast.TK.Named || b.kind == ast.TK.Named) {
         if (Identical(a, b)) return a;
@@ -768,25 +796,12 @@ func (c *Checker) NumericResult(a *ast.Type, b *ast.Type) *ast.Type {
     }
     if (a.kind != ast.TK.Int || b.kind != ast.TK.Int) return zero(*ast.Type);
     if (Identical(a, b)) return a;
-    if (a.signed == b.signed) {
-        if (a.bits > b.bits) return a;
-        if (b.bits > a.bits) return b;
-        return a.varw ? b : a;
+    if (a.signed != b.signed) {
+        return tInvalid;
     }
-    s := a.signed ? a : b;
-    u := a.signed ? b : a;
-    w := s.bits > u.bits ? s.bits : u.bits;
-    if (s.varw && u.varw) {
-        w = s.bits;
-        if (u.bits + 1 > w) w = u.bits + 1;
-        if (w > 8388608) return tInvalid;
-    } else if (!s.varw && !u.varw) {
-        return fixedInt(w, true);
-    } else if (u.varw && !s.varw && s.bits >= u.bits) {
-        return s;
-    }
-    if (s.bits == w) return s;
-    return fixedInt(w, true);
+    if (a.bits > b.bits) return a;
+    if (b.bits > a.bits) return b;
+    return a.varw ? b : a;
 }
 
 // unifyLiteral gives an untyped literal operand the other operand's type when it fits.
@@ -1299,9 +1314,8 @@ func binaryTypes(c *Checker, n *ast.Node, op scanner.Kind, ta *ast.Type, tb *ast
     if (isOrder(op)) {
         if (ua.kind == ast.TK.String && ub.kind == ast.TK.String && Identical(ta, tb)) return tBool;
         if (IsNumeric(ua) && IsNumeric(ub)) {
-            r := c.NumericResult(ta, tb);
+            r := c.CompareResult(ta, tb);
             if (!nilT(r)) {
-                if (r.kind == ast.TK.Invalid) err(c, n, "mixed signed and unsigned integers need a result wider than 8388608 bits; use an explicit -> cast");
                 return tBool;
             }
         }
@@ -1333,14 +1347,15 @@ func binaryTypes(c *Checker, n *ast.Node, op scanner.Kind, ta *ast.Type, tb *ast
         }
         r := c.NumericResult(ta, tb);
         if (nilT(r)) { mismatch(c, n, ta, tb); return tInvalid; }
-        if (r.kind == ast.TK.Invalid) { err(c, n, "mixed signed and unsigned integers need a result wider than 8388608 bits; use an explicit -> cast"); }
+        if (r.kind == ast.TK.Invalid) { err(c, n, "mixed signed and unsigned operands are not allowed; use an explicit -> cast"); }
         return r;
     }
     if (isIntOp(op)) {
         if (ua.kind != ast.TK.Int || ub.kind != ast.TK.Int) { err(c, n, "operator requires integer operands"); return tInvalid; }
         r := c.NumericResult(ta, tb);
         if (nilT(r)) { err(c, n, "invalid operands"); return tInvalid; }
-        if (r.kind == ast.TK.Invalid) { err(c, n, "mixed signed and unsigned integers need a result wider than 8388608 bits; use an explicit -> cast"); return tInvalid; }
+        if (op == scanner.Kind.Shr || op == scanner.Kind.Shl) return ta;
+        if (r.kind == ast.TK.Invalid) { err(c, n, "invalid operands: cannot mix signed and unsigned integer types"); return tInvalid; }
         return r;
     }
     err(c, n, "invalid operands");
@@ -1504,8 +1519,11 @@ func paramBinary(c *Checker, n *ast.Node, op scanner.Kind, ta *ast.Type, tb *ast
                 } else if (IsComplex(x.ty) || IsComplex(y.ty)) {
                     rt = IsComplex(x.ty) ? x.ty : y.ty;
                 } else if (!same && ux.kind != ast.TK.String && ux.kind != ast.TK.Dyn) {
-                    rt = c.NumericResult(x.ty, y.ty);
-                    if (nilT(rt) || rt.kind == ast.TK.Invalid) { err(c, n, "operator is not supported by every possible operand type"); return tInvalid; }
+                    if (op == scanner.Kind.Shr || op == scanner.Kind.Shl) rt = x.ty;
+                    else {
+                        rt = c.NumericResult(x.ty, y.ty);
+                        if (nilT(rt) || rt.kind == ast.TK.Invalid) { err(c, n, "operator is not supported by every possible operand type"); return tInvalid; }
+                    }
                 }
                 if (nilT(res)) res = rt;
                 else if (!Identical(res, rt)) allSame = false;
@@ -1527,7 +1545,9 @@ func validConcreteOp(c *Checker, op scanner.Kind, x *ast.Type, y *ast.Type) bool
     ux := Underlying(x); uy := Underlying(y);
     if (isOrder(op)) {
         if (ux.kind == ast.TK.String && uy.kind == ast.TK.String) return Identical(x, y);
-        if (IsNumeric(ux) && IsNumeric(uy)) { r := c.NumericResult(x, y); return !nilT(r) && r.kind != ast.TK.Invalid; }
+        if (IsNumeric(ux) && IsNumeric(uy)) {
+            return !nilT(c.CompareResult(x, y));
+        }
         return false;
     }
     if (op == scanner.Kind.Plus && ux.kind == ast.TK.String && uy.kind == ast.TK.String) return Identical(x, y);
@@ -1549,7 +1569,9 @@ func validConcreteOp(c *Checker, op scanner.Kind, x *ast.Type, y *ast.Type) bool
     if (isIntOp(op)) {
         if (ux.kind != ast.TK.Int || uy.kind != ast.TK.Int) return false;
         r := c.NumericResult(x, y);
-        return !nilT(r) && r.kind != ast.TK.Invalid;
+        if (nilT(r)) return false;
+        if (op == scanner.Kind.Shr || op == scanner.Kind.Shl) return true;
+        return r.kind != ast.TK.Invalid;
     }
     return false;
 }
@@ -1620,6 +1642,7 @@ func unionBinary(c *Checker, n *ast.Node, op scanner.Kind, ta *ast.Type, tb *ast
                 else if (ux.kind == ast.TK.Ptr && uy.kind == ast.TK.Int) { ptrArith(c, n, ux); r = x; }
                 else if (uy.kind == ast.TK.Ptr && ux.kind == ast.TK.Int) { ptrArith(c, n, uy); r = y; }
                 else if (IsComplex(x) || IsComplex(y)) r = IsComplex(x) ? x : y;
+                else if (op == scanner.Kind.Shr || op == scanner.Kind.Shl) r = x;
                 else r = c.NumericResult(x, y);
                 if (ux.kind == ast.TK.Int && uy.kind == ast.TK.Int && (nilT(r) || r.kind == ast.TK.Invalid)) { err(c, n, "operator is not supported by every possible operand type: " + scanner.KindText(op)); return tInvalid; }
                 if (allMatchNonBoxed && !Identical(r, boxedLeft ? y : x)) allMatchNonBoxed = false;
@@ -1737,7 +1760,7 @@ func comparableNodes(c *Checker, n *ast.Node, na *ast.Node, nb *ast.Node, ta *as
     ua := Underlying(ta); ub := Underlying(tb);
     if (IsNumeric(ua) && IsNumeric(ub)) {
         if (ta.kind == ast.TK.Named || tb.kind == ast.TK.Named) return Identical(ta, tb);
-        r := c.NumericResult(ta, tb);
+        r := c.CompareResult(ta, tb);
         return !nilT(r) && r.kind != ast.TK.Invalid;
     }
     // pointers to the same type compare whether or not one is *const
@@ -1962,7 +1985,7 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         if (!Identical(ta, tb)) {
             r := c.NumericResult(ta, tb);
             if (!nilT(r)) {
-                if (r.kind == ast.TK.Invalid) err(c, n, "mixed signed and unsigned integers need a result wider than 8388608 bits; use an explicit -> cast");
+                if (r.kind == ast.TK.Invalid) err(c, n, "cannot mix signed and unsigned integers. use an explicit -> cast to change the signedness of one of the results.");
                 return r;
             }
         }
