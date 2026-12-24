@@ -1952,6 +1952,11 @@ void *oc_arr_to_block(OcArr *a, const OcType *elem) {
     return r;
 }
 
+void *oc_str_to_block(const OcStr *s, const OcType *elem) {
+    OcArr view = {oc_str_len(s), -1, (char *)oc_str_cdata(s)};
+    return oc_arr_to_block(&view, elem);
+}
+
 /* ---------------- maps ---------------- */
 /* Home bucket for a stored hash. Bit 1 is always set (key_hash), so the
  * index comes from the bits above it; otherwise only half the buckets
