@@ -1087,7 +1087,8 @@ mask := 0xff->varuint(12);
   `sizeof(varuint(256))` is 32.
 - **Arithmetic** wraps at the type's width: a `varint(4)` holding 7 becomes −8
   after `++`, and a `varuint(4)` holding 15 becomes 0. `varuint` division,
-  remainder, comparison, and `>>` are unsigned. Result types are given in §9.2.
+  remainder, and `>>` are unsigned, as are comparisons between two unsigned
+  integer operands. For mixed-signedness comparisons and result types, see §9.2.
 - **Conversions.** Widening sign-extends `varint` and zero-extends `varuint`.
   Narrowing requires `->` and truncates to the low `n` bits
   (`300->varint(8)` is 44). Signed to unsigned always requires a cast.
@@ -2880,15 +2881,19 @@ A constraint is a union of terms `T1 | T2 | ~T3`.
   a type parameter (§9.2), except that `+` and `+=` where either operand's
   static type is a fixed or dynamic array (including parameterized array
   types such as `[]T` or `[N]T`) or `string` always follow §9.3.3 without
-  falling through to runtime type-list dispatch. Comparisons have type `bool`. The static type
-  of any other operation is the §9.2 result when that result is identical for
-  every admitted pair of members (so
+  falling through to runtime type-list dispatch. Comparisons have type `bool`
+  (see §9.3 for boxed equality). Every admitted pair of members must support
+  an operation that dispatches on runtime types. For example,
+  `varuint(4) | varint(8)` plus `varuint(16)` is invalid because the
+  `varint(8)` and `varuint(16)` pair has mixed signedness (§9.2).
+  The static type of a non-comparison operation is the §9.2 result when that
+  result is identical for every admitted pair (so
   for `a varuint(4) | varuint(8)` and `b varuint(16)`, `a + b` is `varuint(16)`);
   when the pairs disagree, the result is a boxed type list of the distinct
   pair results, so every runtime value is one of its terms
-  (`varuint(4) | varint(8)` plus `varuint(16)` has type `varuint(16)|varint(17)`:
-  a `varuint(4)` operand gives a `varuint(16)`, a `varint(8)` operand a
-  `varint(17)`). When the distinct pair results are unbounded (for example from
+  (`varuint(4) | varuint(32)` plus `varuint(16)` has type `varuint(16)|varuint(32)`:
+  a `varuint(4)` operand gives a `varuint(16)`, a `varuint(32)` operand a
+  `varuint(32)`). When the distinct pair results are unbounded (for example from
   a `~T` or family term) or include a type that cannot appear as a type-list
   term (such as a runtime-sized array `[n]T` or a parameter-dependent dynamic
   array, §6.6), the result is `any`. When at least one operand is a
@@ -3563,7 +3568,8 @@ as a constant length.
 | `-` | pointers of identical type | `int` (§6.4) |
 | `+` | arrays / dynamic arrays | §9.3.3 |
 
-**Result type of numeric binary operators** (non-assigning):
+**Result type of numeric binary operators** (non-assigning, excluding
+shifts and comparisons):
 
 - With one floating operand, convert the integer operand to the floating
   type and use that result type. With two floating operands, use their
@@ -3576,30 +3582,39 @@ as a constant length.
 - Same signedness and width but distinct types (only a parameterized integer
   and the fixed type of that width): the fixed type (`varint(32) + i32` is
   `i32`, `varuint(8) + u8` is `u8`).
-- Mixed signedness: not allowed for `+`, `-`, `*`, `/`, `%`, `&`, `|`, or `^`
-  but allowed with `<<` and `>>`. `i64 + u64`, `i8 ^ u32`, `i32 % u16` are all
-  errors; cast explicitly first, such as `u8->i8 + i8`. Meanwhile, bitshifts
-  always yield the type of the first operand.
-- Results wrap at their width: `u16` 65535 + `u8` 1 is 0, and an `u64->i64`
-  cast reinterprets the unsigned operand's bits as signed.
-- `==`/`!=` and ordering comparisons compare as the wider type and on values
-  with mixed-signedness the two values are compared as signed: an `i64` holding
-  −1 equals a `u64` holding 18446744073709551615, and is not less than it. In
-  `i8 == u32`, the i8 is sign-extended to i32 then compared to the u32
-  reinterpreted as an i32 (§7.5). In `i64 == u64` the two operands are compared
-  as i64.
+- Integer operands of mixed signedness are invalid for `+`, `-`, `*`, `/`,
+  `%`, `&`, `|`, and `^`, after applying literal typing (§7.4).
+  For example, with `a: i8` and `b: u8`, `a + b` is invalid and
+  `a + (b -> i8)` has type `i8` (§7.5).
 - Defined numeric types: both operands must be the identical defined type; the
   result has that type.
+
+**Shifts** `<<` and `>>` on built-in integers permit any combination of
+widths and signedness. The result has the left operand's type, even if the
+count has a wider type. If either operand has a defined integer type, both
+operands must have that identical defined type.
+
+**Numeric comparison conversions.** For concrete numeric operands of
+`==`, `!=`, `<`, `<=`, `>`, and `>=`, use the numeric conversions above
+except when comparing built-in integers of mixed signedness. In that case,
+use a signed comparison at the larger operand width, sign-extending the
+signed operand or zero-extending the unsigned operand if it is narrower.
+An unsigned operand already at the comparison width is interpreted as
+signed at that width (§7.5). For example, comparing `i8` with `u32`
+sign-extends the `i8` and interprets the `u32` bits as `i32`. An `i64`
+holding −1 compares equal to a `u64` holding 18446744073709551615.
+Comparisons produce `bool`. Boxed equality follows §9.3.
 
 Semantics:
 
 - Integer `+ - *` (and `++`/`--`) **wrap** at their width (e.g.,
-  `i64(2^63 - 1)++` wraps to `INT64_MIN`). `/` truncates toward zero; `%` has
+  `i64(2^63 - 1)++` wraps to `INT64_MIN`, and adding a `u16` holding 65535
+  to a `u8` holding 1 gives a `u16` holding 0). `/` truncates toward zero; `%` has
   the sign of the dividend; unsigned types use unsigned division/remainder.
 - Integer division or remainder by `0` raises a **recoverable panic** (§13.4).
   Signed `INT_MIN / -1` wraps to `INT_MIN`, and `INT_MIN % -1` yields `0`.
 - Shifts (`<<`, `>>`) by a **negative** count raise a **recoverable panic**
-  (§13.4); shifts by a count `≥` the operand width yield `0`.
+  (§13.4); shifts by a count `≥` the left operand's width yield `0`.
 - `>>` is arithmetic for signed types and logical for unsigned types.
 - Float operations follow IEEE-754 (`%`, bit operators, and `~` are not
   defined on floats).
@@ -3630,7 +3645,11 @@ identical admitted type (including any admitted interface type); distinct
 type parameters and interface/type-list
 parameters may differ, so the operation must be valid for all admitted
 substitutions (and distinct operands involving a `~T` constraint cannot mix,
-because distinct defined types are incompatible).
+because distinct defined types are incompatible). For example, with
+`T i8 | u8`, two operands of the same parameter type `T` can be added.
+With independent parameters `T i8 | u8` and `U i8 | u8`, addition is
+invalid because mixed pairs are possible. A shift with left operand `T`
+and count `U` is valid and produces `T`.
 
 For a **non-comparison binary operation involving a type parameter** (where
 at least one operand's static type is or contains a type parameter, other
@@ -4047,9 +4066,12 @@ inference does not evaluate either branch.
 4. If both `a` and `b` are direct untyped numeric or character literals
    (preserving parentheses and unary `-` on numbers, §7.4), type both as
    `float` if either is a floating literal; otherwise default each per §2.5
-   and use their identical type or §9.2 numeric result type (rejecting mixed
-   signedness). Thus `false ? 1 : 18446744073709551615` is an error unless
-   given an outer type or explicit cast.
+   and use their identical type or the §9.2 arithmetic result type, widening
+   the narrower branch as needed. Mixed signedness is invalid in this rule.
+   Thus `x := false ? 1 : 18446744073709551615;` is invalid because the
+   literals default to `int` and `uint`. A `uint` assignment destination
+   accepts both literals, and explicitly casting the first branch
+   (`false ? (1 -> uint) : 18446744073709551615`) also gives type `uint`.
 5. If only `a` is a direct untyped numeric or character literal and `b`
    independently has a built-in integer, floating or `complex<U>` type (or
    a type parameter admitting only such types), use `b`'s type as the
