@@ -453,13 +453,6 @@ int64_t oc_str_eq(const OcStr *a, const OcStr *b) {
     int64_t n = oc_str_len(a);
     return n == oc_str_len(b) && !memcmp(oc_str_cdata(a), oc_str_cdata(b), n);
 }
-void *oc_str_cdup(const OcStr *s) {
-    int64_t n = oc_str_len(s);
-    char *p = oc_alloc(n + 1);
-    memcpy(p, oc_str_cdata(s), n);
-    p[n] = 0;
-    return p;
-}
 OcArr *oc_str_array(const OcStr *s) {
     int64_t n = oc_str_len(s);
     OcArr *a = arr_make(n, n, 1);

@@ -73,17 +73,44 @@ func checkArgs(c *Checker, n *ast.Node, ft *ast.Type, args []*ast.Node, spread b
     }
 }
 
+// Only a direct .data argument lets lowering move a fresh string into
+// the defer record. Wrapping the view leaves just the borrowed pointer.
+func checkDeferredStringView(c *Checker, a *ast.Node, direct bool) {
+    if (nilN(a)) return;
+    if (a.kind == ast.NK.Comma && len(a.list) > 0) {
+        checkDeferredStringView(c, a.list[len(a.list) - 1], false);
+        return;
+    }
+    if (a.kind == ast.NK.Cast) { checkDeferredStringView(c, a.a, false); return; }
+    if (a.kind == ast.NK.Ternary) {
+        checkDeferredStringView(c, a.b, false);
+        checkDeferredStringView(c, a.c, false);
+        return;
+    }
+    if (a.sem != ast.Sem.ArrayData || nilN(a.a)) return;
+    base := a.a;
+    for (;;) {
+        if (base.kind == ast.NK.Comma && len(base.list) > 0) { base = base.list[len(base.list) - 1]; continue; }
+        if (base.kind == ast.NK.Cast && !nilN(base.a) && !nilT(base.a.ty) &&
+            Underlying(paramBound(base.a.ty)).kind == ast.TK.String) { base = base.a; continue; }
+        break;
+    }
+    if (nilT(base.ty) || Underlying(paramBound(base.ty)).kind != ast.TK.String) return;
+    if (direct && base.kind != ast.NK.Member && base.kind != ast.NK.Index) return;
+    if (base.kind != ast.NK.StrLit && !isAddressableStorage(c, base)) {
+        err(c, a, "cannot defer this temporary string.data view; bind the string to a local first");
+    }
+}
+
 func argCheckOne(c *Checker, a *ast.Node, ft *ast.Type, i int, isExtern bool, prechecked bool, call *ast.Node) {
     params := ft.params;
     if (isExtern) {
         if (i < len(params)) {
-            saved := c.cDataOK;
-            if (a.kind == ast.NK.Member && a.name == "data") c.cDataOK = a;
             if (!prechecked) expr(c, a, params[i]);
-            c.cDataOK = saved;
             coerce(c, a, params[i], a);
             checkSizedBufArg(c, a, params[i], true);
             checkExternArg(c, a, params[i]);
+            if (call == c.deferredCall) checkDeferredStringView(c, a, true);
         } else {
             t := prechecked ? defaultType(c, a, a.ty) : valueExpr(c, a);
             checkCVariadic(c, a, t, false, false);
@@ -186,6 +213,13 @@ func checkCVariadic(c *Checker, a *ast.Node, t *ast.Type, isSpread bool, fromPar
     if (u.kind == ast.TK.Float) { checkCFloat(c, a, eff); return; }
     if (u.kind == ast.TK.Int || u.kind == ast.TK.Bool || u.kind == ast.TK.Ptr) return;
     if (u.kind == ast.TK.Buffer) {
+        // An alias of string.data has exactly this type too. Variadic
+        // positions have no declared const parameter to borrow it through.
+        if (u.ro && u.len == -2 && (Identical(u.elem, tI8) ||
+            (u.elem.kind == ast.TK.Param && satisfies(c, tI8, u.elem.sym.constraint)))) {
+            err(c, a, "buffer<const i8> requires a const parameter and cannot be a C variadic argument");
+            return;
+        }
         if (isNamedFixedBuf(eff)) {
             err(c, a, TypeString(t) + " cannot be a C variadic argument: defined types over fixed buffers are value types, not C pointers; cast to the underlying buffer type or pass a pointer instead");
             return;
@@ -196,7 +230,11 @@ func checkCVariadic(c *Checker, a *ast.Node, t *ast.Type, isSpread bool, fromPar
         }
         return;
     }
-    if (u.kind == ast.TK.String || u.kind == ast.TK.Interface || u.kind == ast.TK.Union) return;
+    if (u.kind == ast.TK.String) {
+        err(c, a, "a string cannot be a C variadic argument; pass explicitly prepared bytes instead");
+        return;
+    }
+    if (u.kind == ast.TK.Interface || u.kind == ast.TK.Union) return;
     if (u.kind == ast.TK.Struct) {
         if (IsVectorStruct(eff) && util.BuildTarget().system == "windows" && util.BuildTarget().arch == "aarch64") {
             err(c, a, TypeString(t) + " cannot be a C variadic argument on Windows ARM64: @abi(\"vector\") structs are not supported as C variadic arguments on this target");
