@@ -5086,7 +5086,8 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   For writable storage use a mutable byte array. Keep the source alive and
   unchanged until C finishes reading it, including while evaluating later
   arguments. A deferred call borrows existing storage until invocation and
-  retains a directly supplied temporary string in its defer record.
+  retains a directly supplied temporary string in its defer record. Bind a
+  string from a temporary field or element to a local before deferring its view.
 - C variadic slots have no declared const parameter. A `string` or
   `buffer<const i8>` (including a saved `.data` view) is rejected as an extra
   argument or typed spread element. A dynamically boxed value of either type
