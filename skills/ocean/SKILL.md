@@ -690,7 +690,7 @@ implicitly to `*const T` (and any pointer/unsized buffer/`extern func` to
 read-only fixed buffer (`const`, `*const`, value-parameter field, or enum
 payload) converts implicitly only to `buffer<const T>`, cannot be passed to a
 `buffer<T, N>` parameter or directly as a C variadic argument (copy to a
-mutable local, pass `b -> buffer<const T>`, or—for `const`/`*const`—pass `&b`),
+mutable local for `i8`, or use `b -> buffer<const T>` for other element types),
 and cannot be cast directly to a mutable pointer, buffer view, or `extern func`
 without casting through a read-only pointer/buffer first. `p: const *T` is an
 immutable pointer variable whose pointee stays mutable; const is shallow through

@@ -1239,9 +1239,10 @@ other paths may still change it, and reads see the current value.
   §7.5), and cannot be passed directly to any Ocean or C parameter of
   sized `buffer<U, N>` type or as a C variadic argument (§11.6), since either
   passes a mutable pointer to the caller's storage (§6.8); copy it to a mutable
-  local first (or pass `b -> buffer<const U>` to a C variadic; `&b` is allowed
+  local first. For C variadics, `b -> buffer<const U>` also works when `U`
+  differs from `i8`. For `i8`, use the mutable copy. The address `&b` is allowed
   only for `const` and `*const` storage, not value-parameter or enum-payload
-  fields, §11.6).
+  fields (§11.6).
 - `*T` converts implicitly to `*const T`, `buffer<T>` (or an addressable sized
   buffer, including a fixed buffer in an addressable struct's value-parameter
   field or enum payload, §6.7, §6.10, an aliasing `p->buffer<T, N>` cast view,
@@ -1267,8 +1268,8 @@ other paths may still change it, and reads see the current value.
   `extern const` variables see §6.16 and §11.6).
 - The address of immutable storage (§6.16) is read-only: `&Limit` is a
   `*const T`, and `Limit.data` of a const array, dynamic array, or string is a
-  `buffer<const T>` (except that a string's `.data` passed directly as an
-  `extern` argument is `buffer<i8>`, §11.6).
+  `buffer<const T>`. A string’s `.data` remains `buffer<const i8>` when passed
+  directly to an `extern` parameter and borrows the bytes without copying (§11.6).
 
 ### 6.5 Fixed arrays: `[N]T`, `[n]T`, `array<T>`
 
@@ -1426,7 +1427,7 @@ FieldName   = identifier | '_' .
   array/dynamic-array/fixed-buffer elements, `.data = ...`, mutation methods,
   `delete`, `free`, or pointer-receiver methods) may be modified; `.data` of an
   array, dynamic array, or string held in such a field has read-only type
-  `buffer<const T>` (with §11.6's extern-string copy exception); and when a
+  `buffer<const T>`; and when a
   fixed `buffer<T, N>` expression in such a field is itself addressable (not an
   rvalue, map entry such as `c.m["k"]`, or unaddressable packed field), it
   obeys §6.16's read-only sized-buffer rules (converting implicitly only to
@@ -2042,7 +2043,7 @@ Field      = identifier { ',' identifier } Type .
   (`&r.f`, `&r.f.nested`, `&r.buf[0]`) is a compile-time error (§9.9): neither
   the field nor any part held inline by value (nested fields,
   array/dynamic-array/fixed-buffer elements, `.data` which yields
-  `buffer<const T>`, with §11.6's extern-string copy exception, §6.3) may be
+  `buffer<const T>`, §6.3) may be
   modified; when a fixed `buffer<T, N>` expression in
   such a field is itself addressable (for example `r.buf` on a local
   `r := e.V()`, as opposed to an inline rvalue `e.V().buf`, a map entry
@@ -2568,8 +2569,8 @@ unchecked integer address round trips remain permitted under §7.5); nor may an
 addressable const sized buffer be passed to any Ocean or C parameter of sized
 `buffer<T, N>` type or as a C variadic argument (§11.6) (which borrows the
 caller's storage and may write through it, §6.8; copy it to a mutable local
-first, or pass a read-only pointer/buffer such as `b -> buffer<const T>` or
-`&b` to a C variadic—non-addressable `const` map entries such as `CM["k"]`
+first. For C variadics, use a mutable copy for `i8`. Other element types
+also allow `b -> buffer<const T>`. Non-addressable `const` map entries such as `CM["k"]`
 follow §6.8's call-scoped temporary copy rule).
 Const does not reach through pointers: given `s: const S` with a field
 `q *int`, `*s.q = 1` is allowed.
@@ -5506,9 +5507,10 @@ refuses to write `-o` over a named header (as a path or found in an `-I` or
   function becomes an exported Ocean function that makes the call, its
   parameters taking the types of the parameters they are passed to:
   `#define deflateInit(strm, level) deflateInit_((strm), (level), ZLIB_VERSION, (int)sizeof(z_stream))`
-  becomes `func DeflateInit(strm Z_streamp, level i32) i32 { return extern.deflateInit_(strm, level, ZLIB_VERSION.data, sizeof(Z_stream) -> i32); }`.
+  becomes `func DeflateInit(strm Z_streamp, level i32) i32 { return extern.deflateInit_(strm, level, (ZLIB_VERSION + "\0").data, sizeof(Z_stream) -> i32); }`.
   The call's arguments may be macro parameters (each used where its type is
-  known), numbers, string literals and string constants (passed as `.data`),
+  known), numbers, string literals and string constants (with an explicit
+  trailing NUL added before taking `.data`),
   `NULL` (`zero(T)`), other translated constants, and casts or `sizeof` of C
   types. Such a macro that cannot be translated (it calls a variadic
   function, passes an expression, or leaves a parameter without a type) is
