@@ -2823,9 +2823,7 @@ func genDefer(g *Gen, n *ast.Node) {
         emit(g, "call ptr @oc_method(ptr " + d + ", ptr " + methodName(g, callee) + ", i64 " + itoa(site(g, c)) + ")");
     }
     if (kind == 6) {
-        captured, _ := ffiCapture(g, c, true);
-        items.append(captured...);
-        items.append(mkV("null", check.TVoidPtr()));   // cell list for deferred .data scratch copies
+        items.append(ffiCapture(g, c, true)...);
     }
     else if (kind == 8) {
         recv := memberOf(c).a;
@@ -2880,24 +2878,17 @@ func genDefer(g *Gen, n *ast.Node) {
             items.append(v);
         }
     } else if (kind == 3) {
-        // extern: copy owned values at defer time before converting string data in the thunk
-        cdups := 0;
         for (i, a := range c.list) {
-            if (stringData(g, a)) {   // a fixed argument or a variadic extra
-                sv := genExpr(g, a.a);
-                for (under(sv.t).kind == ast.TK.Ptr) sv = load(g, under(sv.t).elem, sv.r);
-                items.append(copyV(g, sv));
-                cdups++;
+            if (stringData(g, a)) {
+                items.append(deferredStringData(g, a, c.sym.ty.params[i]));
                 continue;
             }
             if (i < len(c.sym.ty.params) && isSizedBuffer(c.sym.ty.params[i])) { items.append(deferredSizedArg(g, a, c.sym.ty.params[i])); continue; }
             if (i >= len(c.sym.ty.params) && isSizedBuffer(typeOf(g, a))) { items.append(deferredSizedArg(g, a, typeOf(g, a))); continue; }
             v := i < len(c.sym.ty.params) ? conv(g, genForConv(g, a, c.sym.ty.params[i]), c.sym.ty.params[i]) : genExpr(g, a);
-            if (i >= len(c.sym.ty.params) && under(v.t).kind == ast.TK.String) cdups++;
             v = copyV(g, v);
             items.append(v);
         }
-        for (k := 0; k < cdups; k++) items.append(mkV("null", check.TVoidPtr()));
     } else if (kind != 4 && kind != 11) {
         argVals := argValues(g, c, ft);
         for (i, v := range argVals) {
@@ -2951,22 +2942,12 @@ func deferThunk(g *Gen, site0 *ast.Node, c *ast.Node, kind int, callee string, f
     condBr(g, invoke, run, discard);
     label(g, discard);
     for (i := 0; i < len(items); i++) {
-        if (kind == 3 && i >= len(c.list)) {
-            p := tmp(g); emit(g, p + " = load ptr, ptr " + deferSlot(g, "%rec", i));
-            emit(g, "call void @oc_free(ptr " + p + ")");
-            continue;
-        }
-        if (kind == 6 && i == len(items) - 1) {
-            emit(g, "call void @oc_cell_drop(ptr " + deferSlot(g, "%rec", i) + ")");
-            continue;
-        }
         releaseDeferItem(g, "%rec", items, i, true);
     }
     term(g, "ret void");
     label(g, run);
     vals := make([]V);
-    argCount := kind == 3 ? len(c.list) : (kind == 6 ? len(items) - 1 : len(items));
-    for (i := 0; i < argCount; i++) {
+    for (i := 0; i < len(items); i++) {
         v := items[i];
         slot := deferSlot(g, "%rec", i);
         if (v.borrowed && !v.fresh) {
@@ -2976,6 +2957,12 @@ func deferThunk(g *Gen, site0 *ast.Node, c *ast.Node, kind int, callee string, f
             h := tmp(g); emit(g, h + " = load ptr, ptr " + slot);
             vals.append(load(g, v.t, h));
         } else vals.append(load(g, v.t, slot));
+    }
+    // Fresh .data receivers were moved into the record at registration.
+    if (kind == 3 || kind == 6) {
+        for (i, v := range vals) {
+            if (under(v.t).kind == ast.TK.String) vals[i] = mkV(arrayDataPtr(g, v), c.sym.ty.params[i]);
+        }
     }
     if (kind == 11) {
         ev := vals[0];
@@ -3001,10 +2988,7 @@ func deferThunk(g *Gen, site0 *ast.Node, c *ast.Node, kind int, callee string, f
         emit(g, "call void @oc_recover(ptr " + out + ")");
         if (g.trackTemps) emit(g, "call void @oc_drop(ptr " + out + ", ptr " + desc(g, check.TAny()) + ")");
     } else if (kind == 6) {
-        dups := new(CDups);
-        dups.slot = deferSlot(g, "%rec", len(items) - 1);
-        ffiCall(g, c.sym, ffiStringData(g, c, vals, dups), check.TVoid());
-        cdupRelease(g, dups);
+        ffiCall(g, c.sym, vals, check.TVoid());
     } else if (kind == 10) {
         if (c.text == "len") {
             if (len(vals) > 0 && under(vals[0].t).kind != ast.TK.Int) collectionLen(g, vals[0]);
@@ -3101,22 +3085,9 @@ func deferThunk(g *Gen, site0 *ast.Node, c *ast.Node, kind int, callee string, f
         declareExtern(g, s);
         eft := s.ty;
         csig := cSigOf(g, eft);
-        scratch := make([]int);
-        cdupIdx := len(c.list);
         args := "";
         gpr := csig.gpr; fpr := csig.fpr;
-        for (i, v0 := range vals) {
-            v := v0;
-            if (under(v.t).kind == ast.TK.String && (i >= len(eft.params) || stringData(g, c.list[i]))) {
-                p := tmp(g); emit(g, p + " = call ptr @oc_str_cdup(ptr " + v.r + ")");
-                emit(g, "store ptr " + p + ", ptr " + deferSlot(g, "%rec", cdupIdx));
-                scratch.append(cdupIdx);
-                cdupIdx++;
-                if (args != "") args += ", ";
-                if (i < len(eft.params)) args += cArgText(g, csig.params[i], mkV(p, eft.params[i]));
-                else args += cExtraArg(g, mkV(p, check.TVoidPtr()), &gpr, &fpr);
-                continue;
-            }
+        for (i, v := range vals) {
             if (i < len(eft.params)) {
                 if (args != "") args += ", ";
                 args += cArgText(g, csig.params[i], v);
@@ -3126,12 +3097,6 @@ func deferThunk(g *Gen, site0 *ast.Node, c *ast.Node, kind int, callee string, f
             }
         }
         cEmitCall(g, s, csig, args, check.TVoid());
-        for (_, idx := range scratch) {
-            sl := deferSlot(g, "%rec", idx);
-            p := tmp(g); emit(g, p + " = load ptr, ptr " + sl);
-            emit(g, "call void @oc_free(ptr " + p + ")");
-            emit(g, "store ptr null, ptr " + sl);
-        }
     } else {
         results := make([]*ast.Type);
         for (_, r := range ft.results) results.append(sub(g, r));

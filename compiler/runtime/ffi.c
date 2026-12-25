@@ -33,8 +33,6 @@ static ffi_type *slot_type(int64_t k) {
     }
     return &ffi_type_void;
 }
-extern const char *oc_str_cdata(const void *s);
-extern int64_t oc_str_len(const void *s);
 extern void oc_panic_c(const char *why);
 static void *ffi_calloc(size_t count, size_t sz) {
     size_t tot;
@@ -208,14 +206,8 @@ static void promote(const OcAny *a, int64_t *kind, uint64_t *value, Pool *pool) 
         double d = t->bits == 32 ? *(const float *)a->data : *(const double *)a->data;
         memcpy(value, &d, 8); *kind = 3; return;
     }
-    if (t->kind == K_STRING) {
-        *kind = 5;
-        size_t n = oc_str_len(a->data);
-        char *copy = pool_alloc(pool, n + 1, 1);
-        memcpy(copy, oc_str_cdata(a->data), n);
-        store_slot(5, (uint64_t)(uintptr_t)copy, value);
-        return;
-    }
+    if (t->kind == K_STRING)
+        bad_struct(pool, "a string cannot be a C variadic argument; pass explicitly prepared bytes instead");
     /* what the checker accepts statically (§11.6): an Ocean closure, array,
      * map, enum or interface has no C form, and its box is not C data */
     if (t->kind != K_PTR && t->kind != K_BUFFER)
