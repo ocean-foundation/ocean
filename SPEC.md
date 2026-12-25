@@ -164,9 +164,7 @@ source character) or the escape's value. `''` and an unterminated literal are er
   newlines; no escapes and no UTF-8 validation.
 
 The literal's value is the sequence of decoded bytes. **No terminating NUL is
-added**; write `"\0"` explicitly when a C API needs one without using the
-isolated NUL-terminated copy provided for `string.data` passed directly to an
-`extern` call (§11.6). Both forms have type `string`.
+added**. Write `"\0"` explicitly when a C API needs one (§11.6). Both forms have type `string`.
 
 ### 2.9 Escape sequences (strings and character literals)
 
@@ -1150,14 +1148,9 @@ the string's lifetime. The capacity always equals the length.
 - `s[i]` reads the byte at `i` as an `i8` (signed), with bounds checking.
 - Strings cannot be mutated: element assignment, `&s[i]`, `s.data = …`,
   `&s.data`, `append`, `prepend`, `add`, `remove`, `pop`, and compound
-  assignments other than `=` and `+=` are errors. `s.data` has raw type
-  `buffer<i8>`, or `buffer<const i8>` when the string is immutable storage or
-  reached through a read-only path (`*const T`, `buffer<const T>`,
-  value-parameter field, enum payload; §6.4, §6.7, §6.10, §6.16), except that
-  `.data` passed directly as an `extern` argument is `buffer<i8>` (an isolated
-  copy, §11.6). Writing through `s.data` into the string's own storage is
-  undefined behavior (§13.4); a C callee may write into the isolated copy it
-  receives when `.data` is passed directly as an `extern` argument (§11.6).
+  assignments other than `=` and `+=` are errors. `s.data` always has type
+  `buffer<const i8>`. It borrows exactly `len(s)` bytes, even when `s` is
+  writable. Writing through this view is undefined behavior (§13.4).
 - Reassignment and `+=` produce a new independent string.
 - The built-in value method `String() string` returns the receiver unchanged,
   including embedded NULs. It participates in ordinary method lookup,
@@ -1226,9 +1219,7 @@ other paths may still change it, and reads see the current value.
   `pp.x` is read-only, and given `pp *const *S` it is not (only `*pp` is).
   Likewise, `.data` of an array, dynamic array, or string accessed through a
   `*const T` or `buffer<const T>` (such as `p.data`, `p.arr.data`, `p.xs.data`,
-  or `b[i].arr.data`) has read-only type `buffer<const E>` (except that a
-  string's `.data` passed directly as an argument of an `extern` call is
-  `buffer<i8>`, since the call receives an isolated copy, §11.6).
+  or `b[i].arr.data`) has read-only type `buffer<const E>` (§11.6).
   An addressable sized buffer accessed through a `*const T` or `buffer<const T>`
   (such as `p.buf` for `p: *const Holder`; non-addressable map entries such as
   `p.m["k"]` cannot decay or form address casts per §6.8/§7.5 and follow §6.8's
@@ -2562,10 +2553,8 @@ Value-receiver methods and reading are allowed.
 
 Pointers to immutable storage are read-only (§6.4): its address (`&Limit`,
 `&s.arr[1]`, `&extern.name` of a const extern variable) is a `*const T`, and
-`xs.data` of a const array, string, or dynamic array is a `buffer<const T>`,
-except that a const string's `.data` passed directly as an argument of an
-extern call is a `buffer<i8>`, since the call receives an isolated copy
-(§11.6). A const sized buffer converts implicitly only to `buffer<const T>`, and cannot
+`xs.data` of a const array, string, or dynamic array is a `buffer<const T>`.
+A const sized buffer converts implicitly only to `buffer<const T>`, and cannot
 be cast directly with `->` to a mutable pointer, buffer view, or `extern func`
 type (unsized `buffer<U>`, fixed `buffer<U, N>`, runtime-sized `buffer<U, n>`,
 `*U`, `*void`, or `extern func(...) ...`; read-only casts such as
@@ -5090,17 +5079,25 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   `@abi("vector")` structs are rejected as C variadic arguments on Windows on
   ARM64; `@abi("transparent")` structs unwrap to their inner field's type
   before C default argument promotions).
-- `string.data` / `array.data` may be passed as a buffer argument. For strings,
-  the callee receives an isolated NUL-terminated temporary copy, valid only
-  during the call (a deferred call snapshots the string at registration and
-  passes the isolated copy when the `defer` runs), so a const or read-only
-  string's `.data` may be passed too.
+- `string.data` borrows the original bytes without copying or appending a NUL.
+  Pass it to a fixed read-only parameter such as `buffer<const i8>` or
+  `*const void`. For a counted API pass the byte count separately. For a C
+  string use an explicit terminator, for example `extern.puts("hello\0".data)`.
+  For writable storage use a mutable byte array. Keep the source alive and
+  unchanged until C finishes reading it, including while evaluating later
+  arguments. A deferred call borrows existing storage until invocation and
+  retains a directly supplied temporary string in its defer record.
+- C variadic slots have no declared const parameter. A `string` or
+  `buffer<const i8>` (including a saved `.data` view) is rejected as an extra
+  argument or typed spread element. A dynamically boxed value of either type
+  panics at the call. Prepare an explicit mutable byte array for a C variadic
+  string argument and include its trailing NUL.
 - **C variadics** (`, ...`): require at least one fixed parameter. Extra
   arguments must be scalars, pointers, `extern func` types (§6.13, passed as
   raw code pointers), buffers (excluding defined types over
   fixed buffers, which are compile errors when passed statically—directly or as
   a typed array spread—and panic at the call if encountered at run time inside
-  an `any`, type-list union, or boxed spread), strings, C-compatible structs,
+  an `any`, type-list union, or boxed spread), C-compatible structs,
   interfaces (`any`), or type-list unions, and follow C's default argument
   promotions: `bool` and integers narrower than 32 bits become `i32`, with
   `varint(n)` sign-extended and `varuint(n)` zero-extended; other parameterized
@@ -5731,7 +5728,7 @@ package-level global initialization allocates process-lifetime storage (§6.8,
 | Integer division or remainder by zero | `Panic: ...`; recoverable |
 | Negative shift count | `Panic: ...`; recoverable |
 | Failed single-value type assertion; narrowing interface cast failure; `.data` copy from an undersized non-literal sized buffer (§10.3); positive-length buffer-to-array cast (§7.5) or `.data` copy (§10.3) from address `0x0` | **trap** (abnormal termination) |
-| Unchecked buffer access out of bounds, invalid pointer dereference, writing into a string's storage through `string.data` (not the isolated `extern`-argument copy, §11.6), C FFI misuse | undefined behavior |
+| Unchecked buffer access out of bounds, invalid pointer dereference, writing into a string's storage through `string.data`, C FFI misuse | undefined behavior |
 | Runtime violation of homogeneous-array or interface conformance | trap/abort |
 
 Diagnostic format (stderr): a header line, `  --> file:line:col`, the source line

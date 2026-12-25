@@ -682,8 +682,7 @@ value-receiver methods copy through an aligned temporary).
 to, deleted from, freed, copied into via `.data = ...`, or borrowed by
 pointer-receiver methods, including fields and elements held by value.
 `&constVar` is a `*const T` and `.data` of a const array or string a
-`buffer<const T>` (a const string's `.data` passed straight to an extern call
-still gives C an isolated copy). `*const T` and `buffer<const T>` (C's
+`buffer<const T>`. `*const T` and `buffer<const T>` (C's
 `const T *`) are read-only pointers: nothing can be assigned, appended, or
 freed through them and pointer-receiver methods cannot be called; `*T` converts
 implicitly to `*const T` (and any pointer/unsized buffer/`extern func` to
@@ -1087,8 +1086,10 @@ is only for interfaces, `any`, `Optional<T>`, and unions, and `p := null`
 cannot infer a type.
 Strings compare byte contents with `==`/`!=` and support unsigned-byte
 lexicographic ordering with `<`, `<=`, `>`, and `>=`. String-to-`[]i8` conversions copy.
-String `.data` in a call is an isolated temporary buffer valid for that call;
-create a named mutable byte array for persistent C access.
+String `.data` always borrows a `buffer<const i8>`. Pass it only to fixed
+read-only C parameters. Keep the source alive through the call, including
+deferred calls. Add `"\0"` explicitly for C strings. For writable buffers or
+C variadic extras use an explicit mutable byte array, terminated if needed.
 
 `==` and `!=` are available for every generic type parameter, including an
 unconstrained `T`; no comparability constraint is required. Operands still follow
@@ -1398,8 +1399,8 @@ for other types. The `io` print and format functions use it automatically.
 ## Native calls and current limits
 
 ```ocean
-extern i32 puts(buffer<i8> text);
-extern i32 printf(buffer<i8> format, ...);
+extern i32 puts(buffer<const i8> text);
+extern i32 printf(buffer<const i8> format, ...);
 func hello() { extern.puts("Hello, Ocean!\0".data); }
 ```
 
