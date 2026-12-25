@@ -91,8 +91,8 @@ struct Fn {
     borrowedFrom map[int]bool;   // symbol ids whose elements are borrowed by a local (disables move-on-last-use)
     ptrDynArr map[int]bool;      // symbol ids of *[]T pointer locals tracked in arrLenVar/posLenArr/varArrBound
     zstArr map[int]bool;         // array sym ids whose element size is 0 (length may exceed 2^48)
-    stackStrLen map[int]int;     // symbol id -> constant byte length of non-escaping stack string (cap=-1)
-    stackStrData map[int]string; // symbol id -> SSA ptr to bytes of non-escaping stack string (cap=-1)
+    stackStrLen map[int]int;     // symbol id -> constant byte length of non-escaping stack string
+    stackStrData map[int]string; // symbol id -> SSA ptr to bytes of non-escaping stack string
     constIntVars map[int]int;    // immutable local int sym id -> compile-time constant value
     arrInitLen map[int]int;      // immutable local []T sym id -> constant initial length from [N]T
     lazyFrameName string;        // non-empty when OcFrame push is deferred to cold panic paths
@@ -384,7 +384,7 @@ func under(t *ast.Type) *ast.Type { return check.Underlying(t); }
 func isAgg(t *ast.Type) bool {
     u := under(t);
     switch (u.kind) {
-    case ast.TK.Struct, ast.TK.Enum, ast.TK.Tuple: return true;
+    case ast.TK.String, ast.TK.Struct, ast.TK.Enum, ast.TK.Tuple: return true;
     case ast.TK.Array: return u.len >= 0;
     case ast.TK.Buffer: return u.len > 0;
     }
@@ -911,12 +911,15 @@ func clearTempEntry(g *Gen, tp *Temp) {
 
 func emitDrop(g *Gen, slot string, t *ast.Type) {
     u := under(t);
-    if (u.kind == ast.TK.String || (u.kind == ast.TK.Dyn && !owned(g, u.elem))) {
+    if (u.kind == ast.TK.String) {
+        emit(g, "call void @oc_str_free(ptr " + slot + ")");
+        return;
+    }
+    if (u.kind == ast.TK.Dyn && !owned(g, u.elem)) {
         a := tmp(g);
         emit(g, a + " = load ptr, ptr " + slot + lowAlign(g, slot));
         emit(g, "store ptr null, ptr " + slot + lowAlign(g, slot));
-        fn := u.kind == ast.TK.String ? "@oc_str_free" : "@oc_arr_free_plain";
-        emit(g, "call void " + fn + "(ptr " + a + ")");
+        emit(g, "call void @oc_arr_free_plain(ptr " + a + ")");
         return;
     }
     emit(g, "call void @oc_drop(ptr " + slot + ", ptr " + desc(g, t) + ")");
@@ -1154,11 +1157,6 @@ func copyV(g *Gen, v V) V {
         emit(g, r + " = call ptr @oc_arr_copy(ptr " + v.r + ", ptr " + desc(g, u.elem) + ")");
         return freshV(g, r, t);
     }
-    if (u.kind == ast.TK.String) {
-        r := tmp(g);
-        emit(g, r + " = call ptr @oc_str_copy(ptr " + v.r + ")");
-        return freshV(g, r, t);
-    }
     if (isPair(u)) {
         // a function value's copy owns a snapshot of its environment (§11.8)
         p := spill(g, v);
@@ -1194,14 +1192,25 @@ func quoteBytes(s string) string {
     return b.String();
 }
 
-// strConst returns a global holding an Ocean string header (null for "").
+// strConst returns the address of an immutable 16-byte Ocean string.
 func strConst(g *Gen, s string) string {
     name, ok := g.strs[s];
     if (ok) return name;
     g.nstr++;
     name = "@oc.str." + itoa(g.nstr);
-    g.globals.Add(name).Add(".data = private unnamed_addr constant [").AddInt(len(s) + 1).Add(" x i8] ").Add(quoteBytes(s + "\x00")).Add("\n");
-    g.globals.Add(name).Add(" = private unnamed_addr constant {i64, i64, ptr} {i64 ").AddInt(len(s)).Add(", i64 -1, ptr ").Add(name).Add(".data}\n");
+    if (len(s) <= 15) {
+        bytes := s;
+        for (len(bytes) < 15) bytes = bytes + "\x00";
+        bytes = bytes + (len(s) -> i8);
+        g.globals.Add(name).Add(" = private unnamed_addr constant [16 x i8] ").Add(quoteBytes(bytes)).Add(", align 8\n");
+    } else {
+        data := cstr(g, s);
+        // wasm relocations must be pointer-sized. Zero the upper half of word one.
+        g.globals.Add(name).Add(" = private unnamed_addr constant ");
+        if (g.c.PtrSize() == 4) g.globals.Add("{ptr, i32, i64} {ptr ").Add(data).Add(", i32 0");
+        else g.globals.Add("{ptr, i64} {ptr ").Add(data);
+        g.globals.Add(", i64 ").AddInt((-9223372036854775807 - 1) + len(s)).Add("}, align 8\n");
+    }
     g.strs[s] = name;
     return name;
 }
