@@ -45,6 +45,18 @@ func isMoveOnlyWalk(c *Checker, t *ast.Type, seen *map[int]bool) bool {
             if (!nilT(v.fixedType) && isMoveOnlyWalk(c, v.fixedType, seen)) return true;
         }
         return false;
+    case ast.TK.Union:
+        for (_, term := range t.terms) {
+            if (isMoveOnlyWalk(c, term, seen)) return true;
+        }
+        return false;
+    case ast.TK.Interface:
+        if (len(t.terms) > 0 && len(methodsOf(c, t)) == 0) {
+            for (_, term := range t.terms) {
+                if (isMoveOnlyWalk(c, term, seen)) return true;
+            }
+        }
+        return false;
     case ast.TK.Param:
         for (_, ti := range constraintTermInfos(c, t)) {
             if (isMoveOnlyWalk(c, ti.ty, seen)) return true;
@@ -92,6 +104,9 @@ func consumeMoveOnly(c *Checker, n *ast.Node) {
         }
     case ast.NK.Member:
         if (n.sem == ast.Sem.Field) err(c, n, "cannot move out of struct field '" + n.name + "'");
+        else if (n.sem == ast.Sem.PkgMember && !nilS(n.sym) && n.sym.kind == ast.SK.Var) {
+            err(c, n, "cannot move out of global variable '" + n.sym.name + "'");
+        }
     case ast.NK.Index:
         err(c, n, "cannot move out of indexed element");
     case ast.NK.Unary:
@@ -117,6 +132,56 @@ func nodeHasAwait(n *ast.Node) bool {
     for (_, x := range n.list) { if (nodeHasAwait(x)) return true; }
     for (_, x := range n.list2) { if (nodeHasAwait(x)) return true; }
     return false;
+}
+
+func typeHasStackBuf(c *Checker, t *ast.Type) bool {
+    seen := make(map[int]bool);
+    return typeHasStackBufWalk(c, t, &seen);
+}
+
+func typeHasStackBufWalk(c *Checker, t *ast.Type, seen *map[int]bool) bool {
+    if (nilT(t)) return false;
+    u := Underlying(t);
+    k := u -> int;
+    if (v, dup := (*seen)[k]; dup && v) return false;
+    (*seen)[k] = true;
+    defer func() { delete(*seen, k); }();
+    switch (u.kind) {
+    case ast.TK.Buffer:
+        return u.len > 0 || u.len == -1;
+    case ast.TK.Array:
+        return u.len >= 0 && typeHasStackBufWalk(c, u.elem, seen);
+    case ast.TK.Struct:
+        for (_, f := range c.FieldsOf(u)) {
+            if (typeHasStackBufWalk(c, f.ty, seen)) return true;
+        }
+    }
+    return false;
+}
+
+// localStackRoot returns the local variable symbol whose inline stack storage
+// n addresses, or nil if n goes through heap/pointer indirection.
+func localStackRoot(n *ast.Node) *ast.Symbol {
+    if (nilN(n)) return zero(*ast.Symbol);
+    switch (n.kind) {
+    case ast.NK.Ident:
+        if (n.sem == ast.Sem.LocalVar && !nilS(n.sym) && !n.sym.global) return n.sym;
+        return zero(*ast.Symbol);
+    case ast.NK.Member:
+        if (n.sem != ast.Sem.Field && n.sem != ast.Sem.BitField && n.sem != ast.Sem.ArrayData) return zero(*ast.Symbol);
+        if (nilN(n.a) || nilT(n.a.ty)) return zero(*ast.Symbol);
+        bu := Underlying(paramBound(n.a.ty));
+        if (bu.kind == ast.TK.Ptr || bu.kind == ast.TK.Dyn || bu.kind == ast.TK.String || (bu.kind == ast.TK.Buffer && bu.len == -2)) return zero(*ast.Symbol);
+        return localStackRoot(n.a);
+    case ast.NK.Index:
+        if (nilN(n.a) || nilT(n.a.ty)) return zero(*ast.Symbol);
+        bu := Underlying(paramBound(n.a.ty));
+        if (bu.kind == ast.TK.Ptr || bu.kind == ast.TK.Dyn || bu.kind == ast.TK.String || bu.kind == ast.TK.Map || (bu.kind == ast.TK.Buffer && bu.len == -2)) return zero(*ast.Symbol);
+        return localStackRoot(n.a);
+    case ast.NK.Comma:
+        if (len(n.list) > 0) return localStackRoot(n.list[len(n.list) - 1]);
+    }
+    return zero(*ast.Symbol);
 }
 
 func checkCrossAwaitSafety(c *Checker, f *FuncCtx, body *ast.Node) {
@@ -153,12 +218,16 @@ func copySymMap(m map[int]*ast.Symbol) map[int]*ast.Symbol {
 func checkAwaitExpr(c *Checker, st *awaitSafety, n *ast.Node) {
     if (nilN(n) || n.kind == ast.NK.FuncLit) return;
     if (n.kind == ast.NK.Unary && n.op == scanner.Kind.Amp) {
-        rs := rootSym(c, n.a);
-        if (!nilS(rs) && !rs.global) st.addrLocals[rs.id] = rs;
+        if (rs := localStackRoot(n.a); !nilS(rs)) st.addrLocals[rs.id] = rs;
     }
     if (n.kind == ast.NK.Member && n.sem == ast.Sem.ArrayData) {
-        rs := rootSym(c, n.a);
-        if (!nilS(rs) && !rs.global) st.addrLocals[rs.id] = rs;
+        if (rs := localStackRoot(n.a); !nilS(rs)) st.addrLocals[rs.id] = rs;
+    }
+    if (n.kind == ast.NK.Call && n.sem == ast.Sem.CallMethod && !nilS(n.sym) && n.sym.recvPtr && !nilN(n.a)) {
+        mem := n.a.kind == ast.NK.Inst ? n.a.a : n.a;
+        if (!nilN(mem) && mem.kind == ast.NK.Member && !nilN(mem.a) && !nilT(mem.a.ty) && Underlying(paramBound(mem.a.ty)).kind != ast.TK.Ptr) {
+            if (rs := localStackRoot(mem.a); !nilS(rs)) st.addrLocals[rs.id] = rs;
+        }
     }
     checkAwaitExpr(c, st, n.a);
     checkAwaitExpr(c, st, n.b);
@@ -171,13 +240,11 @@ func checkAwaitExpr(c *Checker, st *awaitSafety, n *ast.Node) {
     }
 }
 
-func checkAwaitBlock(c *Checker, st *awaitSafety, blk *ast.Node) {
-    if (nilN(blk)) return;
-    if (blk.kind != ast.NK.Block) { checkAwaitStmt(c, st, blk); return; }
+func checkAwaitStmtList(c *Checker, st *awaitSafety, list []*ast.Node) {
     savedAddr := copySymMap(st.addrLocals);
     savedBuf := copySymMap(st.stackBufs);
     declared := make(map[int]bool);
-    for (_, s := range blk.list) {
+    for (_, s := range list) {
         if (s.kind == ast.NK.VarDecl) {
             for (_, id := range s.list) {
                 if (!nilS(id.sym)) declared[id.sym.id] = true;
@@ -185,8 +252,6 @@ func checkAwaitBlock(c *Checker, st *awaitSafety, blk *ast.Node) {
         }
         checkAwaitStmt(c, st, s);
     }
-    // Remove symbols declared inside this block from live maps, but keep
-    // outer-scope symbols whose addresses were taken inside this block.
     for (id, _ := range declared) {
         delete(st.addrLocals, id);
         delete(st.stackBufs, id);
@@ -199,6 +264,12 @@ func checkAwaitBlock(c *Checker, st *awaitSafety, blk *ast.Node) {
     }
 }
 
+func checkAwaitBlock(c *Checker, st *awaitSafety, blk *ast.Node) {
+    if (nilN(blk)) return;
+    if (blk.kind != ast.NK.Block) { checkAwaitStmt(c, st, blk); return; }
+    checkAwaitStmtList(c, st, blk.list);
+}
+
 func checkAwaitStmt(c *Checker, st *awaitSafety, s *ast.Node) {
     if (nilN(s)) return;
     switch (s.kind) {
@@ -207,11 +278,8 @@ func checkAwaitStmt(c *Checker, st *awaitSafety, s *ast.Node) {
     case ast.NK.VarDecl:
         for (_, v := range s.list2) checkAwaitExpr(c, st, v);
         for (_, id := range s.list) {
-            if (!nilS(id.sym) && !nilT(id.sym.ty)) {
-                u := Underlying(id.sym.ty);
-                if (u.kind == ast.TK.Buffer && (u.len > 0 || u.len == -1)) {
-                    st.stackBufs[id.sym.id] = id.sym;
-                }
+            if (!nilS(id.sym) && !nilT(id.sym.ty) && typeHasStackBuf(c, id.sym.ty)) {
+                st.stackBufs[id.sym.id] = id.sym;
             }
         }
     case ast.NK.ExprStmt:
@@ -256,7 +324,7 @@ func checkAwaitStmt(c *Checker, st *awaitSafety, s *ast.Node) {
         for (p := 0; p < passes; p++) {
             checkAwaitExpr(c, st, s.b);
             checkAwaitBlock(c, st, s.d);
-            checkAwaitStmt(c, st, s.c);
+            checkAwaitExpr(c, st, s.c);
         }
         if (!nilN(s.a) && s.a.kind == ast.NK.VarDecl) {
             for (_, id := range s.a.list) {
@@ -275,22 +343,47 @@ func checkAwaitStmt(c *Checker, st *awaitSafety, s *ast.Node) {
             checkAwaitBlock(c, st, s.d);
         }
     case ast.NK.Switch, ast.NK.TypeSwitch:
+        savedAddr := copySymMap(st.addrLocals);
+        savedBuf := copySymMap(st.stackBufs);
         checkAwaitStmt(c, st, s.a);
         checkAwaitExpr(c, st, s.b);
         baseAddr := copySymMap(st.addrLocals);
         baseBuf := copySymMap(st.stackBufs);
         outAddr := copySymMap(baseAddr);
         outBuf := copySymMap(baseBuf);
+        fellAddr := make(map[int]*ast.Symbol);
+        fellBuf := make(map[int]*ast.Symbol);
+        prevFell := false;
         for (_, cl := range s.list) {
             st.addrLocals = copySymMap(baseAddr);
             st.stackBufs = copySymMap(baseBuf);
+            if (prevFell) {
+                for (id, sym := range fellAddr) st.addrLocals[id] = sym;
+                for (id, sym := range fellBuf) st.stackBufs[id] = sym;
+            }
             for (_, ce := range cl.list) checkAwaitExpr(c, st, ce);
-            for (_, cs := range cl.list2) checkAwaitStmt(c, st, cs);
-            for (id, sym := range st.addrLocals) outAddr[id] = sym;
-            for (id, sym := range st.stackBufs) outBuf[id] = sym;
+            checkAwaitStmtList(c, st, cl.list2);
+            prevFell = len(cl.list2) > 0 && cl.list2[len(cl.list2) - 1].kind == ast.NK.Fallthrough;
+            if (prevFell) {
+                fellAddr = copySymMap(st.addrLocals);
+                fellBuf = copySymMap(st.stackBufs);
+            } else {
+                for (id, sym := range st.addrLocals) outAddr[id] = sym;
+                for (id, sym := range st.stackBufs) outBuf[id] = sym;
+            }
         }
         st.addrLocals = outAddr;
         st.stackBufs = outBuf;
+        if (!nilN(s.a) && s.a.kind == ast.NK.VarDecl) {
+            for (_, id := range s.a.list) {
+                if (!nilS(id.sym)) {
+                    delete(st.addrLocals, id.sym.id);
+                    delete(st.stackBufs, id.sym.id);
+                }
+            }
+        }
+        for (id, sym := range savedAddr) st.addrLocals[id] = sym;
+        for (id, sym := range savedBuf) st.stackBufs[id] = sym;
     case ast.NK.Match:
         checkAwaitExpr(c, st, s.a);
         baseAddr := copySymMap(st.addrLocals);
