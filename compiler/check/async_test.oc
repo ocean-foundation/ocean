@@ -321,4 +321,133 @@ func TestCrossAwaitSafety(t *testing.T) {
         "async func step() {}\n" +
         "async func bad() { x := 1; p := zero(*int); for (i := 0; i < 2; p = &x) { step().await(); } _ = p; }\n",
         "cannot hold address of local 'x' across .await()");
+
+    // ForRange, TypeSwitch, and Match bindings must not leak after their scope.
+    expectCheckOK(t,
+        "package p;\n" +
+        "async func step() {}\n" +
+        "async func ok(xs []int) { for (_, v := range xs) { p := &v; _ = *p; } step().await(); }\n");
+    expectCheckOK(t,
+        "package p;\n" +
+        "async func step() {}\n" +
+        "async func ok(x any) { switch (v := x.(type)) { case int: p := &v; _ = *p; } step().await(); }\n");
+    expectCheckOK(t,
+        "package p;\n" +
+        "async func step() {}\n" +
+        "async func ok(o Optional<int>) { match (o) { .value(v) => { p := &v; _ = *p; } .none => {} } step().await(); }\n");
+}
+
+@test
+func TestAsyncMoveOnlyExtractionAndLoops(t *testing.T) {
+    // Boxing move-only values into copyable `any` is rejected.
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func bad() { a: any = f(); _ = a; }\n",
+        "");
+
+    // Type assertion on move-only union interface consumes the source.
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func bad() { u: interface { Future<int> | int } = f(); v, ok := u.(Future<int>); _ = v; _ = ok; _ = u; }\n",
+        "use of moved value 'u'");
+
+    // Ternary branches: untyped composite literal + move-only, null + Optional<Future<int>>, and dead-branch preservation.
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func bad(c bool) { xs := []Future<int>{f()}; r := c ? {} : xs; _ = r; _ = xs; }\n",
+        "use of moved value 'xs'");
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func bad(c bool) { o: Optional<Future<int>> = f(); r := c ? null : o; _ = r; _ = o; }\n",
+        "use of moved value 'o'");
+    expectCheckOK(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func ok() { a := f(); b := f(); r := true ? a : b; _ = r.await(); _ = b.await(); }\n");
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func bad(c bool) { xs := []Future<int>{f()}; r := c ? xs : {}; _ = r; _ = xs; }\n",
+        "use of moved value 'xs'");
+
+    // Comma-ok indexing cannot move out of move-only collections.
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func bad() { xs := []Future<int>{f()}; v, ok := xs[0]; _ = v; _ = ok; }\n",
+        "cannot move out of indexed element");
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func bad() { m := make(map[string]Future<int>); v, ok := m[\"k\"]; _ = v; _ = ok; }\n",
+        "cannot move out of indexed element");
+
+    // Enum variant extraction consumes enum when payload is move-only, and rejects pointer deref.
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "enum E { a(Future<int>), b(int) }\n" +
+        "func bad() { e := E.a(f()); x := e.a(); _ = x; _ = e; }\n",
+        "use of moved value 'e'");
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "enum E { a(Future<int>), b(int) }\n" +
+        "func bad() { e := E.a(f()); p := &e; _ = p.a(); }\n",
+        "cannot move out of dereferenced pointer");
+
+    // try on Optional/Result with move-only payload consumes the scrutinee.
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func bad() { o: Optional<Future<int>> = f(); x := try o; _ = x; _ = o; }\n",
+        "use of moved value 'o'");
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func bad() Result<int, string> { r: Result<Future<int>, string> = .ok(f()); x := try r; _ = x; _ = r; return .ok(0); }\n",
+        "use of moved value 'r'");
+
+    // match statement and expression consume enum scrutinee when binding a move-only payload.
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func bad() { o: Optional<Future<int>> = f(); match (o) { .value(x) => { _ = x.await(); } .none => {} } _ = o; }\n",
+        "use of moved value 'o'");
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func bad() { o: Optional<Future<int>> = f(); v := match (o) { .value(x) => x.await(), .none => 0 }; _ = v; _ = o; }\n",
+        "use of moved value 'o'");
+    expectCheckOK(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func ok() { o: Optional<Future<int>> = f(); match (o) { .value(_) => {} .none => {} } _ = o; }\n");
+
+    // typeSwitch consumes subject when binding a variable.
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func bad() { u: interface { Future<int> | int } = f(); switch (v := u.(type)) { case Future<int>: _ = v.await(); default: {} } _ = u; }\n",
+        "use of moved value 'u'");
+    expectCheckOK(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func ok() { u: interface { Future<int> | int } = f(); switch (u.(type)) { case Future<int>: {} default: {} } _ = u; }\n");
+
+    // Loop condition moving a Future is caught on the back-edge.
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func bad() { a := f(); for (a.await() > 0) {} }\n",
+        "use of moved value 'a'");
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func bad() { a := f(); for (; defer a.await() > 0; ) {} }\n",
+        "use of moved value 'a'");
 }
