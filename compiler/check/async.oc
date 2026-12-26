@@ -196,6 +196,14 @@ func compositeFieldInit(c *Checker, n *ast.Node, fieldName string) (*ast.Node, b
         return zero(*ast.Node), true;
     case ast.NK.Comma:
         if (len(n.list) > 0) return compositeFieldInit(c, n.list[len(n.list) - 1], fieldName);
+    case ast.NK.Cast:
+        return compositeFieldInit(c, n.a, fieldName);
+    case ast.NK.Assign:
+        if (n.op == scanner.Kind.Assign) return compositeFieldInit(c, n.b, fieldName);
+    case ast.NK.Member:
+        if (n.sem == ast.Sem.Field || n.sem == ast.Sem.EnumRecordField) {
+            if (inner, ok := compositeFieldInit(c, n.a, n.name); ok) return compositeFieldInit(c, inner, fieldName);
+        }
     }
     return zero(*ast.Node), false;
 }
@@ -256,7 +264,8 @@ func borrowsMoveOnlyBuf(c *Checker, n *ast.Node, dst *ast.Type) bool {
         if ((n.sem == ast.Sem.Field || n.sem == ast.Sem.EnumRecordField) && typeCanHoldBorrow(n.ty)) {
             if (fi, isComp := compositeFieldInit(c, n.a, n.name); isComp) return mayBorrowMoveOnlyBuf(c, fi);
             if (!nilN(n.a) && (n.a.kind == ast.NK.Ternary || n.a.kind == ast.NK.MatchExpr)) return fieldBorrowInBranches(c, n.a, n.name);
-            return false;
+            if (!nilN(n.a) && !nilT(n.a.ty) && Underlying(paramBound(n.a.ty)).kind == ast.TK.Ptr) return false;
+            return mayBorrowMoveOnlyBuf(c, n.a);
         }
     case ast.NK.Slice:
         return mayBorrowMoveOnlyBuf(c, n.a);
@@ -334,7 +343,8 @@ func mayBorrowMoveOnlyBuf(c *Checker, n *ast.Node) bool {
         if ((n.sem == ast.Sem.Field || n.sem == ast.Sem.EnumRecordField) && typeCanHoldBorrow(n.ty)) {
             if (fi, isComp := compositeFieldInit(c, n.a, n.name); isComp) return mayBorrowMoveOnlyBuf(c, fi);
             if (!nilN(n.a) && (n.a.kind == ast.NK.Ternary || n.a.kind == ast.NK.MatchExpr)) return fieldBorrowInBranches(c, n.a, n.name);
-            return false;
+            if (!nilN(n.a) && !nilT(n.a.ty) && Underlying(paramBound(n.a.ty)).kind == ast.TK.Ptr) return false;
+            return mayBorrowMoveOnlyBuf(c, n.a);
         }
     case ast.NK.Slice:
         return mayBorrowMoveOnlyBuf(c, n.a);
@@ -400,6 +410,10 @@ func borrowsFreeableOrMoveOnly(c *Checker, n *ast.Node) bool {
         if (n.op == scanner.Kind.Amp) return true;
     case ast.NK.Cast:
         return borrowsFreeableOrMoveOnly(c, n.a);
+    case ast.NK.Try, ast.NK.Assert:
+        return borrowsFreeableOrMoveOnly(c, n.a);
+    case ast.NK.Assign:
+        if (n.op == scanner.Kind.Assign) return borrowsFreeableOrMoveOnly(c, n.b);
     case ast.NK.Comma:
         if (len(n.list) > 0) return borrowsFreeableOrMoveOnly(c, n.list[len(n.list) - 1]);
     case ast.NK.Ternary:
@@ -845,6 +859,7 @@ func collectExprHeldAddrs(st *awaitSafety, n *ast.Node, out *map[int]*ast.Symbol
     case ast.NK.Unary:
         if (n.op == scanner.Kind.Amp) {
             if (rs := localStackRoot(n.a); !nilS(rs)) (*out)[rs.id] = rs;
+            else collectExprHeldAddrs(st, n.a, out);
             return;
         }
         collectExprHeldAddrs(st, n.a, out);
@@ -889,6 +904,9 @@ func collectExprHeldAddrs(st *awaitSafety, n *ast.Node, out *map[int]*ast.Symbol
     case ast.NK.Call:
         if (n.sem == ast.Sem.CallEnum) {
             for (_, a := range n.list) collectExprHeldAddrs(st, a, out);
+        } else if (n.sem == ast.Sem.CallEnumExtract && !nilN(n.a)) {
+            mem := n.a.kind == ast.NK.Inst ? n.a.a : n.a;
+            if (!nilN(mem) && mem.kind == ast.NK.Member) collectExprHeldAddrs(st, mem.a, out);
         }
         return;
     }
@@ -913,6 +931,13 @@ func setHolderAddrs(st *awaitSafety, sym *ast.Symbol, held map[int]*ast.Symbol) 
     else delete(st.addrHolders, sym.id);
 }
 
+func promoteHeldAddrs(st *awaitSafety, n *ast.Node) {
+    if (nilN(n) || len(st.addrHolders) == 0) return;
+    held := make(map[int]*ast.Symbol);
+    collectExprHeldAddrs(st, n, &held);
+    for (id, sym := range held) st.addrLocals[id] = sym;
+}
+
 func trackTempStackBuf(c *Checker, st *awaitSafety, x *ast.Node, temps *[]int) {
     if (nilN(x) || nilT(x.ty) || !typeHasStackBuf(c, x.ty)) return;
     if (rs := localStackRoot(x); !nilS(rs)) {
@@ -929,7 +954,17 @@ func trackTempStackBuf(c *Checker, st *awaitSafety, x *ast.Node, temps *[]int) {
 }
 
 func checkAwaitExpr(c *Checker, st *awaitSafety, n *ast.Node) {
-    if (nilN(n) || n.kind == ast.NK.FuncLit) return;
+    if (nilN(n)) return;
+    if (n.kind == ast.NK.FuncLit) {
+        for (_, sym := range n.syms) {
+            if (!nilS(sym)) {
+                if (held, ok := st.addrHolders[sym.id]; ok) {
+                    for (id, s := range held) st.addrLocals[id] = s;
+                }
+            }
+        }
+        return;
+    }
     if (n.kind == ast.NK.MatchExpr) {
         checkAwaitMatch(c, st, n, true);
         return;
@@ -1015,6 +1050,10 @@ func checkAwaitExpr(c *Checker, st *awaitSafety, n *ast.Node) {
         } else {
             for (_, x := range n.list) checkAwaitExpr(c, st, x);
         }
+        if (n.sem != ast.Sem.CallEnum && n.sem != ast.Sem.CallAwait && n.sem != ast.Sem.CallEnumExtract) {
+            if (!nilN(mem) && mem.kind == ast.NK.Member) promoteHeldAddrs(st, mem.a);
+            for (_, x := range n.list) promoteHeldAddrs(st, x);
+        }
         return;
     }
     if (n.kind == ast.NK.Composite) {
@@ -1068,27 +1107,40 @@ func checkAwaitExpr(c *Checker, st *awaitSafety, n *ast.Node) {
         setHolderAddrs(st, n.a.sym, held);
         return;
     }
-    if (n.kind == ast.NK.Assign && nodeHasAwait(n)) {
-        tempBufIds := make([]int);
-        checkAwaitLPath(c, st, n.a, &tempBufIds);
-        checkAwaitExpr(c, st, n.b);
-        for (_, tid := range tempBufIds) delete(st.stackBufs, tid);
+    if (n.kind == ast.NK.Assign) {
+        if (nodeHasAwait(n)) {
+            tempBufIds := make([]int);
+            checkAwaitLPath(c, st, n.a, &tempBufIds);
+            checkAwaitExpr(c, st, n.b);
+            for (_, tid := range tempBufIds) delete(st.stackBufs, tid);
+        } else {
+            checkAwaitExpr(c, st, n.a);
+            checkAwaitExpr(c, st, n.b);
+        }
+        if (nilN(n.a) || n.a.kind != ast.NK.Blank) promoteHeldAddrs(st, n.b);
         return;
     }
     if (n.kind == ast.NK.MultiAssign) {
         tempBufIds := make([]int);
         helds := make([]map[int]*ast.Symbol);
         hasAw := nodeHasAwait(n);
-        for (_, x := range n.list2) {
-            if (len(n.list) == len(n.list2)) helds.append(evalHeldExpr(c, st, x));
-            else checkAwaitExpr(c, st, x);
+        sameCount := len(n.list) == len(n.list2);
+        for (i, x := range n.list2) {
+            isLocalDst := sameCount && !nilN(n.list[i]) && n.list[i].kind == ast.NK.Ident && n.list[i].sem == ast.Sem.LocalVar && !nilS(n.list[i].sym);
+            if (isLocalDst) {
+                helds.append(evalHeldExpr(c, st, x));
+            } else {
+                checkAwaitExpr(c, st, x);
+                helds.append(make(map[int]*ast.Symbol));
+                if (!sameCount || nilN(n.list[i]) || n.list[i].kind != ast.NK.Blank) promoteHeldAddrs(st, x);
+            }
             if (hasAw) trackTempStackBuf(c, st, x, &tempBufIds);
         }
         for (_, x := range n.list) {
             if (hasAw) checkAwaitLPath(c, st, x, &tempBufIds);
             else checkAwaitExpr(c, st, x);
         }
-        if (len(n.list) == len(n.list2)) {
+        if (sameCount) {
             for (i, t := range n.list) {
                 if (!nilN(t) && t.kind == ast.NK.Ident && t.sem == ast.Sem.LocalVar && !nilS(t.sym)) {
                     setHolderAddrs(st, t.sym, helds[i]);
@@ -1348,10 +1400,13 @@ func checkAwaitStmt(c *Checker, st *awaitSafety, s *ast.Node) {
         savedHolders := copyHolderMap(st.addrHolders);
         savedBuf := copySymMap(st.stackBufs);
         checkAwaitExpr(c, st, s.a);
+        iterHeld := make(map[int]*ast.Symbol);
+        collectExprHeldAddrs(st, s.a, &iterHeld);
         tempBufIds := make([]int);
         trackTempStackBuf(c, st, s.a, &tempBufIds);
         for (_, id := range s.list) {
             if (!nilS(id.sym) && !nilT(id.sym.ty) && typeHasStackBuf(c, id.sym.ty)) st.stackBufs[id.sym.id] = id.sym;
+            if (!nilS(id.sym) && len(iterHeld) > 0) setHolderAddrs(st, id.sym, copySymMap(iterHeld));
         }
         afterHeaderAddr := copySymMap(st.addrLocals);
         afterHeaderHolders := copyHolderMap(st.addrHolders);
@@ -1383,6 +1438,8 @@ func checkAwaitStmt(c *Checker, st *awaitSafety, s *ast.Node) {
         savedBuf := copySymMap(st.stackBufs);
         checkAwaitStmt(c, st, s.a);
         checkAwaitExpr(c, st, s.b);
+        tsHeld := make(map[int]*ast.Symbol);
+        if (s.kind == ast.NK.TypeSwitch) collectExprHeldAddrs(st, s.b, &tsHeld);
         baseAddr := copySymMap(st.addrLocals);
         baseHolders := copyHolderMap(st.addrHolders);
         baseBuf := copySymMap(st.stackBufs);
@@ -1438,6 +1495,9 @@ func checkAwaitStmt(c *Checker, st *awaitSafety, s *ast.Node) {
             if (s.kind == ast.NK.TypeSwitch && !nilS(cl.sym) && !nilT(cl.sym.ty) && typeHasStackBuf(c, cl.sym.ty)) {
                 st.stackBufs[cl.sym.id] = cl.sym;
             }
+            if (s.kind == ast.NK.TypeSwitch && !nilS(cl.sym) && len(tsHeld) > 0) {
+                setHolderAddrs(st, cl.sym, copySymMap(tsHeld));
+            }
             checkAwaitStmtList(c, st, cl.list2);
             if (s.kind == ast.NK.TypeSwitch && !nilS(cl.sym)) {
                 delete(st.addrLocals, cl.sym.id);
@@ -1482,6 +1542,8 @@ func checkAwaitStmt(c *Checker, st *awaitSafety, s *ast.Node) {
 
 func checkAwaitMatch(c *Checker, st *awaitSafety, s *ast.Node, isExpr bool) {
     checkAwaitExpr(c, st, s.a);
+    scrutHeld := make(map[int]*ast.Symbol);
+    collectExprHeldAddrs(st, s.a, &scrutHeld);
     baseAddr := copySymMap(st.addrLocals);
     baseHolders := copyHolderMap(st.addrHolders);
     baseBuf := copySymMap(st.stackBufs);
@@ -1505,6 +1567,7 @@ func checkAwaitMatch(c *Checker, st *awaitSafety, s *ast.Node, isExpr bool) {
         }
         for (_, sym := range armSyms) {
             if (!nilT(sym.ty) && typeHasStackBuf(c, sym.ty)) st.stackBufs[sym.id] = sym;
+            if (len(scrutHeld) > 0) setHolderAddrs(st, sym, copySymMap(scrutHeld));
         }
         if (isExpr) checkAwaitExpr(c, st, arm.b);
         else checkAwaitBlock(c, st, arm.b);
