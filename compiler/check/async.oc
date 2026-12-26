@@ -185,6 +185,7 @@ func compositeFieldInit(c *Checker, n *ast.Node, fieldName string) (*ast.Node, b
     if (nilN(n)) return zero(*ast.Node), false;
     switch (n.kind) {
     case ast.NK.Composite:
+        if (!nilT(n.ty) && IsUnion(n.ty)) return zero(*ast.Node), false;
         fields := !nilT(n.ty) && Underlying(n.ty).kind == ast.TK.Struct ? c.FieldsOf(Underlying(n.ty)) : make([]*ast.FieldInfo);
         for (_, e := range n.list) {
             if (!nilN(e.a) && e.a.kind == ast.NK.Ident) {
@@ -938,6 +939,14 @@ func setHolderAddrs(st *awaitSafety, sym *ast.Symbol, held map[int]*ast.Symbol) 
     else delete(st.addrHolders, sym.id);
 }
 
+func deleteLocalFromSafety(st *awaitSafety, id int) {
+    delete(st.addrLocals, id);
+    delete(st.addrHolders, id);
+    delete(st.breakHolders, id);
+    delete(st.contHolders, id);
+    delete(st.stackBufs, id);
+}
+
 func promoteHeldAddrs(st *awaitSafety, n *ast.Node) {
     if (nilN(n) || len(st.addrHolders) == 0) return;
     held := make(map[int]*ast.Symbol);
@@ -1006,11 +1015,7 @@ func checkAwaitExpr(c *Checker, st *awaitSafety, n *ast.Node) {
                 st.stackBufs[n.c.sym.id] = n.c.sym;
             }
             checkAwaitBlock(c, st, n.b);
-            if (!nilN(n.c) && !nilS(n.c.sym)) {
-                delete(st.addrLocals, n.c.sym.id);
-                delete(st.addrHolders, n.c.sym.id);
-                delete(st.stackBufs, n.c.sym.id);
-            }
+            if (!nilN(n.c) && !nilS(n.c.sym)) deleteLocalFromSafety(st, n.c.sym.id);
             if (strictlyTerminates(c, n.b)) {
                 st.addrLocals = savedAddr;
                 st.addrHolders = savedHolders;
@@ -1033,6 +1038,7 @@ func checkAwaitExpr(c *Checker, st *awaitSafety, n *ast.Node) {
             checkAwaitExpr(c, st, n.a.a);
             checkAwaitExpr(c, st, n.b);
         }
+        promoteHeldAddrs(st, n.b);
         return;
     }
     if (n.kind == ast.NK.Call) {
@@ -1129,13 +1135,21 @@ func checkAwaitExpr(c *Checker, st *awaitSafety, n *ast.Node) {
     }
     if (n.kind == ast.NK.MultiAssign) {
         tempBufIds := make([]int);
+        tempHolderIds := make([]int);
         helds := make([]map[int]*ast.Symbol);
         hasAw := nodeHasAwait(n);
         sameCount := len(n.list) == len(n.list2);
         for (i, x := range n.list2) {
             isLocalDst := sameCount && !nilN(n.list[i]) && n.list[i].kind == ast.NK.Ident && n.list[i].sem == ast.Sem.LocalVar && !nilS(n.list[i].sym);
             if (isLocalDst) {
-                helds.append(evalHeldExpr(c, st, x));
+                h := evalHeldExpr(c, st, x);
+                helds.append(h);
+                if (hasAw && len(h) > 0) {
+                    tid := -(x -> int);
+                    if (tid >= 0) tid = -1;
+                    st.addrHolders[tid] = h;
+                    tempHolderIds.append(tid);
+                }
             } else {
                 checkAwaitExpr(c, st, x);
                 helds.append(make(map[int]*ast.Symbol));
@@ -1147,6 +1161,7 @@ func checkAwaitExpr(c *Checker, st *awaitSafety, n *ast.Node) {
             if (hasAw) checkAwaitLPath(c, st, x, &tempBufIds);
             else checkAwaitExpr(c, st, x);
         }
+        for (_, tid := range tempHolderIds) delete(st.addrHolders, tid);
         if (sameCount) {
             for (i, t := range n.list) {
                 if (!nilN(t) && t.kind == ast.NK.Ident && t.sem == ast.Sem.LocalVar && !nilS(t.sym)) {
@@ -1230,13 +1245,7 @@ func checkAwaitStmtList(c *Checker, st *awaitSafety, list []*ast.Node) {
         }
         checkAwaitStmt(c, st, s);
     }
-    for (id, _ := range declared) {
-        delete(st.addrLocals, id);
-        delete(st.addrHolders, id);
-        delete(st.breakHolders, id);
-        delete(st.contHolders, id);
-        delete(st.stackBufs, id);
-    }
+    for (id, _ := range declared) deleteLocalFromSafety(st, id);
     pruneNewBufLits(st, savedBuf);
     for (id, s := range savedAddr) {
         if (_, isLocal := declared[id]; !isLocal) st.addrLocals[id] = s;
@@ -1263,15 +1272,30 @@ func checkAwaitStmt(c *Checker, st *awaitSafety, s *ast.Node) {
     case ast.NK.VarDecl:
         checkAwaitExpr(c, st, s.a);
         tempBufIds := make([]int);
+        tempHolderIds := make([]int);
         helds := make([]map[int]*ast.Symbol);
         sameCount := len(s.list) == len(s.list2);
         multiHeld := make(map[int]*ast.Symbol);
+        hasAw := nodeHasAwait(s);
         for (_, v := range s.list2) {
-            if (sameCount) helds.append(evalHeldExpr(c, st, v));
-            else if (len(s.list2) == 1) multiHeld = evalHeldExpr(c, st, v);
-            else { checkAwaitExpr(c, st, v); promoteHeldAddrs(st, v); }
+            if (sameCount) {
+                h := evalHeldExpr(c, st, v);
+                helds.append(h);
+                if (hasAw && len(h) > 0) {
+                    tid := -(v -> int);
+                    if (tid >= 0) tid = -1;
+                    st.addrHolders[tid] = h;
+                    tempHolderIds.append(tid);
+                }
+            } else if (len(s.list2) == 1) {
+                multiHeld = evalHeldExpr(c, st, v);
+            } else {
+                checkAwaitExpr(c, st, v);
+                promoteHeldAddrs(st, v);
+            }
             trackTempStackBuf(c, st, v, &tempBufIds);
         }
+        for (_, tid := range tempHolderIds) delete(st.addrHolders, tid);
         for (_, tid := range tempBufIds) delete(st.stackBufs, tid);
         for (i, id := range s.list) {
             if (!nilS(id.sym) && !nilT(id.sym.ty) && typeHasStackBuf(c, id.sym.ty)) {
@@ -1318,13 +1342,7 @@ func checkAwaitStmt(c *Checker, st *awaitSafety, s *ast.Node) {
         st.addrHolders = copyHolderMap(afterCondHolders);
         st.stackBufs = copySymMap(afterCondBuf);
         if (s.flag3 && !nilN(s.a) && s.a.kind == ast.NK.VarDecl) {
-            for (_, id := range s.a.list) {
-                if (!nilS(id.sym)) {
-                    delete(st.addrLocals, id.sym.id);
-                    delete(st.addrHolders, id.sym.id);
-                    delete(st.stackBufs, id.sym.id);
-                }
-            }
+            for (_, id := range s.a.list) { if (!nilS(id.sym)) deleteLocalFromSafety(st, id.sym.id); }
         }
         checkAwaitBlock(c, st, s.d);
         thenTerm := strictlyTerminates(c, s.c);
@@ -1343,13 +1361,7 @@ func checkAwaitStmt(c *Checker, st *awaitSafety, s *ast.Node) {
             for (id, sym := range thenBuf) st.stackBufs[id] = sym;
         }
         if (!nilN(s.a) && s.a.kind == ast.NK.VarDecl) {
-            for (_, id := range s.a.list) {
-                if (!nilS(id.sym)) {
-                    delete(st.addrLocals, id.sym.id);
-                    delete(st.addrHolders, id.sym.id);
-                    delete(st.stackBufs, id.sym.id);
-                }
-            }
+            for (_, id := range s.a.list) { if (!nilS(id.sym)) deleteLocalFromSafety(st, id.sym.id); }
         }
         pruneNewBufLits(st, savedBuf);
         for (id, sym := range savedAddr) st.addrLocals[id] = sym;
@@ -1418,13 +1430,7 @@ func checkAwaitStmt(c *Checker, st *awaitSafety, s *ast.Node) {
         st.breakHolders = savedBreakH;
         st.contHolders = savedContH;
         if (!nilN(s.a) && s.a.kind == ast.NK.VarDecl) {
-            for (_, id := range s.a.list) {
-                if (!nilS(id.sym)) {
-                    delete(st.addrLocals, id.sym.id);
-                    delete(st.addrHolders, id.sym.id);
-                    delete(st.stackBufs, id.sym.id);
-                }
-            }
+            for (_, id := range s.a.list) { if (!nilS(id.sym)) deleteLocalFromSafety(st, id.sym.id); }
         }
         pruneNewBufLits(st, savedBuf);
         for (id, sym := range savedAddr) st.addrLocals[id] = sym;
@@ -1461,17 +1467,12 @@ func checkAwaitStmt(c *Checker, st *awaitSafety, s *ast.Node) {
         } else {
             mergeHolderMap(&st.addrHolders, savedHolders);
         }
+        mergeHolderMap(&st.addrHolders, st.contHolders);
         mergeHolderMap(&st.addrHolders, st.breakHolders);
         st.breakHolders = savedBreakH;
         st.contHolders = savedContH;
         for (_, tid := range tempBufIds) delete(st.stackBufs, tid);
-        for (_, id := range s.list) {
-            if (!nilS(id.sym)) {
-                delete(st.addrLocals, id.sym.id);
-                delete(st.addrHolders, id.sym.id);
-                delete(st.stackBufs, id.sym.id);
-            }
-        }
+        for (_, id := range s.list) { if (!nilS(id.sym)) deleteLocalFromSafety(st, id.sym.id); }
         pruneNewBufLits(st, savedBuf);
         for (id, sym := range savedAddr) st.addrLocals[id] = sym;
         for (id, sym := range savedBuf) st.stackBufs[id] = sym;
@@ -1543,11 +1544,7 @@ func checkAwaitStmt(c *Checker, st *awaitSafety, s *ast.Node) {
                 setHolderAddrs(st, cl.sym, copySymMap(tsHeld));
             }
             checkAwaitStmtList(c, st, cl.list2);
-            if (s.kind == ast.NK.TypeSwitch && !nilS(cl.sym)) {
-                delete(st.addrLocals, cl.sym.id);
-                delete(st.addrHolders, cl.sym.id);
-                delete(st.stackBufs, cl.sym.id);
-            }
+            if (s.kind == ast.NK.TypeSwitch && !nilS(cl.sym)) deleteLocalFromSafety(st, cl.sym.id);
             prevFell = len(cl.list2) > 0 && cl.list2[len(cl.list2) - 1].kind == ast.NK.Fallthrough;
             if (prevFell) {
                 fellAddr = copySymMap(st.addrLocals);
@@ -1570,13 +1567,7 @@ func checkAwaitStmt(c *Checker, st *awaitSafety, s *ast.Node) {
         st.breakHolders = savedBreakH;
         st.stackBufs = outBuf;
         if (!nilN(s.a) && s.a.kind == ast.NK.VarDecl) {
-            for (_, id := range s.a.list) {
-                if (!nilS(id.sym)) {
-                    delete(st.addrLocals, id.sym.id);
-                    delete(st.addrHolders, id.sym.id);
-                    delete(st.stackBufs, id.sym.id);
-                }
-            }
+            for (_, id := range s.a.list) { if (!nilS(id.sym)) deleteLocalFromSafety(st, id.sym.id); }
         }
         pruneNewBufLits(st, savedBuf);
         for (id, sym := range savedAddr) st.addrLocals[id] = sym;
@@ -1619,11 +1610,7 @@ func checkAwaitMatch(c *Checker, st *awaitSafety, s *ast.Node, isExpr bool) {
         }
         if (isExpr) checkAwaitExpr(c, st, arm.b);
         else checkAwaitBlock(c, st, arm.b);
-        for (_, sym := range armSyms) {
-            delete(st.addrLocals, sym.id);
-            delete(st.addrHolders, sym.id);
-            delete(st.stackBufs, sym.id);
-        }
+        for (_, sym := range armSyms) deleteLocalFromSafety(st, sym.id);
         if (!arm.flag2 && (isExpr || !strictlyTerminates(c, arm.b))) {
             for (id, sym := range st.addrLocals) outAddr[id] = sym;
             mergeHolderMap(&outHolders, st.addrHolders);
