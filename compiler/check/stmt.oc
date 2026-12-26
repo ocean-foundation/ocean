@@ -11,7 +11,13 @@ func checkFunc(c *Checker, d *ast.Node) {
     f := new(FuncCtx);
     f.node = d; f.sym = s; f.level = 1;
     f.freed = make(map[int]bool);
-    f.results = s.ty.results;
+    f.isAsync = s.isAsync;
+    if (s.isAsync && len(s.ty.results) == 1 && s.ty.results[0].kind == ast.TK.Future) {
+        out := s.ty.results[0].elem;
+        f.results = (!nilT(out) && out.kind != ast.TK.Void) ? []*ast.Type{out} : make([]*ast.Type);
+    } else {
+        f.results = s.ty.results;
+    }
     c.fn = f;
     pushed := 0;
     if (!nilS(s.owner)) { withTypeParams(c, s.recvParams); pushed++; }
@@ -37,6 +43,7 @@ func checkFunc(c *Checker, d *ast.Node) {
 
 func funcBody(c *Checker, body *ast.Node, f *FuncCtx) {
     block(c, body);
+    backGotoLabels := make(map[string]*ast.Node);
     for (_, g := range f.gotos) {
         target, ok := f.labels[g.name];
         if (!ok) {
@@ -46,8 +53,40 @@ func funcBody(c *Checker, body *ast.Node, f *FuncCtx) {
             continue;
         }
         g.ref = target;
+        if (f.isAsync && f.hasAwait) err(c, g, "goto is not supported inside async functions containing .await()");
         checkGoto(c, g, target);
+        gj, ok1 := c.jumps[nodeKey(g)];
+        lj, ok2 := c.jumps[nodeKey(target)];
+        if (ok1 && ok2 && len(lj.blocks) > 0) {
+            top := lj.blocks[len(lj.blocks) - 1];
+            k := -1;
+            for (i, b := range gj.blocks) { if (b == top) k = i; }
+            if (k >= 0 && gj.idx[k] >= lj.idx[len(lj.idx) - 1]) backGotoLabels[g.name] = target;
+        }
     }
+    if (len(backGotoLabels) > 0 && freedLabelCount(f.freedAtLabel) > 0) {
+        savedSup := f.suppressFreedErrs;
+        f.suppressFreedErrs = true;
+        f.freedAtLabel = make(map[string]map[int]bool);
+        for (;;) {
+            beforeCnt := freedLabelCount(f.freedAtLabel);
+            f.freed = make(map[int]bool);
+            f.freedAtBreak = make(map[int]map[int]bool);
+            f.freedAtContinue = make(map[int]map[int]bool);
+            f.branchTargets = make([]*ast.Node);
+            checkFreedInStmt(c, body, make(map[int]bool));
+            if (freedLabelCount(f.freedAtLabel) == beforeCnt) break;
+        }
+        f.suppressFreedErrs = savedSup;
+        if (freedLabelCount(f.freedAtLabel) > 0) {
+            f.freed = make(map[int]bool);
+            f.freedAtBreak = make(map[int]map[int]bool);
+            f.freedAtContinue = make(map[int]map[int]bool);
+            f.branchTargets = make([]*ast.Node);
+            checkFreedInStmt(c, body, make(map[int]bool));
+        }
+    }
+    checkCrossAwaitSafety(c, f, body);
     if (len(f.results) > 0 && !terminates(c, body)) {
         at := f.node;
         if (f.node.kind == ast.NK.Func) {
@@ -323,21 +362,25 @@ func checkFreedInExpr(c *Checker, n *ast.Node, prev map[int]bool) {
             if (nilS(s)) continue;
             nowFreed, _ := c.fn.freed[s.id];
             wasFreed, _ := prev[s.id];
-            if (nowFreed && !wasFreed && !c.fn.suppressFreedErrs) err(c, n, "dynamic array has been freed; re-create it before use");
+            if (nowFreed && !wasFreed && !c.fn.suppressFreedErrs) err(c, n, freedErrMsg(c, s));
         }
         return;
     }
     if (n.kind == ast.NK.Ident && n.sem == ast.Sem.LocalVar && !nilS(n.sym)) {
         nowFreed, _ := c.fn.freed[n.sym.id];
         wasFreed, _ := prev[n.sym.id];
-        if (nowFreed && !wasFreed && !c.fn.suppressFreedErrs) err(c, n, "dynamic array has been freed; re-create it before use");
+        if (nowFreed && !wasFreed && !c.fn.suppressFreedErrs) err(c, n, freedErrMsg(c, n.sym));
+        if (n.moved) c.fn.freed[n.sym.id] = true;
         return;
     }
     if (n.kind == ast.NK.Binary && (n.op == scanner.Kind.AndAnd || n.op == scanner.Kind.OrOr)) {
         checkFreedInExpr(c, n.a, prev);
         saved := copyFreed(c.fn.freed);
         checkFreedInExpr(c, n.b, prev);
-        mergeFreed(&c.fn.freed, saved);
+        alwaysRuns := (n.op == scanner.Kind.AndAnd && isTrueLit(n.a)) || (n.op == scanner.Kind.OrOr && isFalseLit(n.a));
+        neverRuns := (n.op == scanner.Kind.AndAnd && isFalseLit(n.a)) || (n.op == scanner.Kind.OrOr && isTrueLit(n.a));
+        if (neverRuns) c.fn.freed = saved;
+        else if (!alwaysRuns) mergeFreed(&c.fn.freed, saved);
         return;
     }
     if (n.kind == ast.NK.Ternary) {
@@ -347,18 +390,37 @@ func checkFreedInExpr(c *Checker, n *ast.Node, prev map[int]bool) {
         yes := copyFreed(c.fn.freed);
         c.fn.freed = saved;
         checkFreedInExpr(c, n.c, prev);
-        mergeFreed(&c.fn.freed, yes);
+        if (isTrueLit(n.a)) c.fn.freed = yes;
+        else if (!isFalseLit(n.a)) mergeFreed(&c.fn.freed, yes);
         return;
     }
     if (n.kind == ast.NK.Assign && n.op == scanner.Kind.Assign && !nilN(n.a) && n.a.kind == ast.NK.Ident) {
         checkFreedInExpr(c, n.b, prev);
-        if (!nilS(n.a.sym)) delete(c.fn.freed, n.a.sym.id);
+        if (!nilS(n.a.sym)) {
+            delete(c.fn.freed, n.a.sym.id);
+            if (n.a.moved) c.fn.freed[n.a.sym.id] = true;
+        }
+        return;
+    }
+    if (n.kind == ast.NK.Assign && n.op != scanner.Kind.Assign && !nilN(n.a) && n.a.kind == ast.NK.Ident && n.a.moved) {
+        n.a.moved = false;
+        checkFreedInExpr(c, n.a, prev);
+        n.a.moved = true;
+        checkFreedInExpr(c, n.b, prev);
+        if (!nilS(n.a.sym)) c.fn.freed[n.a.sym.id] = true;
         return;
     }
     if (n.kind == ast.NK.MultiAssign) {
-        for (_, x := range n.list2) checkFreedInExpr(c, x, prev);
-        for (_, t := range n.list) {
-            if (nilN(t) || t.kind != ast.NK.Ident) checkFreedInExpr(c, t, prev);
+        if (len(n.list2) == 1 && len(n.list) > 1) {
+            for (_, x := range n.list2) checkFreedInExpr(c, x, prev);
+            for (_, t := range n.list) {
+                if (nilN(t) || t.kind != ast.NK.Ident) checkFreedInExpr(c, t, prev);
+            }
+        } else {
+            for (_, t := range n.list) {
+                if (nilN(t) || t.kind != ast.NK.Ident) checkFreedInExpr(c, t, prev);
+            }
+            for (_, x := range n.list2) checkFreedInExpr(c, x, prev);
         }
         for (_, t := range n.list) {
             if (!nilN(t) && t.kind == ast.NK.Ident && !nilS(t.sym)) delete(c.fn.freed, t.sym.id);
@@ -375,7 +437,11 @@ func checkFreedInExpr(c *Checker, n *ast.Node, prev map[int]bool) {
         return;
     }
     if (n.kind == ast.NK.MatchExpr) {
+        mv := movedLocalIdent(n.a);
+        wasMoved := !nilN(mv) && mv.moved;
+        if (wasMoved) mv.moved = false;
         checkFreedInExpr(c, n.a, prev);
+        if (wasMoved) mv.moved = true;
         base := copyFreed(c.fn.freed);
         out := make(map[int]bool);
         for (_, arm := range n.list) {
@@ -384,6 +450,7 @@ func checkFreedInExpr(c *Checker, n *ast.Node, prev map[int]bool) {
             if (!nilN(arm.a)) {
                 for (_, b := range arm.a.list) { if (!nilS(b.sym)) delete(c.fn.freed, b.sym.id); }
             }
+            if (wasMoved && armBindsMoveOnly(c, arm)) c.fn.freed[mv.sym.id] = true;
             checkFreedInExpr(c, arm.b, prev);
             mergeFreed(&out, c.fn.freed);
         }
@@ -393,6 +460,7 @@ func checkFreedInExpr(c *Checker, n *ast.Node, prev map[int]bool) {
     if (n.kind == ast.NK.Try) {
         checkFreedInExpr(c, n.a, prev);
         if (nilN(n.b)) {
+            if (n.ival == 2 || n.ival == 7) checkMovedNamedReturns(c, n, prev);
             mergeFreed(&c.fn.freedAtReturn, c.fn.freed);
         } else {
             saved := copyFreed(c.fn.freed);
@@ -460,6 +528,7 @@ func checkFreedInStmt(c *Checker, n *ast.Node, prev map[int]bool) bool {
         for (_, v := range n.list2) checkFreedInExpr(c, v, prev);
         for (_, id := range n.list) { if (!nilS(id.sym)) delete(c.fn.freed, id.sym.id); }
     case ast.NK.Return:
+        if (len(n.list) == 0) checkMovedNamedReturns(c, n, prev);
         for (_, v := range n.list) checkFreedInExpr(c, v, prev);
         mergeFreed(&c.fn.freedAtReturn, c.fn.freed);
         return true;
@@ -573,6 +642,28 @@ func checkFreedInStmt(c *Checker, n *ast.Node, prev map[int]bool) bool {
             }
             if (!nilN(n.c)) checkFreedInExpr(c, n.c, prev);
             if (n.flag && !nilN(n.b)) checkFreedInExpr(c, n.b, prev);
+            if (!n.flag3) {
+                hasNewGuard := false;
+                hasNewBody := false;
+                for (id, v := range c.fn.freed) {
+                    if (v) {
+                        if (!n.flag && !nilN(n.b)) {
+                            if (was, ok := beforeGuard[id]; !ok || !was) hasNewGuard = true;
+                        }
+                        if (was, ok := afterGuard[id]; !ok || !was) hasNewBody = true;
+                    }
+                }
+                if (hasNewGuard || hasNewBody) {
+                    afterPost := copyFreed(c.fn.freed);
+                    if (hasNewGuard && !n.flag && !nilN(n.b)) checkFreedInExpr(c, n.b, beforeGuard);
+                    if (hasNewBody) {
+                        _ = checkFreedInStmt(c, n.d, afterGuard);
+                        if (!nilN(n.c)) checkFreedInExpr(c, n.c, afterGuard);
+                        if (n.flag && !nilN(n.b)) checkFreedInExpr(c, n.b, beforeGuard);
+                    }
+                    c.fn.freed = afterPost;
+                }
+            }
         }
         c.fn.branchTargets.pop();
         infiniteCond := !n.flag3 && (nilN(n.b) || isTrueLit(n.b));
@@ -667,7 +758,11 @@ func checkFreedInStmt(c *Checker, n *ast.Node, prev map[int]bool) bool {
         if ((hasDef || anyClause >= 0) && !hasBrks && !anyLiveOut) { c.fn.freed = make(map[int]bool); return true; }
         c.fn.freed = out;
     case ast.NK.Match:
+        mv := movedLocalIdent(n.a);
+        wasMoved := !nilN(mv) && mv.moved;
+        if (wasMoved) mv.moved = false;
         checkFreedInExpr(c, n.a, prev);
+        if (wasMoved) mv.moved = true;
         base := copyFreed(c.fn.freed);
         out := make(map[int]bool);
         anyLiveOut := false;
@@ -681,6 +776,7 @@ func checkFreedInStmt(c *Checker, n *ast.Node, prev map[int]bool) bool {
             if (!nilN(arm.a)) {
                 for (_, b := range arm.a.list) { if (!nilS(b.sym)) delete(c.fn.freed, b.sym.id); }
             }
+            if (wasMoved && armBindsMoveOnly(c, arm)) c.fn.freed[mv.sym.id] = true;
             armDead := checkFreedInStmt(c, arm.b, prev) || branchExits(c, arm.b);
             if (!armDead) { mergeFreed(&out, c.fn.freed); anyLiveOut = true; }
         }
@@ -928,6 +1024,28 @@ func stmt(c *Checker, n *ast.Node) {
             c.fn.freed = nextIter;
             if (!nilN(n.c)) valueExpr(c, n.c);
             if (n.flag && !nilN(n.b)) condition(c, n.b);
+            if (!n.flag3) {
+                hasNewGuard := false;
+                hasNewBody := false;
+                for (id, v := range c.fn.freed) {
+                    if (v) {
+                        if (!n.flag && !nilN(n.b)) {
+                            if (was, ok := beforeGuard[id]; !ok || !was) hasNewGuard = true;
+                        }
+                        if (was, ok := afterGuard[id]; !ok || !was) hasNewBody = true;
+                    }
+                }
+                if (hasNewGuard || hasNewBody) {
+                    afterPost := copyFreed(c.fn.freed);
+                    if (hasNewGuard && !n.flag && !nilN(n.b)) checkFreedInExpr(c, n.b, beforeGuard);
+                    if (hasNewBody) {
+                        _ = checkFreedInStmt(c, n.d, afterGuard);
+                        if (!nilN(n.c)) checkFreedInExpr(c, n.c, afterGuard);
+                        if (n.flag && !nilN(n.b)) checkFreedInExpr(c, n.b, beforeGuard);
+                    }
+                    c.fn.freed = afterPost;
+                }
+            }
             if (infiniteCond) c.fn.freed = make(map[int]bool);
             else if (!n.flag) mergeFreed(&c.fn.freed, loopExitFromHeader);
         } else {
@@ -961,6 +1079,7 @@ func stmt(c *Checker, n *ast.Node) {
         c.fn.forwardDepth--;
         n.ival = 1;
     case ast.NK.Defer:
+        if (!nilF(c.fn) && c.fn.isAsync) err(c, n, "defer is not supported inside async functions yet");
         c.fn.hasDefer = true;
         call := n.a;
         previous := c.deferredCall;
@@ -1234,6 +1353,7 @@ func localVar(c *Checker, n *ast.Node) {
         if (t.kind == ast.TK.Null) { err(c, n, "null requires an explicit nullable type"); t = tInvalid; }
         if (t.kind == ast.TK.Void) { err(c, n, "function returns no value"); t = tInvalid; }
         if (t.kind == ast.TK.Tuple) { err(c, n, len(values) == 1 ? "initializer count mismatch" : "multiple-return call must be the only expression in a value list"); t = tInvalid; }
+        consumeMoveOnly(c, v);
         types.append(t);
     }
     for (i, id := range names) {
@@ -1277,15 +1397,36 @@ func forRange(c *Checker, n *ast.Node) {
     else if (u.kind == ast.TK.Buffer && (u.len > 0 || u.len == -1)) vt = u.elem;
     else if (t.kind != ast.TK.Invalid) err(c, n.a, "range requires an array, dynamic array, string, map, or sized buffer");
     n.tyAlt = t;
+    if (n.list[0].kind != ast.NK.Blank && c.IsMoveOnly(kt)) err(c, n.list[0], "cannot copy move-only key in for-range");
     declareLocal(c, n.list[0], kt);
-    if (len(n.list) > 1) declareLocal(c, n.list[1], vt);
+    if (len(n.list) > 1) {
+        if (n.list[1].kind != ast.NK.Blank && c.IsMoveOnly(vt)) err(c, n.list[1], "cannot copy move-only element in for-range");
+        declareLocal(c, n.list[1], vt);
+    }
     c.fn.loopDepth++;
     c.fn.branchTargets.append(n);
     before := copyFreed(c.fn.freed);
     stmtScoped(c, n.d);
-    mergeFreed(&c.fn.freed, before);
+    bodyStops := branchExits(c, n.d);
     conts, hasConts := c.fn.freedAtContinue[nodeKey(n)];
-    if (hasConts) mergeFreed(&c.fn.freed, conts);
+    canRepeat := !bodyStops || hasConts;
+    nextIter := hasConts ? copyFreed(conts) : make(map[int]bool);
+    if (!bodyStops) mergeFreed(&nextIter, c.fn.freed);
+    if (canRepeat) {
+        hasNew := false;
+        for (id, v := range nextIter) {
+            if (v) {
+                if (was, ok := before[id]; !ok || !was) { hasNew = true; break; }
+            }
+        }
+        if (hasNew) {
+            c.fn.freed = copyFreed(nextIter);
+            _ = checkFreedInStmt(c, n.d, before);
+            mergeFreed(&nextIter, c.fn.freed);
+        }
+    }
+    c.fn.freed = copyFreed(before);
+    mergeFreed(&c.fn.freed, nextIter);
     delete(c.fn.freedAtContinue, nodeKey(n));
     breaks, hasBreaks := c.fn.freedAtBreak[nodeKey(n)];
     if (hasBreaks) mergeFreed(&c.fn.freed, breaks);
@@ -1392,6 +1533,7 @@ func typeSwitch(c *Checker, n *ast.Node) {
     span(c, n);
     if (!nilN(n.a)) stmt(c, n.a);
     t := valueExpr(c, n.b);
+    if (n.name != "" && n.name != "_") consumeMoveOnly(c, n.b);
     if (t.kind == ast.TK.Enum) err(c, n, "type-guard switches do not support enums; use match");
     c.fn.switchDepth++;
     c.fn.branchTargets.append(n);
@@ -1431,6 +1573,12 @@ func typeSwitch(c *Checker, n *ast.Node) {
             if (!cl.flag && len(cl.types) == 1 && cl.types[0].kind != ast.TK.Union) bt = cl.types[0];
             if (!cl.flag && len(cl.types) == 1 && cl.types[0].kind == ast.TK.Interface) bt = cl.types[0];
             if (!cl.flag && len(cl.types) == 1 && cl.types[0].kind == ast.TK.Union && len(cl.types[0].terms) == 1) bt = cl.types[0].terms[0];
+            if (c.IsMoveOnly(t) && isMoveOnlyErasureTarget(c, bt)) {
+                err(c, cl, "cannot bind move-only type " + TypeString(t) + " to copyable type " + TypeString(bt) + " in type switch");
+            }
+            if (!c.IsMoveOnly(t) && c.IsMoveOnly(bt)) {
+                err(c, cl, "cannot bind copyable type " + TypeString(t) + " to move-only type " + TypeString(bt) + " in type switch");
+            }
             id := new(ast.Node);
             id.kind = ast.NK.Ident; id.src = n.src; id.line = n.nameLine; id.col = n.nameCol; id.name = n.name;
             declareLocal(c, id, bt);
@@ -1634,6 +1782,20 @@ func checkMatchCoverage(c *Checker, n *ast.Node, t *ast.Type, vs []*ast.VariantI
     return false;
 }
 
+func armBindsMoveOnly(c *Checker, arm *ast.Node) bool {
+    if (!nilN(arm.a)) {
+        for (_, b := range arm.a.list) {
+            if (!nilS(b.sym) && c.IsMoveOnly(b.sym.ty)) return true;
+        }
+    }
+    for (_, pat := range arm.list) {
+        for (_, b := range pat.list) {
+            if (!nilS(b.sym) && c.IsMoveOnly(b.sym.ty)) return true;
+        }
+    }
+    return false;
+}
+
 func matchStmt(c *Checker, n *ast.Node) {
     t := valueExpr(c, n.a);
     if (t.kind == ast.TK.Invalid) return;
@@ -1651,12 +1813,17 @@ func matchStmt(c *Checker, n *ast.Node) {
     matchKey := nodeKey(n);
     armBreaks := make([]map[int]bool);
     armHasBreaks := make([]bool);
+    consumedScrutinee := false;
     for (_, arm := range n.list) {
         push(c);
         c.fn.freed = copyFreed(before);
         delete(c.fn.freedAtBreak, matchKey);
         isDef := checkMatchArmHead(c, arm, t, vs, &seen, &hasDefault);
         if (isDef) defaultArm = arm;
+        if (armBindsMoveOnly(c, arm)) {
+            if (!consumedScrutinee) { consumeMoveOnly(c, n.a); consumedScrutinee = true; }
+            else if (mv := movedLocalIdent(n.a); !nilN(mv)) c.fn.freed[mv.sym.id] = true;
+        }
         stmtScoped(c, arm.b);
         armFreed.append(copyFreed(c.fn.freed));
         ab, hasAb := c.fn.freedAtBreak[matchKey];
@@ -1697,12 +1864,19 @@ func matchExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     after := make(map[int]bool);
     defaultArm := zero(*ast.Node);
     armFreed := make([]map[int]bool);
+    consumedScrutinee := false;
     for (ai, arm := range n.list) {
         push(c);
         if (hasFn) c.fn.freed = copyFreed(before);
         span(c, arm.b);
         isDef := checkMatchArmHead(c, arm, t, vs, &seen, &hasDefault);
         if (isDef) defaultArm = arm;
+        if (armBindsMoveOnly(c, arm)) {
+            if (!consumedScrutinee) { consumeMoveOnly(c, n.a); consumedScrutinee = true; }
+            else if (hasFn) {
+                if (mv := movedLocalIdent(n.a); !nilN(mv)) c.fn.freed[mv.sym.id] = true;
+            }
+        }
         if (hasDest || ai > 0) {
             if (!nilT(resT) && resT.kind != ast.TK.Invalid) {
                 armExp := resT;
@@ -1740,6 +1914,7 @@ func matchExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
                 resT = tInvalid;
             } else {
                 resT = defaultType(c, arm.b, bt);
+                consumeMoveOnly(c, arm.b);
             }
         }
         if (hasFn) armFreed.append(copyFreed(c.fn.freed));
@@ -1764,6 +1939,7 @@ func returnStmt(c *Checker, n *ast.Node) {
     results := c.fn.results;
     if (len(n.list) == 0) {
         if (len(results) > 0 && len(c.fn.named) == 0) err(c, n, "return count mismatch: Expected " + itoa(len(results)) + " return values, but got 0.");
+        checkMovedNamedReturns(c, n, make(map[int]bool));
         for (_, ns := range c.fn.named) {
             if (isUnsizedBufType(ns.ty) && !ast.NilScope(ns.stackBufScope)) { warn(c, n, "returning stack-allocated buffer escapes its enclosing scope"); break; }
         }

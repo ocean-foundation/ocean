@@ -35,6 +35,10 @@ func checkValue(c *Checker, n *ast.Node) bool {
         err(c, n, "bound method values are not supported");
     } else if (n.kind == ast.NK.Member && n.sem == ast.Sem.CallEnumExtract) {
         err(c, n, "enum variant extraction must be called: use ." + n.name + "()");
+    } else if (n.kind == ast.NK.Member && n.sem == ast.Sem.CallAwait) {
+        err(c, n, "await must be called as .await()");
+    } else if (n.kind == ast.NK.Member && n.sem == ast.Sem.CallFuturePoll) {
+        err(c, n, "bound method values are not supported");
     } else if ((n.kind == ast.NK.Member || n.kind == ast.NK.Ident || n.kind == ast.NK.DotVariant) && n.sem == ast.Sem.EnumSelector) {
         err(c, n, enumSelectorErr(c, n));
     } else if (n.sem == ast.Sem.TypeName && (n.kind == ast.NK.Ident || n.kind == ast.NK.Member || n.kind == ast.NK.Inst)) {
@@ -215,6 +219,10 @@ func markCapture(c *Checker, s *ast.Symbol) {
         err(c, c.fn.node, "cannot capture a runtime-sized buffer; capture an unsized view instead");
         return;
     }
+    if (c.IsMoveOnly(s.ty)) {
+        err(c, c.fn.node, "cannot capture move-only variable '" + s.name + "' in a function literal");
+        return;
+    }
     s.captured = true;
     for (f := c.fn; !nilF(f) && f.level > s.depth; f = f.outer) {
         found := false;
@@ -252,7 +260,7 @@ func identExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         markCapture(c, s);
         if (!nilF(c.fn) && !c.assignTarget) {
             freed, _ := c.fn.freed[s.id];
-            if (freed) err(c, n, "dynamic array has been freed; re-create it before use");
+            if (freed) err(c, n, freedErrMsg(c, s));
         }
         return s.ty;
     case ast.SK.Func:
@@ -264,12 +272,13 @@ func identExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
             if (allParamsDefaulted(s.typeParams)) {
                 args, ok := completeTypeArgs(c, n, s.typeParams, make([]*ast.Type));
                 if (!ok || !checkTypeArgConstraints(c, n, s.typeParams, args)) return tInvalid;
+                env := makeEnv(s.typeParams, args);
+                if (!checkMoveOnlyTypeArgs(c, n, s.typeParams, args, env)) return tInvalid;
                 for (_, a := range args) {
                     c.CheckLayoutSize(n, a);
                     checkInstanceBitfields(c, n, a);
                 }
                 n.targs = args;
-                env := makeEnv(s.typeParams, args);
                 recordGenericInst(c, n, s, env);
                 ft := Subst(s.ty, env);
                 if (c.CheckLayoutSize(n, ft)) return tInvalid;
@@ -453,12 +462,13 @@ func memberExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
                     if (allParamsDefaulted(s.typeParams)) {
                         args, ok := completeTypeArgs(c, n, s.typeParams, make([]*ast.Type));
                         if (!ok || !checkTypeArgConstraints(c, n, s.typeParams, args)) return tInvalid;
+                        env := makeEnv(s.typeParams, args);
+                        if (!checkMoveOnlyTypeArgs(c, n, s.typeParams, args, env)) return tInvalid;
                         for (_, a := range args) {
                             c.CheckLayoutSize(n, a);
                             checkInstanceBitfields(c, n, a);
                         }
                         n.targs = args;
-                        env := makeEnv(s.typeParams, args);
                         recordGenericInst(c, n, s, env);
                         ft := Subst(s.ty, env);
                         if (c.CheckLayoutSize(n, ft)) return tInvalid;
@@ -520,6 +530,34 @@ func memberExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     if (base.kind == ast.TK.Null) { err(c, n, "null needs a typed pointer before member access"); return tInvalid; }
     b := Underlying(base);
     // builtin collection fields
+    if (b.kind == ast.TK.Future) {
+        if (n.name == "await") {
+            if (Underlying(paramBound(n.a.ty)).kind == ast.TK.Ptr) {
+                err(c, n.a, "cannot move out of dereferenced pointer");
+                return tInvalid;
+            }
+            n.sem = ast.Sem.CallAwait;
+            n.tyAlt = b.elem;
+            return tVoid;
+        }
+        if (n.name == "poll") {
+            isPtrRecv := Underlying(paramBound(n.a.ty)).kind == ast.TK.Ptr;
+            if ((isPtrRecv && IsReadOnly(memberPtr(n.a.ty))) || (!isPtrRecv && constPath(n.a))) {
+                err(c, n, "cannot poll read-only or const Future");
+                return tInvalid;
+            }
+            pollSym := new(ast.Symbol);
+            pollSym.name = "poll";
+            pollSym.recvPtr = true;
+            receiverOK(c, n.a, pollSym);
+            if (nilS(c.contextSym)) { err(c, n, "Context type is unavailable"); return tInvalid; }
+            resolveSymType(c, c.contextSym);
+            n.sem = ast.Sem.CallFuturePoll;
+            return FuncOf([]*ast.Type{PtrTo(c.contextSym.self)}, []*ast.Type{pollTypeOf(c, b.elem)}, false);
+        }
+        err(c, n, "Future has no member '" + n.name + "'");
+        return tInvalid;
+    }
     if (b.kind == ast.TK.Dyn || b.kind == ast.TK.String) {
         if (n.name == "length" || (n.name == "capacity") || n.name == "size") {
             n.sem = n.name == "length" ? ast.Sem.ArrayLength : (n.name == "capacity" ? ast.Sem.ArrayCapacity : ast.Sem.ArraySize);
@@ -618,6 +656,32 @@ func memberExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     }
     if (base.kind == ast.TK.Param) {
         cons := unwrapParamConstraint(base);
+        if (!nilT(cons) && cons.kind == ast.TK.Future) {
+            if (n.name == "await") {
+                if (Underlying(paramBound(n.a.ty)).kind == ast.TK.Ptr) {
+                    err(c, n.a, "cannot move out of dereferenced pointer");
+                    return tInvalid;
+                }
+                n.sem = ast.Sem.CallAwait;
+                n.tyAlt = cons.elem;
+                return tVoid;
+            }
+            if (n.name == "poll") {
+                isPtrRecv := Underlying(paramBound(n.a.ty)).kind == ast.TK.Ptr;
+                if ((isPtrRecv && IsReadOnly(memberPtr(n.a.ty))) || (!isPtrRecv && constPath(n.a))) {
+                    err(c, n, "cannot poll read-only or const Future");
+                    return tInvalid;
+                }
+                pollSym := new(ast.Symbol);
+                pollSym.name = "poll";
+                pollSym.recvPtr = true;
+                receiverOK(c, n.a, pollSym);
+                if (nilS(c.contextSym)) { err(c, n, "Context type is unavailable"); return tInvalid; }
+                resolveSymType(c, c.contextSym);
+                n.sem = ast.Sem.CallFuturePoll;
+                return FuncOf([]*ast.Type{PtrTo(c.contextSym.self)}, []*ast.Type{pollTypeOf(c, cons.elem)}, false);
+            }
+        }
         if (!nilT(cons) && cons.kind == ast.TK.Interface) {
             for (_, m := range methodsOf(c, cons)) {
                 if (m.name == n.name) {
@@ -629,6 +693,17 @@ func memberExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         if (!nilT(cons) && (cons.kind == ast.TK.Struct || cons.kind == ast.TK.Family)) {
             err(c, n, "narrow a generic family to concrete type arguments before member access");
             return tInvalid;
+        }
+    }
+    if (n.name == "await") {
+        if (out, ok := c.FutureOutputType(paramBound(n.a.ty)); ok) {
+            if (Underlying(paramBound(n.a.ty)).kind == ast.TK.Ptr && c.IsMoveOnly(base)) {
+                err(c, n.a, "cannot move out of dereferenced pointer");
+                return tInvalid;
+            }
+            n.sem = ast.Sem.CallAwait;
+            n.tyAlt = out;
+            return tVoid;
         }
     }
     if (base.kind == ast.TK.Enum) {
@@ -935,6 +1010,7 @@ func binaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         return a;
     }
     // an untyped {...} operand takes the other operand's type (p == {1, 2})
+    beforeBinary := !nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool);
     ta := zero(*ast.Type); tb := zero(*ast.Type);
     if (isCompare(op) && isDefaultDeferring(c, n.a) && !isDefaultDeferring(c, n.b)) {
         tb = expr(c, n.b, zero(*ast.Type));
@@ -1139,7 +1215,30 @@ func binaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         } else { ta = defaultType(c, n.a, ta); tb = defaultType(c, n.b, tb); }
     } else if (isUntyped(ta)) ta = unifyLiteral(c, n.a, tb);
     else if (isUntyped(tb)) tb = unifyLiteral(c, n.b, ta);
-    return binaryTypes(c, n, op, ta, tb);
+    rt := binaryTypes(c, n, op, ta, tb);
+    if (op == scanner.Kind.Plus && rt.kind != ast.TK.Invalid && (c.IsMoveOnly(ta) || c.IsMoveOnly(tb))) {
+        consumeBinaryAdd(c, n, ta, tb, beforeBinary);
+    }
+    return rt;
+}
+
+func consumeBinaryAdd(c *Checker, n *ast.Node, ta *ast.Type, tb *ast.Type, before map[int]bool) {
+    if (nilF(c.fn)) {
+        consumeMoveOnly(c, n.a);
+        consumeMoveOnly(c, n.b);
+        return;
+    }
+    savedAfter := copyFreed(c.fn.freed);
+    c.fn.freed = copyFreed(before);
+    savedSup := c.fn.suppressFreedErrs;
+    c.fn.suppressFreedErrs = true;
+    checkFreedInExpr(c, n.a, before);
+    c.fn.suppressFreedErrs = savedSup;
+    afterA := copyFreed(c.fn.freed);
+    consumeMoveOnly(c, n.a);
+    if (c.IsMoveOnly(ta)) checkFreedInExpr(c, n.b, afterA);
+    consumeMoveOnly(c, n.b);
+    mergeFreed(&c.fn.freed, savedAfter);
 }
 
 // complexCallNode reports a complex(re, im) call (of the builtin complex).
@@ -1990,15 +2089,15 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         if (untypedLiteral(n.c) && expLit) allowContext(c, n.c);
         if (!nilF(c.fn)) c.fn.freed = copyFreed(beforeFreed);
         expr(c, n.b, expB);
+        validA := checkValue(c, n.b);
+        if (validA) coerce(c, n.b, expected, n.b);
         if (!nilF(c.fn)) { freedB = c.fn.freed; c.fn.freed = copyFreed(beforeFreed); }
         expr(c, n.c, expC);
+        validB := checkValue(c, n.c);
+        if (validB) coerce(c, n.c, expected, n.c);
         if (!nilF(c.fn)) freedC = c.fn.freed;
         finishTernaryFreed(c, n.a, freedB, freedC);
-        validA := checkValue(c, n.b);
-        validB := checkValue(c, n.c);
         if (!validA || !validB) return tInvalid;
-        coerce(c, n.b, expected, n.b);
-        coerce(c, n.c, expected, n.c);
         return expected;
     }
     // without an enum/optional/literal destination, an untyped {...} or default-deferring branch takes the other's
@@ -2037,6 +2136,7 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
             if (!nilF(c.fn)) freedB = c.fn.freed;
             finishTernaryFreed(c, n.a, freedB, freedC);
             coerce(c, n.b, tb, n.b);
+            if (!isTrueLit(n.a)) consumeMoveOnly(c, n.c);
             return tb;
         }
         if (literalType(tb)) {
@@ -2048,6 +2148,7 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         if (!nilF(c.fn)) freedB = c.fn.freed;
         finishTernaryFreed(c, n.a, freedB, freedC);
         coerce(c, n.b, tb, n.b);
+        if (!isTrueLit(n.a)) consumeMoveOnly(c, n.c);
         return tb;
     } else {
         if (!nilF(c.fn)) c.fn.freed = copyFreed(beforeFreed);
@@ -2090,13 +2191,15 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
                 ta = defaultType(c, n.b, ta);
                 if (isUntyped(tb)) { coerce(c, n.c, ta, n); return ta; }
                 if (!c.Assignable(tb, ta) && !(IsVoidPtr(ta) || IsVoidPtr(tb))) { mismatch(c, n, ta, tb); return ta; }
+                if (!isFalseLit(n.a)) consumeMoveOnly(c, n.b);
                 if (IsVoidPtr(ta) || IsVoidPtr(tb)) {
                     if (aVoidOK && bVoidOK) {
+                        if (!isTrueLit(n.a)) consumeMoveOnly(c, n.c);
                         return aRo || bRo ? ConstPtrTo(tVoid) : tVoidPtr;
                     }
                     if (!c.Assignable(tb, ta)) { mismatch(c, n, ta, tb); return ta; }
                 }
-                coerce(c, n.c, ta, n.c);
+                coerceWithMove(c, n.c, ta, n.c, !isTrueLit(n.a));
                 return ta;
             }
             wantB = ta;
@@ -2110,7 +2213,11 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     validB := checkValue(c, n.c);
     if (!validA || !validB) return tInvalid;
     if (ta.kind == ast.TK.Null && tb.kind == ast.TK.Null) { err(c, n, "cannot infer type from two null literals"); return tInvalid; }
-    if (ta.kind == ast.TK.Null && tb.kind != ast.TK.Null) { coerce(c, n.b, tb, n.b); return defaultType(c, n.c, tb); }
+    if (ta.kind == ast.TK.Null && tb.kind != ast.TK.Null) {
+        coerce(c, n.b, tb, n.b);
+        if (!isTrueLit(n.a)) consumeMoveOnly(c, n.c);
+        return defaultType(c, n.c, tb);
+    }
     if (isUntyped(ta) && !isUntyped(tb)) {
         if (!isTernaryRule5Type(c, tb)) { dt := defaultType(c, n.b, ta); mismatch(c, n, dt, tb); return dt; }
         coerce(c, n.b, tb, n.b); return tb;
@@ -2130,19 +2237,25 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         return ta;
     }
     ta = defaultType(c, n.b, ta);
-    if (isUntyped(tb)) { coerce(c, n.c, ta, n); return ta; }
+    if (isUntyped(tb)) {
+        coerce(c, n.c, ta, n);
+        if (!isFalseLit(n.a)) consumeMoveOnly(c, n.b);
+        return ta;
+    }
     if (!c.Assignable(tb, ta) && !(IsVoidPtr(ta) || IsVoidPtr(tb))) { mismatch(c, n, ta, tb); return ta; }
+    if (!isFalseLit(n.a)) consumeMoveOnly(c, n.b);
     if (IsVoidPtr(ta) || IsVoidPtr(tb)) {
         // a read-only arm keeps the result read-only (*const void): only pointers,
         // unsized buffers, and extern func types widen with *void (§9.11)
         aOK, aRo := voidPtrCompat(c, ta);
         bOK, bRo := voidPtrCompat(c, tb);
         if (aOK && bOK) {
+            if (!isTrueLit(n.a)) consumeMoveOnly(c, n.c);
             return aRo || bRo ? ConstPtrTo(tVoid) : tVoidPtr;
         }
         if (!c.Assignable(tb, ta)) { mismatch(c, n, ta, tb); return ta; }
     }
-    coerce(c, n.c, ta, n.c);
+    coerceWithMove(c, n.c, ta, n.c, !isTrueLit(n.a));
     return ta;
 }
 
@@ -2641,13 +2754,14 @@ func instExpr(c *Checker, n *ast.Node) *ast.Type {
         args, ok := completeTypeArgs(c, n, fs.typeParams, typeArgsOf(c, n.list));
         if (!ok) return tInvalid;
         if (!checkTypeArgConstraints(c, n, fs.typeParams, args)) return tInvalid;
+        env := makeEnv(fs.typeParams, args);
+        if (!checkMoveOnlyTypeArgs(c, n, fs.typeParams, args, env)) return tInvalid;
         for (_, a := range args) {
             c.CheckLayoutSize(n, a);
             checkInstanceBitfields(c, n, a);
         }
         n.targs = args;
         n.sem = ast.Sem.FuncValue;
-        env := makeEnv(fs.typeParams, args);
         recordGenericInst(c, n, fs, env);
         ft := Subst(fs.ty, env);
         if (c.CheckLayoutSize(n, ft)) return tInvalid;

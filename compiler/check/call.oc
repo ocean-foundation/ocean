@@ -66,7 +66,7 @@ func checkArgs(c *Checker, n *ast.Node, ft *ast.Type, args []*ast.Node, spread b
             if (t.kind != ast.TK.Dyn && t.kind != ast.TK.Array) { err(c, a, "expanded argument must be an array"); continue; }
             ve := params[len(params) - 1].elem;
             if (!Identical(t.elem, ve) && !(IsInterface(ve) && c.Assignable(t.elem, ve))) mismatch(c, a, params[len(params) - 1], t);
-            else recordWidenTarget(c, a, t, params[len(params) - 1]);
+            else { recordWidenTarget(c, a, t, params[len(params) - 1]); consumeMoveOnly(c, a); }
             continue;
         }
         argCheckOne(c, a, ft, i, isExtern, prechecked, n);
@@ -338,6 +338,26 @@ func callExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
                 if (f.kind == ast.NK.Inst) { err(c, f, "collection methods do not take type arguments"); return tInvalid; }
                 return collectionMethod(c, n, mem);
             }
+            if (mem.sem == ast.Sem.CallAwait) {
+                if (f.kind == ast.NK.Inst) { err(c, f, "await does not take type arguments"); return tInvalid; }
+                if (len(n.list) != 0) {
+                    err(c, callSite(n), "await takes no arguments");
+                    for (_, a := range n.list) valueExpr(c, a);
+                    return tInvalid;
+                }
+                n.sem = ast.Sem.CallAwait;
+                if (!nilF(c.fn)) c.fn.hasAwait = true;
+                consumeMoveOnly(c, mem.a);
+                return !nilT(mem.tyAlt) ? mem.tyAlt : tVoid;
+            }
+            if (mem.sem == ast.Sem.CallFuturePoll) {
+                if (f.kind == ast.NK.Inst) { err(c, f, "poll does not take type arguments"); return tInvalid; }
+                n.sem = ast.Sem.CallFuturePoll;
+                beforeArgs := !nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool);
+                checkArgs(c, n, ft, n.list, n.flag, false);
+                checkTargetNotMoved(c, mem.a, beforeArgs);
+                return resultType(c, ft);
+            }
             if (mem.sem == ast.Sem.Method) return methodCall(c, n, f, mem, ft);
             if (mem.sem == ast.Sem.CallEnumExtract) return enumExtractCall(c, n, f, mem);
             if (mem.sem == ast.Sem.IfaceMethod) return ifaceCall(c, n, f, mem, ft);
@@ -413,13 +433,14 @@ func genericCallWithArgs(c *Checker, n *ast.Node, at *ast.Node, s *ast.Symbol, s
     args, ok := completeTypeArgs(c, at, s.typeParams, supplied);
     if (!ok) return tInvalid;
     if (!checkTypeArgConstraints(c, at, s.typeParams, args)) return tInvalid;
+    env := makeEnv(s.typeParams, args);
+    if (!checkMoveOnlyTypeArgs(c, at, s.typeParams, args, env)) return tInvalid;
     for (_, a := range args) {
         c.CheckLayoutSize(at, a);
         checkInstanceBitfields(c, at, a);
     }
     n.targs = args;
     at.targs = args;
-    env := makeEnv(s.typeParams, args);
     recordGenericInst(c, at, s, env);
     ft := Subst(s.ty, env);
     c.CheckLayoutSize(n, ft);
@@ -500,6 +521,23 @@ func methodCall(c *Checker, n *ast.Node, f *ast.Node, mem *ast.Node, ft *ast.Typ
     m := mem.sym;
     n.sem = ast.Sem.CallMethod; n.sym = m;
     receiverOK(c, mem.a, m);
+    if (!m.recvPtr) {
+        rt := paramBound(mem.a.ty);
+        deref := false;
+        seenPtr := make(map[int]bool);
+        for (!nilT(rt) && Underlying(rt).kind == ast.TK.Ptr) {
+            k := rt -> int;
+            if (_, dup := seenPtr[k]; dup) break;
+            seenPtr[k] = true;
+            rt = Underlying(rt).elem;
+            deref = true;
+        }
+        if (deref && c.IsMoveOnly(rt)) {
+            err(c, mem.a, "cannot move out of dereferenced pointer");
+        } else {
+            consumeMoveOnly(c, mem.a);
+        }
+    }
     if (!m.recvPtr && len(m.recvParams) > 0 && !nilT(m.ty) && isCovariantReceiver(c, mem.a)) {
         base := paramBound(mem.a.ty);
         seen := make(map[int]bool);
@@ -575,6 +613,8 @@ func methodCall(c *Checker, n *ast.Node, f *ast.Node, mem *ast.Node, ft *ast.Typ
             c.CheckLayoutSize(f, a);
             checkInstanceBitfields(c, f, a);
         }
+        if (!checkMoveOnlyTypeArgs(c, f, m.typeParams, args, env)) return tInvalid;
+        if (hasRecvEnv && !checkMoveOnlyTypeArgs(c, f, m.recvParams, base.args, recvEnv)) return tInvalid;
         n.targs = args;
         recordGenericInst(c, f, m, env);
         ft = Subst(ft, makeEnv(m.typeParams, args));
@@ -590,12 +630,16 @@ func methodCall(c *Checker, n *ast.Node, f *ast.Node, mem *ast.Node, ft *ast.Typ
             base = Underlying(base).elem;
         }
         if (!nilT(base) && len(m.recvParams) == len(base.args)) {
-            recordGenericInst(c, n, m, makeEnv(m.recvParams, base.args));
+            recvEnv := makeEnv(m.recvParams, base.args);
+            if (!checkMoveOnlyTypeArgs(c, n, m.recvParams, base.args, recvEnv)) return tInvalid;
+            recordGenericInst(c, n, m, recvEnv);
         }
     }
     c.CheckLayoutSize(n, ft);
     checkInstanceBitfields(c, n, ft);
+    beforeArgs := !nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool);
     checkArgs(c, n, ft, n.list, n.flag, false);
+    if (m.recvPtr) checkTargetNotMoved(c, mem.a, beforeArgs);
     return resultType(c, ft);
 }
 
@@ -672,6 +716,7 @@ func ifaceCall(c *Checker, n *ast.Node, f *ast.Node, mem *ast.Node, ft *ast.Type
                 return tInvalid;
             }
         }
+        if (!checkMoveOnlyTypeArgs(c, f, meth.typeParams, args, makeEnv(meth.typeParams, args))) return tInvalid;
         for (_, a := range args) {
             c.CheckLayoutSize(f, a);
             checkInstanceBitfields(c, f, a);
@@ -685,7 +730,9 @@ func ifaceCall(c *Checker, n *ast.Node, f *ast.Node, mem *ast.Node, ft *ast.Type
     }
     c.CheckLayoutSize(n, ft);
     checkInstanceBitfields(c, n, ft);
+    beforeArgs := !nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool);
     checkArgs(c, n, ft, n.list, n.flag, false);
+    checkTargetNotMoved(c, mem.a, beforeArgs);
     return resultType(c, ft);
 }
 
@@ -702,6 +749,7 @@ func collectionMethod(c *Checker, n *ast.Node, mem *ast.Node) *ast.Type {
     if (u.kind == ast.TK.Map) {
         if (len(n.list) != 0) err(c, n, name + "() requires no arguments");
         selected := name == "keys" ? u.key : u.elem;
+        if (c.IsMoveOnly(selected)) { err(c, n, "cannot copy move-only entries with " + name + "()"); return tInvalid; }
         // interface entries may hold different concrete types
         if (IsInterface(selected)) return MixedOf(selected);
         r := DynOf(selected);
@@ -720,6 +768,7 @@ func collectionMethod(c *Checker, n *ast.Node, mem *ast.Node) *ast.Type {
     elem := u.elem;
     if (name == "array") {
         if (len(n.list) != 0) err(c, n, "array() requires no arguments");
+        if (c.IsMoveOnly(elem)) { err(c, n, "cannot copy move-only elements with array()"); return tInvalid; }
         if ((isCovariantElemTarget(c, mem.a.ty) || isCovariantFieldTarget(c, mem.a)) &&
             (u.isMixed || IsInterface(elem) || isUnsafeCovariantExtract(c, elem, false))) {
             err(c, n, "cannot convert a covariantly constrained dynamic array to an array");
@@ -738,8 +787,10 @@ func collectionMethod(c *Checker, n *ast.Node, mem *ast.Node) *ast.Type {
             valueExpr(c, n.list[0]);
             return tBool;
         }
+        beforeArgs := !nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool);
         expr(c, n.list[0], elem);
         coerce(c, n.list[0], elem, n.list[0]);
+        checkTargetNotMoved(c, mem.a, beforeArgs);
         return tBool;
     }
     if (!deref) checkWritableOpts(c, mem.a, "dynamic array mutation requires a writable dynamic array", false);
@@ -758,13 +809,16 @@ func collectionMethod(c *Checker, n *ast.Node, mem *ast.Node) *ast.Type {
             for (_, a := range n.list) exprExpect(c, a, tInt);
             return elem;
         }
+        beforeArgs := !nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool);
         exprExpect(c, n.list[0], tInt);
+        checkTargetNotMoved(c, mem.a, beforeArgs);
         if ((isCovariantElemTarget(c, mem.a.ty) || isCovariantFieldTarget(c, mem.a)) && isUnsafeCovariantExtract(c, elem, !isCovariantFieldTarget(c, mem.a))) {
             err(c, n, "cannot extract a covariantly constrained mutable handle or family composite element");
             return tInvalid;
         }
         return elem;
     }
+    beforeArgs := !nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool);
     start := 0;
     if (name == "add") {
         if (len(n.list) < 1) { err(c, n, "dynamic array add requires an index"); return tVoid; }
@@ -783,13 +837,14 @@ func collectionMethod(c *Checker, n *ast.Node, mem *ast.Node) *ast.Type {
             if (at.kind != ast.TK.Dyn && at.kind != ast.TK.Array) { err(c, a, "expanded dynamic array argument must be a collection"); continue; }
             if (at.kind == ast.TK.Dyn && at.autoMixed && !u.isMixed && !u.autoMixed) { err(c, a, "cannot spread parameter-dependent array into homogeneous array"); continue; }
             if (!Identical(at.elem, elem) && !(IsInterface(elem) && c.Assignable(at.elem, elem))) mismatch(c, a, DynOf(elem), at);
-            else recordWidenTarget(c, a, at, DynOf(elem));
+            else { recordWidenTarget(c, a, at, DynOf(elem)); consumeMoveOnly(c, a); }
             continue;
         }
         expr(c, a, elem);
         coerce(c, a, elem, a);
         if (!u.isMixed && IsInterface(elem)) { }
     }
+    checkTargetNotMoved(c, mem.a, beforeArgs);
     return tVoid;
 }
 
@@ -877,7 +932,9 @@ func builtinCall(c *Checker, n *ast.Node, name string) *ast.Type {
         t := valueExpr(c, n.list[0]);
         if (Underlying(t).kind != ast.TK.Map) { if (t.kind != ast.TK.Invalid) err(c, n, "delete requires a map"); return tVoid; }
         checkWritable(c, n.list[0], "delete requires a writable map");
+        beforeKey := !nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool);
         exprExpect(c, n.list[1], Underlying(t).key);
+        checkTargetNotMoved(c, n.list[0], beforeKey);
         return tVoid;
     }
     if (name == "recover") {
@@ -973,12 +1030,15 @@ func indexExpr(c *Checker, n *ast.Node) *ast.Type {
     t := paramBound(valueExpr(c, n.a));
     c.dataOK = saved;
     if (t.kind == ast.TK.Invalid) { valueExpr(c, n.b); return tInvalid; }
+    beforeIdx := !nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool);
     u := Underlying(t);
     if (u.kind == ast.TK.Map) {
         exprExpect(c, n.b, u.key);
+        checkTargetNotMoved(c, n.a, beforeIdx);
         return u.elem;
     }
     it := expr(c, n.b, tInt);
+    checkTargetNotMoved(c, n.a, beforeIdx);
     if (!checkValue(c, n.b)) return tInvalid;
     if (isUntyped(it)) it = defaultType(c, n.b, it);
     if (!IsInteger(it) && it.kind != ast.TK.Invalid) err(c, n.b, "type mismatch: expected int, got " + TypeString(it));
@@ -1032,8 +1092,10 @@ func indexExpr(c *Checker, n *ast.Node) *ast.Type {
 
 func sliceExpr(c *Checker, n *ast.Node) *ast.Type {
     t := valueExpr(c, n.a);
+    beforeBounds := !nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool);
     if (!nilN(n.b)) { bt := expr(c, n.b, tInt); if (checkValue(c, n.b)) { if (isUntyped(bt)) bt = defaultType(c, n.b, bt); if (!IsInteger(bt) && bt.kind != ast.TK.Invalid) mismatch(c, n.b, tInt, bt); } }
     if (!nilN(n.c)) { ct := expr(c, n.c, tInt); if (checkValue(c, n.c)) { if (isUntyped(ct)) ct = defaultType(c, n.c, ct); if (!IsInteger(ct) && ct.kind != ast.TK.Invalid) mismatch(c, n.c, tInt, ct); } }
+    checkTargetNotMoved(c, n.a, beforeBounds);
     if (t.kind == ast.TK.Invalid) return tInvalid;
     u := Underlying(t);
     if ((u.kind == ast.TK.Dyn || u.kind == ast.TK.Array) && (isCovariantElemTarget(c, t) || isCovariantFieldTarget(c, n.a))) {
@@ -1041,6 +1103,10 @@ func sliceExpr(c *Checker, n *ast.Node) *ast.Type {
         return tInvalid;
     }
     if (u.kind == ast.TK.String) return tString;
+    if ((u.kind == ast.TK.Dyn || u.kind == ast.TK.Array || (u.kind == ast.TK.Buffer && !nilT(u.elem))) && c.IsMoveOnly(u.elem)) {
+        err(c, n, "cannot slice collection of move-only elements");
+        return tInvalid;
+    }
     if (u.kind == ast.TK.Dyn && u.isMixed) return MixedOf(u.elem);
     if (u.kind == ast.TK.Dyn) {
         r := DynOf(u.elem);
@@ -1118,6 +1184,7 @@ func assignExpr(c *Checker, n *ast.Node) *ast.Type {
                 err(c, n, "cannot append to a covariantly constrained dynamic array type parameter");
                 return tt;
             }
+            beforeRhs := !nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool);
             vt, ok := probeArrayAddOperand(c, tt, n.b);
             if (!ok) {
                 exp := untypedLiteral(n.b) ? literalOperand(scanner.Kind.Plus, tt, n.b) : zero(*ast.Type);
@@ -1137,6 +1204,7 @@ func assignExpr(c *Checker, n *ast.Node) *ast.Type {
                 err(c, n, "cannot append parameter-dependent array to homogeneous array");
             } else if (Identical(vt, tt) || isDynConcatOperand(c, vt, tt)) {
                 recordWidenTarget(c, n.b, vt, tt);
+                consumeMoveOnly(c, n.b);
                 n.ival = 1;
             } else if (c.Assignable(vt, u.elem)) {
                 if (!assignableNoOptWrap(c, vt, u.elem)) {
@@ -1145,12 +1213,15 @@ func assignExpr(c *Checker, n *ast.Node) *ast.Type {
                 }
                 checkBufferToPointer(c, n.b, vt, u.elem, n.b);
                 recordWidenTarget(c, n.b, vt, u.elem);
+                consumeMoveOnly(c, n.b);
                 n.ival = 2;
             } else {
                 err(c, n, "array addition requires matching arrays or a compatible element");
             }
+            checkTargetNotMoved(c, target, beforeRhs);
             return tt;
         }
+        beforeRhs := !nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool);
         want := complexCallNode(c, n.b) && IsComplex(tt) && tt.kind != ast.TK.Named ? tt : zero(*ast.Type);
         vt := expr(c, n.b, want);
         if (!checkValue(c, n.b)) return tt;
@@ -1160,17 +1231,22 @@ func assignExpr(c *Checker, n *ast.Node) *ast.Type {
             bop := compoundBase(n.op);
             if ((bop != scanner.Kind.Plus && bop != scanner.Kind.Minus) || !IsInteger(vt)) { err(c, n, "invalid pointer arithmetic operands"); return tt; }
             ptrArith(c, n, u);
+            checkTargetNotMoved(c, target, beforeRhs);
             return tt;
         }
         r := binaryTypes(c, n, compoundBase(n.op), tt, vt);
         if (r.kind == ast.TK.Invalid) return tt;
         if (!c.Assignable(r, tt)) mismatch(c, n, tt, r);
+        if (n.op == scanner.Kind.PlusEq) consumeMoveOnly(c, n.b);
+        checkTargetNotMoved(c, target, beforeRhs);
         return tt;
     }
     checkWritable(c, target, "assignment requires a writable value");
+    beforeRhs := !nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool);
     if (n.b.kind == ast.NK.Composite && nilN(n.b.a)) allowContext(c, n.b);
     expr(c, n.b, tt);
     coerce(c, n.b, tt, n);
+    if (target.kind != ast.NK.Ident && target.kind != ast.NK.Blank) checkTargetNotMoved(c, target, beforeRhs);
     freedReassign(c, target);
     assignStackBuffer(c, target, stackBufferScope(c, n.b));
     return tt;
@@ -1218,12 +1294,14 @@ func dataAssign(c *Checker, n *ast.Node, target *ast.Node) *ast.Type {
     if (u.kind == ast.TK.String || constraintAdmitsString(c, target.a.ty)) { err(c, n, "strings are immutable; reassign the string instead"); return tVoid; }
     checkWritable(c, target, "array data assignment requires a writable array");
     if (u.kind == ast.TK.Struct || u.kind == ast.TK.Invalid || nilT(u.elem)) { err(c, n, "array.data assignment requires an array"); return tVoid; }
+    beforeRhs := !nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool);
     v := n.b;
     if (v.kind == ast.NK.Composite) {
         for (_, e := range v.list) {
             if (!nilN(e.a)) { err(c, e, "array data literals require positional elements"); continue; }
             checkElem(c, e.b, u.elem);
         }
+        checkTargetNotMoved(c, target.a, beforeRhs);
         if (!nilN(v.a)) {
             lt, isType := typeOfExpr(c, v.a);
             if (!isType) {
@@ -1254,6 +1332,7 @@ func dataAssign(c *Checker, n *ast.Node, target *ast.Node) *ast.Type {
         return tVoid;
     }
     vt := valueExpr(c, v);
+    checkTargetNotMoved(c, target.a, beforeRhs);
     if (vt.kind == ast.TK.Invalid) return tVoid;
     if (!c.Assignable(vt, ConstBufferOf(u.elem))) {
         uv := Underlying(vt);
@@ -1262,6 +1341,10 @@ func dataAssign(c *Checker, n *ast.Node, target *ast.Node) *ast.Type {
         } else {
             mismatch(c, v, ConstBufferOf(u.elem), vt);
         }
+        return tVoid;
+    }
+    if (c.IsMoveOnly(u.elem)) {
+        err(c, n, "cannot copy move-only elements via .data");
         return tVoid;
     }
     if (admitsDirectFixedBuf(c, vt)) {
@@ -1279,14 +1362,16 @@ func multiAssign(c *Checker, n *ast.Node) {
         // so a failing `try ... else` in RHS does not see target side effects.
         vt := multiValue(c, n, values[0], len(targets));
         tts := make([]*ast.Type);
+        targetAfter := make([]map[int]bool);
         for (_, t := range targets) {
-            if (t.kind == ast.NK.Blank) { tts.append(zero(*ast.Type)); continue; }
+            if (t.kind == ast.NK.Blank) { tts.append(zero(*ast.Type)); targetAfter.append(make(map[int]bool)); continue; }
             c.assignTarget = t.kind == ast.NK.Ident;
             tt := expr(c, t, zero(*ast.Type));
             c.assignTarget = false;
             if (t.kind == ast.NK.Member && t.sem == ast.Sem.ArrayData) err(c, n, "array.data copy assignment must be used on its own");
             tts.append(tt);
             checkWritable(c, t, "assignment requires a writable value");
+            targetAfter.append(!nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool));
         }
         if (vt.kind != ast.TK.Tuple) return;
         n.optWraps = make([]bool);
@@ -1298,18 +1383,23 @@ func multiAssign(c *Checker, n *ast.Node) {
             n.optWraps.append(!assignableNoOptWrap(c, r, tts[i]) && c.Assignable(r, tts[i]));
             n.widenTargets.append(computeWidenTarget(c, r, tts[i]));
         }
+        for (i, t := range targets) {
+            if (t.kind != ast.NK.Ident && t.kind != ast.NK.Blank) checkTargetNotMoved(c, t, targetAfter[i]);
+        }
         for (_, t := range targets) freedReassign(c, t);
         return;
     }
     tts := make([]*ast.Type);
+    targetAfter := make([]map[int]bool);
     for (_, t := range targets) {
-        if (t.kind == ast.NK.Blank) { tts.append(zero(*ast.Type)); continue; }
+        if (t.kind == ast.NK.Blank) { tts.append(zero(*ast.Type)); targetAfter.append(make(map[int]bool)); continue; }
         c.assignTarget = t.kind == ast.NK.Ident;
         tt := expr(c, t, zero(*ast.Type));
         c.assignTarget = false;
         if (t.kind == ast.NK.Member && t.sem == ast.Sem.ArrayData) err(c, n, "array.data copy assignment must be used on its own");
         tts.append(tt);
         checkWritable(c, t, "assignment requires a writable value");
+        targetAfter.append(!nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool));
     }
     if (len(values) != len(targets)) { err(c, n, "assignment count mismatch"); for (_, v := range values) valueExpr(c, v); return; }
     origins := make([]*ast.Scope);
@@ -1319,6 +1409,9 @@ func multiAssign(c *Checker, n *ast.Node) {
         expr(c, v, tts[i]);
         coerce(c, v, tts[i], targets[i]);
         origins.append(stackBufferScope(c, v));
+    }
+    for (i, t := range targets) {
+        if (t.kind != ast.NK.Ident && t.kind != ast.NK.Blank) checkTargetNotMoved(c, t, targetAfter[i]);
     }
     for (i, t := range targets) {
         freedReassign(c, t);
@@ -1333,6 +1426,7 @@ func commaOk(c *Checker, v *ast.Node) *ast.Type {
     if (v.kind == ast.NK.Index) {
         at := Underlying(v.a.ty);
         if (at.kind != ast.TK.Map && at.kind != ast.TK.Array && at.kind != ast.TK.Dyn && at.kind != ast.TK.Invalid) err(c, v, "two-value indexing requires an array, dynamic array, or map");
+        consumeMoveOnly(c, v);
     }
     return t;
 }
@@ -1422,12 +1516,22 @@ func enumExtractCall(c *Checker, n *ast.Node, f *ast.Node, mem *ast.Node) *ast.T
     n.ival = v.index;
     n.tyAlt = et;
     if (v.vkind == 0) return tBool;
-    if (v.vkind == 3) return v.fixedType;
-    if (v.vkind == 1) {
-        if (len(v.types) == 1) return v.types[0];
-        return TupleOf(v.types);
+    resT := zero(*ast.Type);
+    if (v.vkind == 3) resT = v.fixedType;
+    else if (v.vkind == 1) {
+        if (len(v.types) == 1) resT = v.types[0];
+        else resT = TupleOf(v.types);
+    } else {
+        resT = recordType(c, et, v);
     }
-    return recordType(c, et, v);
+    if (c.IsMoveOnly(resT)) {
+        if (!nilT(mem.a.ty) && Underlying(mem.a.ty).kind == ast.TK.Ptr) {
+            err(c, mem.a, "cannot move out of dereferenced pointer");
+        } else {
+            consumeMoveOnly(c, mem.a);
+        }
+    }
+    return resT;
 }
 
 // enumExtractInfo reports whether n is an unparenthesized enum variant extraction call
