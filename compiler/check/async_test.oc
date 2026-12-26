@@ -1,0 +1,260 @@
+package check;
+
+import "testing";
+import "github.com/ocean-foundation/ocean/compiler/diag";
+import "github.com/ocean-foundation/ocean/compiler/loader";
+import "github.com/ocean-foundation/ocean/compiler/util";
+
+func checkTestFixture(t *testing.T, source string) *diag.List {
+    dir, ok := util.MakeTempDir("ocean-check-test-fixture-");
+    if (!ok) t.Fatal("create fixture directory");
+    defer util.RemoveAll(dir);
+    hdir, ok2 := util.MakeTempDir("ocean-check-test-harness-");
+    if (!ok2) t.Fatal("create harness directory");
+    defer util.RemoveAll(hdir);
+    d := diag.NewList(); d.live = false;
+    b := loader.NewBuild(d);
+    if (!util.WriteFile(dir + "/main.oc", "package p;\n") || !util.WriteFile(dir + "/main_test.oc", source) || !b.LoadTestPackage(dir, hdir)) t.Fatal("load test checker fixture");
+    c := NewChecker(d);
+    c.SetBuiltin(testBuiltinPackage(d));
+    c.Check(b.Order(), b.StandardSource());
+    return d;
+}
+
+func expectCheckOK(t *testing.T, src string) {
+    d := checkFixture(t, src);
+    if (d.errors != 0) {
+        for (_, it := range d.items) t.Error("unexpected diagnostic: ", it.message);
+    }
+}
+
+func expectCheckErr(t *testing.T, src string, want string) {
+    d := checkFixture(t, src);
+    if (d.errors == 0) { t.Error("expected diagnostic containing '", want, "', got none"); return; }
+    for (_, it := range d.items) {
+        if (it.severity == "warning") continue;
+        if (containsSubstr(it.message, want)) return;
+    }
+    t.Error("expected diagnostic containing '", want, "', got: ", d.items[0].message);
+}
+
+func containsSubstr(s string, sub string) bool {
+    if (len(sub) == 0) return true;
+    if (len(sub) > len(s)) return false;
+    for (i := 0; i <= len(s) - len(sub); i++) {
+        ok := true;
+        for (j := 0; j < len(sub); j++) {
+            if (s[i + j] != sub[j]) { ok = false; break; }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+@test
+func TestAsyncSignaturesAndAwaitPoll(t *testing.T) {
+    // Valid async func signatures (single return, void), .await() in async & sync funcs, .poll(cx).
+    expectCheckOK(t,
+        "package p;\n" +
+        "async func getResponse(url string) string { return url; }\n" +
+        "async func notify() { return; }\n" +
+        "async func doDownloads(urls []string) []string {\n" +
+        "    responses := make([]string);\n" +
+        "    for (_, url := range urls) {\n" +
+        "        responses.append(getResponse(url).await());\n" +
+        "    }\n" +
+        "    notify().await();\n" +
+        "    return responses;\n" +
+        "}\n" +
+        "func driver() {\n" +
+        "    f: Future<[]string> = doDownloads([]string{\"a\", \"b\"});\n" +
+        "    cx := zero(Context);\n" +
+        "    p := f.poll(&cx);\n" +
+        "    _ = p.isPending();\n" +
+        "    res := f.await();\n" +
+        "    _ = res;\n" +
+        "    fv: Future<void> = notify();\n" +
+        "    pv := fv.poll(&cx);\n" +
+        "    _ = pv.isReady();\n" +
+        "    fv.await();\n" +
+        "}\n");
+
+    // Concrete leaf future can be .await()ed directly.
+    expectCheckOK(t,
+        "package p;\n" +
+        "struct Leaf { v int; }\n" +
+        "func (l *Leaf) poll(cx *Context) Poll<int> { _ = cx; return Poll<int>.ready(l.v); }\n" +
+        "func useLeaf() int { return Leaf{v: 42}.await(); }\n");
+
+    // Multi-value return async func rejected.
+    expectCheckErr(t, "package p; async func bad() (int, int) { return 1, 2; }", "multiple return values");
+
+    // async func main() rejected.
+    expectCheckErr(t, "package main; async func main() {}", "main cannot be async");
+
+    // @test async func rejected.
+    dTestAsync := checkTestFixture(t, "package p; import \"testing\"; @test async func TestBad(t *testing.T) { _ = t; }");
+    sawTestAsync := false;
+    for (_, it := range dTestAsync.items) {
+        if (containsSubstr(it.message, "@test functions cannot be async")) sawTestAsync = true;
+    }
+    if (!sawTestAsync) t.Error("expected '@test functions cannot be async' diagnostic");
+
+    // await with arguments or type arguments or uncalled rejected.
+    expectCheckErr(t, "package p; async func f() int { return 1; } func g() { _ = f().await(1); }", "await takes no arguments");
+    expectCheckErr(t, "package p; async func f() int { return 1; } func g() { _ = f().await<int>(); }", "await does not take type arguments");
+    expectCheckErr(t, "package p; async func f() int { return 1; } func g() { x := f().await; _ = x; }", "await must be called as .await()");
+
+    // poll with wrong argument type or count rejected.
+    expectCheckErr(t, "package p; async func f() int { return 1; } func g() { x := f(); _ = x.poll(); }", "argument count mismatch");
+    expectCheckErr(t, "package p; async func f() int { return 1; } func g() { x := f(); _ = x.poll(123); }", "type mismatch");
+}
+
+@test
+func TestMoveOnlyFutures(t *testing.T) {
+    // Reassignment after move restores liveness; branching move in one branch only is caught.
+    expectCheckOK(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func ok() int {\n" +
+        "    a := f();\n" +
+        "    b := a;\n" +
+        "    a = f();\n" +
+        "    return a.await() + b.await();\n" +
+        "}\n");
+
+    // Use after move (assignment).
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func bad() int { a := f(); b := a; _ = b; return a.await(); }\n",
+        "use of moved value 'a'");
+
+    // Double await.
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func bad() int { a := f(); _ = a.await(); return a.await(); }\n",
+        "use of moved value 'a'");
+
+    // Poll after await.
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func bad() { a := f(); _ = a.await(); cx := zero(Context); _ = a.poll(&cx); }\n",
+        "use of moved value 'a'");
+
+    // Pass by value moves; subsequent use fails.
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func take(x Future<int>) int { return x.await(); }\n" +
+        "func bad() int { a := f(); r := take(a); return r + a.await(); }\n",
+        "use of moved value 'a'");
+
+    // Conditional move in one branch invalidates after if.
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func bad(c bool) int { a := f(); if (c) { _ = a.await(); } return a.await(); }\n",
+        "use of moved value 'a'");
+
+    // Move inside for-range loop fails on back-edge.
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func bad(xs []int) { a := f(); for (_, _ := range xs) { _ = a.await(); } }\n",
+        "use of moved value 'a'");
+
+    // Struct containing Future is move-only; moving out of struct field is rejected.
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "struct Holder { fut Future<int>; }\n" +
+        "func bad() { h := Holder{fut: f()}; _ = h.fut.await(); }\n",
+        "cannot move out of struct field 'fut'");
+
+    // Moving out of indexed element or dereferenced pointer is rejected.
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func bad() { xs := []Future<int>{f()}; _ = xs[0].await(); }\n",
+        "cannot move out of indexed element");
+
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func bad() { a := f(); p := &a; _ = (*p).await(); }\n",
+        "cannot move out of dereferenced pointer");
+
+    // Capturing move-only variable in closure is rejected.
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func bad() { a := f(); fn := func() int { return a.await(); }; _ = fn; }\n",
+        "cannot capture move-only variable 'a'");
+
+    // const global Future is rejected.
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "g: const Future<int> = f();\n",
+        "move-only type cannot be a const global");
+
+    // for-range copying move-only element is rejected.
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func f() int { return 1; }\n" +
+        "func bad() { xs := []Future<int>{f()}; for (_, x := range xs) { _ = x.await(); } }\n",
+        "cannot copy move-only element in for-range");
+}
+
+@test
+func TestCrossAwaitSafety(t *testing.T) {
+    // Valid: &local in inner block that ends before .await(), or after last .await().
+    expectCheckOK(t,
+        "package p;\n" +
+        "async func step() int { return 1; }\n" +
+        "async func ok() int {\n" +
+        "    { x := 1; p := &x; _ = *p; }\n" +
+        "    v := step().await();\n" +
+        "    y := v;\n" +
+        "    q := &y;\n" +
+        "    return *q;\n" +
+        "}\n");
+
+    // defer in async func rejected.
+    expectCheckErr(t,
+        "package p;\n" +
+        "func cleanup() {}\n" +
+        "async func bad() { defer cleanup(); }\n",
+        "defer is not supported inside async functions yet");
+
+    // goto in async func with .await() rejected.
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func step() {}\n" +
+        "async func bad() { goto L; step().await(); L: return; }\n",
+        "goto is not supported inside async functions containing .await()");
+
+    // &local live across .await() rejected.
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func step() {}\n" +
+        "async func bad() { x := 1; p := &x; step().await(); _ = *p; }\n",
+        "cannot hold address of local 'x' across .await()");
+
+    // &local taken inside loop after .await() rejected across loop back-edge.
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func step() {}\n" +
+        "async func bad() { x := 1; for (i := 0; i < 2; i++) { step().await(); p := &x; _ = *p; } }\n",
+        "cannot hold address of local 'x' across .await()");
+
+    // Stack buffer<T, n> live across .await() rejected.
+    expectCheckErr(t,
+        "package p;\n" +
+        "async func step() {}\n" +
+        "async func bad() { b: buffer<i8, 16>; step().await(); _ = b[0]; }\n",
+        "cannot hold stack buffer 'b' across .await()");
+}

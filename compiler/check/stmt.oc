@@ -11,7 +11,13 @@ func checkFunc(c *Checker, d *ast.Node) {
     f := new(FuncCtx);
     f.node = d; f.sym = s; f.level = 1;
     f.freed = make(map[int]bool);
-    f.results = s.ty.results;
+    f.isAsync = s.isAsync;
+    if (s.isAsync && len(s.ty.results) == 1 && s.ty.results[0].kind == ast.TK.Future) {
+        out := s.ty.results[0].elem;
+        f.results = (!nilT(out) && out.kind != ast.TK.Void) ? []*ast.Type{out} : make([]*ast.Type);
+    } else {
+        f.results = s.ty.results;
+    }
     c.fn = f;
     pushed := 0;
     if (!nilS(s.owner)) { withTypeParams(c, s.recvParams); pushed++; }
@@ -46,8 +52,10 @@ func funcBody(c *Checker, body *ast.Node, f *FuncCtx) {
             continue;
         }
         g.ref = target;
+        if (f.isAsync && f.hasAwait) err(c, g, "goto is not supported inside async functions containing .await()");
         checkGoto(c, g, target);
     }
+    checkCrossAwaitSafety(c, f, body);
     if (len(f.results) > 0 && !terminates(c, body)) {
         at := f.node;
         if (f.node.kind == ast.NK.Func) {
@@ -323,14 +331,15 @@ func checkFreedInExpr(c *Checker, n *ast.Node, prev map[int]bool) {
             if (nilS(s)) continue;
             nowFreed, _ := c.fn.freed[s.id];
             wasFreed, _ := prev[s.id];
-            if (nowFreed && !wasFreed && !c.fn.suppressFreedErrs) err(c, n, "dynamic array has been freed; re-create it before use");
+            if (nowFreed && !wasFreed && !c.fn.suppressFreedErrs) err(c, n, freedErrMsg(c, s));
         }
         return;
     }
     if (n.kind == ast.NK.Ident && n.sem == ast.Sem.LocalVar && !nilS(n.sym)) {
         nowFreed, _ := c.fn.freed[n.sym.id];
         wasFreed, _ := prev[n.sym.id];
-        if (nowFreed && !wasFreed && !c.fn.suppressFreedErrs) err(c, n, "dynamic array has been freed; re-create it before use");
+        if (nowFreed && !wasFreed && !c.fn.suppressFreedErrs) err(c, n, freedErrMsg(c, n.sym));
+        if (n.moved) c.fn.freed[n.sym.id] = true;
         return;
     }
     if (n.kind == ast.NK.Binary && (n.op == scanner.Kind.AndAnd || n.op == scanner.Kind.OrOr)) {
@@ -961,6 +970,7 @@ func stmt(c *Checker, n *ast.Node) {
         c.fn.forwardDepth--;
         n.ival = 1;
     case ast.NK.Defer:
+        if (!nilF(c.fn) && c.fn.isAsync) err(c, n, "defer is not supported inside async functions yet");
         c.fn.hasDefer = true;
         call := n.a;
         previous := c.deferredCall;
@@ -1234,6 +1244,7 @@ func localVar(c *Checker, n *ast.Node) {
         if (t.kind == ast.TK.Null) { err(c, n, "null requires an explicit nullable type"); t = tInvalid; }
         if (t.kind == ast.TK.Void) { err(c, n, "function returns no value"); t = tInvalid; }
         if (t.kind == ast.TK.Tuple) { err(c, n, len(values) == 1 ? "initializer count mismatch" : "multiple-return call must be the only expression in a value list"); t = tInvalid; }
+        consumeMoveOnly(c, v);
         types.append(t);
     }
     for (i, id := range names) {
@@ -1277,8 +1288,12 @@ func forRange(c *Checker, n *ast.Node) {
     else if (u.kind == ast.TK.Buffer && (u.len > 0 || u.len == -1)) vt = u.elem;
     else if (t.kind != ast.TK.Invalid) err(c, n.a, "range requires an array, dynamic array, string, map, or sized buffer");
     n.tyAlt = t;
+    if (n.list[0].kind != ast.NK.Blank && c.IsMoveOnly(kt)) err(c, n.list[0], "cannot copy move-only key in for-range");
     declareLocal(c, n.list[0], kt);
-    if (len(n.list) > 1) declareLocal(c, n.list[1], vt);
+    if (len(n.list) > 1) {
+        if (n.list[1].kind != ast.NK.Blank && c.IsMoveOnly(vt)) err(c, n.list[1], "cannot copy move-only element in for-range");
+        declareLocal(c, n.list[1], vt);
+    }
     c.fn.loopDepth++;
     c.fn.branchTargets.append(n);
     before := copyFreed(c.fn.freed);
@@ -1286,6 +1301,12 @@ func forRange(c *Checker, n *ast.Node) {
     mergeFreed(&c.fn.freed, before);
     conts, hasConts := c.fn.freedAtContinue[nodeKey(n)];
     if (hasConts) mergeFreed(&c.fn.freed, conts);
+    // Re-check loop body against moved/freed locals carried across back-edge.
+    if (len(c.fn.freed) > len(before)) {
+        loopBack := copyFreed(c.fn.freed);
+        checkFreedInStmt(c, n.d, before);
+        mergeFreed(&c.fn.freed, loopBack);
+    }
     delete(c.fn.freedAtContinue, nodeKey(n));
     breaks, hasBreaks := c.fn.freedAtBreak[nodeKey(n)];
     if (hasBreaks) mergeFreed(&c.fn.freed, breaks);
