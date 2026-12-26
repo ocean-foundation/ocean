@@ -50,6 +50,14 @@ func substWalk(t *ast.Type, env *Env, memo *map[int]*ast.Type) *ast.Type {
             else if (e.kind == ast.TK.Param) n.autoMixed = true;
         }
         return n;
+    case ast.TK.Future:
+        if (nilT(t.elem)) return t;
+        e := substWalk(t.elem, env, memo);
+        if (e == t.elem) return t;
+        n := FutureOf(e);
+        n.sym = t.sym;
+        n.args = []*ast.Type{e};
+        return n;
     case ast.TK.Map:
         k := substWalk(t.key, env, memo); v := substWalk(t.elem, env, memo);
         if (k == t.key && v == t.elem) return t;
@@ -192,7 +200,7 @@ func hasFreeParams(t *ast.Type, bound []*ast.Symbol) bool {
     if (nilT(t)) return false;
     switch (t.kind) {
     case ast.TK.Param: return !symInList(t.sym, bound);
-    case ast.TK.Ptr, ast.TK.Dyn, ast.TK.Array, ast.TK.Buffer: return !nilT(t.elem) && hasFreeParams(t.elem, bound);
+    case ast.TK.Ptr, ast.TK.Dyn, ast.TK.Array, ast.TK.Buffer, ast.TK.Future: return !nilT(t.elem) && hasFreeParams(t.elem, bound);
     case ast.TK.Map: return hasFreeParams(t.key, bound) || hasFreeParams(t.elem, bound);
     case ast.TK.Func, ast.TK.Tuple:
         for (_, p := range t.params) { if (hasFreeParams(p, bound)) return true; }
@@ -262,13 +270,18 @@ func (c *Checker) VariantsOf(t *ast.Type) []*ast.VariantInfo {
     }
     env := makeEnv(s.typeParams, t.args);
     out := make([]*ast.VariantInfo);
+    pollVoid := IsPoll(t) && len(t.args) == 1 && t.args[0].kind == ast.TK.Void;
     for (_, v := range s.variants) {
         nv := new(ast.VariantInfo);
         nv.name = v.name; nv.vkind = v.vkind; nv.index = v.index; nv.node = v.node;
         nv.exported = v.exported; nv.deprecated = v.deprecated; nv.deprecatedMsg = v.deprecatedMsg;
         nv.fixedValue = v.fixedValue;
         nv.fixedType = Subst(v.fixedType, env);
-        for (_, ty := range v.types) nv.types.append(Subst(ty, env));
+        if (pollVoid && v.name == "ready") {
+            nv.vkind = 0;
+        } else {
+            for (_, ty := range v.types) nv.types.append(Subst(ty, env));
+        }
         for (_, f := range v.fields) {
             nf := new(ast.FieldInfo);
             nf.name = f.name; nf.node = f.node; nf.ty = Subst(f.ty, env);
@@ -468,7 +481,58 @@ func constraintAdmitsTypeParamTarget(c *Checker, rawCons *ast.Type, env *Env, ar
     return false;
 }
 
+// FutureOutputType reports whether t is a Future<R> or a concrete type with a
+// valid poll(cx *Context) Poll<R> method, returning R.
+func (c *Checker) FutureOutputType(t *ast.Type) (*ast.Type, bool) {
+    return futureOutputType(c, t, false);
+}
+
+func futureOutputType(c *Checker, t *ast.Type, fromParam bool) (*ast.Type, bool) {
+    if (nilT(t)) return zero(*ast.Type), false;
+    if (t.kind == ast.TK.Future) return t.elem, true;
+    base := t;
+    ro := false;
+    if (t.kind == ast.TK.Ptr) {
+        if (nilT(t.elem)) return zero(*ast.Type), false;
+        base = t.elem; ro = t.ro;
+    }
+    if (base.kind != ast.TK.Struct && base.kind != ast.TK.Enum && base.kind != ast.TK.Named && base.kind != ast.TK.String) return zero(*ast.Type), false;
+    m := c.FindMethod(base, "poll");
+    if (!m.ok) return zero(*ast.Type), false;
+    if (ro && m.ptr) return zero(*ast.Type), false;
+    if (!m.sym.exported && !m.sym.builtin && m.sym.pkg != c.pkg) return zero(*ast.Type), false;
+    if (fromParam && (base.kind == ast.TK.Struct || base.kind == ast.TK.Enum) && len(base.args) > 0) {
+        hasCov := false;
+        for (_, a := range base.args) { if (familyMatchNonIdentical(a)) { hasCov = true; break; } }
+        if (hasCov && methodMentionsCovariantArg(m.sym, base)) return zero(*ast.Type), false;
+    }
+    if (nilT(m.ty) || len(m.sym.typeParams) != 0 || m.ty.variadic || len(m.ty.params) != 1 || len(m.ty.results) != 1) return zero(*ast.Type), false;
+    if (nilS(c.contextSym)) return zero(*ast.Type), false;
+    resolveSymType(c, c.contextSym);
+    if (nilT(c.contextSym.self) || !Identical(m.ty.params[0], PtrTo(c.contextSym.self))) return zero(*ast.Type), false;
+    res := m.ty.results[0];
+    if (!IsPoll(res) || len(res.args) != 1) return zero(*ast.Type), false;
+    return res.args[0], true;
+}
+
 func implementsInner(c *Checker, t *ast.Type, iface *ast.Type, seen *map[string]bool, fromParam bool) bool {
+    if (iface.kind == ast.TK.Future) {
+        if (t.kind == ast.TK.Future) return Identical(t.elem, iface.elem);
+        if (fromParam && (t.kind == ast.TK.Union || (t.kind == ast.TK.Interface && len(t.terms) > 0 && len(methodsOf(c, t)) == 0))) {
+            if (len(t.terms) == 0) return false;
+            for (i, term := range t.terms) {
+                tilde := i < len(t.tilde) && t.tilde[i];
+                if (tilde || !implementsWalk(c, term, iface, seen, true)) return false;
+            }
+            return true;
+        }
+        if (t.kind == ast.TK.Param) {
+            if (nilT(t.sym.constraint)) return false;
+            return implementsWalk(c, t.sym.constraint, iface, seen, true);
+        }
+        out, ok := futureOutputType(c, t, fromParam);
+        return ok && Identical(out, iface.elem);
+    }
     reqs := methodsOf(c, iface);
     // Boxed type-list interfaces contribute NO methods for static widening, constraint satisfaction, or try (§6.11).
     if (t.kind == ast.TK.Interface && len(t.terms) > 0 && len(methodsOf(c, t)) == 0) {
@@ -570,6 +634,7 @@ func matchTerm(c *Checker, t *ast.Type, term *ast.Type, tilde bool) bool {
 
 func matchTermWalk(c *Checker, t *ast.Type, term *ast.Type, tilde bool, seen *map[string]bool, fromParam bool) bool {
     if (tilde) {
+        if (fromParam && t.kind == ast.TK.Future) return false;
         ut := Underlying(t); uterm := Underlying(term);
         if (Identical(ut, uterm)) return true;
         if (uterm.kind == ast.TK.Buffer || uterm.kind == ast.TK.Array || uterm.kind == ast.TK.Family) return matchTermWalk(c, ut, uterm, false, seen, fromParam);
@@ -579,6 +644,8 @@ func matchTermWalk(c *Checker, t *ast.Type, term *ast.Type, tilde bool, seen *ma
     switch (term.kind) {
     case ast.TK.Interface:
         if (IsAny(term)) return true;
+        return implementsWalk(c, t, term, seen, fromParam);
+    case ast.TK.Future:
         return implementsWalk(c, t, term, seen, fromParam);
     case ast.TK.Family:
         return (t.kind == ast.TK.Struct || t.kind == ast.TK.Enum || t.kind == ast.TK.Family) && t.sym == term.sym;
@@ -855,7 +922,7 @@ func matchTermNonIdentical(t *ast.Type) bool {
     if (nilT(t)) return false;
     if (IsInterface(t)) return true;
     switch (t.kind) {
-    case ast.TK.Union, ast.TK.Family: return true;
+    case ast.TK.Union, ast.TK.Family, ast.TK.Future: return true;
     case ast.TK.Buffer: return nilT(t.elem) || t.len == -2;
     case ast.TK.Array: return t.len == -2;
     case ast.TK.Dyn: return t.isMixed || IsInterface(t.elem) || familyMatchNonIdentical(t.elem);
@@ -969,6 +1036,7 @@ func hasCovariantTypeWalk(c *Checker, t *ast.Type, seen *map[int]bool) bool {
     case ast.TK.Buffer: return nilT(u.elem) || u.len == -2 || hasCovariantTypeWalk(c, u.elem, seen);
     case ast.TK.Dyn: return u.isMixed || IsInterface(u.elem) || hasCovariantTypeWalk(c, u.elem, seen);
     case ast.TK.Map: return hasCovariantTypeWalk(c, u.key, seen) || hasCovariantTypeWalk(c, u.elem, seen);
+    case ast.TK.Future: return true;
     case ast.TK.Func, ast.TK.Tuple:
         for (_, p := range u.params) { if (hasCovariantTypeWalk(c, p, seen)) return true; }
         for (_, r := range u.results) { if (hasCovariantTypeWalk(c, r, seen)) return true; }
@@ -1023,6 +1091,7 @@ func isUnsafeCovariantExtractWalk(c *Checker, t *ast.Type, allowTopElem bool, se
         if (nilT(u.elem) || u.len == -2) return true;
         return IsInterface(u.elem) || hasCovariantType(c, u.elem);
     case ast.TK.Map: return hasCovariantType(c, u.key) || hasCovariantType(c, u.elem);
+    case ast.TK.Future: return true;
     case ast.TK.Func:
         for (_, p := range u.params) { if (hasCovariantType(c, p)) return true; }
         for (_, r := range u.results) { if (isUnsafeCovariantExtractWalk(c, r, false, seen)) return true; }
@@ -1094,7 +1163,7 @@ func isCovariantLeafTarget(c *Checker, u *ast.Type) bool {
     if (nilT(u)) return false;
     if (u.kind == ast.TK.Buffer) return nilT(u.elem) || u.len == -2;
     if (u.kind == ast.TK.Dyn) return u.isMixed || IsInterface(u.elem) || isCompositeFamilyTerm(c, u) || hasNestedConstPtr(u);
-    if (u.kind == ast.TK.Array) return u.len == -2 && (isFamilyConstraintTerm(c, u.elem) || IsInterface(u.elem) || hasConstPtrConstraint(u.elem));
+    if (u.kind == ast.TK.Array) return u.len == -2 && (isFamilyConstraintTerm(c, u.elem) || IsInterface(u.elem) || u.elem.kind == ast.TK.Future || hasConstPtrConstraint(u.elem));
     return isCompositeFamilyTerm(c, u) || hasNestedConstPtr(u);
 }
 
@@ -1157,7 +1226,7 @@ func matchesSubstTargetInvariantlyInner(c *Checker, arg *ast.Type, sub *ast.Type
         }
         return false;
     }
-    if (u.kind == ast.TK.Interface) {
+    if (u.kind == ast.TK.Interface || u.kind == ast.TK.Future) {
         if (fromParam) return implementsWalk(c, arg, sub, seen, true);
         return true;
     }

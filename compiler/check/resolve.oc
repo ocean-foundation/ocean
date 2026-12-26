@@ -340,7 +340,7 @@ func fillInterface(c *Checker, t *ast.Type, n *ast.Node) {
         m := new(ast.Method);
         m.name = ms.name;
         m.pkg = c.pkg;
-        m.exported = scanner.IsExported(m.name);
+        m.exported = scanner.IsExported(m.name) || c.pkg == c.builtinPkg;
         m.typeParams = declareTypeParams(c, ms.list3, zero(*ast.Symbol));
         withTypeParams(c, m.typeParams);
         resolveConstraints(c, m.typeParams);
@@ -415,6 +415,7 @@ func resolveFuncSig(c *Checker, s *ast.Symbol) {
     pushed++;
     resolveConstraints(c, s.typeParams);
     s.ty = signature(c, n.list, n.list2, n.flag);
+    if (s.isAsync) err(c, n, "async functions are not implemented yet");
     if (s.cexport && !nilT(s.ty)) s.ty.callconv = normCallConv(s.callconv);
     for (i := 0; i < pushed; i++) pop(c);
     leave(c, sv);
@@ -558,7 +559,7 @@ func mirrors(c *Checker, a *ast.Type, b *ast.Type, seen *map[string]bool) bool {
             if (!mirrors(c, f.ty, g.ty, seen)) return false;
         }
         return true;
-    case ast.TK.Ptr, ast.TK.Dyn: return mirrors(c, a.elem, b.elem, seen);
+    case ast.TK.Ptr, ast.TK.Dyn, ast.TK.Future: return mirrors(c, a.elem, b.elem, seen);
     case ast.TK.Array, ast.TK.Buffer: return a.len == b.len && mirrors(c, a.elem, b.elem, seen);
     case ast.TK.Map: return mirrors(c, a.key, b.key, seen) && mirrors(c, a.elem, b.elem, seen);
     case ast.TK.Func:
@@ -960,10 +961,14 @@ func ifaceMentionsSym(t *ast.Type, target *ast.Symbol, seen *map[int]bool) bool 
 }
 
 func typeArgsOf(c *Checker, list []*ast.Node) []*ast.Type {
+    return typeArgsOfAllowVoid(c, list, false);
+}
+
+func typeArgsOfAllowVoid(c *Checker, list []*ast.Node, allowVoid bool) []*ast.Type {
     out := make([]*ast.Type);
     for (_, a := range list) {
         t := resolveTypeOrUnion(c, a);
-        if (t.kind == ast.TK.Void) { err(c, a, "void is not a valid type argument"); t = tInvalid; }
+        if (t.kind == ast.TK.Void && !allowVoid) { err(c, a, "void is not a valid type argument"); t = tInvalid; }
         if (!c.inConstraint && hasIncompleteFamily(t)) { err(c, a, "incomplete generic type cannot be used as a type argument"); t = tInvalid; }
         if (hasInferredArray(t)) { err(c, a, "Inferred array length requires a literal body"); t = tInvalid; }
         if (hasRuntimeLength(t)) { err(c, a, "type arguments cannot contain runtime lengths"); t = tInvalid; }
@@ -1010,6 +1015,15 @@ func instantiate(c *Checker, n *ast.Node, s *ast.Symbol, args []*ast.Type) *ast.
     fullArgs, ok := completeTypeArgs(c, n, s.typeParams, args);
     if (!ok) return tInvalid;
     args = fullArgs;
+    if (s == c.futureSym) {
+        t := FutureOf(args[0]);
+        t.sym = s; t.args = args;
+        if (args[0].kind != ast.TK.Void) checkTypeArgConstraints(c, n, s.typeParams, args);
+        if (c.CheckLayoutSize(n, t)) return tInvalid;
+        checkInstanceBitfields(c, n, t);
+        recordBodyInstType(c, t);
+        return t;
+    }
     k := ast.TK.Struct;
     if (s.kind == ast.SK.Enum) k = ast.TK.Enum;
     if (s.kind == ast.SK.Interface) k = ast.TK.Interface;
@@ -1025,7 +1039,9 @@ func instantiate(c *Checker, n *ast.Node, s *ast.Symbol, args []*ast.Type) *ast.
             c.pendingIfaceInst.append(t);
         }
     }
-    checkTypeArgConstraints(c, n, s.typeParams, args);
+    if (!(s == c.pollSym && len(args) == 1 && args[0].kind == ast.TK.Void)) {
+        checkTypeArgConstraints(c, n, s.typeParams, args);
+    }
     if (c.CheckLayoutSize(n, t)) return tInvalid;
     checkInstanceBitfields(c, n, t);
     recordBodyInstType(c, t);
@@ -1104,7 +1120,17 @@ func resolveTypeOrFamily(c *Checker, n *ast.Node) *ast.Type {
         } else { err(c, n, "expected a type"); return tInvalid; }
         n.a.sym = base;
         warnDeprecatedSym(c, n.a, base);
-        args := typeArgsOf(c, n.list);
+        targetSym := base;
+        for (k := 0; k < 64 && !nilS(targetSym) && targetSym.kind == ast.SK.Alias; k++) {
+            resolveSymType(c, targetSym);
+            if (!nilT(targetSym.ty) && targetSym.ty.kind == ast.TK.Family && !nilS(targetSym.ty.sym)) {
+                targetSym = targetSym.ty.sym;
+            } else {
+                break;
+            }
+        }
+        allowVoid := targetSym == c.pollSym || targetSym == c.futureSym;
+        args := typeArgsOfAllowVoid(c, n.list, allowVoid);
         return instantiate(c, n, base, args);
     case ast.NK.TPtr:
         // *const T: a pointer through which the pointee is read-only
@@ -1325,7 +1351,7 @@ func collectParamsBound(t *ast.Type, out *[]*ast.Symbol, bound []*ast.Symbol, de
         if (symInList(t.sym, bound)) return;
         for (_, p := range *out) { if (p == t.sym) return; }
         out.append(t.sym);
-    case ast.TK.Ptr, ast.TK.Dyn, ast.TK.Array, ast.TK.Buffer: collectParamsBound(t.elem, out, bound, depth + 1);
+    case ast.TK.Ptr, ast.TK.Dyn, ast.TK.Array, ast.TK.Buffer, ast.TK.Future: collectParamsBound(t.elem, out, bound, depth + 1);
     case ast.TK.Map: collectParamsBound(t.key, out, bound, depth + 1); collectParamsBound(t.elem, out, bound, depth + 1);
     case ast.TK.Func, ast.TK.Tuple:
         for (_, p := range t.params) collectParamsBound(p, out, bound, depth + 1);
@@ -1770,7 +1796,7 @@ func runtimeSized(t *ast.Type, depth int) string {
     switch (t.kind) {
     case ast.TK.Array: if (t.len == -1) return "array"; return runtimeSized(t.elem, depth + 1);
     case ast.TK.Buffer: if (t.len == -1) return "buffer"; return runtimeSized(t.elem, depth + 1);
-    case ast.TK.Ptr, ast.TK.Dyn: return runtimeSized(t.elem, depth + 1);
+    case ast.TK.Ptr, ast.TK.Dyn, ast.TK.Future: return runtimeSized(t.elem, depth + 1);
     case ast.TK.Map:
         k := runtimeSized(t.key, depth + 1);
         if (k != "") return k;
