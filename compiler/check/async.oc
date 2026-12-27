@@ -687,6 +687,7 @@ func checkMoveOnlyTypeArgs(c *Checker, at *ast.Node, params []*ast.Symbol, args 
 struct awaitSafety {
     addrLocals map[int]*ast.Symbol;
     addrHolders map[int]map[int]*ast.Symbol;
+    exprHeld map[int]map[int]*ast.Symbol;
     breakHolders map[int]map[int]*ast.Symbol;
     contHolders map[int]map[int]*ast.Symbol;
     stackBufs map[int]*ast.Symbol;
@@ -771,6 +772,7 @@ func checkCrossAwaitSafety(c *Checker, f *FuncCtx, body *ast.Node) {
     st := new(awaitSafety);
     st.addrLocals = make(map[int]*ast.Symbol);
     st.addrHolders = make(map[int]map[int]*ast.Symbol);
+    st.exprHeld = make(map[int]map[int]*ast.Symbol);
     st.breakHolders = make(map[int]map[int]*ast.Symbol);
     st.contHolders = make(map[int]map[int]*ast.Symbol);
     st.stackBufs = make(map[int]*ast.Symbol);
@@ -998,7 +1000,35 @@ func collectExprHeldAddrs(st *awaitSafety, n *ast.Node, out *map[int]*ast.Symbol
         if (!isTrueLit(n.a)) collectExprHeldAddrs(st, n.c, out);
         return;
     case ast.NK.MatchExpr:
-        for (_, arm := range n.list) { if (!arm.flag2) collectExprHeldAddrs(st, arm.b, out); }
+        if (cached, ok := st.exprHeld[n -> int]; ok) {
+            for (id, sym := range cached) (*out)[id] = sym;
+            return;
+        }
+        scrutHeld := make(map[int]*ast.Symbol);
+        collectExprHeldAddrs(st, n.a, &scrutHeld);
+        for (_, arm := range n.list) {
+            if (arm.flag2) continue;
+            added := make([]int);
+            if (len(scrutHeld) > 0) {
+                armSyms := make([]*ast.Symbol);
+                if (!nilN(arm.a)) {
+                    for (_, b := range arm.a.list) { if (!nilS(b.sym)) armSyms.append(b.sym); }
+                }
+                for (_, pat := range arm.list) {
+                    for (_, b := range pat.list) { if (!nilS(b.sym)) armSyms.append(b.sym); }
+                }
+                for (_, sym := range armSyms) {
+                    if (nilT(sym.ty) || typeCanHoldBorrow(sym.ty)) {
+                        if (_, exists := st.addrHolders[sym.id]; !exists) {
+                            st.addrHolders[sym.id] = copySymMap(scrutHeld);
+                            added.append(sym.id);
+                        }
+                    }
+                }
+            }
+            collectExprHeldAddrs(st, arm.b, out);
+            for (_, id := range added) delete(st.addrHolders, id);
+        }
         return;
     case ast.NK.Index, ast.NK.Try, ast.NK.Assert:
         if (!typeCanHoldBorrow(n.ty)) return;
@@ -1691,10 +1721,13 @@ func checkAwaitStmt(c *Checker, st *awaitSafety, s *ast.Node) {
             st.addrHolders = nextHolders;
             st.stackBufs = nextBuf;
         }
+        infiniteCond := !s.flag && !s.flag3 && (nilN(s.b) || isTrueLit(s.b));
         if (bodyTerm) {
             st.addrLocals = !s.flag ? condExitAddr : afterHeaderAddr;
             st.addrHolders = !s.flag ? condExitHolders : afterHeaderHolders;
             st.stackBufs = !s.flag ? condExitBuf : afterHeaderBuf;
+        } else if (infiniteCond) {
+            st.addrHolders = copyHolderMap(st.breakHolders);
         } else if (!s.flag) {
             for (id, sym := range condExitAddr) st.addrLocals[id] = sym;
             mergeHolderMap(&st.addrHolders, condExitHolders);
@@ -1903,6 +1936,7 @@ func checkAwaitMatch(c *Checker, st *awaitSafety, s *ast.Node, isExpr bool) {
     outAddr := copySymMap(baseAddr);
     outHolders := copyHolderMap(baseHolders);
     outBuf := copySymMap(baseBuf);
+    matchResultHeld := make(map[int]*ast.Symbol);
     for (_, arm := range s.list) {
         st.addrLocals = copySymMap(baseAddr);
         st.addrHolders = copyHolderMap(baseHolders);
@@ -1922,14 +1956,22 @@ func checkAwaitMatch(c *Checker, st *awaitSafety, s *ast.Node, isExpr bool) {
             if (!nilT(sym.ty) && typeHasStackBuf(c, sym.ty)) st.stackBufs[sym.id] = sym;
             if (len(scrutHeld) > 0 && (nilT(sym.ty) || typeCanHoldBorrow(sym.ty))) setHolderAddrs(st, sym, copySymMap(scrutHeld));
         }
-        if (isExpr) checkAwaitExpr(c, st, arm.b);
-        else checkAwaitBlock(c, st, arm.b);
+        if (isExpr) {
+            checkAwaitExpr(c, st, arm.b);
+            if (!arm.flag2) collectExprHeldAddrs(st, arm.b, &matchResultHeld);
+        } else {
+            checkAwaitBlock(c, st, arm.b);
+        }
         for (_, sym := range armSyms) deleteLocalFromSafety(st, sym.id);
         if (!arm.flag2 && (isExpr || !strictlyTerminates(c, arm.b))) {
             for (id, sym := range st.addrLocals) outAddr[id] = sym;
             mergeHolderMap(&outHolders, st.addrHolders);
             for (id, sym := range st.stackBufs) outBuf[id] = sym;
         }
+    }
+    if (isExpr) {
+        if (len(matchResultHeld) > 0) st.exprHeld[s -> int] = matchResultHeld;
+        else delete(st.exprHeld, s -> int);
     }
     st.addrLocals = outAddr;
     st.addrHolders = outHolders;
