@@ -698,6 +698,7 @@ struct awaitSafety {
     addrBaseHeld map[int]map[int]*ast.Symbol;
     breakHolders map[int]map[int]*ast.Symbol;
     contHolders map[int]map[int]*ast.Symbol;
+    gotoAddr map[int]*ast.Symbol;
     stackBufs map[int]*ast.Symbol;
     reportedAddr map[int]bool;
     reportedBuf map[int]bool;
@@ -785,6 +786,7 @@ func checkCrossAwaitSafety(c *Checker, f *FuncCtx, body *ast.Node) {
     st.addrBaseHeld = make(map[int]map[int]*ast.Symbol);
     st.breakHolders = make(map[int]map[int]*ast.Symbol);
     st.contHolders = make(map[int]map[int]*ast.Symbol);
+    st.gotoAddr = make(map[int]*ast.Symbol);
     st.stackBufs = make(map[int]*ast.Symbol);
     st.reportedAddr = make(map[int]bool);
     st.reportedBuf = make(map[int]bool);
@@ -803,7 +805,17 @@ func checkCrossAwaitSafety(c *Checker, f *FuncCtx, body *ast.Node) {
             st.stackBufs[ns.id] = ns;
         }
     }
-    checkAwaitBlock(c, st, body);
+    if (nodeHasGoto(body)) {
+        for (p := 0; p < 32; p++) {
+            prevGoto := copySymMap(st.gotoAddr);
+            for (id, sym := range st.gotoAddr) st.addrLocals[id] = sym;
+            st.fieldHolders = make(map[int]map[string]map[int]*ast.Symbol);
+            checkAwaitBlock(c, st, body);
+            if (symMapEqual(st.gotoAddr, prevGoto)) break;
+        }
+    } else {
+        checkAwaitBlock(c, st, body);
+    }
 }
 
 func reportCrossAwait(c *Checker, st *awaitSafety, at *ast.Node) {
@@ -838,6 +850,8 @@ func hasEscapingJump(n *ast.Node, loopDepth int, switchDepth int) bool {
     case ast.NK.Continue:
         if (n.name != "") return true;
         return loopDepth == 0;
+    case ast.NK.Goto:
+        return true;
     case ast.NK.For, ast.NK.ForRange:
         return hasEscapingJump(n.a, loopDepth, switchDepth) ||
             hasEscapingJump(n.b, loopDepth, switchDepth) ||
@@ -929,12 +943,16 @@ func mergeHolderMap(dst *map[int]map[int]*ast.Symbol, src map[int]map[int]*ast.S
 func isSimpleAddrExpr(n *ast.Node) bool {
     if (nilN(n)) return true;
     switch (n.kind) {
-    case ast.NK.Assign, ast.NK.MultiAssign, ast.NK.FuncLit, ast.NK.Break, ast.NK.Continue, ast.NK.For, ast.NK.ForRange:
+    case ast.NK.Assign, ast.NK.MultiAssign, ast.NK.FuncLit, ast.NK.Break, ast.NK.Continue, ast.NK.Goto, ast.NK.For, ast.NK.ForRange:
         return false;
     case ast.NK.Try:
         if (!nilN(n.b)) return false;
     case ast.NK.Cast:
         if (!typeCanHoldBorrow(n.ty) && (nilN(n.a) || typeCanHoldBorrow(n.a.ty))) return false;
+    case ast.NK.Binary:
+        if (n.op == scanner.Kind.Minus && !nilT(n.ty) && IsInteger(Underlying(paramBound(n.ty)))) {
+            if ((!nilN(n.a) && !nilT(n.a.ty) && isPointerIndirection(n.a.ty)) || (!nilN(n.b) && !nilT(n.b.ty) && isPointerIndirection(n.b.ty))) return false;
+        }
     case ast.NK.Call:
         if (n.sem != ast.Sem.CallEnum && n.sem != ast.Sem.CallAwait) return false;
     }
@@ -1392,20 +1410,31 @@ func checkAwaitExpr(c *Checker, st *awaitSafety, n *ast.Node) {
         for (_, x := range n.list) {
             if (x.kind == ast.NK.Entry) {
                 checkAwaitExpr(c, st, x.a);
-                if (!nilN(x.a) && !nilT(x.a.ty)) collectExprHeldAddrs(st, x.a, &compHeld);
+                if (!nilN(x.a) && !nilT(x.a.ty)) {
+                    ka := make(map[int]*ast.Symbol);
+                    collectExprHeldAddrs(st, x.a, &ka);
+                    setExprHeld(st, x.a, ka);
+                    for (id, sym := range ka) compHeld[id] = sym;
+                }
                 if (hasAw) {
                     trackTempStackBuf(c, st, x.a, &tempBufIds);
                     if (!nilN(x.a) && !nilT(x.a.ty)) trackTempHolder(st, x.a, &tempHolderIds);
                 }
                 checkAwaitExpr(c, st, x.b);
-                collectExprHeldAddrs(st, x.b, &compHeld);
+                kb := make(map[int]*ast.Symbol);
+                collectExprHeldAddrs(st, x.b, &kb);
+                setExprHeld(st, x.b, kb);
+                for (id, sym := range kb) compHeld[id] = sym;
                 if (hasAw) {
                     trackTempStackBuf(c, st, x.b, &tempBufIds);
                     trackTempHolder(st, x.b, &tempHolderIds);
                 }
             } else {
                 checkAwaitExpr(c, st, x);
-                collectExprHeldAddrs(st, x, &compHeld);
+                ke := make(map[int]*ast.Symbol);
+                collectExprHeldAddrs(st, x, &ke);
+                setExprHeld(st, x, ke);
+                for (id, sym := range ke) compHeld[id] = sym;
                 if (hasAw) {
                     trackTempStackBuf(c, st, x, &tempBufIds);
                     trackTempHolder(st, x, &tempHolderIds);
@@ -1444,10 +1473,13 @@ func checkAwaitExpr(c *Checker, st *awaitSafety, n *ast.Node) {
     }
     if (n.kind == ast.NK.Binary) {
         checkAwaitExpr(c, st, n.a);
+        isPtrDiff := n.op == scanner.Kind.Minus && !nilT(n.ty) && IsInteger(Underlying(paramBound(n.ty))) &&
+            ((!nilN(n.a) && !nilT(n.a.ty) && isPointerIndirection(n.a.ty)) || (!nilN(n.b) && !nilT(n.b.ty) && isPointerIndirection(n.b.ty)));
         trackHeld := (n.op == scanner.Kind.Plus || n.op == scanner.Kind.Minus) &&
             !(n.op == scanner.Kind.Minus && !nilT(n.ty) && IsInteger(Underlying(paramBound(n.ty))));
         binHeld := make(map[int]*ast.Symbol);
         if (trackHeld) collectExprHeldAddrs(st, n.a, &binHeld);
+        if (isPtrDiff) promoteHeldAddrs(st, n.a);
         hasAw := nodeHasAwait(n);
         tempBufIds := make([]int);
         tempHolderIds := make([]int);
@@ -1457,6 +1489,7 @@ func checkAwaitExpr(c *Checker, st *awaitSafety, n *ast.Node) {
         }
         checkAwaitExpr(c, st, n.b);
         if (trackHeld) collectExprHeldAddrs(st, n.b, &binHeld);
+        if (isPtrDiff) promoteHeldAddrs(st, n.b);
         if (hasAw) {
             clearTempHolders(st, tempHolderIds);
             for (_, tid := range tempBufIds) delete(st.stackBufs, tid);
@@ -1830,6 +1863,14 @@ func checkAwaitStmt(c *Checker, st *awaitSafety, s *ast.Node) {
             for (_, held := range st.addrHolders) { for (id, sym := range held) st.addrLocals[id] = sym; }
         } else {
             mergeHolderMap(&st.contHolders, st.addrHolders);
+        }
+    case ast.NK.Goto:
+        for (id, sym := range st.addrLocals) st.gotoAddr[id] = sym;
+        for (_, held := range st.addrHolders) {
+            for (id, sym := range held) {
+                st.addrLocals[id] = sym;
+                st.gotoAddr[id] = sym;
+            }
         }
     case ast.NK.ExprStmt:
         if (isSimpleAddrExpr(s.a)) {
