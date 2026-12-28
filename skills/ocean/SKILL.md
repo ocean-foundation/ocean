@@ -2024,9 +2024,11 @@ func f() {
 ```
 
 Selectors: `x86_64`, `aarch64`, `riscv64`, `wasm`, `linux`, `macos`,
-`windows`, `js`, `native` (every non-Wasm target), or `arch/platform` such as
-`aarch64/linux`. A comma list matches any positive selector and no `!`
-selector (`@target(linux, macos, !aarch64)`). Non-matching code must parse (and
+`windows`, `js`, `native` (every non-Wasm target), `static` (when building or
+running with `--static` / `-s`), or `arch/platform` such as `aarch64/linux`. A
+comma list matches any positive selector and no `!` selector
+(`@target(linux, macos, !aarch64)`, `@target(!static)`). Non-matching code must
+parse (and
 have valid attribute/selector syntax) and is dropped before import loading and
 semantic checking, so run `ocean check --all-targets` (checker and IR
 generation for every supported target, skipping targets where all files of the
@@ -2155,8 +2157,10 @@ deadlines, cancellation, cookies, redirects, IPv6 URL literals, routing, and
 handle-confined static file serving across Linux x86-64/AArch64/RISC-V64, macOS
 x86-64/AArch64, and Windows x86-64/AArch64. Native clients use libcurl 7.68+
 (TLS + asynchronous DNS; `-lcurl` linked automatically, including cache hits;
-static links query `pkg-config --static --libs libcurl`), and native TLS servers
-dynamically load OpenSSL (`libssl`) at runtime with no extra link flags.
+static links query `pkg-config --static --libs libcurl`). Dynamic builds load
+OpenSSL (`libssl`) at runtime with no extra link flags; static builds
+(`--static`) bind OpenSSL 3.0+ directly at link time via `pkg-config --static
+--libs openssl` (or user-supplied link inputs) to avoid `dlopen`.
 
 - **Client API:** `Get(url)`, `Head(url)`, `Post(url, contentType, body)`, and
   `PostForm(url, data)` return `Result<Response>`. `NewRequest(method, url, body)`
