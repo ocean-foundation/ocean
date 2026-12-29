@@ -445,15 +445,15 @@ func typeMayBeMoveOnlySizedBuf(c *Checker, t *ast.Type) bool {
 
 func typeMayBeMoveOnlySizedBufWalk(c *Checker, t *ast.Type, seen *map[string]bool) bool {
     if (nilT(t)) return false;
-    u := Underlying(t);
-    if (nilT(u)) return false;
-    if (u.kind == ast.TK.Buffer && u.len > 0 && c.IsMoveOnly(u.elem)) return true;
-    k := TypeKey(u);
+    // Defined buffer types (`type B buffer<Future<int>, 2>`) are passed by-value, not borrowed.
+    if (t.kind == ast.TK.Named) return false;
+    if (t.kind == ast.TK.Buffer && t.len > 0 && c.IsMoveOnly(t.elem)) return true;
+    k := TypeKey(t);
     if (v, ok := (*seen)[k]; ok && v) return false;
     (*seen)[k] = true;
-    if (u.kind == ast.TK.Param && !nilS(u.sym)) return typeMayBeMoveOnlySizedBufWalk(c, u.sym.constraint, seen);
-    if (u.kind == ast.TK.Union || u.kind == ast.TK.Interface) {
-        for (_, term := range u.terms) {
+    if (t.kind == ast.TK.Param && !nilS(t.sym)) return typeMayBeMoveOnlySizedBufWalk(c, t.sym.constraint, seen);
+    if (t.kind == ast.TK.Union || t.kind == ast.TK.Interface) {
+        for (_, term := range t.terms) {
             if (typeMayBeMoveOnlySizedBufWalk(c, term, seen)) return true;
         }
     }
@@ -1111,11 +1111,16 @@ func checkInstanceMapKeys(c *Checker, n *ast.Node, t *ast.Type) {
 
 func checkInstanceMapKeysNow(c *Checker, n *ast.Node, t *ast.Type) {
     seen := make(map[string]bool);
-    checkInstanceMapKeysWalk(c, n, t, &seen, 0);
+    activeSyms := make(map[int]bool);
+    checkInstanceMapKeysWalk(c, n, t, &seen, &activeSyms, 0);
 }
 
-func checkInstanceMapKeysWalk(c *Checker, n *ast.Node, t *ast.Type, seen *map[string]bool, depth int) {
-    if (nilT(t) || t.kind == ast.TK.Invalid || depth > 32) return;
+func checkInstanceMapKeysWalk(c *Checker, n *ast.Node, t *ast.Type, seen *map[string]bool, activeSyms *map[int]bool, depth int) {
+    if (nilT(t) || t.kind == ast.TK.Invalid) return;
+    if (depth > 256) {
+        err(c, n, "generic type nesting too deep while validating map key types");
+        return;
+    }
     u := Underlying(t);
     key := TypeKey(u);
     if (v, ok := (*seen)[key]; ok && v) return;
@@ -1123,46 +1128,64 @@ func checkInstanceMapKeysWalk(c *Checker, n *ast.Node, t *ast.Type, seen *map[st
     switch (u.kind) {
     case ast.TK.Map:
         if (c.IsMoveOnly(u.key)) err(c, n, "map key type cannot be move-only");
-        checkInstanceMapKeysWalk(c, n, u.key, seen, depth + 1);
-        checkInstanceMapKeysWalk(c, n, u.elem, seen, depth + 1);
+        checkInstanceMapKeysWalk(c, n, u.key, seen, activeSyms, depth + 1);
+        checkInstanceMapKeysWalk(c, n, u.elem, seen, activeSyms, depth + 1);
     case ast.TK.Ptr, ast.TK.Dyn, ast.TK.Array, ast.TK.Buffer, ast.TK.Future:
-        checkInstanceMapKeysWalk(c, n, u.elem, seen, depth + 1);
+        checkInstanceMapKeysWalk(c, n, u.elem, seen, activeSyms, depth + 1);
     case ast.TK.Struct:
-        for (_, a := range u.args) checkInstanceMapKeysWalk(c, n, a, seen, depth + 1);
-        checkInstanceTypeParamMapKeys(c, n, u, seen, depth + 1);
-        for (_, f := range c.FieldsOf(u)) checkInstanceMapKeysWalk(c, n, f.ty, seen, depth + 1);
+        for (_, a := range u.args) checkInstanceMapKeysWalk(c, n, a, seen, activeSyms, depth + 1);
+        checkInstanceTypeParamMapKeys(c, n, u, seen, activeSyms, depth + 1);
+        sid := !nilS(u.sym) ? u.sym.id : 0;
+        if (sid != 0) {
+            if (act, ok := (*activeSyms)[sid]; ok && act) return;
+            (*activeSyms)[sid] = true;
+            defer func() { delete(*activeSyms, sid); }();
+        }
+        for (_, f := range c.FieldsOf(u)) checkInstanceMapKeysWalk(c, n, f.ty, seen, activeSyms, depth + 1);
     case ast.TK.Enum:
-        for (_, a := range u.args) checkInstanceMapKeysWalk(c, n, a, seen, depth + 1);
-        checkInstanceTypeParamMapKeys(c, n, u, seen, depth + 1);
+        for (_, a := range u.args) checkInstanceMapKeysWalk(c, n, a, seen, activeSyms, depth + 1);
+        checkInstanceTypeParamMapKeys(c, n, u, seen, activeSyms, depth + 1);
+        sid := !nilS(u.sym) ? u.sym.id : 0;
+        if (sid != 0) {
+            if (act, ok := (*activeSyms)[sid]; ok && act) return;
+            (*activeSyms)[sid] = true;
+            defer func() { delete(*activeSyms, sid); }();
+        }
         for (_, v := range c.VariantsOf(u)) {
-            checkInstanceMapKeysWalk(c, n, v.fixedType, seen, depth + 1);
-            for (_, f := range v.fields) checkInstanceMapKeysWalk(c, n, f.ty, seen, depth + 1);
-            for (_, pt := range v.types) checkInstanceMapKeysWalk(c, n, pt, seen, depth + 1);
+            checkInstanceMapKeysWalk(c, n, v.fixedType, seen, activeSyms, depth + 1);
+            for (_, f := range v.fields) checkInstanceMapKeysWalk(c, n, f.ty, seen, activeSyms, depth + 1);
+            for (_, pt := range v.types) checkInstanceMapKeysWalk(c, n, pt, seen, activeSyms, depth + 1);
         }
     case ast.TK.Func, ast.TK.Tuple:
-        for (_, p := range u.params) checkInstanceMapKeysWalk(c, n, p, seen, depth + 1);
-        for (_, r := range u.results) checkInstanceMapKeysWalk(c, n, r, seen, depth + 1);
+        for (_, p := range u.params) checkInstanceMapKeysWalk(c, n, p, seen, activeSyms, depth + 1);
+        for (_, r := range u.results) checkInstanceMapKeysWalk(c, n, r, seen, activeSyms, depth + 1);
     case ast.TK.Union:
-        for (_, term := range u.terms) checkInstanceMapKeysWalk(c, n, term, seen, depth + 1);
+        for (_, term := range u.terms) checkInstanceMapKeysWalk(c, n, term, seen, activeSyms, depth + 1);
     case ast.TK.Interface:
-        for (_, a := range u.args) checkInstanceMapKeysWalk(c, n, a, seen, depth + 1);
-        checkInstanceTypeParamMapKeys(c, n, u, seen, depth + 1);
-        for (_, term := range u.terms) checkInstanceMapKeysWalk(c, n, term, seen, depth + 1);
+        for (_, a := range u.args) checkInstanceMapKeysWalk(c, n, a, seen, activeSyms, depth + 1);
+        checkInstanceTypeParamMapKeys(c, n, u, seen, activeSyms, depth + 1);
+        sid := !nilS(u.sym) ? u.sym.id : 0;
+        if (sid != 0) {
+            if (act, ok := (*activeSyms)[sid]; ok && act) return;
+            (*activeSyms)[sid] = true;
+            defer func() { delete(*activeSyms, sid); }();
+        }
+        for (_, term := range u.terms) checkInstanceMapKeysWalk(c, n, term, seen, activeSyms, depth + 1);
         for (_, m := range methodsOf(c, u)) {
-            checkInstanceMapKeysWalk(c, n, m.ty, seen, depth + 1);
+            checkInstanceMapKeysWalk(c, n, m.ty, seen, activeSyms, depth + 1);
             for (_, tp := range m.typeParams) {
-                checkInstanceMapKeysWalk(c, n, tp.constraint, seen, depth + 1);
-                checkInstanceMapKeysWalk(c, n, tp.defaultType, seen, depth + 1);
+                checkInstanceMapKeysWalk(c, n, tp.constraint, seen, activeSyms, depth + 1);
+                checkInstanceMapKeysWalk(c, n, tp.defaultType, seen, activeSyms, depth + 1);
             }
         }
     }
 }
 
-func checkInstanceTypeParamMapKeys(c *Checker, n *ast.Node, u *ast.Type, seen *map[string]bool, depth int) {
+func checkInstanceTypeParamMapKeys(c *Checker, n *ast.Node, u *ast.Type, seen *map[string]bool, activeSyms *map[int]bool, depth int) {
     if (nilS(u.sym) || len(u.sym.typeParams) == 0 || len(u.args) != len(u.sym.typeParams)) return;
     env := makeEnv(u.sym.typeParams, u.args);
     for (_, tp := range u.sym.typeParams) {
-        if (!nilT(tp.constraint)) checkInstanceMapKeysWalk(c, n, Subst(tp.constraint, env), seen, depth);
+        if (!nilT(tp.constraint)) checkInstanceMapKeysWalk(c, n, Subst(tp.constraint, env), seen, activeSyms, depth);
     }
 }
 
