@@ -85,8 +85,23 @@ func standaloneLiteral(c *Checker, n *ast.Node) *ast.Type {
     first := n.list[0].b;
     if (first.kind == ast.NK.Null) { err(c, n, "null array elements require an explicit nullable element type"); return tInvalid; }
     et := valueExpr(c, first);
+    consumeMoveOnly(c, first);
     t := ArrayOf(et, len(n.list));
-    for (i := 1; i < len(n.list); i++) checkElem(c, n.list[i].b, et);
+    borrowed := make([]*ast.Node);
+    borrowedAfter := make([]map[int]bool);
+    if (borrowsMoveOnlyBuf(c, first, et)) {
+        borrowed.append(first);
+        borrowedAfter.append(!nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool));
+    }
+    for (i := 1; i < len(n.list); i++) {
+        e := n.list[i].b;
+        checkElem(c, e, et);
+        if (borrowsMoveOnlyBuf(c, e, et)) {
+            borrowed.append(e);
+            borrowedAfter.append(!nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool));
+        }
+    }
+    for (bi, ba := range borrowed) checkTargetNotMoved(c, ba, borrowedAfter[bi]);
     return t;
 }
 
@@ -109,15 +124,35 @@ func literalOf(c *Checker, n *ast.Node, t *ast.Type) *ast.Type {
         if ((u.kind == ast.TK.Array || u.kind == ast.TK.Buffer) && u.len >= 0 && len(n.list) > u.len) {
             err(c, n, u.kind == ast.TK.Buffer ? "too many elements in buffer initializer" : "too many elements in array initializer");
         }
-        for (_, e := range n.list) checkElem(c, e.b, u.elem);
+        borrowed := make([]*ast.Node);
+        borrowedAfter := make([]map[int]bool);
+        for (_, e := range n.list) {
+            checkElem(c, e.b, u.elem);
+            if (borrowsMoveOnlyBuf(c, e.b, u.elem)) {
+                borrowed.append(e.b);
+                borrowedAfter.append(!nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool));
+            }
+        }
+        for (bi, ba := range borrowed) checkTargetNotMoved(c, ba, borrowedAfter[bi]);
         if (u.kind == ast.TK.Dyn && !u.isMixed && IsInterface(u.elem)) homogeneous(c, n);
         return t;
     case ast.TK.Map:
+        borrowed := make([]*ast.Node);
+        borrowedAfter := make([]map[int]bool);
         for (_, e := range n.list) {
             if (nilN(e.a)) { err(c, e, "map literals require key: value entries"); continue; }
             checkElem(c, e.a, u.key);
+            if (borrowsMoveOnlyBuf(c, e.a, u.key)) {
+                borrowed.append(e.a);
+                borrowedAfter.append(!nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool));
+            }
             checkElem(c, e.b, u.elem);
+            if (borrowsMoveOnlyBuf(c, e.b, u.elem)) {
+                borrowed.append(e.b);
+                borrowedAfter.append(!nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool));
+            }
         }
+        for (bi, ba := range borrowed) checkTargetNotMoved(c, ba, borrowedAfter[bi]);
         return t;
     case ast.TK.String:
         // String literals use the same element checks as dynamic i8 arrays.
@@ -163,6 +198,8 @@ func structLiteral(c *Checker, n *ast.Node, t *ast.Type, fields []*ast.FieldInfo
     keyed := len(n.list) > 0 && !nilN(n.list[0].a);
     seen := make([]bool);
     for (i := 0; i < len(fields); i++) seen.append(false);
+    borrowed := make([]*ast.Node);
+    borrowedAfter := make([]map[int]bool);
     if (keyed) {
         for (_, e := range n.list) {
             if (e.a.kind != ast.NK.Ident) { err(c, e, "struct literal keys must be field names"); continue; }
@@ -176,6 +213,10 @@ func structLiteral(c *Checker, n *ast.Node, t *ast.Type, fields []*ast.FieldInfo
             warnDeprecatedField(c, e.a, owner, fields[idx]);
             if (t.kind == ast.TK.Struct) refField(c, e.a.src, e.a.line, e.a.col, t.sym, e.a.name, fields[idx].ty, false);
             checkElem(c, e.b, fields[idx].ty);
+            if (borrowsMoveOnlyBuf(c, e.b, fields[idx].ty)) {
+                borrowed.append(e.b);
+                borrowedAfter.append(!nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool));
+            }
         }
     } else {
         if (len(n.list) > 0 && !nilS(owner)) {
@@ -193,8 +234,13 @@ func structLiteral(c *Checker, n *ast.Node, t *ast.Type, fields []*ast.FieldInfo
             e.ival = i;
             warnDeprecatedField(c, e, owner, fields[i]);
             checkElem(c, e.b, fields[i].ty);
+            if (borrowsMoveOnlyBuf(c, e.b, fields[i].ty)) {
+                borrowed.append(e.b);
+                borrowedAfter.append(!nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool));
+            }
         }
     }
+    for (bi, ba := range borrowed) checkTargetNotMoved(c, ba, borrowedAfter[bi]);
     for (i, f := range fields) {
         if (f.valueParam && !seen[i]) { err(c, n, "missing struct parameter initializer"); break; }
     }
@@ -280,6 +326,15 @@ func assertExpr(c *Checker, n *ast.Node) *ast.Type {
         err(c, n, "type assertion requires an interface or any value");
         return target;
     }
+    if (c.IsMoveOnly(xt) && isMoveOnlyErasureTarget(c, target)) {
+        err(c, n, "cannot assert move-only type " + TypeString(xt) + " to copyable type " + TypeString(target));
+        return target;
+    }
+    if (!c.IsMoveOnly(xt) && c.IsMoveOnly(target)) {
+        err(c, n, "cannot assert copyable type " + TypeString(xt) + " to move-only type " + TypeString(target));
+        return target;
+    }
+    consumeMoveOnly(c, n.a);
     return target;
 }
 
@@ -299,6 +354,7 @@ func castExpr(c *Checker, n *ast.Node) *ast.Type {
     st := expr(c, n.a, zero(*ast.Type));
     if (!checkValue(c, n.a)) return target;
     if (target.kind == ast.TK.Invalid || st.kind == ast.TK.Invalid) return target;
+    if (!isBorrowingBufConv(c, st, target)) consumeMoveOnly(c, n.a);
     fbMode := fixedBufCastMode(c, st, target);
     if (fbMode == 2) n.flag2 = true;
     if (!Identical(st, target) && admitsDirectFixedBuf(c, st)) {
@@ -400,7 +456,7 @@ func castExpr(c *Checker, n *ast.Node) *ast.Type {
                         // already checked uniformly above
                     } else if (ta.tilde) {
                         seen: map[string]bool;
-                        if (!IsAny(inner) && !(isTypeList(inner) && satisfiesTilde(c, ta.ty, inner, &seen, Underlying(st).kind == ast.TK.Param))) allWrap = false;
+                        if (!(IsAny(inner) && !c.IsMoveOnly(ta.ty)) && !(isTypeList(inner) && !(c.IsMoveOnly(ta.ty) && !c.IsMoveOnly(inner)) && satisfiesTilde(c, ta.ty, inner, &seen, Underlying(st).kind == ast.TK.Param))) allWrap = false;
                     } else if (!paramTermAssignable(c, ta.ty, inner)) allWrap = false;
                 }
             }
@@ -460,7 +516,7 @@ func castExpr(c *Checker, n *ast.Node) *ast.Type {
                 for (_, ta := range taList) {
                     if (ta.tilde) {
                         seen: map[string]bool;
-                        if (!IsAny(inner) && !(isTypeList(inner) && satisfiesTilde(c, ta.ty, inner, &seen, true))) allWrap = false;
+                        if (!(IsAny(inner) && !c.IsMoveOnly(ta.ty)) && !(isTypeList(inner) && !(c.IsMoveOnly(ta.ty) && !c.IsMoveOnly(inner)) && satisfiesTilde(c, ta.ty, inner, &seen, true))) allWrap = false;
                     } else if (!paramTermAssignable(c, ta.ty, inner)) allWrap = false;
                 }
             }
