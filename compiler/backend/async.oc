@@ -478,13 +478,14 @@ func hoistAsyncExpr(g *Gen, info *AsyncInfo, n *ast.Node, pre *[]*ast.Node) *ast
 
     case ast.NK.Composite:
         c := cloneNodeShallow(n);
+        isStruct := !nilT(n.ty) && under(sub(g, n.ty)).kind == ast.TK.Struct;
         lastAw := -1;
         for (i, e := range n.list) { if (asyncNodeHasAwait(e)) lastAw = i; }
         newList := make([]*ast.Node);
         for (i, e := range n.list) {
             ec := cloneNodeShallow(e);
-            if (!nilN(e.a) && e.a.kind != ast.NK.Ident) {
-                if (i < lastAw && !isHoistSimple(e.a)) ec.a = hoistBindTemp(g, info, e.a, pre);
+            if (!nilN(e.a) && (!isStruct || e.a.kind != ast.NK.Ident)) {
+                if ((i < lastAw || asyncNodeHasAwait(e.b)) && !isHoistSimple(e.a)) ec.a = hoistBindTemp(g, info, e.a, pre);
                 else if (asyncNodeHasAwait(e.a)) ec.a = hoistAsyncExpr(g, info, e.a, pre);
             }
             if (!nilN(e.b)) {
@@ -922,10 +923,25 @@ func hoistAsyncStmt(g *Gen, info *AsyncInfo, s *ast.Node) *ast.Node {
                 for (_, e := range cl.list) {
                     termN := e;
                     if (!nilS(tagSym)) {
+                        rhs := e;
+                        et := typeOf(g, e);
+                        if (e.optWrap || !nilT(e.widenTarget) || (!nilT(et) && g.c.Assignable(et, tagSym.ty) && !check.Identical(sub(g, et), sub(g, tagSym.ty)))) {
+                            ce := cloneNodeShallow(e);
+                            ce.optWrap = false;
+                            ce.widenTarget = zero(*ast.Type);
+                            castN := new(ast.Node);
+                            castN.kind = ast.NK.Cast;
+                            castN.a = ce;
+                            castN.ty = tagSym.ty;
+                            castN.castOptWrap = e.optWrap;
+                            castN.castWidenTarget = e.widenTarget;
+                            castN.src = e.src; castN.line = e.line; castN.col = e.col; castN.off = e.off; castN.end = e.end;
+                            rhs = castN;
+                        }
                         eq := new(ast.Node);
                         eq.kind = ast.NK.Binary; eq.op = scanner.Kind.EqEq;
                         eq.a = makeIdentNode(tagSym, e);
-                        eq.b = e;
+                        eq.b = rhs;
                         eq.ty = check.TBool();
                         termN = eq;
                     }
@@ -1696,34 +1712,44 @@ func emitNullFutureCheck(g *Gen, at *ast.Node, h string) {
 
 // emitPollConcreteLeaf invokes S.poll(&leaf, cx) -> Poll<T>, writes ready payload
 // into outSlot (moving ownership out of Poll<T>), and returns i1 ready flag.
+// Supports both value leaf types `S` and pointer-to-leaf types `*S` / `**S`.
 func emitPollConcreteLeaf(g *Gen, leafT *ast.Type, resT *ast.Type, leafPtr string, cxPtr string, outSlot string) string {
-    mr := g.c.FindMethod(leafT, "poll");
+    base := sub(g, leafT);
+    recvPtr := leafPtr;
+    for (!nilT(base) && under(base).kind == ast.TK.Ptr) {
+        loaded := tmp(g);
+        emit(g, loaded + " = load ptr, ptr " + recvPtr);
+        emitNullFutureCheck(g, zero(*ast.Node), loaded);
+        recvPtr = loaded;
+        base = sub(g, under(base).elem);
+    }
+    mr := g.c.FindMethod(base, "poll");
     if (!mr.ok || nilS(mr.sym)) {
         fail(g, zero(*ast.Node), "leaf Future type missing poll method");
         return "false";
     }
     m := mr.sym;
-    mname := methodRef(g, m, leafT, make([]*ast.Type));
+    mname := methodRef(g, m, base, make([]*ast.Type));
     mft := m.ty;
-    if (len(m.recvParams) > 0) mft = check.Subst(mft, check.MakeEnv(m.recvParams, leafT.args));
+    if (len(m.recvParams) > 0) mft = check.Subst(mft, check.MakeEnv(m.recvParams, base.args));
     pollT := sub(g, mft.results[0]);
 
     pollSlot := alloca(g, pollT);
     zeroInto(g, pollT, pollSlot);
     recvArg := "";
     if (m.recvPtr) {
-        recvArg = "ptr " + leafPtr;
+        recvArg = "ptr " + recvPtr;
     } else {
-        recvCopy := copyV(g, load(g, leafT, leafPtr));
+        recvCopy := copyV(g, load(g, base, recvPtr));
         consume(g, recvCopy);
-        if (oceanPassLL(g, leafT) != "") {
+        if (oceanPassLL(g, base) != "") {
             v := tmp(g);
-            emit(g, v + " = load " + oceanPassLL(g, leafT) + ", ptr " + recvCopy.r);
-            recvArg = oceanPassLL(g, leafT) + " " + v;
-        } else if (isAgg(leafT)) {
+            emit(g, v + " = load " + oceanPassLL(g, base) + ", ptr " + recvCopy.r);
+            recvArg = oceanPassLL(g, base) + " " + v;
+        } else if (isAgg(base)) {
             recvArg = "ptr " + recvCopy.r;
         } else {
-            recvArg = ll(leafT) + " " + recvCopy.r;
+            recvArg = ll(base) + " " + recvCopy.r;
         }
     }
     emit(g, "call void " + mname + "(ptr null, ptr " + pollSlot + ", " + recvArg + ", ptr " + cxPtr + ")");
@@ -1859,13 +1885,56 @@ func genFutureBorrow(g *Gen, recv *ast.Node) V {
     return genExpr(g, recv);
 }
 
-// genFuturePoll lowers `f.poll(cx)` on a boxed `Future<T>` or `*Future<T>` handle to `Poll<T>`.
+// genFuturePoll lowers `f.poll(cx)` on a boxed `Future<T>`, `*Future<T>`, or
+// generic-constrained concrete leaf future `F` / `*F` to `Poll<T>`.
 func genFuturePoll(g *Gen, n *ast.Node, t *ast.Type) V {
     pollT := sub(g, t);
     recv := n.a.a;
+    recvT := sub(g, typeOf(g, recv));
+    innerT := recvT;
+    ptrDepth := 0;
+    for (!nilT(innerT) && under(innerT).kind == ast.TK.Ptr) {
+        ptrDepth++;
+        innerT = sub(g, under(innerT).elem);
+    }
+
+    // Concrete leaf future reached via a generic `F Future<T>` constraint.
+    if (!nilT(innerT) && under(innerT).kind != ast.TK.Future) {
+        cxV := genExpr(g, n.list[0]);
+        leafPtr := "";
+        if (ptrDepth == 0) {
+            if (isLvalue(g, recv)) leafPtr = addrOf(g, recv);
+            else leafPtr = spill(g, genExpr(g, recv));
+        } else {
+            pv := genExpr(g, recv);
+            leafPtr = pv.r;
+            emitNullFutureCheck(g, n, leafPtr);
+            for (d := 1; d < ptrDepth; d++) {
+                nxt := tmp(g);
+                emit(g, nxt + " = load ptr, ptr " + leafPtr);
+                emitNullFutureCheck(g, n, nxt);
+                leafPtr = nxt;
+            }
+        }
+        elemT := check.TVoid();
+        if (len(under(pollT).args) == 1) elemT = sub(g, under(pollT).args[0]);
+        p := alloca(g, pollT);
+        zeroInto(g, pollT, p);
+        outPtr := isVoidT(elemT) ? "null" : gep(g, p, g.c.EnumPayloadOffset(under(pollT)));
+        rdy := emitPollConcreteLeaf(g, innerT, elemT, leafPtr, cxV.r, outPtr);
+        rdyLbl := newLabel(g, "poll.ready");
+        doneLbl := newLabel(g, "poll.done");
+        condBr(g, rdy, rdyLbl, doneLbl);
+        label(g, rdyLbl);
+        emit(g, "store i64 1, ptr " + p);
+        br(g, doneLbl);
+        label(g, doneLbl);
+        return freshV(g, p, pollT);
+    }
+
     fv := genFutureBorrow(g, recv);
     cxV := genExpr(g, n.list[0]);
-    futT := sub(g, typeOf(g, recv));
+    futT := recvT;
     h := fv.r;
     for (!nilT(futT) && under(futT).kind == ast.TK.Ptr) {
         emitNullFutureCheck(g, n, h);
