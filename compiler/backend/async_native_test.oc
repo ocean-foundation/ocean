@@ -304,3 +304,106 @@ func asyncWakeBump(data *void) {
         _ = partial.poll(&cx);
     }
 }
+
+// ---- Round 1 Regression Helpers & Tests ----
+
+struct AsyncOwnedLeaf { s string; }
+func (l *AsyncOwnedLeaf) poll(cx *Context) Poll<int> { return Poll<int>.ready(len(l.s)); }
+
+struct AsyncFutHolder { f Future<[]string>; }
+
+async func asyncBorrowedRow(m [][]int) int {
+    row := m[0];
+    x := AsyncTestYieldInt{yields: 1, val: 5}.await();
+    return row[0] + x;
+}
+
+async func asyncLoopArrAwait(xs []int) int {
+    acc := 0;
+    for (i := 0; i < len(xs); i++) {
+        _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+        acc += xs[i];
+    }
+    return acc;
+}
+
+async func asyncIfInitAndPattern(v int) int {
+    out := 0;
+    if (x := v + 1; AsyncTestYieldInt{yields: 1, val: x}.await() == v + 1) {
+        out += 10;
+    }
+    if (y := asyncOptReturn(v).await().value()) {
+        out += y;
+    }
+    return out;
+}
+
+async func asyncForPostAndSwitchCase(target int) int {
+    sum := 0;
+    for (i := 0; i < 6; i += AsyncTestYieldInt{yields: 1, val: 2}.await()) {
+        sum += i;
+    }
+    switch (target) {
+    case AsyncTestYieldInt{yields: 1, val: 1}.await():
+        sum += 100;
+    case AsyncTestYieldInt{yields: 1, val: 2}.await():
+        sum += 200;
+    default:
+        sum += 300;
+    }
+    return sum;
+}
+
+async func asyncTryCatchAwait(r Result<string, string>) string {
+    v := try r else (e) {
+        _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+        return "err:" + e;
+    };
+    return "ok:" + v;
+}
+
+async func asyncConsumeBuf(b buffer<string, 1>) int {
+    return len(b[0]);
+}
+
+@test func TestAsyncRound1Regressions(t *testing.T) {
+    // 1. Borrowed local across await (no double-free)
+    mat := [][]int{[]int{10, 20}};
+    if (asyncBorrowedRow(mat).await() != 15) t.Error("asyncBorrowedRow");
+
+    // 2. Loop over slice with await inside body (no SSA dominance violation)
+    if (asyncLoopArrAwait([]int{1, 2, 3, 4}).await() != 10) t.Error("asyncLoopArrAwait");
+
+    // 3. Boxed concrete leaf future with owned string field
+    lf: Future<int> = AsyncOwnedLeaf{s: "hello" + "world"};
+    if (lf.await() != 10) t.Error("AsyncOwnedLeaf");
+
+    // 4. Pointer-to-Future (*Future<T>) manual poll
+    cx := Context{};
+    f := asyncImmediate(21);
+    pf := &f;
+    match (pf.poll(&cx)) {
+        Poll<int>.ready(v) => { if (v != 42) t.Error("ptr poll value"); }
+        Poll<int>.pending => { t.Error("ptr poll unexpected pending"); }
+    }
+
+    // 6. if (init; cond.await()), if (x := opt.await().value()), for post await, switch case await
+    if (asyncIfInitAndPattern(7).await() != 17) t.Error("asyncIfInitAndPattern");
+    if (asyncForPostAndSwitchCase(2).await() != 206) t.Error("asyncForPostAndSwitchCase");
+
+    // 7. try ... else (e) { await } on ok and error paths
+    if (asyncTryCatchAwait(Result<string, string>.value("hi")).await() != "ok:hi") t.Error("try ok");
+    if (asyncTryCatchAwait(Result<string, string>.error("boom")).await() != "err:boom") t.Error("try err");
+
+    // 8. Future inside composite struct dropped via K_FUTURE in core.c
+    {
+        h := AsyncFutHolder{f: asyncDoDownloads([]string{"drop_in_struct"})};
+        _ = h;
+    }
+
+    // 9. Sized-buffer owned parameter deep-copied into async frame (no double-free)
+    sb: buffer<string, 1>;
+    sb[0] = "hello" + "world";
+    if (asyncConsumeBuf(sb).await() != 10) t.Error("asyncConsumeBuf");
+    if (sb[0] != "helloworld") t.Error("caller buffer corrupted");
+}

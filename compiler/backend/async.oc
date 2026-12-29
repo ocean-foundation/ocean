@@ -42,11 +42,14 @@ struct AsyncSlot {
 struct AsyncInfo {
     sym *ast.Symbol;
     inst *Inst;
+    env *check.Env;
     baseName string;
     initName string;
     pollName string;
     releaseName string;
     resType *ast.Type;
+    recvSym *ast.Symbol;
+    recvType *ast.Type;
     params []*ast.Symbol;
     paramTypes []*ast.Type;
     body *ast.Node;
@@ -624,11 +627,44 @@ func hoistAsyncStmt(g *Gen, info *AsyncInfo, s *ast.Node) *ast.Node {
     case ast.NK.If:
         pre := make([]*ast.Node);
         c := cloneNodeShallow(s);
-        if (!nilN(s.a)) {
-            if (asyncNodeHasAwait(s.a)) {
-                pre.append(hoistAsyncStmt(g, info, s.a));
-                c.a = zero(*ast.Node);
+        if (s.flag3) {
+            // Pattern-binding `if (x := expr.variant(); guard)` — keep c.a + c.flag3 intact!
+            if (!nilN(s.a) && asyncNodeHasAwait(s.a) && s.a.kind == ast.NK.VarDecl && len(s.a.list2) == 1) {
+                callN := s.a.list2[0];
+                if (!nilN(callN) && callN.kind == ast.NK.Call && !nilN(callN.a) && callN.a.kind == ast.NK.Member && asyncNodeHasAwait(callN.a.a)) {
+                    da := cloneNodeShallow(s.a);
+                    cc := cloneNodeShallow(callN);
+                    mm := cloneNodeShallow(callN.a);
+                    mm.a = hoistAsyncExpr(g, info, callN.a.a, &pre);
+                    cc.a = mm;
+                    da.list2 = []*ast.Node{cc};
+                    c.a = da;
+                }
             }
+            c.c = hoistAsyncStmt(g, info, s.c);
+            if (!nilN(s.d)) c.d = hoistAsyncStmt(g, info, s.d);
+            if (!nilN(s.b) && asyncNodeHasAwait(s.b)) {
+                // Move awaiting guard inside the bound then-branch so it runs after binding!
+                guardPre := make([]*ast.Node);
+                gb := hoistAsyncExpr(g, info, s.b, &guardPre);
+                innerIf := new(ast.Node);
+                innerIf.kind = ast.NK.If;
+                innerIf.b = gb;
+                innerIf.c = c.c;
+                innerIf.d = c.d;
+                innerIf.src = s.src; innerIf.line = s.line; innerIf.col = s.col; innerIf.off = s.off; innerIf.end = s.end;
+                guardPre.append(innerIf);
+                c.b = zero(*ast.Node);
+                c.c = makeBlockNode(guardPre, s.c);
+            }
+            if (len(pre) == 0) return c;
+            pre.append(c);
+            return makeBlockNode(pre, s);
+        }
+        if (!nilN(s.a) && (asyncNodeHasAwait(s.a) || asyncNodeHasAwait(s.b))) {
+            // Preserve `init` before `cond` whenever either contains `.await()`.
+            pre.append(hoistAsyncStmt(g, info, s.a));
+            c.a = zero(*ast.Node);
         }
         if (asyncNodeHasAwait(s.b)) {
             c.b = hoistAsyncExpr(g, info, s.b, &pre);
@@ -642,16 +678,52 @@ func hoistAsyncStmt(g *Gen, info *AsyncInfo, s *ast.Node) *ast.Node {
     case ast.NK.For:
         pre := make([]*ast.Node);
         c := cloneNodeTracked(info, s);
+        if (s.flag3) {
+            // Pattern-binding `for (x := expr.variant(); guard)` — hoist receiver inside loop body.
+            c.d = hoistAsyncStmt(g, info, s.d);
+            if (!nilN(s.c) && asyncNodeHasAwait(s.c)) {
+                postPre := make([]*ast.Node);
+                hc := hoistAsyncExpr(g, info, s.c, &postPre);
+                if (hc.kind != ast.NK.Call || hc.sem != ast.Sem.CallAwait || !isVoidT(typeOf(g, hc))) {
+                    postPre.append(makeExprStmtNode(hc, s.c));
+                }
+                c.c = makeBlockNode(postPre, s.c);
+            }
+            if ((!nilN(s.a) && asyncNodeHasAwait(s.a)) || (!nilN(s.b) && asyncNodeHasAwait(s.b))) {
+                // Rewrite `for (x := expr.variant(); guard) { body }` into `for (; ; post) { if (x := expr.variant(); guard) { body } else { break; } }`
+                brk := new(ast.Node);
+                brk.kind = ast.NK.Break;
+                ifN := new(ast.Node);
+                ifN.kind = ast.NK.If;
+                ifN.flag3 = true;
+                ifN.a = s.a;
+                ifN.b = s.b;
+                ifN.c = c.d;
+                ifN.d = makeBlockNode([]*ast.Node{brk}, s);
+                ifN.src = s.src; ifN.line = s.line; ifN.col = s.col; ifN.off = s.off; ifN.end = s.end;
+                c.flag3 = false;
+                c.a = zero(*ast.Node);
+                c.b = zero(*ast.Node);
+                c.d = hoistAsyncStmt(g, info, ifN);
+            }
+            if (len(pre) == 0) return c;
+            pre.append(c);
+            return makeBlockNode(pre, s);
+        }
         if (!nilN(s.a) && asyncNodeHasAwait(s.a)) {
             pre.append(hoistAsyncStmt(g, info, s.a));
             c.a = zero(*ast.Node);
         }
         c.d = hoistAsyncStmt(g, info, s.d);
         if (!nilN(s.c) && asyncNodeHasAwait(s.c)) {
-            c.c = hoistAsyncStmt(g, info, s.c);
+            postPre := make([]*ast.Node);
+            hc := hoistAsyncExpr(g, info, s.c, &postPre);
+            if (hc.kind != ast.NK.Call || hc.sem != ast.Sem.CallAwait || !isVoidT(typeOf(g, hc))) {
+                postPre.append(makeExprStmtNode(hc, s.c));
+            }
+            c.c = makeBlockNode(postPre, s.c);
         }
         if (!nilN(s.b) && asyncNodeHasAwait(s.b)) {
-            // Move awaiting loop condition into the top of the loop body: `if (!cond) break;`
             condPre := make([]*ast.Node);
             cond := hoistAsyncExpr(g, info, s.b, &condPre);
             notN := new(ast.Node);
@@ -666,9 +738,29 @@ func hoistAsyncStmt(g *Gen, info *AsyncInfo, s *ast.Node) *ast.Node {
             ifBrk.b = notN;
             ifBrk.c = makeBlockNode([]*ast.Node{brk}, s.b);
             condPre.append(ifBrk);
-            condPre.append(c.d);
-            c.b = zero(*ast.Node);
-            c.d = makeBlockNode(condPre, s.d);
+            if (s.flag) {
+                // `do { body } while (cond.await())`: skip condition on first iteration!
+                firstSym := newAsyncTempSym(info, check.TBool());
+                trueLit := new(ast.Node);
+                trueLit.kind = ast.NK.Ident; trueLit.sem = ast.Sem.BuiltinName; trueLit.name = "true"; trueLit.ty = check.TBool();
+                falseLit := new(ast.Node);
+                falseLit.kind = ast.NK.Ident; falseLit.sem = ast.Sem.BuiltinName; falseLit.name = "false"; falseLit.ty = check.TBool();
+                pre.append(makeVarDeclStmt(firstSym, trueLit, s));
+                notFirst := new(ast.Node);
+                notFirst.kind = ast.NK.Unary; notFirst.op = scanner.Kind.Bang; notFirst.a = makeIdentNode(firstSym, s); notFirst.ty = check.TBool();
+                guardIf := new(ast.Node);
+                guardIf.kind = ast.NK.If;
+                guardIf.b = notFirst;
+                guardIf.c = makeBlockNode(condPre, s.b);
+                bodyStmts := []*ast.Node{guardIf, makeAssignStmt(firstSym, falseLit, s), c.d};
+                c.flag = false;
+                c.b = zero(*ast.Node);
+                c.d = makeBlockNode(bodyStmts, s.d);
+            } else {
+                condPre.append(c.d);
+                c.b = zero(*ast.Node);
+                c.d = makeBlockNode(condPre, s.d);
+            }
         }
         if (len(pre) == 0) return c;
         pre.append(c);
@@ -686,9 +778,62 @@ func hoistAsyncStmt(g *Gen, info *AsyncInfo, s *ast.Node) *ast.Node {
     case ast.NK.Switch, ast.NK.TypeSwitch:
         pre := make([]*ast.Node);
         c := cloneNodeTracked(info, s);
-        if (!nilN(s.a) && asyncNodeHasAwait(s.a)) {
+        caseHasAwait := false;
+        if (s.kind == ast.NK.Switch) {
+            for (_, cl := range s.list) {
+                for (_, e := range cl.list) { if (asyncNodeHasAwait(e)) { caseHasAwait = true; break; } }
+                if (caseHasAwait) break;
+            }
+        }
+        if (!nilN(s.a) && (asyncNodeHasAwait(s.a) || asyncNodeHasAwait(s.b) || caseHasAwait)) {
             pre.append(hoistAsyncStmt(g, info, s.a));
             c.a = zero(*ast.Node);
+        }
+        if (caseHasAwait) {
+            // Lower switch with awaiting case expressions into an if/else-if chain.
+            tagSym := zero(*ast.Symbol);
+            if (!nilN(s.b)) {
+                tagExpr := hoistAsyncExpr(g, info, s.b, &pre);
+                tagSym = newAsyncTempSym(info, typeOf(g, s.b));
+                pre.append(makeVarDeclStmt(tagSym, tagExpr, s.b));
+            }
+            chain := zero(*ast.Node);
+            defBody := zero(*ast.Node);
+            for (i := len(s.list) - 1; i >= 0; i--) {
+                cl := s.list[i];
+                b := makeBlockNode(hoistAsyncStmtList(g, info, cl.list2), cl);
+                if (cl.flag) { defBody = b; continue; }
+                cond := zero(*ast.Node);
+                for (_, e := range cl.list) {
+                    termN := e;
+                    if (!nilS(tagSym)) {
+                        eq := new(ast.Node);
+                        eq.kind = ast.NK.Binary; eq.op = scanner.Kind.EqEq;
+                        eq.a = makeIdentNode(tagSym, e);
+                        eq.b = e;
+                        eq.ty = check.TBool();
+                        termN = eq;
+                    }
+                    if (nilN(cond)) cond = termN;
+                    else {
+                        orN := new(ast.Node);
+                        orN.kind = ast.NK.Binary; orN.op = scanner.Kind.OrOr;
+                        orN.a = cond; orN.b = termN; orN.ty = check.TBool();
+                        cond = orN;
+                    }
+                }
+                ifN := new(ast.Node);
+                ifN.kind = ast.NK.If;
+                ifN.b = cond;
+                ifN.c = b;
+                ifN.d = !nilN(chain) ? chain : defBody;
+                ifN.src = cl.src; ifN.line = cl.line; ifN.col = cl.col; ifN.off = cl.off; ifN.end = cl.end;
+                chain = hoistAsyncStmt(g, info, ifN);
+                defBody = zero(*ast.Node);
+            }
+            if (!nilN(chain)) pre.append(chain);
+            else if (!nilN(defBody)) pre.append(defBody);
+            return makeBlockNode(pre, s);
         }
         if (!nilN(s.b) && asyncNodeHasAwait(s.b)) {
             c.b = hoistAsyncExpr(g, info, s.b, &pre);
@@ -733,7 +878,7 @@ func directAsyncCallee(n *ast.Node) *ast.Symbol {
     if (nilN(n) || n.kind != ast.NK.Call || n.sem != ast.Sem.CallAwait) return zero(*ast.Symbol);
     if (nilN(n.a) || n.a.kind != ast.NK.Member || nilN(n.a.a)) return zero(*ast.Symbol);
     recv := n.a.a;
-    if (recv.kind == ast.NK.Call && recv.sem == ast.Sem.CallFunc && !nilS(recv.sym) && recv.sym.isAsync) {
+    if (recv.kind == ast.NK.Call && recv.sem == ast.Sem.CallFunc && !nilS(recv.sym) && recv.sym.isAsync && len(recv.targs) == 0 && len(recv.sym.typeParams) == 0 && nilS(recv.sym.owner)) {
         return recv.sym;
     }
     return zero(*ast.Symbol);
@@ -889,33 +1034,54 @@ func collectMatchPatternSyms(g *Gen, info *AsyncInfo, p *ast.Node) {
     }
 }
 
-func asyncBaseName(sym *ast.Symbol) string {
-    unique := sym.name == "init" || sym.name == "_" ? "." + itoa(sym.id) : "";
-    return mangle("ocean." + pkgPrefix(sym.pkg) + sym.name + unique);
+func stripQuotes(s string) string {
+    if (len(s) >= 3 && s[0] == '@' && s[1] == '"' && s[len(s) - 1] == '"') return s[2:len(s) - 1];
+    return mangle(s);
 }
 
 func getAsyncInfo(g *Gen, sym *ast.Symbol) *AsyncInfo {
-    if (existing, ok := g.asyncInfo[sym.id]; ok) return existing;
+    funcRef(g, sym, make([]*ast.Type));
+    inst := g.funcs["F" + itoa(sym.id)];
+    return getAsyncInfoForInst(g, inst);
+}
+
+func getAsyncInfoForInst(g *Gen, inst *Inst) *AsyncInfo {
+    key := inst.name;
+    if (existing, ok := g.asyncInfo[key]; ok) return existing;
+    sym := inst.sym;
     info := new(AsyncInfo);
     info.sym = sym;
-    info.baseName = asyncBaseName(sym);
+    info.inst = inst;
+    info.env = inst.env;
+    info.baseName = stripQuotes(inst.name);
     info.initName = "@\"" + info.baseName + ".init\"";
     info.pollName = "@\"" + info.baseName + ".poll\"";
     info.releaseName = "@\"" + info.baseName + ".release\"";
     info.frameSize = 4; // offset 0: i32 state
     info.frameAlign = 4;
-    // Ensure the async function itself is scheduled for emission.
-    funcRef(g, sym, make([]*ast.Type));
+
+    savedEnv := g.env;
+    g.env = inst.env;
 
     ft := sym.ty;
     // External return type of `async func` is Future<T>; inner return type is T.
     resT := check.TVoid();
-    if (len(ft.results) == 1 && !nilT(ft.results[0]) && under(ft.results[0]).kind == ast.TK.Future) {
-        resT = sub(g, under(ft.results[0]).elem);
+    if (len(ft.results) == 1 && !nilT(ft.results[0]) && under(sub(g, ft.results[0])).kind == ast.TK.Future) {
+        resT = sub(g, under(sub(g, ft.results[0])).elem);
     }
     info.resType = resT;
 
     n := sym.node;
+    // Register method receiver in frame if present.
+    if (!nilS(sym.owner) && !nilT(inst.recvType)) {
+        rt := inst.recvType;
+        if (sym.recvPtr) rt = check.PtrTo(rt);
+        info.recvType = rt;
+        if (!nilN(n.a) && !nilS(n.a.sym)) {
+            info.recvSym = n.a.sym;
+            addAsyncSlot(g, info, n.a.sym.id, "", rt);
+        }
+    }
     // Register parameters in frame.
     for (i, p := range n.list) {
         pt := sub(g, ft.params[i]);
@@ -934,8 +1100,6 @@ func getAsyncInfo(g *Gen, sym *ast.Symbol) *AsyncInfo {
     }
 
     // Hoist awaits out of nested expressions, remap break/continue label refs, then collect all frame slots & awaits.
-    savedEnv := g.env;
-    g.env = check.MakeEnv(make([]*ast.Symbol), make([]*ast.Type));
     info.body = hoistAsyncStmt(g, info, n.b);
     info.body = remapAsyncRefs(info.body, info.remapped, info.cloned);
     collectAsyncNode(g, info, info.body);
@@ -943,22 +1107,23 @@ func getAsyncInfo(g *Gen, sym *ast.Symbol) *AsyncInfo {
 
     info.frameSize = asyncRoundUp(info.frameSize, info.frameAlign);
     if (info.frameSize < 4) info.frameSize = 4;
-    g.asyncInfo[sym.id] = info;
+    g.asyncInfo[key] = info;
     return info;
 }
 
 // ---- 3. Emit init / poll / release / boxed entry ----
 
 func emitAsyncFunc(g *Gen, inst *Inst) {
-    sym := inst.sym;
-    if (_, done := g.asyncEmitted[sym.id]; done) return;
-    g.asyncEmitted[sym.id] = true;
-    info := getAsyncInfo(g, sym);
-    info.inst = inst;
+    if (_, done := g.asyncEmitted[inst.name]; done) return;
+    g.asyncEmitted[inst.name] = true;
+    info := getAsyncInfoForInst(g, inst);
+    savedEnv := g.env;
+    g.env = inst.env;
     emitAsyncInit(g, info);
     emitAsyncPoll(g, info);
     emitAsyncRelease(g, info);
     emitAsyncEntry(g, inst, info);
+    g.env = savedEnv;
 }
 
 func emitAsyncInit(g *Gen, info *AsyncInfo) {
@@ -967,16 +1132,32 @@ func emitAsyncInit(g *Gen, info *AsyncInfo) {
     g.fn = f;
     hdr: util.Buf;
     hdr.Add("define internal void ").Add(info.initName).Add("(ptr %frame");
+    if (!nilT(info.recvType)) {
+        hdr.Add(", ").Add(paramLL(g, info.recvType)).Add(" %recv");
+    }
     for (i, pt := range info.paramTypes) {
         hdr.Add(", ").Add(paramLL(g, pt)).Add(" %p").AddInt(i);
     }
     hdr.Add(") {\n");
     memset0(g, "%frame", info.frameSize);
     emit(g, "store i32 0, ptr %frame");
+    if (!nilT(info.recvType) && !nilS(info.recvSym)) {
+        sl := info.slotBySym[info.recvSym.id];
+        dst := gep(g, "%frame", sl.off);
+        if (oceanPassLL(g, info.recvType) != "") {
+            emit(g, "store " + oceanPassLL(g, info.recvType) + " %recv, ptr " + dst);
+        } else if (isSizedBuffer(info.recvType) && owned(g, info.recvType)) {
+            emit(g, "call void @oc_copy(ptr " + dst + ", ptr %recv, ptr " + desc(g, info.recvType) + ")");
+        } else if (isAgg(info.recvType)) {
+            memcpyPlain(g, dst, "%recv", sizeOf(g, info.recvType));
+        } else {
+            emit(g, "store " + ll(info.recvType) + " %recv, ptr " + dst);
+        }
+    }
     for (i, ps := range info.params) {
         pt := info.paramTypes[i];
         if (nilS(ps) || ps.name == "_") {
-            if (g.trackTemps && owned(g, pt)) {
+            if (g.trackTemps && owned(g, pt) && !isSizedBuffer(pt)) {
                 if (isAgg(pt)) emitDrop(g, "%p" + itoa(i), pt);
                 else {
                     sl := alloca(g, pt);
@@ -990,6 +1171,9 @@ func emitAsyncInit(g *Gen, info *AsyncInfo) {
         dst := gep(g, "%frame", sl.off);
         if (oceanPassLL(g, pt) != "") {
             emit(g, "store " + oceanPassLL(g, pt) + " %p" + itoa(i) + ", ptr " + dst);
+        } else if (isSizedBuffer(pt) && owned(g, pt)) {
+            // Sized-buffer parameters are borrowed from caller; deep-copy into frame so the frame owns its elements.
+            emit(g, "call void @oc_copy(ptr " + dst + ", ptr %p" + itoa(i) + ", ptr " + desc(g, pt) + ")");
         } else if (isAgg(pt)) {
             memcpyPlain(g, dst, "%p" + itoa(i), sizeOf(g, pt));
         } else {
@@ -1161,6 +1345,9 @@ func emitAsyncEntry(g *Gen, inst *Inst, info *AsyncInfo) {
     g.fn = f;
     hdr: util.Buf;
     hdr.Add("define ").Add(inst.sym_linkage(g)).Add("ptr ").Add(inst.name).Add("(ptr %env");
+    if (!nilT(info.recvType)) {
+        hdr.Add(", ").Add(paramLL(g, info.recvType)).Add(" %recv");
+    }
     for (i, pt := range info.paramTypes) {
         hdr.Add(", ").Add(paramLL(g, pt)).Add(" %p").AddInt(i);
     }
@@ -1175,6 +1362,9 @@ func emitAsyncEntry(g *Gen, inst *Inst, info *AsyncInfo) {
     fp := gep(g, h, payloadOff);
     emit(g, "store ptr " + fp + ", ptr " + gep(g, h, 2 * pSz));
     callArgs := "ptr " + fp;
+    if (!nilT(info.recvType)) {
+        callArgs += ", " + paramLL(g, info.recvType) + " %recv";
+    }
     for (i, pt := range info.paramTypes) {
         callArgs += ", " + paramLL(g, pt) + " %p" + itoa(i);
     }
@@ -1271,6 +1461,9 @@ func genAsyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
         condBr(g, rdy, freeLbl, pendLbl);
         label(g, freeLbl);
         emit(g, "store ptr null, ptr " + cslot);
+        relFn := tmp(g);
+        emit(g, relFn + " = load ptr, ptr " + gep(g, h, pSz));
+        emit(g, "call void " + relFn + "(ptr " + cf + ")");
         emit(g, "call void @oc_free(ptr " + h + ")");
         br(g, readyLbl);
     }
@@ -1448,6 +1641,9 @@ func genSyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
         emit(g, rdy + " = call i1 " + pfn + "(ptr " + cf + ", ptr " + cxSlot + ", ptr " + outSlot + ")");
         condBr(g, rdy, doneLbl, loopLbl);
         label(g, doneLbl);
+        relFn := tmp(g);
+        emit(g, relFn + " = load ptr, ptr " + gep(g, h, pSz));
+        emit(g, "call void " + relFn + "(ptr " + cf + ")");
         emit(g, "call void @oc_free(ptr " + h + ")");
     }
 
@@ -1467,14 +1663,22 @@ func genFutureBorrow(g *Gen, recv *ast.Node) V {
     return genExpr(g, recv);
 }
 
-// genFuturePoll lowers `f.poll(cx)` on a boxed `Future<T>` handle to `Poll<T>`.
+// genFuturePoll lowers `f.poll(cx)` on a boxed `Future<T>` or `*Future<T>` handle to `Poll<T>`.
 func genFuturePoll(g *Gen, n *ast.Node, t *ast.Type) V {
     pollT := sub(g, t);
     recv := n.a.a;
     fv := genFutureBorrow(g, recv);
     cxV := genExpr(g, n.list[0]);
-    elemT := under(typeOf(g, recv)).elem;
-    elemT = sub(g, elemT);
+    futT := sub(g, typeOf(g, recv));
+    h := fv.r;
+    for (!nilT(futT) && under(futT).kind == ast.TK.Ptr) {
+        emitNullFutureCheck(g, n, h);
+        nextH := tmp(g);
+        emit(g, nextH + " = load ptr, ptr " + h);
+        h = nextH;
+        futT = sub(g, under(futT).elem);
+    }
+    elemT := sub(g, under(futT).elem);
 
     p := alloca(g, pollT);
     zeroInto(g, pollT, p);
@@ -1482,12 +1686,12 @@ func genFuturePoll(g *Gen, n *ast.Node, t *ast.Type) V {
     if (!isVoidT(elemT)) {
         outPtr = gep(g, p, g.c.EnumPayloadOffset(under(pollT)));
     }
-    emitNullFutureCheck(g, n, fv.r);
+    emitNullFutureCheck(g, n, h);
     pSz := g.c.PtrSize();
     pfn := tmp(g);
-    emit(g, pfn + " = load ptr, ptr " + fv.r);
+    emit(g, pfn + " = load ptr, ptr " + h);
     cf := tmp(g);
-    emit(g, cf + " = load ptr, ptr " + gep(g, fv.r, 2 * pSz));
+    emit(g, cf + " = load ptr, ptr " + gep(g, h, 2 * pSz));
     rdy := tmp(g);
     emit(g, rdy + " = call i1 " + pfn + "(ptr " + cf + ", ptr " + cxV.r + ", ptr " + outPtr + ")");
     rdyLbl := newLabel(g, "poll.ready");
