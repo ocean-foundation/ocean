@@ -37,6 +37,7 @@ struct AsyncSlot {
     size int;
     align int;
     isOwned bool;
+    isBufList bool;
 }
 
 struct AsyncInfo {
@@ -152,21 +153,27 @@ func remapAsyncRefs(n *ast.Node, remapped map[int]*ast.Node, cloned map[int]bool
     }
     if (len(c.list) > 0) {
         listCh := false;
-        for (_, x := range c.list) { if (remapAsyncRefs(x, remapped, cloned) != x) { listCh = true; break; } }
+        nl := make([]*ast.Node);
+        for (_, x := range c.list) {
+            nx := remapAsyncRefs(x, remapped, cloned);
+            if (nx != x) listCh = true;
+            nl.append(nx);
+        }
         if (listCh) {
             if (!changed) { c = cloneNodeShallow(c); changed = true; }
-            nl := make([]*ast.Node);
-            for (_, x := range c.list) nl.append(remapAsyncRefs(x, remapped, cloned));
             c.list = nl;
         }
     }
     if (len(c.list2) > 0) {
         listCh := false;
-        for (_, x := range c.list2) { if (remapAsyncRefs(x, remapped, cloned) != x) { listCh = true; break; } }
+        nl := make([]*ast.Node);
+        for (_, x := range c.list2) {
+            nx := remapAsyncRefs(x, remapped, cloned);
+            if (nx != x) listCh = true;
+            nl.append(nx);
+        }
         if (listCh) {
             if (!changed) { c = cloneNodeShallow(c); changed = true; }
-            nl := make([]*ast.Node);
-            for (_, x := range c.list2) nl.append(remapAsyncRefs(x, remapped, cloned));
             c.list2 = nl;
         }
     }
@@ -1440,6 +1447,23 @@ func collectAsyncNode(g *Gen, info *AsyncInfo, n *ast.Node) {
     for (_, x := range n.list2) collectAsyncNode(g, info, x);
 }
 
+func maxAsyncScopeDepth(n *ast.Node, cur int) int {
+    if (nilN(n) || n.kind == ast.NK.FuncLit || n.kind == ast.NK.Sizeof) return cur;
+    next := cur;
+    switch (n.kind) {
+    case ast.NK.Block, ast.NK.For, ast.NK.ForRange, ast.NK.If, ast.NK.Switch, ast.NK.TypeSwitch, ast.NK.Match, ast.NK.Case:
+        next = cur + 1;
+    }
+    best := next;
+    d := maxAsyncScopeDepth(n.a, next); if (d > best) best = d;
+    d = maxAsyncScopeDepth(n.b, next); if (d > best) best = d;
+    d = maxAsyncScopeDepth(n.c, next); if (d > best) best = d;
+    d = maxAsyncScopeDepth(n.d, next); if (d > best) best = d;
+    for (_, x := range n.list) { d = maxAsyncScopeDepth(x, next); if (d > best) best = d; }
+    for (_, x := range n.list2) { d = maxAsyncScopeDepth(x, next); if (d > best) best = d; }
+    return best;
+}
+
 func collectMatchPatternSyms(g *Gen, info *AsyncInfo, p *ast.Node) {
     if (nilN(p)) return;
     if (!nilS(p.sym) && !nilT(p.sym.ty)) addAsyncSlot(g, info, p.sym.id, "", p.sym.ty);
@@ -1517,6 +1541,14 @@ func getAsyncInfoForInst(g *Gen, inst *Inst) *AsyncInfo {
     info.body = hoistAsyncStmt(g, info, n.b);
     info.body = remapAsyncRefs(info.body, info.remapped, info.cloned);
     collectAsyncNode(g, info, info.body);
+    if (bsl, hasB := info.slotByKey["async.buflist"]; hasB) {
+        bsl.isBufList = true;
+        md := maxAsyncScopeDepth(info.body, 0) + 2;
+        for (d := 0; d <= md; d++) {
+            sl := addAsyncSlot(g, info, 0, "async.buflist." + itoa(d), check.TVoidPtr());
+            sl.isBufList = true;
+        }
+    }
     g.env = savedEnv;
 
     info.frameSize = asyncRoundUp(info.frameSize, info.frameAlign);
@@ -1715,8 +1747,9 @@ func emitAsyncPoll(g *Gen, info *AsyncInfo) {
         if (l.isBufList) emit(g, "call void @oc_buf_drop(ptr " + l.slot + ")");
         else if (l.isCellList) emit(g, "call void @oc_cell_drop(ptr " + l.slot + ")");
     }
-    if (bsl, hasB := info.slotByKey["async.buflist"]; hasB) {
-        emit(g, "call void @oc_buf_drop(ptr " + info.slotPtrs[bsl.off] + ")");
+    for (i := len(info.slots) - 1; i >= 0; i--) {
+        sl := info.slots[i];
+        if (sl.isBufList) emit(g, "call void @oc_buf_drop(ptr " + info.slotPtrs[sl.off] + ")");
     }
     emit(g, "store i32 -1, ptr %frame");
     emitPopOcFrame(g);
@@ -1777,8 +1810,9 @@ func emitAsyncRelease(g *Gen, info *AsyncInfo) {
         sl := info.slots[i];
         if (sl.isOwned) emitDrop(g, gep(g, "%frame", sl.off), sl.t);
     }
-    if (bsl, hasB := info.slotByKey["async.buflist"]; hasB) {
-        emit(g, "call void @oc_buf_drop(ptr " + gep(g, "%frame", bsl.off) + ")");
+    for (i := len(info.slots) - 1; i >= 0; i--) {
+        sl := info.slots[i];
+        if (sl.isBufList) emit(g, "call void @oc_buf_drop(ptr " + gep(g, "%frame", sl.off) + ")");
     }
     emit(g, "store i32 -1, ptr %frame");
     br(g, "rel.ret");
@@ -2033,7 +2067,7 @@ func genAwait(g *Gen, n *ast.Node, t *ast.Type) V {
 func asyncNeedsRelease(g *Gen, info *AsyncInfo) bool {
     if (len(info.awaits) > 0) return true;
     for (_, sl := range info.slots) {
-        if (sl.key == "async.buflist") return true;
+        if (sl.isBufList) return true;
         if (!nilT(sl.t) && owned(g, sl.t)) return true;
     }
     return false;
