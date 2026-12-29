@@ -483,7 +483,10 @@ func hoistAsyncExpr(g *Gen, info *AsyncInfo, n *ast.Node, pre *[]*ast.Node) *ast
         }
         c := cloneNodeShallow(n);
         if (asyncNodeHasAwait(n.b)) {
-            if (!isHoistSimple(n.a)) c.a = hoistBindTemp(g, info, n.a, pre);
+            if (!isHoistSimple(n.a)) {
+                if (g.c.IsMoveOnly(typeOf(g, n.a)) && isLvaluePath(g, n.a) && !n.a.moved) c.a = hoistLvalueSubexprs(g, info, n.a, pre);
+                else c.a = hoistBindTemp(g, info, n.a, pre);
+            }
             c.b = hoistAsyncExpr(g, info, n.b, pre);
         } else {
             c.a = hoistAsyncExpr(g, info, n.a, pre);
@@ -613,8 +616,15 @@ func hoistAsyncExpr(g *Gen, info *AsyncInfo, n *ast.Node, pre *[]*ast.Node) *ast
 
     case ast.NK.Composite:
         c := cloneNodeShallow(n);
-        if (!nilN(n.a) && asyncNodeHasAwait(n.a)) c.a = hoistAsyncExpr(g, info, n.a, pre);
-        if (asyncTypeHasAwait(n.ty)) c.ty = hoistAsyncTypeWithAst(g, info, n.ty, c.a, pre);
+        ct := !nilT(n.ty) ? sub(g, n.ty) : zero(*ast.Type);
+        cu := !nilT(ct) ? under(ct) : zero(*ast.Type);
+        needCompLens := !nilT(cu) && cu.kind == ast.TK.Array && cu.len >= 0 && len(n.list) < cu.len && hasRuntimeElems(ct);
+        if (needCompLens) {
+            if (!nilN(n.a) && asyncNodeHasAwait(n.a)) c.a = hoistAsyncExpr(g, info, n.a, pre);
+            if (asyncTypeHasAwait(n.ty)) c.ty = hoistAsyncTypeWithAst(g, info, n.ty, c.a, pre);
+        } else {
+            if (!nilN(n.a) && asyncNodeHasAwait(n.a)) c.a = zero(*ast.Node);
+        }
         isNamedFields := n.sem == ast.Sem.CallEnum || (!nilT(c.ty) && under(sub(g, c.ty)).kind == ast.TK.Struct);
         lastAw := -1;
         for (i, e := range n.list) { if (asyncNodeHasAwait(e)) lastAw = i; }
@@ -833,10 +843,10 @@ func hoistAsyncStmtList(g *Gen, info *AsyncInfo, list []*ast.Node) []*ast.Node {
 
 func hoistAsyncVarDeclInto(g *Gen, info *AsyncInfo, s *ast.Node, out *[]*ast.Node) {
     c := cloneNodeShallow(s);
-    if (!nilN(s.a) && asyncNodeHasAwait(s.a)) {
-        c.a = hoistAsyncExpr(g, info, s.a, out);
-    }
     if (len(s.list2) == 0) {
+        if (!nilN(s.a) && asyncNodeHasAwait(s.a)) {
+            c.a = hoistAsyncExpr(g, info, s.a, out);
+        }
         // Record hoisted runtime-sized array/buffer types per AsyncInfo (never mutate shared AST symbols).
         for (_, id := range s.list) {
             if (nilN(id) || nilS(id.sym) || nilT(id.sym.ty)) continue;
@@ -844,6 +854,9 @@ func hoistAsyncVarDeclInto(g *Gen, info *AsyncInfo, s *ast.Node, out *[]*ast.Nod
                 info.hoistedSymTypes[id.sym.id] = hoistAsyncTypeWithAst(g, info, id.sym.ty, c.a, out);
             }
         }
+    } else if (!nilN(s.a) && asyncNodeHasAwait(s.a)) {
+        // genVarDecl ignores s.a when initializers are present; clear it so collectAsyncNode does not register phantom awaits.
+        c.a = zero(*ast.Node);
     }
     newVals := make([]*ast.Node);
     // Fast path: single `x := recv.await()` keeps the await directly on the VarDecl.
@@ -1113,10 +1126,17 @@ func hoistAsyncStmt(g *Gen, info *AsyncInfo, s *ast.Node) *ast.Node {
             //   2. A standard Switch on `matchedIdx` preserving exact clause order, `default:`
             //      at any position, `fallthrough`, `break` / `break label`, and `continue`.
             tagSym := zero(*ast.Symbol);
+            tagLval := zero(*ast.Node);
+            tagTy := zero(*ast.Type);
             if (!nilN(s.b)) {
-                tagExpr := hoistAsyncExpr(g, info, s.b, &pre);
-                tagSym = newAsyncTempSym(info, typeOf(g, s.b));
-                pre.append(makeVarDeclStmt(tagSym, tagExpr, s.b));
+                tagTy = typeOf(g, s.b);
+                if (g.c.IsMoveOnly(tagTy) && isLvaluePath(g, s.b) && !s.b.moved) {
+                    tagLval = hoistLvalueSubexprs(g, info, s.b, &pre);
+                } else {
+                    tagExpr := hoistAsyncExpr(g, info, s.b, &pre);
+                    tagSym = newAsyncTempSym(info, tagTy);
+                    pre.append(makeVarDeclStmt(tagSym, tagExpr, s.b));
+                }
             }
             defIdx := len(s.list);
             for (i, cl := range s.list) {
@@ -1134,17 +1154,17 @@ func hoistAsyncStmt(g *Gen, info *AsyncInfo, s *ast.Node) *ast.Node {
                 cond := zero(*ast.Node);
                 for (_, e := range cl.list) {
                     termN := e;
-                    if (!nilS(tagSym)) {
+                    if (!nilS(tagSym) || !nilN(tagLval)) {
                         rhs := e;
                         et := typeOf(g, e);
-                        if (!(isSelectorNode(e) && !e.optWrap) && (e.optWrap || !nilT(e.widenTarget) || (!nilT(et) && g.c.Assignable(et, tagSym.ty) && !check.Identical(sub(g, et), sub(g, tagSym.ty))))) {
+                        if (!(isSelectorNode(e) && !e.optWrap) && (e.optWrap || !nilT(e.widenTarget) || (!nilT(et) && g.c.Assignable(et, tagTy) && !check.Identical(sub(g, et), sub(g, tagTy))))) {
                             ce := cloneNodeShallow(e);
                             ce.optWrap = false;
                             ce.widenTarget = zero(*ast.Type);
                             castN := new(ast.Node);
                             castN.kind = ast.NK.Cast;
                             castN.a = ce;
-                            castN.ty = tagSym.ty;
+                            castN.ty = tagTy;
                             castN.castOptWrap = e.optWrap;
                             castN.castWidenTarget = e.widenTarget;
                             castN.src = e.src; castN.line = e.line; castN.col = e.col; castN.off = e.off; castN.end = e.end;
@@ -1152,7 +1172,7 @@ func hoistAsyncStmt(g *Gen, info *AsyncInfo, s *ast.Node) *ast.Node {
                         }
                         eq := new(ast.Node);
                         eq.kind = ast.NK.Binary; eq.op = scanner.Kind.EqEq;
-                        eq.a = makeIdentNode(tagSym, e);
+                        eq.a = !nilS(tagSym) ? makeIdentNode(tagSym, e) : tagLval;
                         eq.b = rhs;
                         eq.ty = check.TBool();
                         termN = eq;
@@ -2181,16 +2201,26 @@ func genFuturePoll(g *Gen, n *ast.Node, t *ast.Type) V {
         return freshV(g, p, pollT);
     }
 
-    fv := genFutureBorrow(g, recv);
-    cxV := genExpr(g, n.list[0]);
+    h := "";
+    cxV: V;
     futT := recvT;
-    h := fv.r;
-    for (!nilT(futT) && under(futT).kind == ast.TK.Ptr) {
-        emitNullFutureCheck(g, n, h);
-        nextH := tmp(g);
-        emit(g, nextH + " = load ptr, ptr " + h);
-        h = nextH;
-        futT = sub(g, under(futT).elem);
+    if (ptrDepth == 0 && isLvalue(g, recv)) {
+        lp := captureLPath(g, recv);
+        _ = resolveLPath(g, lp);
+        cxV = genExpr(g, n.list[0]);
+        h = load(g, recvT, resolveLPath(g, lp)).r;
+        dropLPath(g, lp);
+    } else {
+        fv := genFutureBorrow(g, recv);
+        cxV = genExpr(g, n.list[0]);
+        h = fv.r;
+        for (!nilT(futT) && under(futT).kind == ast.TK.Ptr) {
+            emitNullFutureCheck(g, n, h);
+            nextH := tmp(g);
+            emit(g, nextH + " = load ptr, ptr " + h);
+            h = nextH;
+            futT = sub(g, under(futT).elem);
+        }
     }
     elemT := sub(g, under(futT).elem);
 
