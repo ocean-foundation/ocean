@@ -671,20 +671,35 @@ func genAssignBody(g *Gen, n *ast.Node) V {
         if (mayMutate(g, n.b, rootSym(g, target)) || target.kind != ast.NK.Ident) {
             cur := tmp(g); emit(g, cur + " = load ptr, ptr " + rtView(g, slot, tt));
             snap := alloca(g, check.TVoidPtr());
+            pinSlot := "";
+            pinUnwind := "";
+            snapUnwind := "";
             if (g.c.IsMoveOnly(u.elem)) {
-                // Move ownership of the original array out of slot before evaluating RHS
-                // so RHS reassignment cannot drop it and we never copy move-only elements.
-                emit(g, "store ptr null, ptr " + rtSlot(g, slot, tt));
-                rtFlush(g);
+                // Pin the original array so RHS can still read target (e.g. len(a)),
+                // while any RHS reassignment detaches rather than freeing cur.
+                pinSlot = alloca(g, check.TVoidPtr());
+                p := tmp(g); emit(g, p + " = call ptr @oc_arr_pin(ptr " + cur + ", ptr " + desc(g, u.elem) + ")");
+                emit(g, "store ptr " + p + ", ptr " + pinSlot);
+                if (g.trackTemps && g.fn.frame != "") {
+                    pinUnwind = "%loctab." + itoa(len(g.fn.allLocals));
+                    pl := new(Local); pl.slot = "null"; pl.isArrPin = true;
+                    g.fn.allLocals.append(pl);
+                    emit(g, "store ptr " + pinSlot + ", ptr " + pinUnwind);
+                }
                 emit(g, "store ptr " + cur + ", ptr " + snap);
             } else {
                 cp := tmp(g); emit(g, cp + " = call ptr @oc_arr_copy(ptr " + cur + ", ptr " + desc(g, u.elem) + ")");
                 emit(g, "store ptr " + cp + ", ptr " + snap);
+                snapUnwind = registerUnwindSlot(g, snap, tt);
             }
-            snapUnwind := registerUnwindSlot(g, snap, tt);
             arrSide := n.ival == 1 ? true : (n.ival == 2 ? false : isArraySide(g, typeOf(g, n.b), tt));
             wt := !nilT(n.b.widenTarget) ? sub(g, n.b.widenTarget) : zero(*ast.Type);
             bv := arrSide ? (g.c.IsMoveOnly(u.elem) ? genExpr(g, n.b) : copyV(g, genExpr(g, n.b))) : convOptWiden(g, genForConv(g, n.b, u.elem), u.elem, n.b.optWrap, n.b.widenTarget);
+            detached := "";
+            if (g.c.IsMoveOnly(u.elem)) {
+                detached = tmp(g); emit(g, detached + " = call i64 @oc_arr_unpin(ptr " + pinSlot + ")");
+                clearUnwindSlot(g, pinUnwind);
+            }
             appendSideWiden(g, snap, bv, arrSide, u.elem, arrSide ? wt : zero(*ast.Type));
             homCheckSlot(g, tt, snap, "0", "9223372036854775807");
             nv := tmp(g); emit(g, nv + " = load ptr, ptr " + snap);
@@ -693,8 +708,16 @@ func genAssignBody(g *Gen, n *ast.Node) V {
                 mt := under(typeOf(g, target.a));
                 ms := rtSlot(g, mapSlot, mt);
                 if (g.c.IsMoveOnly(u.elem)) {
-                    emitMapSet(g, ms, lp.keySlot, mt.key, mt.elem, freshNoTemp(nv, tt));
-                    clearUnwindSlot(g, snapUnwind);
+                    vp := tmp(g);
+                    emit(g, vp + " = call ptr @oc_map_slot(ptr " + ms + ", ptr " + lp.keySlot + ", ptr " + desc(g, mt.key) + ", ptr " + desc(g, mt.elem) + ")");
+                    isDet := tmp(g); emit(g, isDet + " = icmp ne i64 " + detached + ", 0");
+                    dropL := newLabel(g, "peq.drop"); storeL := newLabel(g, "peq.store");
+                    condBr(g, isDet, dropL, storeL);
+                    label(g, dropL);
+                    emitDrop(g, vp, mt.elem);
+                    br(g, storeL);
+                    label(g, storeL);
+                    emit(g, "store ptr " + nv + ", ptr " + vp);
                     rtFlush(g);
                     dropLPath(g, lp);
                     return mkV(nv, tt);
@@ -708,9 +731,22 @@ func genAssignBody(g *Gen, n *ast.Node) V {
                 return res;
             }
             dst := rtSlot(g, resolveLPath(g, lp), tt);
-            if (g.trackTemps) emit(g, "call void @oc_drop(ptr " + dst + ", ptr " + desc(g, tt) + ")");
-            emit(g, "store ptr " + nv + ", ptr " + dst);
-            clearUnwindSlot(g, snapUnwind);
+            if (g.c.IsMoveOnly(u.elem)) {
+                if (g.trackTemps) {
+                    isDet := tmp(g); emit(g, isDet + " = icmp ne i64 " + detached + ", 0");
+                    dropL := newLabel(g, "peq.drop"); storeL := newLabel(g, "peq.store");
+                    condBr(g, isDet, dropL, storeL);
+                    label(g, dropL);
+                    emit(g, "call void @oc_drop(ptr " + dst + ", ptr " + desc(g, tt) + ")");
+                    br(g, storeL);
+                    label(g, storeL);
+                }
+                emit(g, "store ptr " + nv + ", ptr " + dst);
+            } else {
+                if (g.trackTemps) emit(g, "call void @oc_drop(ptr " + dst + ", ptr " + desc(g, tt) + ")");
+                emit(g, "store ptr " + nv + ", ptr " + dst);
+                clearUnwindSlot(g, snapUnwind);
+            }
             res := (target.moved && g.c.IsMoveOnly(tt)) ? extractSlotV(g, tt, dst) : load(g, tt, dst);
             rtFlush(g);
             dropLPath(g, lp);

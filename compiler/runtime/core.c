@@ -33,7 +33,7 @@ struct OcType {
     int64_t nmethods; const OcMethod *methods;
     const OcType *under;
 };
-enum { K_INT = 1, K_FLOAT, K_BOOL, K_STRING, K_PTR, K_DYN, K_ARRAY, K_BUFFER, K_MAP, K_STRUCT, K_ENUM, K_IFACE, K_FUNC, K_BUFLIST, K_CELLLIST, K_ENVPIN, K_RESULTESC, K_FUTURE, K_NOFUTDROP };
+enum { K_INT = 1, K_FLOAT, K_BOOL, K_STRING, K_PTR, K_DYN, K_ARRAY, K_BUFFER, K_MAP, K_STRUCT, K_ENUM, K_IFACE, K_FUNC, K_BUFLIST, K_CELLLIST, K_ENVPIN, K_RESULTESC, K_FUTURE, K_NOFUTDROP, K_ARRPIN };
 enum { F_SIGNED = 1, F_OWNED = 2, F_VARW = 4, F_MIXED = 8, F_NAMED = 16, F_UNION = 32, F_CFUNC = 64, F_BFLOAT = 128, F_ABI = 256 };
 
 typedef struct __attribute__((packed)) { uint64_t addr, meta; } OcStr;
@@ -1408,6 +1408,7 @@ static uint64_t oc_map_ver_gen;
 static __thread OcMapCache oc_map_tls;
 static void destroy_boxed_mode(const OcType *t, void *data, int skip_future);
 static void arr_free_mode(OcArr **slot, const OcType *elem, int skip_future);
+static void arr_pin_drop(void **slot);
 /* Release everything owned by the value stored at slot (slot itself stays). */
 static void destroy_val(void *slot, const OcType *t, int skip_future) {
     if (!t || !owned(t)) return;
@@ -1474,6 +1475,7 @@ static void destroy_val(void *slot, const OcType *t, int skip_future) {
     case K_BUFLIST: oc_buf_drop((void **)slot); break;
     case K_CELLLIST: oc_cell_drop((void **)slot); break;
     case K_ENVPIN: { void *env = *(void **)slot; if (env) { *(void **)slot = NULL; oc_env_unpin(env); } break; }
+    case K_ARRPIN: arr_pin_drop((void **)slot); break;
     case K_FUNC: oc_env_release(((void **)slot)[1]); break;
     case K_FUTURE: {
         if (!skip_future) {
@@ -1666,6 +1668,7 @@ const OcType oc_type_celllist = { K_CELLLIST, (int64_t)sizeof(void *), (int64_t)
 /* An unwind slot holding an environment pinned by a call in progress: a panic
  * that unwinds through the call unpins it. */
 const OcType oc_type_envpin = { K_ENVPIN, (int64_t)sizeof(void *), (int64_t)sizeof(void *), 0, F_OWNED, NULL, NULL, "<envpin>", 0, NULL, 0, NULL, 0, 0, NULL, NULL };
+const OcType oc_type_arrpin = { K_ARRPIN, (int64_t)sizeof(void *), (int64_t)sizeof(void *), 0, F_OWNED, NULL, NULL, "<arrpin>", 0, NULL, 0, NULL, 0, 0, NULL, NULL };
 /* A function-typed named result to copy (oc_func_escape) before the frame's
  * locals are released, when the frame recovers a panic and returns it. */
 const OcType oc_type_resultesc = { K_RESULTESC, (int64_t)(2 * sizeof(void *)), (int64_t)sizeof(void *), 0, 0, NULL, NULL, "<resultesc>", 0, NULL, 0, NULL, 0, 0, NULL, NULL };
@@ -1881,9 +1884,67 @@ OcArr *oc_concat(const void *da, int64_t na, const void *db, int64_t nb, const O
     return a;
 }
 void oc_destroy(void *slot, const OcType *t);
+typedef struct OcArrPin {
+    OcArr *arr;
+    const OcType *elem;
+    int detached;
+    struct OcArrPin *prev;
+} OcArrPin;
+static __thread OcArrPin *oc_arr_pins;
+
+void *oc_arr_pin(OcArr *a, const OcType *elem) {
+    if (!a) return NULL;
+    OcArrPin *p = xmalloc(sizeof(OcArrPin));
+    p->arr = a;
+    p->elem = elem;
+    p->detached = 0;
+    p->prev = oc_arr_pins;
+    oc_arr_pins = p;
+    return p;
+}
+
+static void arr_pin_unlink(OcArrPin *target) {
+    OcArrPin **pp = &oc_arr_pins;
+    while (*pp) {
+        if (*pp == target) { *pp = target->prev; return; }
+        pp = &(*pp)->prev;
+    }
+}
+
+int64_t oc_arr_unpin(void **slot) {
+    if (!slot || !*slot) return 0;
+    OcArrPin *p = (OcArrPin *)*slot;
+    *slot = NULL;
+    arr_pin_unlink(p);
+    int detached = p->detached;
+    oc_free(p);
+    return detached;
+}
+
+static void arr_pin_drop(void **slot) {
+    if (!slot || !*slot) return;
+    OcArrPin *p = (OcArrPin *)*slot;
+    *slot = NULL;
+    arr_pin_unlink(p);
+    OcArr *a = p->arr;
+    const OcType *elem = p->elem;
+    int detached = p->detached;
+    oc_free(p);
+    if (detached && a) arr_free_mode(&a, elem, 0);
+}
+
 static void arr_free_mode(OcArr **slot, const OcType *elem, int skip_future) {
     OcArr *a = *slot;
     if (a && a->cap >= 0) {
+        if (!skip_future) {
+            for (OcArrPin *p = oc_arr_pins; p; p = p->prev) {
+                if (p->arr == a && !p->detached) {
+                    p->detached = 1;
+                    *slot = NULL;
+                    return;
+                }
+            }
+        }
         if (owned(elem)) {
             if (elem->kind == K_DYN && !owned(elem->elem)) {
                 OcArr **ps = (OcArr **)a->data;
