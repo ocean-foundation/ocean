@@ -674,7 +674,11 @@ func genStmt1(g *Gen, n *ast.Node) {
     case ast.NK.ExprStmt: genExpr(g, n.a); if (nodeHasAnyWrite(n.a)) clearCheckedIdx(g);
     case ast.NK.If, ast.NK.For: genWithInit(g, n);
     case ast.NK.Switch, ast.NK.TypeSwitch: invalidateAllMutBounds(g); genWithInit(g, n); invalidateAllMutBounds(g);
-    case ast.NK.ForRange: invalidateAllMutBounds(g); genRange(g, n); invalidateAllMutBounds(g);
+    case ast.NK.ForRange:
+        invalidateAllMutBounds(g);
+        if (!nilA(g.fn.asyncInfo) && asyncNodeHasAwait(n.d)) genAsyncRange(g, n);
+        else genRange(g, n);
+        invalidateAllMutBounds(g);
     case ast.NK.Match: invalidateAllMutBounds(g); genMatch(g, n); invalidateAllMutBounds(g);
     case ast.NK.Return: genReturn(g, n);
     case ast.NK.ReturnPanic:
@@ -910,7 +914,7 @@ func genVarDecl(g *Gen, n *ast.Node) {
             vt := sub(g, id.sym.ty);
             u := under(vt);
             p := ownedLocal(g, id.sym, vt);
-            if (g.trackTemps && owned(g, vt)) emit(g, "call void @oc_drop(ptr " + p + ", ptr " + desc(g, vt) + ")");
+            if (g.trackTemps && owned(g, vt)) emitDrop(g, p, vt);
             if (u.kind == ast.TK.Array && u.len == -1 && !nilN(vt.lenNode)) {
                 store(g, vt, p, newRuntimeArrayV(g, vt));
                 continue;
@@ -941,7 +945,7 @@ func genVarDecl(g *Gen, n *ast.Node) {
         vt := sub(g, id.sym.ty);
         p := ownedLocal(g, id.sym, vt);
         cv := conv(g, vals[i], vt);
-        if (!g.fn.hasGoto) store(g, vt, p, cv);
+        if (!g.fn.hasGoto && nilA(g.fn.asyncInfo)) store(g, vt, p, cv);
         else storeReplace(g, vt, p, cv);
         if (under(vt).kind == ast.TK.Buffer && under(vt).len == -1 && cv.bufLen != "") setBufLen(g, id.sym, cv.bufLen);
         _, isMut := g.fn.mutated[id.sym.id];
@@ -2228,12 +2232,18 @@ func genRange(g *Gen, n *ast.Node) {
 
 func genSwitch(g *Gen, n *ast.Node) {
     if (!nilN(n.a)) genStmt(g, n.a);
+    swMark := len(g.fn.temps);
     tag: V;
     hasTag := !nilN(n.b);
     if (hasTag) { tag = genExpr(g, n.b); if ((isAgg(tag.t) || owned(g, tag.t)) && !tag.fresh) tag = copyV(g, tag); }
     done := newLabel(g, "endswitch");
     bodies := make([]string);
-    for (i := 0; i < len(n.list); i++) bodies.append(newLabel(g, "case"));
+    enters := make([]string);
+    asyncDrop := !nilA(g.fn.asyncInfo) && len(g.fn.temps) > swMark;
+    for (i := 0; i < len(n.list); i++) {
+        bodies.append(newLabel(g, "case"));
+        enters.append(asyncDrop ? newLabel(g, "case.enter") : bodies[i]);
+    }
     defaultIdx := -1;
     prevBranch := g.fn.inBranchCond;
     g.fn.inBranchCond = true;
@@ -2258,11 +2268,23 @@ func genSwitch(g *Gen, n *ast.Node) {
                     c = equality(g, fake, tag, ev);
                 }
             } else c = genCond(g, e).r;
-            condBr(g, c, bodies[i], next);
+            condBr(g, c, enters[i], next);
             label(g, next);
         }
     }
-    if (defaultIdx >= 0) br(g, bodies[defaultIdx]); else br(g, done);
+    if (defaultIdx >= 0) br(g, enters[defaultIdx]);
+    else {
+        if (asyncDrop) dropTemps(g, swMark, false);
+        br(g, done);
+    }
+    if (asyncDrop) {
+        for (i := 0; i < len(n.list); i++) {
+            label(g, enters[i]);
+            dropTemps(g, swMark, false);
+            br(g, bodies[i]);
+        }
+        for (len(g.fn.temps) > swMark) { g.fn.temps[len(g.fn.temps) - 1].dead = true; g.fn.temps.pop(); }
+    }
     pushLoop(g, n, done, "");
     for (i, cl := range n.list) {
         label(g, bodies[i]);
@@ -2284,6 +2306,7 @@ func genSwitch(g *Gen, n *ast.Node) {
 
 func genTypeSwitch(g *Gen, n *ast.Node) {
     if (!nilN(n.a)) genStmt(g, n.a);
+    tsMark := len(g.fn.temps);
     sv := genExpr(g, n.b);
     iv := sv;
     if (!isBoxed(sv.t)) iv = box(g, sv);
@@ -2296,6 +2319,11 @@ func genTypeSwitch(g *Gen, n *ast.Node) {
     defaultIdx := -1;
     prevBranch := g.fn.inBranchCond;
     g.fn.inBranchCond = true;
+    asyncDrop := !nilA(g.fn.asyncInfo) && len(g.fn.temps) > tsMark;
+    savedTemps := make([]*Temp);
+    if (asyncDrop) {
+        for (i := tsMark; i < len(g.fn.temps); i++) savedTemps.append(g.fn.temps[i]);
+    }
     for (i, cl := range n.list) {
         if (cl.flag) { defaultIdx = i; continue; }
         for (_, ct := range cl.types) {
@@ -2308,7 +2336,15 @@ func genTypeSwitch(g *Gen, n *ast.Node) {
             label(g, next);
         }
     }
-    if (defaultIdx >= 0) br(g, bodies[defaultIdx]); else br(g, done);
+    if (defaultIdx >= 0) br(g, bodies[defaultIdx]);
+    else {
+        if (asyncDrop) {
+            for (ti := len(savedTemps) - 1; ti >= 0; ti--) {
+                if (!savedTemps[ti].dead) { emitDrop(g, savedTemps[ti].slot, savedTemps[ti].t); clearTempEntry(g, savedTemps[ti]); }
+            }
+        }
+        br(g, done);
+    }
     pushLoop(g, n, done, "");
     for (i, cl := range n.list) {
         label(g, bodies[i]);
@@ -2321,9 +2357,18 @@ func genTypeSwitch(g *Gen, n *ast.Node) {
             if (isBoxed(bt)) storeReplace(g, bt, p, copyV(g, mkV(iv.r, bt)));
             else storeReplace(g, bt, p, unboxAs(g, d, data, iv, bt));
         }
+        if (asyncDrop) {
+            for (ti := len(savedTemps) - 1; ti >= 0; ti--) {
+                if (!savedTemps[ti].dead) { emitDrop(g, savedTemps[ti].slot, savedTemps[ti].t); clearTempEntry(g, savedTemps[ti]); }
+            }
+            for (len(g.fn.temps) > tsMark) { g.fn.temps[len(g.fn.temps) - 1].dead = true; g.fn.temps.pop(); }
+        }
         for (_, s := range cl.list2) genStmt(g, s);
         popScope(g);
         br(g, done);
+    }
+    if (asyncDrop) {
+        for (len(g.fn.temps) > tsMark) { g.fn.temps[len(g.fn.temps) - 1].dead = true; g.fn.temps.pop(); }
     }
     popLoop(g);
     g.fn.inBranchCond = prevBranch;
@@ -2382,6 +2427,7 @@ func emitArmTagTest(g *Gen, tag string, pats []*ast.Node) string {
 }
 
 func genMatch(g *Gen, n *ast.Node) {
+    mMark := len(g.fn.temps);
     sv := genExpr(g, n.a);
     if (!sv.fresh) sv = copyV(g, sv);
     et := sv.t;
@@ -2391,6 +2437,11 @@ func genMatch(g *Gen, n *ast.Node) {
     pushLoop(g, n, done, "");
     prevBranch := g.fn.inBranchCond;
     g.fn.inBranchCond = true;
+    asyncDrop := !nilA(g.fn.asyncInfo) && len(g.fn.temps) > mMark;
+    savedTemps := make([]*Temp);
+    if (asyncDrop) {
+        for (i := mMark; i < len(g.fn.temps); i++) savedTemps.append(g.fn.temps[i]);
+    }
     defaultArm := zero(*ast.Node);
     for (_, arm := range n.list) {
         if (arm.a.name == "") { defaultArm = arm; continue; }
@@ -2428,11 +2479,23 @@ func genMatch(g *Gen, n *ast.Node) {
             }
         }
         label(g, bodyLbl);
+        if (asyncDrop) {
+            for (ti := len(savedTemps) - 1; ti >= 0; ti--) {
+                if (!savedTemps[ti].dead) { emitDrop(g, savedTemps[ti].slot, savedTemps[ti].t); clearTempEntry(g, savedTemps[ti]); }
+            }
+            for (len(g.fn.temps) > mMark) { g.fn.temps[len(g.fn.temps) - 1].dead = true; g.fn.temps.pop(); }
+        }
         invalidateAllMutBounds(g);
         genStmt(g, arm.b);
         popScope(g);
         br(g, done);
         label(g, nextArm);
+    }
+    if (asyncDrop) {
+        for (ti := len(savedTemps) - 1; ti >= 0; ti--) {
+            if (!savedTemps[ti].dead) { emitDrop(g, savedTemps[ti].slot, savedTemps[ti].t); clearTempEntry(g, savedTemps[ti]); }
+        }
+        for (len(g.fn.temps) > mMark) { g.fn.temps[len(g.fn.temps) - 1].dead = true; g.fn.temps.pop(); }
     }
     if (!nilN(defaultArm)) { invalidateAllMutBounds(g); genStmt(g, defaultArm.b); }
     br(g, done);
