@@ -236,6 +236,23 @@ func isHoistSimple(e *ast.Node) bool {
 
 // hoistBindTemp evaluates e (hoisting any awaits inside it) into a fresh
 // synthetic local variable appended to pre, and returns an Ident referencing it.
+func isLvaluePath(n *ast.Node) bool {
+    if (nilN(n)) return false;
+    switch (n.kind) {
+    case ast.NK.Ident:
+        return n.sem == ast.Sem.LocalVar || n.sem == ast.Sem.GlobalVar;
+    case ast.NK.Member:
+        return n.sem == ast.Sem.Field || n.sem == ast.Sem.PkgMember;
+    case ast.NK.Index:
+        return true;
+    case ast.NK.Unary:
+        return n.op == scanner.Kind.Star;
+    case ast.NK.Comma:
+        return len(n.list) > 0 && isLvaluePath(n.list[len(n.list) - 1]);
+    }
+    return false;
+}
+
 func hoistBindTemp(g *Gen, info *AsyncInfo, e *ast.Node, pre *[]*ast.Node) *ast.Node {
     he := hoistAsyncExpr(g, info, e, pre);
     et := typeOf(g, e);
@@ -300,11 +317,13 @@ func hoistAsyncExpr(g *Gen, info *AsyncInfo, n *ast.Node, pre *[]*ast.Node) *ast
                 c.a = hoistAsyncExpr(g, info, n.a, pre);
             }
         } else if (lastAw >= 0 && !nilN(n.a)) {
-            // If the callee or method receiver is a non-trivial expression (not a direct ident),
+            // If the callee or non-lvalue method receiver is a non-trivial expression,
             // preserve left-to-right evaluation before awaiting arguments.
+            // Never value-hoist an addressable lvalue receiver (e.g. `o.sub.add(...)`),
+            // which would silently discard pointer-receiver mutations.
             if (n.sem == ast.Sem.CallValue && !isHoistSimple(n.a) && n.a.kind != ast.NK.Ident) {
                 c.a = hoistBindTemp(g, info, n.a, pre);
-            } else if (n.a.kind == ast.NK.Member && n.sem != ast.Sem.CallFunc && n.sem != ast.Sem.CallBuiltin && n.sem != ast.Sem.CallEnum && n.sem != ast.Sem.CallExtern && !isHoistSimple(n.a.a) && n.a.a.kind != ast.NK.Ident) {
+            } else if (n.a.kind == ast.NK.Member && n.sem != ast.Sem.CallFunc && n.sem != ast.Sem.CallBuiltin && n.sem != ast.Sem.CallEnum && n.sem != ast.Sem.CallExtern && !isHoistSimple(n.a.a) && !isLvaluePath(n.a.a)) {
                 m := cloneNodeShallow(n.a);
                 m.a = hoistBindTemp(g, info, n.a.a, pre);
                 c.a = m;
@@ -414,7 +433,7 @@ func hoistAsyncExpr(g *Gen, info *AsyncInfo, n *ast.Node, pre *[]*ast.Node) *ast
     case ast.NK.Index:
         c := cloneNodeShallow(n);
         if (asyncNodeHasAwait(n.b)) {
-            if (!isHoistSimple(n.a) && n.a.kind != ast.NK.Ident) c.a = hoistBindTemp(g, info, n.a, pre);
+            if (!isHoistSimple(n.a) && !isLvaluePath(n.a)) c.a = hoistBindTemp(g, info, n.a, pre);
             else c.a = hoistAsyncExpr(g, info, n.a, pre);
             c.b = hoistAsyncExpr(g, info, n.b, pre);
         } else {
@@ -476,7 +495,7 @@ func hoistAsyncExpr(g *Gen, info *AsyncInfo, n *ast.Node, pre *[]*ast.Node) *ast
             if (!nilN(n.a) && n.a.kind == ast.NK.Index) {
                 ic := cloneNodeShallow(n.a);
                 if (asyncNodeHasAwait(n.a.a)) ic.a = hoistAsyncExpr(g, info, n.a.a, pre);
-                else if (!isHoistSimple(n.a.a) && n.a.a.kind != ast.NK.Ident) ic.a = hoistBindTemp(g, info, n.a.a, pre);
+                else if (!isHoistSimple(n.a.a) && !isLvaluePath(n.a.a)) ic.a = hoistBindTemp(g, info, n.a.a, pre);
                 if (!isHoistSimple(n.a.b)) ic.b = hoistBindTemp(g, info, n.a.b, pre);
                 c.a = ic;
             } else {
@@ -839,27 +858,29 @@ func hoistAsyncStmt(g *Gen, info *AsyncInfo, s *ast.Node) *ast.Node {
             c.a = zero(*ast.Node);
         }
         if (caseHasAwait) {
-            // Lower switch with awaiting case expressions into an if/else-if chain
-            // wrapped in a single-default Switch so `break` / `break label` still target
-            // the switch while `continue` targets any enclosing loop!
+            // Lower switch with awaiting case expressions into:
+            //   1. An awaiting if/else-if chain computing `matchedIdx` (defaultIdx if none match)
+            //   2. A standard Switch on `matchedIdx` preserving exact clause order, `default:`
+            //      at any position, `fallthrough`, `break` / `break label`, and `continue`.
             tagSym := zero(*ast.Symbol);
             if (!nilN(s.b)) {
                 tagExpr := hoistAsyncExpr(g, info, s.b, &pre);
                 tagSym = newAsyncTempSym(info, typeOf(g, s.b));
                 pre.append(makeVarDeclStmt(tagSym, tagExpr, s.b));
             }
-            defBody := zero(*ast.Node);
-            for (_, cl := range s.list) {
-                if (cl.flag) {
-                    defBody = makeBlockNode(hoistAsyncStmtList(g, info, cl.list2), cl);
-                    break;
-                }
+            defIdx := len(s.list);
+            for (i, cl := range s.list) {
+                if (cl.flag) { defIdx = i; break; }
             }
-            chain := defBody;
+            idxSym := newAsyncTempSym(info, check.TInt());
+            initIdx := new(ast.Node);
+            initIdx.kind = ast.NK.IntLit; initIdx.flag = true; initIdx.ival = defIdx; initIdx.text = itoa(defIdx); initIdx.ty = check.TInt();
+            pre.append(makeVarDeclStmt(idxSym, initIdx, s));
+
+            chain := zero(*ast.Node);
             for (i := len(s.list) - 1; i >= 0; i--) {
                 cl := s.list[i];
                 if (cl.flag) continue;
-                b := makeBlockNode(hoistAsyncStmtList(g, info, cl.list2), cl);
                 cond := zero(*ast.Node);
                 for (_, e := range cl.list) {
                     termN := e;
@@ -879,27 +900,37 @@ func hoistAsyncStmt(g *Gen, info *AsyncInfo, s *ast.Node) *ast.Node {
                         cond = orN;
                     }
                 }
+                iLit := new(ast.Node);
+                iLit.kind = ast.NK.IntLit; iLit.flag = true; iLit.ival = i; iLit.text = itoa(i); iLit.ty = check.TInt();
                 ifN := new(ast.Node);
                 ifN.kind = ast.NK.If;
                 ifN.b = cond;
-                ifN.c = b;
+                ifN.c = makeBlockNode([]*ast.Node{makeAssignStmt(idxSym, iLit, cl)}, cl);
                 ifN.d = chain;
                 ifN.src = cl.src; ifN.line = cl.line; ifN.col = cl.col; ifN.off = cl.off; ifN.end = cl.end;
                 chain = hoistAsyncStmt(g, info, ifN);
             }
-            if (!nilN(chain)) {
-                wrapCl := new(ast.Node);
-                wrapCl.kind = ast.NK.Case;
-                wrapCl.flag = true;
-                wrapCl.list2 = []*ast.Node{chain};
-                wrapSw := new(ast.Node);
-                wrapSw.kind = ast.NK.Switch;
-                wrapSw.list = []*ast.Node{wrapCl};
-                wrapSw.src = s.src; wrapSw.line = s.line; wrapSw.col = s.col; wrapSw.off = s.off; wrapSw.end = s.end;
-                info.remapped[s -> int] = wrapSw;
-                info.cloned[wrapSw -> int] = true;
-                pre.append(wrapSw);
+            if (!nilN(chain)) pre.append(chain);
+
+            dispClauses := make([]*ast.Node);
+            for (i, cl := range s.list) {
+                dc := new(ast.Node);
+                dc.kind = ast.NK.Case;
+                dc.src = cl.src; dc.line = cl.line; dc.col = cl.col; dc.off = cl.off; dc.end = cl.end;
+                iLit := new(ast.Node);
+                iLit.kind = ast.NK.IntLit; iLit.flag = true; iLit.ival = i; iLit.text = itoa(i); iLit.ty = check.TInt();
+                dc.list = []*ast.Node{iLit};
+                dc.list2 = hoistAsyncStmtList(g, info, cl.list2);
+                dispClauses.append(dc);
             }
+            dispSw := new(ast.Node);
+            dispSw.kind = ast.NK.Switch;
+            dispSw.b = makeIdentNode(idxSym, s);
+            dispSw.list = dispClauses;
+            dispSw.src = s.src; dispSw.line = s.line; dispSw.col = s.col; dispSw.off = s.off; dispSw.end = s.end;
+            info.remapped[s -> int] = dispSw;
+            info.cloned[dispSw -> int] = true;
+            pre.append(dispSw);
             return makeBlockNode(pre, s);
         }
         if (!nilN(s.b) && asyncNodeHasAwait(s.b)) {
@@ -1339,10 +1370,15 @@ func emitAsyncPoll(g *Gen, info *AsyncInfo) {
             zeroInto(g, info.resType, rslot);
         }
     }
-    // Release all remaining live owned frame slots.
+    // Release all remaining live owned frame slots, runtime-sized buffers, and capture cell lists.
     for (i := len(info.slots) - 1; i >= 0; i--) {
         sl := info.slots[i];
         if (sl.isOwned) emitDrop(g, info.slotPtrs[sl.off], sl.t);
+    }
+    for (k := len(f.allLocals) - 1; k >= 0; k--) {
+        l := f.allLocals[k];
+        if (l.isBufList) emit(g, "call void @oc_buf_drop(ptr " + l.slot + ")");
+        else if (l.isCellList) emit(g, "call void @oc_cell_drop(ptr " + l.slot + ")");
     }
     emit(g, "store i32 -1, ptr %frame");
     emitPopOcFrame(g);
