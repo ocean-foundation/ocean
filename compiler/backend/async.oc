@@ -93,6 +93,8 @@ func asyncNodeHasAwait(n *ast.Node) bool {
     if (nilN(n) || n.kind == ast.NK.FuncLit) return false;
     if (n.kind == ast.NK.Call && n.sem == ast.Sem.CallAwait) return true;
     if (asyncNodeHasAwait(n.a) || asyncNodeHasAwait(n.b) || asyncNodeHasAwait(n.c) || asyncNodeHasAwait(n.d)) return true;
+    if (!nilT(n.ty) && !nilN(n.ty.lenNode) && asyncNodeHasAwait(n.ty.lenNode)) return true;
+    if (!nilT(n.tyAlt) && !nilN(n.tyAlt.lenNode) && asyncNodeHasAwait(n.tyAlt.lenNode)) return true;
     for (_, x := range n.list) { if (asyncNodeHasAwait(x)) return true; }
     for (_, x := range n.list2) { if (asyncNodeHasAwait(x)) return true; }
     return false;
@@ -123,9 +125,15 @@ func remapAsyncRefs(n *ast.Node, remapped map[int]*ast.Node, cloned map[int]bool
     _, alreadyCloned := cloned[n -> int];
     changed := alreadyCloned;
     if (!nilN(n.ref)) {
-        if (nr, ok := remapped[n.ref -> int]; ok && nr != n.ref) {
+        cur := n.ref;
+        for (true) {
+            nr, ok := remapped[cur -> int];
+            if (!ok || nr == cur) break;
+            cur = nr;
+        }
+        if (cur != n.ref) {
             if (!changed) { c = cloneNodeShallow(n); changed = true; }
-            c.ref = nr;
+            c.ref = cur;
         }
     }
     na := remapAsyncRefs(c.a, remapped, cloned);
@@ -337,6 +345,12 @@ func hoistAsyncExpr(g *Gen, info *AsyncInfo, n *ast.Node, pre *[]*ast.Node) *ast
                 m := cloneNodeShallow(c.a);
                 m.a = hoistBindTemp(g, info, c.a.a, pre);
                 c.a = m;
+            } else if (c.a.kind == ast.NK.Inst && !nilN(c.a.a) && c.a.a.kind == ast.NK.Member && n.sem != ast.Sem.CallFunc && n.sem != ast.Sem.CallBuiltin && n.sem != ast.Sem.CallEnum && n.sem != ast.Sem.CallExtern && !isHoistSimple(c.a.a.a) && !isLvaluePath(c.a.a.a)) {
+                ins := cloneNodeShallow(c.a);
+                m := cloneNodeShallow(c.a.a);
+                m.a = hoistBindTemp(g, info, c.a.a.a, pre);
+                ins.a = m;
+                c.a = ins;
             }
         }
         if (lastAw >= 0) {
@@ -442,9 +456,46 @@ func hoistAsyncExpr(g *Gen, info *AsyncInfo, n *ast.Node, pre *[]*ast.Node) *ast
         id.widenTarget = n.widenTarget;
         return id;
 
-    case ast.NK.Unary, ast.NK.PostInc, ast.NK.Cast, ast.NK.Member, ast.NK.Assert:
+    case ast.NK.Unary, ast.NK.PostInc, ast.NK.Member, ast.NK.Assert:
         c := cloneNodeShallow(n);
         c.a = hoistAsyncExpr(g, info, n.a, pre);
+        return c;
+
+    case ast.NK.Cast:
+        c := cloneNodeShallow(n);
+        hasLenAw := (!nilN(n.b) && asyncNodeHasAwait(n.b)) || (!nilT(n.ty) && !nilN(n.ty.lenNode) && asyncNodeHasAwait(n.ty.lenNode));
+        if (hasLenAw) {
+            if (!isHoistSimple(n.a) && !isLvaluePath(n.a)) c.a = hoistBindTemp(g, info, n.a, pre);
+            else c.a = hoistAsyncExpr(g, info, n.a, pre);
+            hoistedLen := zero(*ast.Node);
+            if (!nilN(n.b) && asyncNodeHasAwait(n.b)) {
+                c.b = hoistAsyncExpr(g, info, n.b, pre);
+                if (c.b.kind == ast.NK.TArray || c.b.kind == ast.NK.TBuffer) hoistedLen = c.b.b;
+            }
+            if (!nilT(n.ty) && !nilN(n.ty.lenNode) && asyncNodeHasAwait(n.ty.lenNode)) {
+                nt := new(ast.Type);
+                *nt = *n.ty;
+                nt.lenNode = !nilN(hoistedLen) ? hoistedLen : hoistAsyncExpr(g, info, n.ty.lenNode, pre);
+                c.ty = nt;
+            }
+        } else {
+            c.a = hoistAsyncExpr(g, info, n.a, pre);
+        }
+        return c;
+
+    case ast.NK.New:
+        c := cloneNodeShallow(n);
+        hoistedLen := zero(*ast.Node);
+        if (!nilN(n.a) && asyncNodeHasAwait(n.a)) {
+            c.a = hoistAsyncExpr(g, info, n.a, pre);
+            if (c.a.kind == ast.NK.TArray || c.a.kind == ast.NK.TBuffer) hoistedLen = c.a.b;
+        }
+        if (!nilT(n.tyAlt) && !nilN(n.tyAlt.lenNode) && asyncNodeHasAwait(n.tyAlt.lenNode)) {
+            nt := new(ast.Type);
+            *nt = *n.tyAlt;
+            nt.lenNode = !nilN(hoistedLen) ? hoistedLen : hoistAsyncExpr(g, info, n.tyAlt.lenNode, pre);
+            c.tyAlt = nt;
+        }
         return c;
 
     case ast.NK.Index:
@@ -805,7 +856,6 @@ func hoistAsyncStmt(g *Gen, info *AsyncInfo, s *ast.Node) *ast.Node {
         c := cloneNodeTracked(info, s);
         if (s.flag3) {
             // Pattern-binding `for (x := expr.variant(); guard)` — hoist receiver inside loop body.
-            c.d = hoistAsyncStmt(g, info, s.d);
             if (!nilN(s.c) && asyncNodeHasAwait(s.c)) {
                 postPre := make([]*ast.Node);
                 hc := hoistAsyncExpr(g, info, s.c, &postPre);
@@ -823,13 +873,15 @@ func hoistAsyncStmt(g *Gen, info *AsyncInfo, s *ast.Node) *ast.Node {
                 ifN.flag3 = true;
                 ifN.a = s.a;
                 ifN.b = s.b;
-                ifN.c = c.d;
+                ifN.c = s.d;
                 ifN.d = makeBlockNode([]*ast.Node{brk}, s);
                 ifN.src = s.src; ifN.line = s.line; ifN.col = s.col; ifN.off = s.off; ifN.end = s.end;
                 c.flag3 = false;
                 c.a = zero(*ast.Node);
                 c.b = zero(*ast.Node);
                 c.d = hoistAsyncStmt(g, info, ifN);
+            } else {
+                c.d = hoistAsyncStmt(g, info, s.d);
             }
             if (len(pre) == 0) return c;
             pre.append(c);
