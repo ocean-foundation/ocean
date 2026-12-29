@@ -37,12 +37,14 @@ struct AsyncSlot {
     size int;
     align int;
     isOwned bool;
+    noFuture bool;
     isBufList bool;
 }
 
 struct AsyncInfo {
     sym *ast.Symbol;
     inst *Inst;
+    noFutureSyms map[int]bool;
     env *check.Env;
     baseName string;
     initName string;
@@ -345,6 +347,32 @@ func isLvaluePath(g *Gen, n *ast.Node) bool {
     return false;
 }
 
+func isAsyncNoFutureSym(info *AsyncInfo, symId int) bool {
+    if (nilA(info)) return false;
+    nf, ok := info.noFutureSyms[symId];
+    return ok && nf;
+}
+
+func hoistBindReadOnlyTemp(g *Gen, info *AsyncInfo, e *ast.Node, pre *[]*ast.Node) *ast.Node {
+    he := hoistAsyncExpr(g, info, e, pre);
+    et := typeOf(g, e);
+    if (isVoidT(et)) {
+        if (he.kind != ast.NK.Empty) (*pre).append(makeExprStmtNode(he, e));
+        return he;
+    }
+    s := newAsyncTempSym(info, et);
+    info.noFutureSyms[s.id] = true;
+    heClean := cloneNodeShallow(he);
+    heClean.optWrap = false;
+    heClean.widenTarget = zero(*ast.Type);
+    vd := makeVarDeclStmt(s, heClean, e);
+    (*pre).append(vd);
+    id := makeIdentNode(s, e);
+    id.optWrap = e.optWrap;
+    id.widenTarget = e.widenTarget;
+    return id;
+}
+
 func hoistBindTemp(g *Gen, info *AsyncInfo, e *ast.Node, pre *[]*ast.Node) *ast.Node {
     return hoistBindTempMode(g, info, e, pre, true);
 }
@@ -531,7 +559,9 @@ func hoistAsyncExpr(g *Gen, info *AsyncInfo, n *ast.Node, pre *[]*ast.Node) *ast
         }
         c := cloneNodeShallow(n);
         if (asyncNodeHasAwait(n.b)) {
-            if (!isHoistSimple(n.a)) {
+            if ((n.op == scanner.Kind.EqEq || n.op == scanner.Kind.NotEq) && g.c.IsMoveOnly(typeOf(g, n.a)) && !n.a.moved) {
+                c.a = hoistBindReadOnlyTemp(g, info, n.a, pre);
+            } else if (!isHoistSimple(n.a)) {
                 if (g.c.IsMoveOnly(typeOf(g, n.a)) && isLvaluePath(g, n.a) && !n.a.moved) c.a = hoistLvalueSubexprs(g, info, n.a, pre);
                 else c.a = hoistBindTemp(g, info, n.a, pre);
             }
@@ -1212,8 +1242,8 @@ func hoistAsyncStmt(g *Gen, info *AsyncInfo, s *ast.Node) *ast.Node {
             tagTy := zero(*ast.Type);
             if (!nilN(s.b)) {
                 tagTy = typeOf(g, s.b);
-                if (g.c.IsMoveOnly(tagTy) && isLvaluePath(g, s.b) && !s.b.moved) {
-                    tagLval = hoistLvalueSubexprs(g, info, s.b, &pre);
+                if (g.c.IsMoveOnly(tagTy) && !s.b.moved) {
+                    tagLval = hoistBindReadOnlyTemp(g, info, s.b, &pre);
                 } else {
                     tagExpr := hoistAsyncExpr(g, info, s.b, &pre);
                     tagSym = newAsyncTempSym(info, tagTy);
@@ -1412,6 +1442,7 @@ func addAsyncSlot(g *Gen, info *AsyncInfo, symId int, key string, t *ast.Type) *
     sl.size = sz;
     sl.align = al;
     sl.isOwned = !isVoidT(st) && owned(g, st);
+    if (symId != 0 && isAsyncNoFutureSym(info, symId)) sl.noFuture = true;
     info.slots.append(sl);
     if (symId != 0) info.slotBySym[symId] = sl;
     if (key != "") info.slotByKey[key] = sl;
@@ -1831,7 +1862,10 @@ func emitAsyncPoll(g *Gen, info *AsyncInfo) {
     // Release all remaining live owned frame slots, runtime-sized buffers, and capture cell lists.
     for (i := len(info.slots) - 1; i >= 0; i--) {
         sl := info.slots[i];
-        if (sl.isOwned) emitDrop(g, info.slotPtrs[sl.off], sl.t);
+        if (sl.isOwned) {
+            if (sl.noFuture) emit(g, "call void @oc_drop(ptr " + info.slotPtrs[sl.off] + ", ptr " + noFutureDesc(g, sl.t) + ")");
+            else emitDrop(g, info.slotPtrs[sl.off], sl.t);
+        }
     }
     for (k := len(f.allLocals) - 1; k >= 0; k--) {
         l := f.allLocals[k];
@@ -1899,7 +1933,10 @@ func emitAsyncRelease(g *Gen, info *AsyncInfo) {
     label(g, "rel.locals");
     for (i := len(info.slots) - 1; i >= 0; i--) {
         sl := info.slots[i];
-        if (sl.isOwned) emitDrop(g, gep(g, "%frame", sl.off), sl.t);
+        if (sl.isOwned) {
+            if (sl.noFuture) emit(g, "call void @oc_drop(ptr " + gep(g, "%frame", sl.off) + ", ptr " + noFutureDesc(g, sl.t) + ")");
+            else emitDrop(g, gep(g, "%frame", sl.off), sl.t);
+        }
     }
     for (i := len(info.slots) - 1; i >= 0; i--) {
         sl := info.slots[i];
