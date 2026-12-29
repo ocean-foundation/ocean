@@ -1232,7 +1232,7 @@ uint64_t oc_hash(const void *p, const OcType *t) {
         for (int64_t i = 0; i < a->len; i++) h = mix(h * 31 + oc_hash(a->data + i * t->elem->size, t->elem));
         return h;
     }
-    case K_PTR: return mix(load_u(p, t->size));
+    case K_PTR: case K_FUTURE: return mix(load_u(p, t->size));
     case K_FUNC: { void *const *pair = p; uint64_t k[2] = { (uint64_t)(uintptr_t)pair[0], oc_env_id(pair[1]) }; return hash_bytes(k, sizeof k); }
     case K_ARRAY: {
         if (t->bits < 0) { p = *(void *const *)p; if (!p) return 11; }
@@ -1308,7 +1308,7 @@ int64_t oc_equal(const void *a, const void *b, const OcType *t) {
         return oc_load_float(t, a) == oc_load_float(t, b);
     case K_BOOL: return (*(const unsigned char *)a & 1) == (*(const unsigned char *)b & 1);
     case K_STRING: return oc_str_eq(a, b);
-    case K_PTR: return load_u(a, t->size) == load_u(b, t->size);
+    case K_PTR: case K_FUTURE: return load_u(a, t->size) == load_u(b, t->size);
     case K_FUNC: { void *const *x = a, *const *y = b; return x[0] == y[0] && oc_env_id(x[1]) == oc_env_id(y[1]); }
     case K_DYN: {
         const OcArr *x = *(OcArr *const *)a, *y = *(OcArr *const *)b;
