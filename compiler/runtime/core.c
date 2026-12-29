@@ -1728,7 +1728,16 @@ typedef struct OcArrPin {
     int detached;
     struct OcArrPin *prev;
 } OcArrPin;
-static __thread OcArrPin *oc_arr_pins;
+static OcArrPin *oc_arr_pins;
+static _Atomic int oc_arr_pin_count;
+static _Atomic int oc_arr_pin_lock;
+
+static void arr_pin_lock(void) {
+    while (atomic_exchange_explicit(&oc_arr_pin_lock, 1, memory_order_acquire)) {}
+}
+static void arr_pin_unlock(void) {
+    atomic_store_explicit(&oc_arr_pin_lock, 0, memory_order_release);
+}
 
 static void reserve_aligned_mode(OcArr **slot, int64_t need, int64_t es, int64_t align, int zero_tail) {
     OcArr *a = *slot;
@@ -1747,8 +1756,12 @@ static void reserve_aligned_mode(OcArr **slot, int64_t need, int64_t es, int64_t
     /* malloc/free only (no realloc): allocation tracking tools see every block. */
     OcArr *b = zero_tail ? arr_make_aligned(a->len, cap, es, al) : arr_make_raw_aligned(a->len, cap, es, al);
     if (a->len) memcpy(b->data, a->data, checked_mul(checked_i64_size(a->len), checked_i64_size(es)));
-    for (OcArrPin *p = oc_arr_pins; p; p = p->prev) {
-        if (!p->detached && p->snap && *p->snap == a) *p->snap = b;
+    if (atomic_load_explicit(&oc_arr_pin_count, memory_order_acquire) > 0) {
+        arr_pin_lock();
+        for (OcArrPin *p = oc_arr_pins; p; p = p->prev) {
+            if (!p->detached && p->snap && *p->snap == a) *p->snap = b;
+        }
+        arr_pin_unlock();
     }
     if (a->cap >= 0) oc_free(a);
     *slot = b;
@@ -1901,15 +1914,22 @@ void *oc_arr_pin(OcArr **snap, const OcType *elem) {
     p->snap = snap;
     p->elem = elem;
     p->detached = 0;
+    arr_pin_lock();
     p->prev = oc_arr_pins;
     oc_arr_pins = p;
+    atomic_fetch_add_explicit(&oc_arr_pin_count, 1, memory_order_release);
+    arr_pin_unlock();
     return p;
 }
 
-static void arr_pin_unlink(OcArrPin *target) {
+static void arr_pin_unlink_locked(OcArrPin *target) {
     OcArrPin **pp = &oc_arr_pins;
     while (*pp) {
-        if (*pp == target) { *pp = target->prev; return; }
+        if (*pp == target) {
+            *pp = target->prev;
+            atomic_fetch_sub_explicit(&oc_arr_pin_count, 1, memory_order_release);
+            return;
+        }
         pp = &(*pp)->prev;
     }
 }
@@ -1918,8 +1938,10 @@ int64_t oc_arr_unpin(void **slot) {
     if (!slot || !*slot) return 0;
     OcArrPin *p = (OcArrPin *)*slot;
     *slot = NULL;
-    arr_pin_unlink(p);
+    arr_pin_lock();
+    arr_pin_unlink_locked(p);
     int detached = p->detached;
+    arr_pin_unlock();
     oc_free(p);
     return detached;
 }
@@ -1928,10 +1950,12 @@ static void arr_pin_drop(void **slot) {
     if (!slot || !*slot) return;
     OcArrPin *p = (OcArrPin *)*slot;
     *slot = NULL;
-    arr_pin_unlink(p);
+    arr_pin_lock();
+    arr_pin_unlink_locked(p);
     OcArr *a = p->snap ? *p->snap : NULL;
     const OcType *elem = p->elem;
     int detached = p->detached;
+    arr_pin_unlock();
     oc_free(p);
     if (detached && a) arr_free_mode(&a, elem, 0);
 }
@@ -1939,14 +1963,17 @@ static void arr_pin_drop(void **slot) {
 static void arr_free_mode(OcArr **slot, const OcType *elem, int skip_future) {
     OcArr *a = *slot;
     if (a && a->cap >= 0) {
-        if (!skip_future) {
+        if (!skip_future && atomic_load_explicit(&oc_arr_pin_count, memory_order_acquire) > 0) {
+            arr_pin_lock();
             for (OcArrPin *p = oc_arr_pins; p; p = p->prev) {
                 if (!p->detached && p->snap && *p->snap == a) {
                     p->detached = 1;
+                    arr_pin_unlock();
                     *slot = NULL;
                     return;
                 }
             }
+            arr_pin_unlock();
         }
         if (owned(elem)) {
             if (elem->kind == K_DYN && !owned(elem->elem)) {

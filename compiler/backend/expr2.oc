@@ -663,30 +663,24 @@ func genAssignBody(g *Gen, n *ast.Node) V {
     op := check.CompoundBase(n.op);
     u := under(tt);
     if (op == scanner.Kind.Plus && (u.kind == ast.TK.Dyn || u.kind == ast.TK.Array) && (u.kind == ast.TK.Dyn)) {
-        // dynamic-array += element or array (snapshot first so RHS mutations cannot UAF)
-        // a packed field's slot may be misaligned: the runtime and these loads
-        // and stores reach it through an aligned slot (rtSlot), written back
-        lp := captureLPath(g, target);
-        slot := lp.isMap ? mapGetOrPanic(g, lp, target) : resolveLPath(g, lp);
-        if (mayMutate(g, n.b, rootSym(g, target)) || target.kind != ast.NK.Ident) {
-            cur := tmp(g); emit(g, cur + " = load ptr, ptr " + rtView(g, slot, tt));
-            snap := alloca(g, check.TVoidPtr());
-            pinSlot := "";
-            pinUnwind := "";
-            snapUnwind := "";
-            if (g.c.IsMoveOnly(u.elem)) {
-                // Pin &snap so RHS can still read/grow target while any RHS reassignment
-                // detaches rather than freeing the original array.
-                emit(g, "store ptr " + cur + ", ptr " + snap);
-                pinSlot = alloca(g, check.TVoidPtr());
-                p := tmp(g); emit(g, p + " = call ptr @oc_arr_pin(ptr " + snap + ", ptr " + desc(g, u.elem) + ")");
+        // Check if this move-only += was pre-pinned across an awaiting RHS in async.oc.
+        if (!nilA(g.fn.asyncInfo)) {
+            if (ap, hasAp := g.fn.asyncInfo.asyncPlusEqInit[n -> int]; hasAp) {
+                lp := captureLPath(g, target);
+                slot := lp.isMap ? mapGetOrPanic(g, lp, target) : resolveLPath(g, lp);
+                cur := tmp(g); emit(g, cur + " = load ptr, ptr " + rtView(g, slot, tt));
+                snapSlot := localStorage(g, ap.snapSym, tt);
+                pinSlot := localStorage(g, ap.pinSym, check.TVoidPtr());
+                emit(g, "store ptr " + cur + ", ptr " + snapSlot);
+                p := tmp(g); emit(g, p + " = call ptr @oc_arr_pin(ptr " + snapSlot + ", ptr " + desc(g, u.elem) + ")");
                 emit(g, "store ptr " + p + ", ptr " + pinSlot);
-                if (g.trackTemps && g.fn.frame != "") {
-                    pinUnwind = "%loctab." + itoa(len(g.fn.allLocals));
-                    pl := new(Local); pl.slot = "null"; pl.isArrPin = true;
-                    g.fn.allLocals.append(pl);
-                    emit(g, "store ptr " + pinSlot + ", ptr " + pinUnwind);
-                }
+                dropLPath(g, lp);
+                return mkV("null", check.TVoidPtr());
+            }
+            if (ap, hasAp := g.fn.asyncInfo.asyncPlusEqPin[n -> int]; hasAp) {
+                lp := captureLPath(g, target);
+                snap := localStorage(g, ap.snapSym, tt);
+                pinSlot := localStorage(g, ap.pinSym, check.TVoidPtr());
                 arrSide := n.ival == 1 ? true : (n.ival == 2 ? false : isArraySide(g, typeOf(g, n.b), tt));
                 wt := !nilT(n.b.widenTarget) ? sub(g, n.b.widenTarget) : zero(*ast.Type);
                 bv := arrSide ? genExpr(g, n.b) : convOptWiden(g, genForConv(g, n.b, u.elem), u.elem, n.b.optWrap, n.b.widenTarget);
@@ -697,7 +691,82 @@ func genAssignBody(g *Gen, n *ast.Node) V {
                     vp := tmp(g);
                     emit(g, vp + " = call ptr @oc_map_slot(ptr " + ms + ", ptr " + lp.keySlot + ", ptr " + desc(g, mt.key) + ", ptr " + desc(g, mt.elem) + ")");
                     detached := tmp(g); emit(g, detached + " = call i64 @oc_arr_unpin(ptr " + pinSlot + ")");
-                    clearUnwindSlot(g, pinUnwind);
+                    snapCur := tmp(g); emit(g, snapCur + " = load ptr, ptr " + snap);
+                    dstCur := tmp(g); emit(g, dstCur + " = load ptr, ptr " + vp);
+                    isDet := tmp(g); emit(g, isDet + " = icmp ne i64 " + detached + ", 0");
+                    isDiff := tmp(g); emit(g, isDiff + " = icmp ne ptr " + dstCur + ", " + snapCur);
+                    needDrop := tmp(g); emit(g, needDrop + " = or i1 " + isDet + ", " + isDiff);
+                    dropL := newLabel(g, "peq.drop"); storeL := newLabel(g, "peq.store");
+                    condBr(g, needDrop, dropL, storeL);
+                    label(g, dropL);
+                    emitDrop(g, vp, mt.elem);
+                    br(g, storeL);
+                    label(g, storeL);
+                    appendSideWiden(g, snap, bv, arrSide, u.elem, arrSide ? wt : zero(*ast.Type));
+                    homCheckSlot(g, tt, snap, "0", "9223372036854775807");
+                    nv := tmp(g); emit(g, nv + " = load ptr, ptr " + snap);
+                    emit(g, "store ptr " + nv + ", ptr " + vp);
+                    emit(g, "store ptr null, ptr " + snap);
+                    rtFlush(g);
+                    dropLPath(g, lp);
+                    return mkV(nv, tt);
+                }
+                dst := rtSlot(g, resolveLPath(g, lp), tt);
+                detached := tmp(g); emit(g, detached + " = call i64 @oc_arr_unpin(ptr " + pinSlot + ")");
+                if (g.trackTemps) {
+                    snapCur := tmp(g); emit(g, snapCur + " = load ptr, ptr " + snap);
+                    dstCur := tmp(g); emit(g, dstCur + " = load ptr, ptr " + dst);
+                    isDet := tmp(g); emit(g, isDet + " = icmp ne i64 " + detached + ", 0");
+                    isDiff := tmp(g); emit(g, isDiff + " = icmp ne ptr " + dstCur + ", " + snapCur);
+                    needDrop := tmp(g); emit(g, needDrop + " = or i1 " + isDet + ", " + isDiff);
+                    dropL := newLabel(g, "peq.drop"); storeL := newLabel(g, "peq.store");
+                    condBr(g, needDrop, dropL, storeL);
+                    label(g, dropL);
+                    emit(g, "call void @oc_drop(ptr " + dst + ", ptr " + desc(g, tt) + ")");
+                    br(g, storeL);
+                    label(g, storeL);
+                }
+                appendSideWiden(g, snap, bv, arrSide, u.elem, arrSide ? wt : zero(*ast.Type));
+                homCheckSlot(g, tt, snap, "0", "9223372036854775807");
+                nv := tmp(g); emit(g, nv + " = load ptr, ptr " + snap);
+                emit(g, "store ptr " + nv + ", ptr " + dst);
+                emit(g, "store ptr null, ptr " + snap);
+                res := (target.moved && g.c.IsMoveOnly(tt)) ? extractSlotV(g, tt, dst) : load(g, tt, dst);
+                rtFlush(g);
+                dropLPath(g, lp);
+                return res;
+            }
+        }
+        // dynamic-array += element or array (snapshot first so RHS mutations cannot UAF)
+        // a packed field's slot may be misaligned: the runtime and these loads
+        // and stores reach it through an aligned slot (rtSlot), written back
+        lp := captureLPath(g, target);
+        slot := lp.isMap ? mapGetOrPanic(g, lp, target) : resolveLPath(g, lp);
+        if (mayMutate(g, n.b, rootSym(g, target)) || target.kind != ast.NK.Ident) {
+            cur := tmp(g); emit(g, cur + " = load ptr, ptr " + rtView(g, slot, tt));
+            snap := alloca(g, check.TVoidPtr());
+            pinSlot := "";
+            snapUnwind := "";
+            if (g.c.IsMoveOnly(u.elem)) {
+                // Pin &snap so RHS can still read/grow target while any RHS reassignment
+                // detaches rather than freeing the original array. Track pinSlot as a Temp
+                // so both `try` early returns and panic unwind release the pin.
+                emit(g, "store ptr " + cur + ", ptr " + snap);
+                pinSlot = tempSlot(g, check.TVoidPtr());
+                p := tmp(g); emit(g, p + " = call ptr @oc_arr_pin(ptr " + snap + ", ptr " + desc(g, u.elem) + ")");
+                emit(g, "store ptr " + p + ", ptr " + pinSlot);
+                pinTemp := trackArrPinTemp(g, pinSlot);
+                arrSide := n.ival == 1 ? true : (n.ival == 2 ? false : isArraySide(g, typeOf(g, n.b), tt));
+                wt := !nilT(n.b.widenTarget) ? sub(g, n.b.widenTarget) : zero(*ast.Type);
+                bv := arrSide ? genExpr(g, n.b) : convOptWiden(g, genForConv(g, n.b, u.elem), u.elem, n.b.optWrap, n.b.widenTarget);
+                if (lp.isMap) {
+                    mapSlot := !nilLPath(lp.parent) ? resolveLPath(g, lp.parent) : lp.fixedPtr;
+                    mt := under(typeOf(g, target.a));
+                    ms := rtSlot(g, mapSlot, mt);
+                    vp := tmp(g);
+                    emit(g, vp + " = call ptr @oc_map_slot(ptr " + ms + ", ptr " + lp.keySlot + ", ptr " + desc(g, mt.key) + ", ptr " + desc(g, mt.elem) + ")");
+                    detached := tmp(g); emit(g, detached + " = call i64 @oc_arr_unpin(ptr " + pinSlot + ")");
+                    if ((pinTemp -> int) != 0) { pinTemp.dead = true; clearTempEntry(g, pinTemp); }
                     snapCur := tmp(g); emit(g, snapCur + " = load ptr, ptr " + snap);
                     dstCur := tmp(g); emit(g, dstCur + " = load ptr, ptr " + vp);
                     isDet := tmp(g); emit(g, isDet + " = icmp ne i64 " + detached + ", 0");
@@ -720,7 +789,7 @@ func genAssignBody(g *Gen, n *ast.Node) V {
                 // Resolve target slot BEFORE unpinning/appending so any OOB panic unwinds pin cleanly.
                 dst := rtSlot(g, resolveLPath(g, lp), tt);
                 detached := tmp(g); emit(g, detached + " = call i64 @oc_arr_unpin(ptr " + pinSlot + ")");
-                clearUnwindSlot(g, pinUnwind);
+                if ((pinTemp -> int) != 0) { pinTemp.dead = true; clearTempEntry(g, pinTemp); }
                 if (g.trackTemps) {
                     snapCur := tmp(g); emit(g, snapCur + " = load ptr, ptr " + snap);
                     dstCur := tmp(g); emit(g, dstCur + " = load ptr, ptr " + dst);
