@@ -38,7 +38,7 @@ struct OcType {
     int64_t nmethods; const OcMethod *methods;
     const OcType *under;
 };
-enum { K_INT = 1, K_FLOAT, K_BOOL, K_STRING, K_PTR, K_DYN, K_ARRAY, K_BUFFER, K_MAP, K_STRUCT, K_ENUM, K_IFACE, K_FUNC, K_BUFLIST, K_CELLLIST, K_ENVPIN, K_RESULTESC, K_FUTURE };
+enum { K_INT = 1, K_FLOAT, K_BOOL, K_STRING, K_PTR, K_DYN, K_ARRAY, K_BUFFER, K_MAP, K_STRUCT, K_ENUM, K_IFACE, K_FUNC, K_BUFLIST, K_CELLLIST, K_ENVPIN, K_RESULTESC, K_FUTURE, K_NOFUTDROP };
 enum { F_SIGNED = 1, F_OWNED = 2, F_VARW = 4, F_MIXED = 8, F_NAMED = 16, F_UNION = 32, F_CFUNC = 64, F_BFLOAT = 128, F_ABI = 256 };
 
 typedef struct __attribute__((packed)) { uint64_t addr, meta; } OcStr;
@@ -618,7 +618,6 @@ void oc_copy(void *dst, const void *src, const OcType *t) {
     case K_DYN: *(OcArr **)dst = oc_arr_copy(*(OcArr *const *)src, t->elem); break;
     case K_MAP: *(OcMap **)dst = oc_map_copy(*(OcMap *const *)src); break;
     case K_FUNC: { void **pair = dst; if (pair[1]) pair[1] = oc_env_snapshot(pair[1]); break; }
-    case K_FUTURE: *(void **)dst = NULL; break;
     case K_ARRAY: {
         if (t->bits < 0) { /* runtime-sized/erased arrays are owned block pointers */
             void *b = *(void **)dst;
@@ -1412,13 +1411,15 @@ struct OcMap {
 typedef struct { const OcMap *m; uint64_t ver; int64_t idx; } OcMapCache;
 static uint64_t oc_map_ver_gen;
 static __thread OcMapCache oc_map_tls;
-static void destroy_boxed(const OcType *t, void *data);
+static void destroy_boxed_mode(const OcType *t, void *data, int skip_future);
+static void arr_free_mode(OcArr **slot, const OcType *elem, int skip_future);
 /* Release everything owned by the value stored at slot (slot itself stays). */
-void oc_destroy(void *slot, const OcType *t) {
+static void destroy_val(void *slot, const OcType *t, int skip_future) {
     if (!t || !owned(t)) return;
     switch (t->kind) {
+    case K_NOFUTDROP: destroy_val(slot, t->elem, 1); break;
     case K_STRING: { OcStr s; memcpy(&s, slot, sizeof s); oc_str_free(&s); break; }
-    case K_DYN: { OcArr *a = *(OcArr **)slot; oc_arr_free(&a, t->elem); break; }
+    case K_DYN: { OcArr *a = *(OcArr **)slot; arr_free_mode(&a, t->elem, skip_future); break; }
     case K_MAP: {
         OcMap *m = *(OcMap **)slot;
         if (!m) break;
@@ -1435,8 +1436,8 @@ void oc_destroy(void *slot, const OcType *t) {
         }
         for (int64_t i = 0; i < m->cap; i++) {
             if (m->hashes[i] < 2) continue;
-            oc_destroy(m->keys + i * m->kt->size, m->kt);
-            oc_destroy(m->vals + i * m->vt->size, m->vt);
+            destroy_val(m->keys + i * m->kt->size, m->kt, skip_future);
+            destroy_val(m->vals + i * m->vt->size, m->vt, skip_future);
         }
         oc_free(m->ctrl); oc_free(m->hashes); oc_free(m->keys); oc_free(m->vals); oc_free(m);
         break;
@@ -1445,19 +1446,19 @@ void oc_destroy(void *slot, const OcType *t) {
         char *blk = t->bits < 0 ? *(char **)slot : slot;
         if (!blk) break;
         int64_t off = array_elems_offset(t->elem), n = block_count(blk, t->elem);
-        if (owned(t->elem)) for (int64_t i = 0; i < n; i++) oc_destroy(blk + off + i * t->elem->size, t->elem);
+        if (owned(t->elem)) for (int64_t i = 0; i < n; i++) destroy_val(blk + off + i * t->elem->size, t->elem, skip_future);
         if (t->bits < 0) oc_free(blk);
         break;
     }
     case K_BUFFER:
-        if (t->bits > 0) for (int64_t i = 0; i < t->bits; i++) oc_destroy((char *)slot + i * t->elem->size, t->elem);
+        if (t->bits > 0) for (int64_t i = 0; i < t->bits; i++) destroy_val((char *)slot + i * t->elem->size, t->elem, skip_future);
         break;
     case K_STRUCT:
         for (int64_t i = 0; i < t->nfields; i++) {
             const OcField *f = &t->fields[i];
             if (f->bits || !owned(f->type)) continue;
             OcAligned al; char *q = aligned_in(&al, (char *)slot + f->offset, f->type);
-            oc_destroy(q, f->type);
+            destroy_val(q, f->type, skip_future);
             aligned_out(&al, (char *)slot + f->offset, f->type, 1);
         }
         break;
@@ -1469,28 +1470,31 @@ void oc_destroy(void *slot, const OcType *t) {
             if (!owned(v->fields[i].type)) continue;
             char *fp = (char *)slot + t->payloadOffset + v->fields[i].offset;
             OcAligned al; char *q = aligned_in(&al, fp, v->fields[i].type);
-            oc_destroy(q, v->fields[i].type);
+            destroy_val(q, v->fields[i].type, skip_future);
             aligned_out(&al, fp, v->fields[i].type, 1);
         }
         break;
     }
-    case K_IFACE: { OcAny *x = slot; if (x->t) destroy_boxed(x->t, x->data); break; }
+    case K_IFACE: { OcAny *x = slot; if (x->t) destroy_boxed_mode(x->t, x->data, skip_future); break; }
     case K_BUFLIST: oc_buf_drop((void **)slot); break;
     case K_CELLLIST: oc_cell_drop((void **)slot); break;
     case K_ENVPIN: { void *env = *(void **)slot; if (env) { *(void **)slot = NULL; oc_env_unpin(env); } break; }
     case K_FUNC: oc_env_release(((void **)slot)[1]); break;
     case K_FUTURE: {
-        typedef struct { uint8_t (*poll)(void *, void *, void *); void (*release)(void *); void *frame; } OcFuture;
-        OcFuture *f = *(OcFuture **)slot;
-        if (f) { *(OcFuture **)slot = NULL; f->release(f->frame); oc_free(f); }
+        if (!skip_future) {
+            typedef struct { uint8_t (*poll)(void *, void *, void *); void (*release)(void *); void *frame; } OcFuture;
+            OcFuture *f = *(OcFuture **)slot;
+            if (f) { *(OcFuture **)slot = NULL; f->release(f->frame); oc_free(f); }
+        }
         break;
     }
     }
 }
-static void destroy_boxed(const OcType *t, void *data) {
+void oc_destroy(void *slot, const OcType *t) { destroy_val(slot, t, 0); }
+static void destroy_boxed_mode(const OcType *t, void *data, int skip_future) {
     if (!data || (t->kind == K_BUFFER && t->bits <= 0)) return;
-    if (t->kind == K_ARRAY && t->bits < 0) { oc_destroy(&data, t); return; }
-    oc_destroy(data, t);
+    if (t->kind == K_ARRAY && t->bits < 0) { destroy_val(&data, t, skip_future); return; }
+    destroy_val(data, t, skip_future);
     oc_free(data);
 }
 /* Destroy then clear a slot (temporaries, reassignment, scope exit). */
@@ -1882,7 +1886,7 @@ OcArr *oc_concat(const void *da, int64_t na, const void *db, int64_t nb, const O
     return a;
 }
 void oc_destroy(void *slot, const OcType *t);
-void oc_arr_free(OcArr **slot, const OcType *elem) {
+static void arr_free_mode(OcArr **slot, const OcType *elem, int skip_future) {
     OcArr *a = *slot;
     if (a && a->cap >= 0) {
         if (owned(elem)) {
@@ -1893,13 +1897,14 @@ void oc_arr_free(OcArr **slot, const OcType *elem) {
                     if (sub && sub->cap >= 0) oc_free(sub);
                 }
             } else {
-                for (int64_t i = 0; i < a->len; i++) oc_destroy(a->data + i * elem->size, elem);
+                for (int64_t i = 0; i < a->len; i++) destroy_val(a->data + i * elem->size, elem, skip_future);
             }
         }
         oc_free(a);
     }
     *slot = NULL;
 }
+void oc_arr_free(OcArr **slot, const OcType *elem) { arr_free_mode(slot, elem, 0); }
 __attribute__((always_inline)) void oc_arr_free_plain(OcArr *a) {
     if (a && a->cap >= 0) oc_free(a);
 }

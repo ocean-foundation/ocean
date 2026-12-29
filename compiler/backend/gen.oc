@@ -11,11 +11,11 @@ import "strings";
 struct V { r string; t *ast.Type; fresh bool; tmp int; borrowed bool; bufLen string; }
 
 // Temp is an owned temporary awaiting a move; Local an owned variable slot.
-struct Temp { slot string; t *ast.Type; unwindSlot string; dead bool; scopeDepth int; }
+struct Temp { slot string; t *ast.Type; unwindSlot string; dead bool; noFuture bool; scopeDepth int; }
 // keep: in a function with defer, a local that deferred calls may still reach
 // (through its address, or as the operand of a deferred builtin), so it is
 // released in the epilogue instead of at the end of its block.
-struct Local { slot string; t *ast.Type; isBufList bool; isCellList bool; isEnvPin bool; isResultEsc bool; isResMark bool; keep bool; }
+struct Local { slot string; t *ast.Type; isBufList bool; isCellList bool; isEnvPin bool; isResultEsc bool; isResMark bool; noFuture bool; keep bool; }
 
 struct Inst {
     sym *ast.Symbol;       // function or method (nil for literals)
@@ -842,7 +842,7 @@ func freshNoTemp(r string, t *ast.Type) V { v: V; v.r = r; v.t = t; v.fresh = tr
 
 // freshV creates a fresh owned value; owned temporaries are registered so they
 // are released at the end of the statement unless moved.
-func freshV(g *Gen, r string, t *ast.Type) V {
+func freshVMode(g *Gen, r string, t *ast.Type, noFuture bool) V {
     v := freshNoTemp(r, t);
     if (nilT(t) || !owned(g, t) || !g.trackTemps) return v;
     slot := r;
@@ -850,18 +850,20 @@ func freshV(g *Gen, r string, t *ast.Type) V {
         slot = tempSlot(g, t);
         storeRaw(g, t, slot, v);
     }
-    v.tmp = trackTemp(g, slot, t);
+    v.tmp = trackTempMode(g, slot, t, noFuture);
     return v;
 }
+func freshV(g *Gen, r string, t *ast.Type) V { return freshVMode(g, r, t, false); }
 
-func registerUnwindSlotRaw(g *Gen, slot string, t *ast.Type) string {
+func registerUnwindSlotRawMode(g *Gen, slot string, t *ast.Type, noFuture bool) string {
     if (!g.trackTemps || !owned(g, t) || g.fn.frame == "") return "";
     uSlot := "%loctab." + itoa(len(g.fn.allLocals));
-    l := new(Local); l.slot = "null"; l.t = t;
+    l := new(Local); l.slot = "null"; l.t = t; l.noFuture = noFuture;
     g.fn.allLocals.append(l);
     emit(g, "store ptr " + slot + ", ptr " + uSlot);
     return uSlot;
 }
+func registerUnwindSlotRaw(g *Gen, slot string, t *ast.Type) string { return registerUnwindSlotRawMode(g, slot, t, false); }
 
 func registerUnwindSlot(g *Gen, slot string, t *ast.Type) string {
     uSlot := registerUnwindSlotRaw(g, slot, t);
@@ -895,14 +897,15 @@ func dropActiveUnwinds(g *Gen) {
 
 // trackTemp registers storage whose contents remain owned until the next move
 // or drop. The unwind entry can be cleared independently of the value's bytes.
-func trackTemp(g *Gen, slot string, t *ast.Type) int {
+func trackTempMode(g *Gen, slot string, t *ast.Type, noFuture bool) int {
     if (!g.trackTemps || !owned(g, t)) return 0;
     tp := new(Temp);
-    tp.slot = slot; tp.t = t; tp.scopeDepth = len(g.fn.scopes);
-    tp.unwindSlot = registerUnwindSlotRaw(g, slot, t);
+    tp.slot = slot; tp.t = t; tp.noFuture = noFuture; tp.scopeDepth = len(g.fn.scopes);
+    tp.unwindSlot = registerUnwindSlotRawMode(g, slot, t, noFuture);
     g.fn.temps.append(tp);
     return len(g.fn.temps);
 }
+func trackTemp(g *Gen, slot string, t *ast.Type) int { return trackTempMode(g, slot, t, false); }
 
 // tempSlot is a zero-initialized (at function entry) slot for a temporary.
 func tempSlot(g *Gen, t *ast.Type) string {
@@ -946,13 +949,21 @@ func emitDrop(g *Gen, slot string, t *ast.Type) {
     emit(g, "call void @oc_drop(ptr " + slot + ", ptr " + desc(g, t) + ")");
 }
 
+func emitDropTemp(g *Gen, tp *Temp) {
+    if (tp.noFuture) {
+        emit(g, "call void @oc_drop(ptr " + tp.slot + ", ptr " + noFutureDesc(g, tp.t) + ")");
+        return;
+    }
+    emitDrop(g, tp.slot, tp.t);
+}
+
 // dropTemps releases live temporaries registered at index mark or later.
 func dropTemps(g *Gen, mark int, forget bool) {
     if (!g.fn.terminated) {
         for (i := len(g.fn.temps) - 1; i >= mark; i--) {
             tp := g.fn.temps[i];
             if (!tp.dead) {
-                emitDrop(g, tp.slot, tp.t);
+                emitDropTemp(g, tp);
                 clearTempEntry(g, tp);
             }
         }
@@ -966,7 +977,7 @@ func dropTempsTo(g *Gen, depth int) {
     for (i := len(g.fn.temps) - 1; i >= 0; i--) {
         tp := g.fn.temps[i];
         if (!tp.dead && tp.scopeDepth >= depth) {
-            emitDrop(g, tp.slot, tp.t);
+            emitDropTemp(g, tp);
             clearTempEntry(g, tp);
         }
     }
@@ -1205,6 +1216,36 @@ func zeroV(g *Gen, t *ast.Type) V {
 }
 
 // copyV returns an independent copy of v (deep for owned contents).
+// copyReadOnlyV snapshots a container for a read-only indexed lookup before key/index
+// evaluation. For move-only containers, nested Future<T> pointers are preserved intact
+// for reads/comparisons, while the temporary is dropped with K_NOFUTDROP so Futures
+// are never double-released.
+func copyReadOnlyV(g *Gen, v V) V {
+    if (!g.c.IsMoveOnly(v.t)) return copyV(g, v);
+    t := v.t;
+    if (v.fresh || !owned(g, t)) return v;
+    u := under(t);
+    if (u.kind == ast.TK.Future) return v;
+    if (u.kind == ast.TK.Dyn) {
+        r := tmp(g);
+        emit(g, r + " = call ptr @oc_arr_copy(ptr " + v.r + ", ptr " + desc(g, u.elem) + ")");
+        return freshVMode(g, r, t, true);
+    }
+    if (u.kind == ast.TK.Map) {
+        r := tmp(g);
+        emit(g, r + " = call ptr @oc_map_copy(ptr " + v.r + ")");
+        return freshVMode(g, r, t, true);
+    }
+    if (u.kind == ast.TK.Array && u.len < 0) {
+        r := tmp(g);
+        emit(g, r + " = call ptr @oc_block_copy(ptr " + v.r + ", ptr " + desc(g, u.elem) + ")");
+        return freshVMode(g, r, t, true);
+    }
+    p := alloca(g, t);
+    emit(g, "call void @oc_copy(ptr " + p + ", ptr " + rtView(g, v.r, t) + ", ptr " + desc(g, t) + ")");
+    return freshVMode(g, p, t, true);
+}
+
 func copyV(g *Gen, v V) V {
     t := v.t;
     if (v.fresh || !owned(g, t)) {
