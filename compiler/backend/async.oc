@@ -64,6 +64,7 @@ struct AsyncInfo {
     synthId int;
     remapped map[int]*ast.Node;
     cloned map[int]bool;
+    hoistedSymTypes map[int]*ast.Type;
     framePtr string;
     cxPtr string;
     outPtr string;
@@ -364,13 +365,13 @@ func hoistAsyncExpr(g *Gen, info *AsyncInfo, n *ast.Node, pre *[]*ast.Node) *ast
             // preserve left-to-right evaluation before awaiting arguments.
             // Never value-hoist an addressable lvalue receiver (e.g. `o.sub.add(...)`),
             // which would silently discard pointer-receiver mutations.
-            if (n.sem == ast.Sem.CallValue && !isHoistSimple(c.a) && c.a.kind != ast.NK.Ident) {
+            if (n.sem == ast.Sem.CallValue && !isHoistSimple(c.a)) {
                 c.a = hoistBindTemp(g, info, c.a, pre);
-            } else if (c.a.kind == ast.NK.Member && n.sem != ast.Sem.CallFunc && n.sem != ast.Sem.CallBuiltin && n.sem != ast.Sem.CallEnum && n.sem != ast.Sem.CallExtern && !isHoistSimple(c.a.a) && !isLvaluePath(c.a.a)) {
+            } else if (c.a.kind == ast.NK.Member && n.sem != ast.Sem.CallFunc && n.sem != ast.Sem.CallEnum && n.sem != ast.Sem.CallExtern && !isHoistSimple(c.a.a) && !isLvaluePath(c.a.a)) {
                 m := cloneNodeShallow(c.a);
                 m.a = hoistBindTemp(g, info, c.a.a, pre);
                 c.a = m;
-            } else if (c.a.kind == ast.NK.Inst && !nilN(c.a.a) && c.a.a.kind == ast.NK.Member && n.sem != ast.Sem.CallFunc && n.sem != ast.Sem.CallBuiltin && n.sem != ast.Sem.CallEnum && n.sem != ast.Sem.CallExtern && !isHoistSimple(c.a.a.a) && !isLvaluePath(c.a.a.a)) {
+            } else if (c.a.kind == ast.NK.Inst && !nilN(c.a.a) && c.a.a.kind == ast.NK.Member && n.sem != ast.Sem.CallFunc && n.sem != ast.Sem.CallEnum && n.sem != ast.Sem.CallExtern && !isHoistSimple(c.a.a.a) && !isLvaluePath(c.a.a.a)) {
                 ins := cloneNodeShallow(c.a);
                 m := cloneNodeShallow(c.a.a);
                 m.a = hoistBindTemp(g, info, c.a.a.a, pre);
@@ -523,7 +524,7 @@ func hoistAsyncExpr(g *Gen, info *AsyncInfo, n *ast.Node, pre *[]*ast.Node) *ast
         else if (asyncNodeHasAwait(n.b)) lastAw = 1;
         else if (asyncNodeHasAwait(n.a)) lastAw = 0;
         if (lastAw >= 0) {
-            if (0 < lastAw && !isHoistSimple(n.a) && n.a.kind != ast.NK.Ident) c.a = hoistBindTemp(g, info, n.a, pre);
+            if (0 < lastAw && !isHoistSimple(n.a) && !(isSizedBuffer(typeOf(g, n.a)) && isLvaluePath(n.a))) c.a = hoistBindTemp(g, info, n.a, pre);
             else c.a = hoistAsyncExpr(g, info, n.a, pre);
         }
         if (lastAw >= 1 && !nilN(n.b)) {
@@ -589,21 +590,26 @@ func hoistAsyncExpr(g *Gen, info *AsyncInfo, n *ast.Node, pre *[]*ast.Node) *ast
         c := cloneNodeShallow(n);
         lastAw := -1;
         for (i, v := range n.list2) { if (asyncNodeHasAwait(v)) lastAw = i; }
-        if (lastAw >= 0) {
+        lastLhsAw := -1;
+        for (i, l := range n.list) { if (asyncNodeHasAwait(l)) lastLhsAw = i; }
+        if (lastAw >= 0 || lastLhsAw >= 0) {
             newRhs := make([]*ast.Node);
             for (i, v := range n.list2) {
-                if (i < lastAw && !isHoistSimple(v)) newRhs.append(hoistBindTemp(g, info, v, pre));
+                if ((lastLhsAw >= 0 || i < lastAw) && !isHoistSimple(v)) newRhs.append(hoistBindTemp(g, info, v, pre));
                 else if (asyncNodeHasAwait(v)) newRhs.append(hoistAsyncExpr(g, info, v, pre));
                 else newRhs.append(v);
             }
             c.list2 = newRhs;
         }
-        newLhs := make([]*ast.Node);
-        for (_, l := range n.list) {
-            if (asyncNodeHasAwait(l)) newLhs.append(hoistAsyncExpr(g, info, l, pre));
-            else newLhs.append(l);
+        if (lastLhsAw >= 0) {
+            newLhs := make([]*ast.Node);
+            for (i, l := range n.list) {
+                if (i < lastLhsAw) newLhs.append(hoistLvalueSubexprs(g, info, l, pre));
+                else if (asyncNodeHasAwait(l)) newLhs.append(hoistAsyncExpr(g, info, l, pre));
+                else newLhs.append(l);
+            }
+            c.list = newLhs;
         }
-        c.list = newLhs;
         return c;
 
     case ast.NK.MatchExpr:
@@ -701,15 +707,16 @@ func hoistAsyncStmtList(g *Gen, info *AsyncInfo, list []*ast.Node) []*ast.Node {
 
 func hoistAsyncVarDeclInto(g *Gen, info *AsyncInfo, s *ast.Node, out *[]*ast.Node) {
     c := cloneNodeShallow(s);
-    if (!nilN(s.a) && asyncNodeHasAwait(s.a)) {
-        c.a = hoistAsyncExpr(g, info, s.a, out);
-    }
-    // Also update nested lenNodes on declared runtime-sized array/buffer symbols so
-    // newRuntimeArrayV/runtimeBuffer/initRuntimeElems use the hoisted length temps.
-    for (_, id := range s.list) {
-        if (nilN(id) || nilS(id.sym) || nilT(id.sym.ty)) continue;
-        if (asyncTypeHasAwait(id.sym.ty)) {
-            id.sym.ty = hoistAsyncTypeWithAst(g, info, id.sym.ty, c.a, out);
+    if (len(s.list2) == 0) {
+        if (!nilN(s.a) && asyncNodeHasAwait(s.a)) {
+            c.a = hoistAsyncExpr(g, info, s.a, out);
+        }
+        // Record hoisted runtime-sized array/buffer types per AsyncInfo (never mutate shared AST symbols).
+        for (_, id := range s.list) {
+            if (nilN(id) || nilS(id.sym) || nilT(id.sym.ty)) continue;
+            if (asyncTypeHasAwait(id.sym.ty)) {
+                info.hoistedSymTypes[id.sym.id] = hoistAsyncTypeWithAst(g, info, id.sym.ty, c.a, out);
+            }
         }
     }
     newVals := make([]*ast.Node);
@@ -1693,7 +1700,7 @@ func genAsyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
             pt := childInfo.paramTypes[i];
             if (oceanPassLL(g, pt) != "") {
                 v := tmp(g);
-                emit(g, v + " = load " + oceanPassLL(g, pt) + ", ptr " + a.r);
+                emit(g, v + " = load " + oceanPassLL(g, pt) + ", ptr " + a.r + lowAlign(g, a.r));
                 callArgs += ", " + oceanPassLL(g, pt) + " " + v;
             } else if (isAgg(pt)) {
                 callArgs += ", ptr " + a.r;
@@ -1881,8 +1888,8 @@ func genSyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
     }
 
     callee := directAsyncCallee(n);
-    if (!nilS(callee)) {
-        // Direct stack-allocated frame fast path (zero heap allocation).
+    if (!nilS(callee) && !g.fn.hasDefer) {
+        // Direct stack-allocated frame fast path (zero heap allocation when no defer/recover can unwind it).
         childInfo := getAsyncInfo(g, callee);
         frameSlot := allocaBytes(g, childInfo.frameSize, childInfo.frameAlign);
         args := argValues(g, recv, callee.ty);
@@ -1891,7 +1898,7 @@ func genSyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
             pt := childInfo.paramTypes[i];
             if (oceanPassLL(g, pt) != "") {
                 v := tmp(g);
-                emit(g, v + " = load " + oceanPassLL(g, pt) + ", ptr " + a.r);
+                emit(g, v + " = load " + oceanPassLL(g, pt) + ", ptr " + a.r + lowAlign(g, a.r));
                 callArgs += ", " + oceanPassLL(g, pt) + " " + v;
             } else if (isAgg(pt)) {
                 callArgs += ", ptr " + a.r;
@@ -1910,11 +1917,12 @@ func genSyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
         condBr(g, rdy, doneLbl, loopLbl);
         label(g, doneLbl);
     } else if (!nilT(recvT) && under(recvT).kind != ast.TK.Future) {
-        // Concrete leaf future on stack.
+        // Concrete leaf future on stack (tracked as unwindable temp when owned).
         leafSlot := alloca(g, recvT);
         zeroInto(g, recvT, leafSlot);
         lv := genAs(g, recv, recvT);
         storeReplace(g, recvT, leafSlot, lv);
+        leafTemp := owned(g, recvT) ? trackTemp(g, leafSlot, recvT) : 0;
         loopLbl := newLabel(g, "sync.poll");
         doneLbl := newLabel(g, "sync.done");
         br(g, loopLbl);
@@ -1922,12 +1930,20 @@ func genSyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
         rdy := emitPollConcreteLeaf(g, recvT, resT, leafSlot, cxSlot, outSlot);
         condBr(g, rdy, doneLbl, loopLbl);
         label(g, doneLbl);
-        if (owned(g, recvT)) emitDrop(g, leafSlot, recvT);
+        if (leafTemp > 0) {
+            tp := g.fn.temps[leafTemp - 1];
+            emitDrop(g, leafSlot, recvT);
+            clearTempEntry(g, tp);
+            tp.dead = true;
+        }
     } else {
-        // Boxed Future<T> handle.
+        // Boxed Future<T> handle (tracked as unwindable temp across the poll loop).
         fv := genExpr(g, recv);
-        consume(g, fv);
         h := fv.r;
+        hSlot := alloca(g, fv.t);
+        emit(g, "store ptr " + h + ", ptr " + hSlot);
+        consume(g, fv);
+        hTemp := trackTemp(g, hSlot, fv.t);
         emitNullFutureCheck(g, n, h);
         pSz := g.c.PtrSize();
         pfn := tmp(g);
@@ -1942,10 +1958,12 @@ func genSyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
         emit(g, rdy + " = call i1 " + pfn + "(ptr " + cf + ", ptr " + cxSlot + ", ptr " + outSlot + ")");
         condBr(g, rdy, doneLbl, loopLbl);
         label(g, doneLbl);
-        relFn := tmp(g);
-        emit(g, relFn + " = load ptr, ptr " + gep(g, h, pSz));
-        emit(g, "call void " + relFn + "(ptr " + cf + ")");
-        emit(g, "call void @oc_free(ptr " + h + ")");
+        emitFutureDrop(g, hSlot);
+        if (hTemp > 0) {
+            tp := g.fn.temps[hTemp - 1];
+            clearTempEntry(g, tp);
+            tp.dead = true;
+        }
     }
 
     if (isVoidT(resT)) return mkV("", check.TVoid());
@@ -2212,12 +2230,14 @@ func genAsyncRange(g *Gen, n *ast.Node) {
 // ---- 7. Module-Level Helpers (@oc_future_drop & Leaf Adapters) ----
 
 func emitAsyncHelpers(g *Gen) {
-    // Emit leaf-future poll/release adapters.
-    for (i := 0; i < len(g.futureAdapterList); i++) {
-        ad := g.futureAdapterList[i];
+    // Emit any newly queued leaf-future poll/release adapters.
+    for (g.futureAdapterEmitted < len(g.futureAdapterList)) {
+        ad := g.futureAdapterList[g.futureAdapterEmitted];
+        g.futureAdapterEmitted = g.futureAdapterEmitted + 1;
         emitFutureAdapter(g, ad);
     }
-    if (g.hasFutureDrop) {
+    if (g.hasFutureDrop && !g.futureDropEmitted) {
+        g.futureDropEmitted = true;
         pSz := g.c.PtrSize();
         g.mod.Add("define internal void @oc_future_drop(ptr %slot) {\n");
         g.mod.Add("entry:\n");
