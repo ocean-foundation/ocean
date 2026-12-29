@@ -300,10 +300,14 @@ func hoistAsyncExpr(g *Gen, info *AsyncInfo, n *ast.Node, pre *[]*ast.Node) *ast
                 c.a = hoistAsyncExpr(g, info, n.a, pre);
             }
         } else if (lastAw >= 0 && !nilN(n.a)) {
-            // If the callee is a non-trivial expression (not a direct ident/method-on-local-ident),
+            // If the callee or method receiver is a non-trivial expression (not a direct ident),
             // preserve left-to-right evaluation before awaiting arguments.
             if (n.sem == ast.Sem.CallValue && !isHoistSimple(n.a) && n.a.kind != ast.NK.Ident) {
                 c.a = hoistBindTemp(g, info, n.a, pre);
+            } else if (n.a.kind == ast.NK.Member && n.sem != ast.Sem.CallFunc && n.sem != ast.Sem.CallBuiltin && n.sem != ast.Sem.CallEnum && n.sem != ast.Sem.CallExtern && !isHoistSimple(n.a.a) && n.a.a.kind != ast.NK.Ident) {
+                m := cloneNodeShallow(n.a);
+                m.a = hoistBindTemp(g, info, n.a.a, pre);
+                c.a = m;
             }
         }
         if (lastAw >= 0) {
@@ -402,7 +406,7 @@ func hoistAsyncExpr(g *Gen, info *AsyncInfo, n *ast.Node, pre *[]*ast.Node) *ast
         (*pre).append(ifN);
         return makeIdentNode(s, n);
 
-    case ast.NK.Unary, ast.NK.Cast, ast.NK.Member, ast.NK.Assert:
+    case ast.NK.Unary, ast.NK.PostInc, ast.NK.Cast, ast.NK.Member, ast.NK.Assert:
         c := cloneNodeShallow(n);
         c.a = hoistAsyncExpr(g, info, n.a, pre);
         return c;
@@ -471,8 +475,9 @@ func hoistAsyncExpr(g *Gen, info *AsyncInfo, n *ast.Node, pre *[]*ast.Node) *ast
         if (asyncNodeHasAwait(n.b)) {
             if (!nilN(n.a) && n.a.kind == ast.NK.Index) {
                 ic := cloneNodeShallow(n.a);
-                if (!isHoistSimple(n.a.b)) ic.b = hoistBindTemp(g, info, n.a.b, pre);
                 if (asyncNodeHasAwait(n.a.a)) ic.a = hoistAsyncExpr(g, info, n.a.a, pre);
+                else if (!isHoistSimple(n.a.a) && n.a.a.kind != ast.NK.Ident) ic.a = hoistBindTemp(g, info, n.a.a, pre);
+                if (!isHoistSimple(n.a.b)) ic.b = hoistBindTemp(g, info, n.a.b, pre);
                 c.a = ic;
             } else {
                 c.a = hoistAsyncExpr(g, info, n.a, pre);
@@ -533,7 +538,24 @@ func hoistAsyncExpr(g *Gen, info *AsyncInfo, n *ast.Node, pre *[]*ast.Node) *ast
     case ast.NK.Try:
         c := cloneNodeShallow(n);
         c.a = hoistAsyncExpr(g, info, n.a, pre);
-        if (!nilN(n.b)) c.b = hoistAsyncStmt(g, info, n.b);
+        if (!nilN(n.b)) {
+            c.b = hoistAsyncStmt(g, info, n.b);
+            if (asyncNodeHasAwait(n.b)) {
+                et := typeOf(g, n);
+                if (isVoidT(et)) {
+                    (*pre).append(makeExprStmtNode(c, n));
+                    return c;
+                }
+                c.optWrap = false;
+                c.widenTarget = zero(*ast.Type);
+                s := newAsyncTempSym(info, et);
+                (*pre).append(makeVarDeclStmt(s, c, n));
+                id := makeIdentNode(s, n);
+                id.optWrap = n.optWrap;
+                id.widenTarget = n.widenTarget;
+                return id;
+            }
+        }
         return c;
     }
     return n;
@@ -542,10 +564,41 @@ func hoistAsyncExpr(g *Gen, info *AsyncInfo, n *ast.Node, pre *[]*ast.Node) *ast
 func hoistAsyncStmtList(g *Gen, info *AsyncInfo, list []*ast.Node) []*ast.Node {
     out := make([]*ast.Node);
     for (_, s := range list) {
+        if (!nilN(s) && s.kind == ast.NK.VarDecl && asyncNodeHasAwait(s)) {
+            hoistAsyncVarDeclInto(g, info, s, &out);
+            continue;
+        }
         hs := hoistAsyncStmt(g, info, s);
         if (!nilN(hs)) out.append(hs);
     }
     return out;
+}
+
+func hoistAsyncVarDeclInto(g *Gen, info *AsyncInfo, s *ast.Node, out *[]*ast.Node) {
+    c := cloneNodeShallow(s);
+    newVals := make([]*ast.Node);
+    // Fast path: single `x := recv.await()` keeps the await directly on the VarDecl.
+    if (len(s.list) == 1 && len(s.list2) == 1 && s.list2[0].kind == ast.NK.Call && s.list2[0].sem == ast.Sem.CallAwait) {
+        aw := cloneNodeShallow(s.list2[0]);
+        if (!nilN(aw.a) && aw.a.kind == ast.NK.Member && asyncNodeHasAwait(aw.a.a)) {
+            m := cloneNodeShallow(aw.a);
+            m.a = hoistAsyncExpr(g, info, aw.a.a, out);
+            aw.a = m;
+        }
+        newVals.append(aw);
+        c.list2 = newVals;
+        (*out).append(c);
+        return;
+    }
+    lastAw := -1;
+    for (i, v := range s.list2) { if (asyncNodeHasAwait(v)) lastAw = i; }
+    for (i, v := range s.list2) {
+        if (i < lastAw && !isHoistSimple(v)) newVals.append(hoistBindTemp(g, info, v, out));
+        else if (asyncNodeHasAwait(v)) newVals.append(hoistAsyncExpr(g, info, v, out));
+        else newVals.append(v);
+    }
+    c.list2 = newVals;
+    (*out).append(c);
 }
 
 func hoistAsyncStmt(g *Gen, info *AsyncInfo, s *ast.Node) *ast.Node {
@@ -585,33 +638,8 @@ func hoistAsyncStmt(g *Gen, info *AsyncInfo, s *ast.Node) *ast.Node {
 
     case ast.NK.VarDecl:
         pre := make([]*ast.Node);
-        c := cloneNodeShallow(s);
-        newVals := make([]*ast.Node);
-        // Fast path: single `x := recv.await()` keeps the await directly on the VarDecl
-        // when `recv` itself has no nested awaits.
-        if (len(s.list) == 1 && len(s.list2) == 1 && s.list2[0].kind == ast.NK.Call && s.list2[0].sem == ast.Sem.CallAwait) {
-            aw := cloneNodeShallow(s.list2[0]);
-            if (!nilN(aw.a) && aw.a.kind == ast.NK.Member && asyncNodeHasAwait(aw.a.a)) {
-                m := cloneNodeShallow(aw.a);
-                m.a = hoistAsyncExpr(g, info, aw.a.a, &pre);
-                aw.a = m;
-            }
-            newVals.append(aw);
-            c.list2 = newVals;
-            if (len(pre) == 0) return c;
-            pre.append(c);
-            return makeBlockNode(pre, s);
-        }
-        lastAw := -1;
-        for (i, v := range s.list2) { if (asyncNodeHasAwait(v)) lastAw = i; }
-        for (i, v := range s.list2) {
-            if (i < lastAw && !isHoistSimple(v)) newVals.append(hoistBindTemp(g, info, v, &pre));
-            else if (asyncNodeHasAwait(v)) newVals.append(hoistAsyncExpr(g, info, v, &pre));
-            else newVals.append(v);
-        }
-        c.list2 = newVals;
-        if (len(pre) == 0) return c;
-        pre.append(c);
+        hoistAsyncVarDeclInto(g, info, s, &pre);
+        if (len(pre) == 1) return pre[0];
         return makeBlockNode(pre, s);
 
     case ast.NK.Return:
@@ -644,15 +672,36 @@ func hoistAsyncStmt(g *Gen, info *AsyncInfo, s *ast.Node) *ast.Node {
             c.c = hoistAsyncStmt(g, info, s.c);
             if (!nilN(s.d)) c.d = hoistAsyncStmt(g, info, s.d);
             if (!nilN(s.b) && asyncNodeHasAwait(s.b)) {
-                // Move awaiting guard inside the bound then-branch so it runs after binding!
+                // Move awaiting guard inside the bound then-branch without duplicating c.d!
+                origElse := c.d;
+                c.d = zero(*ast.Node);
                 guardPre := make([]*ast.Node);
                 gb := hoistAsyncExpr(g, info, s.b, &guardPre);
                 innerIf := new(ast.Node);
                 innerIf.kind = ast.NK.If;
                 innerIf.b = gb;
-                innerIf.c = c.c;
-                innerIf.d = c.d;
                 innerIf.src = s.src; innerIf.line = s.line; innerIf.col = s.col; innerIf.off = s.off; innerIf.end = s.end;
+                if (!nilN(origElse)) {
+                    elseFlag := newAsyncTempSym(info, check.TBool());
+                    trueLit := new(ast.Node);
+                    trueLit.kind = ast.NK.Ident; trueLit.sem = ast.Sem.BuiltinName; trueLit.name = "true"; trueLit.ty = check.TBool();
+                    falseLit := new(ast.Node);
+                    falseLit.kind = ast.NK.Ident; falseLit.sem = ast.Sem.BuiltinName; falseLit.name = "false"; falseLit.ty = check.TBool();
+                    pre.append(makeVarDeclStmt(elseFlag, trueLit, s));
+                    innerIf.c = makeBlockNode([]*ast.Node{makeAssignStmt(elseFlag, falseLit, s), c.c}, s.c);
+                    guardPre.append(innerIf);
+                    c.b = zero(*ast.Node);
+                    c.c = makeBlockNode(guardPre, s.c);
+                    pre.append(c);
+                    elseIf := new(ast.Node);
+                    elseIf.kind = ast.NK.If;
+                    elseIf.b = makeIdentNode(elseFlag, s);
+                    elseIf.c = origElse;
+                    elseIf.src = s.src; elseIf.line = s.line; elseIf.col = s.col; elseIf.off = s.off; elseIf.end = s.end;
+                    pre.append(elseIf);
+                    return makeBlockNode(pre, s);
+                }
+                innerIf.c = c.c;
                 guardPre.append(innerIf);
                 c.b = zero(*ast.Node);
                 c.c = makeBlockNode(guardPre, s.c);
@@ -790,19 +839,27 @@ func hoistAsyncStmt(g *Gen, info *AsyncInfo, s *ast.Node) *ast.Node {
             c.a = zero(*ast.Node);
         }
         if (caseHasAwait) {
-            // Lower switch with awaiting case expressions into an if/else-if chain.
+            // Lower switch with awaiting case expressions into an if/else-if chain
+            // wrapped in a single-default Switch so `break` / `break label` still target
+            // the switch while `continue` targets any enclosing loop!
             tagSym := zero(*ast.Symbol);
             if (!nilN(s.b)) {
                 tagExpr := hoistAsyncExpr(g, info, s.b, &pre);
                 tagSym = newAsyncTempSym(info, typeOf(g, s.b));
                 pre.append(makeVarDeclStmt(tagSym, tagExpr, s.b));
             }
-            chain := zero(*ast.Node);
             defBody := zero(*ast.Node);
+            for (_, cl := range s.list) {
+                if (cl.flag) {
+                    defBody = makeBlockNode(hoistAsyncStmtList(g, info, cl.list2), cl);
+                    break;
+                }
+            }
+            chain := defBody;
             for (i := len(s.list) - 1; i >= 0; i--) {
                 cl := s.list[i];
+                if (cl.flag) continue;
                 b := makeBlockNode(hoistAsyncStmtList(g, info, cl.list2), cl);
-                if (cl.flag) { defBody = b; continue; }
                 cond := zero(*ast.Node);
                 for (_, e := range cl.list) {
                     termN := e;
@@ -826,13 +883,23 @@ func hoistAsyncStmt(g *Gen, info *AsyncInfo, s *ast.Node) *ast.Node {
                 ifN.kind = ast.NK.If;
                 ifN.b = cond;
                 ifN.c = b;
-                ifN.d = !nilN(chain) ? chain : defBody;
+                ifN.d = chain;
                 ifN.src = cl.src; ifN.line = cl.line; ifN.col = cl.col; ifN.off = cl.off; ifN.end = cl.end;
                 chain = hoistAsyncStmt(g, info, ifN);
-                defBody = zero(*ast.Node);
             }
-            if (!nilN(chain)) pre.append(chain);
-            else if (!nilN(defBody)) pre.append(defBody);
+            if (!nilN(chain)) {
+                wrapCl := new(ast.Node);
+                wrapCl.kind = ast.NK.Case;
+                wrapCl.flag = true;
+                wrapCl.list2 = []*ast.Node{chain};
+                wrapSw := new(ast.Node);
+                wrapSw.kind = ast.NK.Switch;
+                wrapSw.list = []*ast.Node{wrapCl};
+                wrapSw.src = s.src; wrapSw.line = s.line; wrapSw.col = s.col; wrapSw.off = s.off; wrapSw.end = s.end;
+                info.remapped[s -> int] = wrapSw;
+                info.cloned[wrapSw -> int] = true;
+                pre.append(wrapSw);
+            }
             return makeBlockNode(pre, s);
         }
         if (!nilN(s.b) && asyncNodeHasAwait(s.b)) {
@@ -1191,6 +1258,10 @@ func emitAsyncPoll(g *Gen, info *AsyncInfo) {
     f.asyncInfo = info;
     if (!isVoidT(info.resType)) f.resultTypes = []*ast.Type{info.resType};
     g.fn = f;
+    f.hasGoto = nodeHasGoto(info.body);
+    collectLabelDepths(f, info.body, 0);
+    collectAddressed(g, f, info.body);
+    collectMutated(f, info.body);
     info.framePtr = "%frame";
     info.cxPtr = "%cx";
     info.outPtr = "%out";
@@ -1253,6 +1324,9 @@ func emitAsyncPoll(g *Gen, info *AsyncInfo) {
     label(g, "exit");
     if (!isVoidT(info.resType)) {
         rslot := f.resultSlots[0];
+        if (!nilS(info.namedRetSym) && under(info.resType).kind == ast.TK.Func) {
+            emit(g, "call void @oc_func_escape(ptr " + rslot + ")");
+        }
         if (isAgg(info.resType)) {
             memcpyPlain(g, "%out", rslot, sizeOf(g, info.resType));
         } else {
@@ -1409,7 +1483,7 @@ func genAsyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
             } else {
                 callArgs += ", " + ll(pt) + " " + a.r;
             }
-            consume(g, a);
+            if (!isSizedBuffer(pt)) consume(g, a);
         }
         emit(g, "call void " + childInfo.initName + "(" + callArgs + ")");
     } else if (aw.kind == 1) {
@@ -1597,7 +1671,7 @@ func genSyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
             } else {
                 callArgs += ", " + ll(pt) + " " + a.r;
             }
-            consume(g, a);
+            if (!isSizedBuffer(pt)) consume(g, a);
         }
         emit(g, "call void " + childInfo.initName + "(" + callArgs + ")");
         loopLbl := newLabel(g, "sync.poll");
