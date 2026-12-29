@@ -264,7 +264,7 @@ func hoistBindTemp(g *Gen, info *AsyncInfo, e *ast.Node, pre *[]*ast.Node) *ast.
     he := hoistAsyncExpr(g, info, e, pre);
     et := typeOf(g, e);
     if (isVoidT(et)) {
-        (*pre).append(makeExprStmtNode(he, e));
+        if (he.kind != ast.NK.Empty) (*pre).append(makeExprStmtNode(he, e));
         return he;
     }
     s := newAsyncTempSym(info, et);
@@ -341,7 +341,7 @@ func hoistAsyncExpr(g *Gen, info *AsyncInfo, n *ast.Node, pre *[]*ast.Node) *ast
         if (lastAw >= 0) {
             newArgs := make([]*ast.Node);
             for (i, arg := range n.list) {
-                if (i < lastAw && !isHoistSimple(arg)) {
+                if (i < lastAw && !isHoistSimple(arg) && !(isSizedBuffer(typeOf(g, arg)) && isLvaluePath(arg))) {
                     newArgs.append(hoistBindTemp(g, info, arg, pre));
                 } else if (asyncNodeHasAwait(arg)) {
                     newArgs.append(hoistAsyncExpr(g, info, arg, pre));
@@ -618,6 +618,21 @@ func hoistAsyncStmtList(g *Gen, info *AsyncInfo, list []*ast.Node) []*ast.Node {
 
 func hoistAsyncVarDeclInto(g *Gen, info *AsyncInfo, s *ast.Node, out *[]*ast.Node) {
     c := cloneNodeShallow(s);
+    if (!nilN(s.a) && asyncNodeHasAwait(s.a)) {
+        c.a = hoistAsyncExpr(g, info, s.a, out);
+        // Also update lenNode on declared runtime-sized array/buffer symbols so newRuntimeArrayV/runtimeBuffer
+        // uses the hoisted length temp instead of re-evaluating the awaiting length expression inline.
+        hoistedLen := (c.a.kind == ast.NK.TArray || c.a.kind == ast.NK.TBuffer) ? c.a.b : zero(*ast.Node);
+        for (_, id := range s.list) {
+            if (nilN(id) || nilS(id.sym) || nilT(id.sym.ty)) continue;
+            if (!nilN(id.sym.ty.lenNode) && asyncNodeHasAwait(id.sym.ty.lenNode)) {
+                nt := new(ast.Type);
+                *nt = *id.sym.ty;
+                nt.lenNode = !nilN(hoistedLen) ? hoistedLen : hoistAsyncExpr(g, info, id.sym.ty.lenNode, out);
+                id.sym.ty = nt;
+            }
+        }
+    }
     newVals := make([]*ast.Node);
     // Fast path: single `x := recv.await()` keeps the await directly on the VarDecl.
     if (len(s.list) == 1 && len(s.list2) == 1 && s.list2[0].kind == ast.NK.Call && s.list2[0].sem == ast.Sem.CallAwait) {
@@ -808,7 +823,7 @@ func hoistAsyncStmt(g *Gen, info *AsyncInfo, s *ast.Node) *ast.Node {
         if (!nilN(s.c) && asyncNodeHasAwait(s.c)) {
             postPre := make([]*ast.Node);
             hc := hoistAsyncExpr(g, info, s.c, &postPre);
-            if (hc.kind != ast.NK.Call || hc.sem != ast.Sem.CallAwait || !isVoidT(typeOf(g, hc))) {
+            if (hc.kind != ast.NK.Empty) {
                 postPre.append(makeExprStmtNode(hc, s.c));
             }
             c.c = makeBlockNode(postPre, s.c);
@@ -1092,14 +1107,25 @@ func collectAsyncNode(g *Gen, info *AsyncInfo, n *ast.Node) {
             addAsyncSlot(g, info, 0, rk + ".cnt", check.TInt());
             ct := sub(g, typeOf(g, n.a));
             u := under(ct);
+            needK := !nilS(n.list[0].sym);
+            needV := len(n.list) > 1 && !nilS(n.list[1].sym);
             if (u.kind == ast.TK.Map) {
-                needK := !nilS(n.list[0].sym);
-                needV := len(n.list) > 1 && !nilS(n.list[1].sym);
                 if (needK) addAsyncSlot(g, info, 0, rk + ".keys", check.DynOf(u.key));
                 if (needV) addAsyncSlot(g, info, 0, rk + ".vals", check.DynOf(u.elem));
-            } else {
+            } else if (needV || !g.c.IsMoveOnly(ct)) {
                 addAsyncSlot(g, info, 0, rk + ".col", ct);
             }
+        }
+    case ast.NK.Composite:
+        if (!nilT(n.ty)) {
+            cu := under(sub(g, n.ty));
+            if (cu.kind == ast.TK.Buffer && cu.len <= 0) {
+                addAsyncSlot(g, info, 0, "async.buflist", check.TVoidPtr());
+            }
+        }
+    case ast.NK.TBuffer:
+        if (!nilN(n.b)) {
+            addAsyncSlot(g, info, 0, "async.buflist", check.TVoidPtr());
         }
     case ast.NK.Match:
         for (_, arm := range n.list) {
@@ -1265,6 +1291,22 @@ func emitAsyncFunc(g *Gen, inst *Inst) {
     g.env = savedEnv;
 }
 
+func emitDropParamVal(g *Gen, pt *ast.Type, reg string) {
+    if (!g.trackTemps || !owned(g, pt) || isSizedBuffer(pt)) return;
+    pl := oceanPassLL(g, pt);
+    if (pl != "") {
+        sl := alloca(g, pt);
+        emit(g, "store " + pl + " " + reg + ", ptr " + sl);
+        emitDrop(g, sl, pt);
+    } else if (isAgg(pt)) {
+        emitDrop(g, reg, pt);
+    } else {
+        sl := alloca(g, pt);
+        emit(g, "store " + ll(pt) + " " + reg + ", ptr " + sl);
+        emitDrop(g, sl, pt);
+    }
+}
+
 func emitAsyncInit(g *Gen, info *AsyncInfo) {
     f := newFn(g, info.inst, info.initName);
     f.cur = "entry";
@@ -1280,30 +1322,27 @@ func emitAsyncInit(g *Gen, info *AsyncInfo) {
     hdr.Add(") {\n");
     memset0(g, "%frame", info.frameSize);
     emit(g, "store i32 0, ptr %frame");
-    if (!nilT(info.recvType) && !nilS(info.recvSym)) {
-        sl := info.slotBySym[info.recvSym.id];
-        dst := gep(g, "%frame", sl.off);
-        if (oceanPassLL(g, info.recvType) != "") {
-            emit(g, "store " + oceanPassLL(g, info.recvType) + " %recv, ptr " + dst);
-        } else if (isSizedBuffer(info.recvType) && owned(g, info.recvType)) {
-            emit(g, "call void @oc_copy(ptr " + dst + ", ptr %recv, ptr " + desc(g, info.recvType) + ")");
-        } else if (isAgg(info.recvType)) {
-            memcpyPlain(g, dst, "%recv", sizeOf(g, info.recvType));
+    if (!nilT(info.recvType)) {
+        if (nilS(info.recvSym) || info.recvSym.name == "_") {
+            emitDropParamVal(g, info.recvType, "%recv");
         } else {
-            emit(g, "store " + ll(info.recvType) + " %recv, ptr " + dst);
+            sl := info.slotBySym[info.recvSym.id];
+            dst := gep(g, "%frame", sl.off);
+            if (oceanPassLL(g, info.recvType) != "") {
+                emit(g, "store " + oceanPassLL(g, info.recvType) + " %recv, ptr " + dst);
+            } else if (isSizedBuffer(info.recvType) && owned(g, info.recvType)) {
+                emit(g, "call void @oc_copy(ptr " + dst + ", ptr %recv, ptr " + desc(g, info.recvType) + ")");
+            } else if (isAgg(info.recvType)) {
+                memcpyPlain(g, dst, "%recv", sizeOf(g, info.recvType));
+            } else {
+                emit(g, "store " + ll(info.recvType) + " %recv, ptr " + dst);
+            }
         }
     }
     for (i, ps := range info.params) {
         pt := info.paramTypes[i];
         if (nilS(ps) || ps.name == "_") {
-            if (g.trackTemps && owned(g, pt) && !isSizedBuffer(pt)) {
-                if (isAgg(pt)) emitDrop(g, "%p" + itoa(i), pt);
-                else {
-                    sl := alloca(g, pt);
-                    emit(g, "store " + ll(pt) + " %p" + itoa(i) + ", ptr " + sl);
-                    emitDrop(g, sl, pt);
-                }
-            }
+            emitDropParamVal(g, pt, "%p" + itoa(i));
             continue;
         }
         sl := info.slotBySym[ps.id];
@@ -1945,12 +1984,17 @@ func genAsyncRange(g *Gen, n *ast.Node) {
         vt = u.elem;
     } else {
         vt = u.kind == ast.TK.String ? check.TI8() : u.elem;
-        colSlot = info.slotPtrs[info.slotByKey[rk + ".col"].off];
-        if (!cv.fresh) cv = copyV(g, cv);
-        storeReplace(g, cv.t, colSlot, cv);
-        loadedCol := load(g, cv.t, colSlot);
-        cnt := collectionLen(g, loadedCol);
-        emit(g, "store i64 " + cnt + ", ptr " + cntSlot);
+        if (needV || !g.c.IsMoveOnly(cv.t)) {
+            colSlot = info.slotPtrs[info.slotByKey[rk + ".col"].off];
+            if (!cv.fresh) cv = copyV(g, cv);
+            storeReplace(g, cv.t, colSlot, cv);
+            loadedCol := load(g, cv.t, colSlot);
+            cnt := collectionLen(g, loadedCol);
+            emit(g, "store i64 " + cnt + ", ptr " + cntSlot);
+        } else {
+            cnt := collectionLen(g, cv);
+            emit(g, "store i64 " + cnt + ", ptr " + cntSlot);
+        }
     }
     dropTemps(g, 0, true);
 
@@ -2011,7 +2055,7 @@ func genAsyncRange(g *Gen, n *ast.Node) {
     if (u.kind == ast.TK.Map) {
         if (needK) emitDrop(g, keysSlot, check.DynOf(u.key));
         if (needV) emitDrop(g, valsSlot, check.DynOf(u.elem));
-    } else if (owned(g, cv.t)) {
+    } else if (colSlot != "" && owned(g, cv.t)) {
         emitDrop(g, colSlot, cv.t);
     }
 }
