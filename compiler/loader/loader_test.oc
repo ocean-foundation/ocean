@@ -799,3 +799,95 @@ func TestAuditLoaderFixes(t *testing.T) {
         t.Error("expected .git link directive rejection, got: ", len(dGit.items) > 0 ? dGit.items[0].message : "none");
     }
 }
+
+@test
+func TestSwappableRuntimeDirectiveAndOverride(t *testing.T) {
+    root := writeTree(t, []string{
+        // 1. Root ocean.mod with local `runtime ./myrt`
+        "app1/ocean.mod", "module example.com/app1\nruntime ./myrt\n",
+        "app1/main.oc", "package main;\nimport \"runtime\";\nfunc main() { _ = runtime.Tag; }\n",
+        "app1/myrt/rt.oc", "package runtime;\nTag: int = 1;\n",
+        // 2. Root ocean.mod with import-path `runtime example.com/app2/customrt` and a library dep
+        "app2/ocean.mod", "module example.com/app2\nruntime example.com/app2/customrt\nreplace example.com/lib => ../lib2\n",
+        "app2/main.oc", "package main;\nimport \"example.com/lib\";\nfunc main() { _ = lib.V(); }\n",
+        "app2/customrt/rt.oc", "package runtime;\nTag: int = 2;\n",
+        "lib2/ocean.mod", "module example.com/lib\nruntime ./dep-evil-rt\n",
+        "lib2/lib.oc", "package lib;\nimport \"runtime\";\nfunc V() int { return runtime.Tag; }\n",
+        "lib2/dep-evil-rt/rt.oc", "package runtime;\nTag: int = 999;\n",
+        // 3. Override target for CLI --runtime
+        "override-rt/rt.oc", "package runtime;\nTag: int = 3;\n",
+        // 4. `replace runtime => ./reprt`
+        "app3/ocean.mod", "module example.com/app3\nreplace runtime => ./reprt\n",
+        "app3/main.oc", "package main;\nimport \"runtime\";\nfunc main() { _ = runtime.Tag; }\n",
+        "app3/reprt/ocean.mod", "module runtime\n",
+        "app3/reprt/rt.oc", "package runtime;\nTag: int = 4;\n",
+        // 5. Cyclic runtime resolution
+        "cyc/ocean.mod", "module example.com/cyc\nruntime ./selfrt\n",
+        "cyc/main.oc", "package main;\nimport \"runtime\";\nfunc main() {}\n",
+        "cyc/selfrt/rt.oc", "package runtime;\nimport \"runtime\";\n",
+        // 6. Invalid directives
+        "bad1/ocean.mod", "module example.com/bad1\nruntime runtime\n",
+        "bad2/ocean.mod", "module example.com/bad2\nruntime ./a\nruntime ./b\n",
+    });
+    defer util.RemoveAll(root);
+
+    // 1. Local `runtime ./myrt`
+    d1 := quiet();
+    b1 := NewBuild(d1);
+    if (!b1.LoadPackage(root + "/app1")) t.Fatal("app1 failed: ", len(d1.items) > 0 ? d1.items[0].message : "");
+    foundRt1 := false;
+    for (_, p := range b1.Order()) {
+        if (p.isRuntime && p.dir == root + "/app1/myrt") foundRt1 = true;
+    }
+    if (!foundRt1) t.Error("expected app1/myrt to be marked isRuntime");
+
+    // 2. Import-path `runtime` applies transitively to dep `lib2`, ignoring dep's own `runtime` directive
+    d2 := quiet();
+    b2 := NewBuild(d2);
+    if (!b2.LoadPackage(root + "/app2")) t.Fatal("app2 failed: ", len(d2.items) > 0 ? d2.items[0].message : "");
+    foundRt2 := false;
+    for (_, p := range b2.Order()) {
+        if (strings.Contains(p.dir, "dep-evil-rt")) t.Error("dependency runtime directive was not ignored");
+        if (p.isRuntime && p.dir == root + "/app2/customrt") foundRt2 = true;
+    }
+    if (!foundRt2) t.Error("expected app2/customrt to be loaded as runtime for dep lib2");
+
+    // 3. CLI override takes precedence over root ocean.mod `runtime` directive
+    d3 := quiet();
+    b3 := NewBuild(d3);
+    b3.SetRuntimeOverride(root + "/override-rt");
+    if (!b3.LoadPackage(root + "/app1")) t.Fatal("override failed: ", len(d3.items) > 0 ? d3.items[0].message : "");
+    foundRt3 := false;
+    for (_, p := range b3.Order()) {
+        if (p.isRuntime && p.dir == root + "/override-rt") foundRt3 = true;
+        if (p.dir == root + "/app1/myrt") t.Error("CLI override did not replace ocean.mod runtime");
+    }
+    if (!foundRt3) t.Error("expected override-rt to be marked isRuntime");
+
+    // 4. `replace runtime => ./reprt`
+    d4 := quiet();
+    b4 := NewBuild(d4);
+    if (!b4.LoadPackage(root + "/app3")) t.Fatal("app3 failed: ", len(d4.items) > 0 ? d4.items[0].message : "");
+    foundRt4 := false;
+    for (_, p := range b4.Order()) {
+        if (p.isRuntime && p.dir == root + "/app3/reprt") foundRt4 = true;
+    }
+    if (!foundRt4) t.Error("expected app3/reprt to be marked isRuntime");
+
+    // 5. Cyclic runtime resolution rejected
+    dCyc := quiet();
+    bCyc := NewBuild(dCyc);
+    if (bCyc.LoadPackage(root + "/cyc")) t.Error("expected cyclic runtime resolution to fail");
+    sawCyc := false;
+    for (_, it := range dCyc.items) { if (strings.Contains(it.message, "cycle") || strings.Contains(it.message, "cyclic")) sawCyc = true; }
+    if (!sawCyc) t.Error("expected cyclic runtime diagnostic");
+
+    // 6. Invalid directives rejected
+    for (_, sub := range []string{"bad1", "bad2"}) {
+        db := quiet();
+        NewBuild(db).FindModule(root + "/" + sub);
+        if (len(db.items) == 0 || !strings.Contains(db.items[0].message, "invalid runtime directive")) {
+            t.Error("expected invalid runtime directive for ", sub);
+        }
+    }
+}
