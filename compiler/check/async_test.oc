@@ -2876,3 +2876,106 @@ func TestAsyncMoveOnlyExtractionAndLoops(t *testing.T) {
         "func take(xs []Future<int>) bool { _ = xs; return true; }\n" +
         "func okUnreachableMove(a []Future<int>) { a += (false && take(a), zero(Future<int>)); }\n");
 }
+
+func checkRuntimeFixture(t *testing.T, rtSource string) *diag.List {
+    dir, ok := util.MakeTempDir("ocean-check-rt-");
+    if (!ok) t.Fatal("create runtime fixture dir");
+    defer util.RemoveAll(dir);
+    if (!util.WriteFile(dir + "/ocean.mod", "module example.com/rtcheck\nruntime ./rt\n")) t.Fatal("write ocean.mod");
+    if (!util.WriteFile(dir + "/main.oc", "package main;\nimport \"runtime\";\nfunc main() { _ = runtime.YieldNow(); }\n")) t.Fatal("write main.oc");
+    if (!util.MkdirAll(dir + "/rt")) t.Fatal("mkdir rt");
+    if (!util.WriteFile(dir + "/rt/rt.oc", rtSource)) t.Fatal("write rt.oc");
+    d := diag.NewList(); d.live = false;
+    b := loader.NewBuild(d);
+    if (!b.LoadPackage(dir)) t.Fatal("load runtime fixture failed: ", len(d.items) > 0 ? d.items[0].message : "");
+    c := NewChecker(d);
+    c.SetBuiltin(testBuiltinPackage(d));
+    c.Check(b.Order(), b.StandardSource());
+    return d;
+}
+
+@test
+func TestRuntimeContractValidation(t *testing.T) {
+    validRt :=
+        "package runtime;\n" +
+        "interface IoDriver { Park(); Poll(); Unpark(); }\n" +
+        "func SetIoDriver(driver IoDriver) bool { _ = driver; return false; }\n" +
+        "struct JoinHandle<T> { fut Future<T>; }\n" +
+        "func (j *JoinHandle<T>) poll(cx *Context) Poll<T> { return j.fut.poll(cx); }\n" +
+        "func BlockOn<T>(f Future<T>) T {\n" +
+        "    cx := zero(Context);\n" +
+        "    for (;;) { match (f.poll(&cx)) { Poll<T>.ready(v) => { return v; } Poll<T>.pending => {} } }\n" +
+        "}\n" +
+        "func Spawn<T>(f Future<T>) JoinHandle<T> { return JoinHandle<T>{fut: f}; }\n" +
+        "struct yieldFut { done bool; }\n" +
+        "func (y *yieldFut) poll(cx *Context) Poll<void> { _ = cx; if (y.done) return Poll<void>.ready; y.done = true; return Poll<void>.pending; }\n" +
+        "func YieldNow() Future<void> { return yieldFut{}; }\n";
+
+    // Valid contract passes with 0 errors.
+    dOk := checkRuntimeFixture(t, validRt);
+    if (dOk.errors != 0) {
+        for (_, it := range dOk.items) t.Error("unexpected runtime contract error: ", it.message);
+    }
+
+    // Missing BlockOn
+    dNoBlock := checkRuntimeFixture(t,
+        "package runtime;\n" +
+        "interface IoDriver { Park(); Poll(); Unpark(); }\n" +
+        "func SetIoDriver(driver IoDriver) bool { _ = driver; return false; }\n" +
+        "struct JoinHandle<T> { fut Future<T>; }\n" +
+        "func (j *JoinHandle<T>) poll(cx *Context) Poll<T> { return j.fut.poll(cx); }\n" +
+        "func Spawn<T>(f Future<T>) JoinHandle<T> { return JoinHandle<T>{fut: f}; }\n" +
+        "struct yieldFut {}\n" +
+        "func (y *yieldFut) poll(cx *Context) Poll<void> { _ = cx; return Poll<void>.ready; }\n" +
+        "func YieldNow() Future<void> { return yieldFut{}; }\n");
+    saw := false;
+    for (_, it := range dNoBlock.items) { if (containsSubstr(it.message, "export func BlockOn")) saw = true; }
+    if (!saw) t.Error("expected missing BlockOn diagnostic");
+
+    // JoinHandle not implementing Future<T>
+    dBadJh := checkRuntimeFixture(t,
+        "package runtime;\n" +
+        "interface IoDriver { Park(); Poll(); Unpark(); }\n" +
+        "func SetIoDriver(driver IoDriver) bool { _ = driver; return false; }\n" +
+        "struct JoinHandle<T> { v int; }\n" +
+        "func BlockOn<T>(f Future<T>) T { cx := zero(Context); for (;;) { match (f.poll(&cx)) { Poll<T>.ready(v) => { return v; } Poll<T>.pending => {} } } }\n" +
+        "func Spawn<T>(f Future<T>) JoinHandle<T> { _ = f; return JoinHandle<T>{}; }\n" +
+        "struct yieldFut {}\n" +
+        "func (y *yieldFut) poll(cx *Context) Poll<void> { _ = cx; return Poll<void>.ready; }\n" +
+        "func YieldNow() Future<void> { return yieldFut{}; }\n");
+    saw = false;
+    for (_, it := range dBadJh.items) { if (containsSubstr(it.message, "JoinHandle<T> must implement Future<T>")) saw = true; }
+    if (!saw) t.Error("expected JoinHandle must implement Future<T> diagnostic");
+
+    // IoDriver missing Unpark()
+    dBadIo := checkRuntimeFixture(t,
+        "package runtime;\n" +
+        "interface IoDriver { Park(); Poll(); }\n" +
+        "func SetIoDriver(driver IoDriver) bool { _ = driver; return false; }\n" +
+        "struct JoinHandle<T> { fut Future<T>; }\n" +
+        "func (j *JoinHandle<T>) poll(cx *Context) Poll<T> { return j.fut.poll(cx); }\n" +
+        "func BlockOn<T>(f Future<T>) T { cx := zero(Context); for (;;) { match (f.poll(&cx)) { Poll<T>.ready(v) => { return v; } Poll<T>.pending => {} } } }\n" +
+        "func Spawn<T>(f Future<T>) JoinHandle<T> { return JoinHandle<T>{fut: f}; }\n" +
+        "struct yieldFut {}\n" +
+        "func (y *yieldFut) poll(cx *Context) Poll<void> { _ = cx; return Poll<void>.ready; }\n" +
+        "func YieldNow() Future<void> { return yieldFut{}; }\n");
+    saw = false;
+    for (_, it := range dBadIo.items) { if (containsSubstr(it.message, "IoDriver must declare methods Park(), Poll(), and Unpark()")) saw = true; }
+    if (!saw) t.Error("expected IoDriver method mismatch diagnostic");
+
+    // SetIoDriver wrong return type
+    dBadSet := checkRuntimeFixture(t,
+        "package runtime;\n" +
+        "interface IoDriver { Park(); Poll(); Unpark(); }\n" +
+        "func SetIoDriver(driver IoDriver) int { _ = driver; return 0; }\n" +
+        "struct JoinHandle<T> { fut Future<T>; }\n" +
+        "func (j *JoinHandle<T>) poll(cx *Context) Poll<T> { return j.fut.poll(cx); }\n" +
+        "func BlockOn<T>(f Future<T>) T { cx := zero(Context); for (;;) { match (f.poll(&cx)) { Poll<T>.ready(v) => { return v; } Poll<T>.pending => {} } } }\n" +
+        "func Spawn<T>(f Future<T>) JoinHandle<T> { return JoinHandle<T>{fut: f}; }\n" +
+        "struct yieldFut {}\n" +
+        "func (y *yieldFut) poll(cx *Context) Poll<void> { _ = cx; return Poll<void>.ready; }\n" +
+        "func YieldNow() Future<void> { return yieldFut{}; }\n");
+    saw = false;
+    for (_, it := range dBadSet.items) { if (containsSubstr(it.message, "SetIoDriver must have signature")) saw = true; }
+    if (!saw) t.Error("expected SetIoDriver signature mismatch diagnostic");
+}

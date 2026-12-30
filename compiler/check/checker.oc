@@ -82,6 +82,8 @@ struct Checker {
     methodCache map[string][]*ast.Method;
     inGenericBody bool;
     osSetArgs *ast.Symbol;
+    runtimePkg *ast.Package;
+    runtimeBlockOn *ast.Symbol;
     editor bool;
     lastErrorLine int;
     usesThreads bool;
@@ -793,6 +795,9 @@ func (c *Checker) Check(order []*ast.Package, stdRoot string) int {
     for (_, p := range all) collectMethods(c, p);
     for (_, p := range all) markIntrinsics(c, p);
     for (_, p := range all) resolveDecls(c, p);
+    for (_, p := range all) {
+        if (p.isRuntime) { c.runtimePkg = p; checkRuntimeContract(c, p); }
+    }
     checkExternFuncs(c, all);
     for (_, p := range all) checkBodies(c, p);
     checkDeferredGenericInsts(c);
@@ -826,7 +831,139 @@ func markIntrinsics(c *Checker, p *ast.Package) {
 
 func (c *Checker) UsesThreads() bool { return c.usesThreads; }
 func (c *Checker) OsSetArgs() *ast.Symbol { return c.osSetArgs; }
+func (c *Checker) RuntimePackage() *ast.Package { return c.runtimePkg; }
+func (c *Checker) RuntimeBlockOn() *ast.Symbol { return c.runtimeBlockOn; }
 func (c *Checker) ContextType() *ast.Type { return !nilS(c.contextSym) ? c.contextSym.self : zero(*ast.Type); }
+
+func runtimeContractErr(c *Checker, p *ast.Package, sym *ast.Symbol, fallback *ast.Node, msg string) {
+    if (!nilS(sym) && !nilN(sym.node)) {
+        err(c, sym.node, msg);
+    } else if (!nilN(fallback)) {
+        err(c, fallback, msg);
+    } else {
+        c.diags.Error(p.dir, 1, 1, "semantic", msg);
+        c.errors++;
+    }
+}
+
+func isUnconstrainedParam(tp *ast.Symbol) bool {
+    return nilT(tp.constraint) || IsAny(tp.constraint);
+}
+
+func checkRuntimeContract(c *Checker, p *ast.Package) {
+    savedPkg := c.pkg;
+    savedSrc := c.src;
+    c.pkg = p;
+    pkgNode := zero(*ast.Node);
+    if (len(p.files) > 0 && !nilN(p.files[0].file)) {
+        c.src = p.files[0];
+        pkgNode = p.files[0].file;
+    }
+
+    // 1. BlockOn<T>(f Future<T>) T
+    blockOn := p.scope.LookupLocal("BlockOn");
+    if (nilS(blockOn) || !blockOn.exported || blockOn.kind != ast.SK.Func) {
+        runtimeContractErr(c, p, blockOn, pkgNode, "runtime package must export func BlockOn<T>(f Future<T>) T");
+    } else {
+        ft := blockOn.ty;
+        ok := !nilT(ft) && len(blockOn.typeParams) == 1 && isUnconstrainedParam(blockOn.typeParams[0]) &&
+            !ft.variadic && len(ft.params) == 1 && len(ft.results) == 1;
+        if (ok) {
+            tp := blockOn.typeParams[0].ty;
+            ok = ft.params[0].kind == ast.TK.Future && Identical(ft.params[0].elem, tp) && Identical(ft.results[0], tp);
+        }
+        if (!ok) runtimeContractErr(c, p, blockOn, pkgNode, "runtime.BlockOn must have signature func BlockOn<T>(f Future<T>) T");
+        else c.runtimeBlockOn = blockOn;
+    }
+
+    // 2. JoinHandle<T> implementing Future<T>
+    jh := p.scope.LookupLocal("JoinHandle");
+    jhOk := false;
+    jhType := zero(*ast.Type);
+    if (nilS(jh) || !jh.exported || (jh.kind != ast.SK.Struct && jh.kind != ast.SK.Enum && jh.kind != ast.SK.TypeDef && jh.kind != ast.SK.Alias)) {
+        runtimeContractErr(c, p, jh, pkgNode, "runtime package must export generic type JoinHandle<T> implementing Future<T>");
+    } else if (len(jh.typeParams) != 1 || !isUnconstrainedParam(jh.typeParams[0])) {
+        runtimeContractErr(c, p, jh, pkgNode, "runtime.JoinHandle must take 1 unconstrained type parameter (JoinHandle<T>)");
+    } else {
+        tp := jh.typeParams[0].ty;
+        jhType = jh.kind == ast.SK.Alias ? jh.ty : jh.self;
+        outT, isFut := c.FutureOutputType(jhType);
+        if (!isFut || !Identical(outT, tp)) {
+            runtimeContractErr(c, p, jh, pkgNode, "runtime.JoinHandle<T> must implement Future<T> (method poll(cx *Context) Poll<T>)");
+        } else jhOk = true;
+    }
+
+    // 3. Spawn<T>(f Future<T>) JoinHandle<T>
+    spawn := p.scope.LookupLocal("Spawn");
+    if (nilS(spawn) || !spawn.exported || spawn.kind != ast.SK.Func) {
+        runtimeContractErr(c, p, spawn, pkgNode, "runtime package must export func Spawn<T>(f Future<T>) JoinHandle<T>");
+    } else {
+        ft := spawn.ty;
+        ok := !nilT(ft) && len(spawn.typeParams) == 1 && isUnconstrainedParam(spawn.typeParams[0]) &&
+            !ft.variadic && len(ft.params) == 1 && len(ft.results) == 1;
+        if (ok) {
+            tp := spawn.typeParams[0].ty;
+            ok = ft.params[0].kind == ast.TK.Future && Identical(ft.params[0].elem, tp);
+            if (ok && jhOk) {
+                expected := Subst(jhType, makeEnv(jh.typeParams, []*ast.Type{tp}));
+                ok = Identical(ft.results[0], expected);
+            }
+        }
+        if (!ok) runtimeContractErr(c, p, spawn, pkgNode, "runtime.Spawn must have signature func Spawn<T>(f Future<T>) JoinHandle<T>");
+    }
+
+    // 4. YieldNow() Future<void>
+    yn := p.scope.LookupLocal("YieldNow");
+    if (nilS(yn) || !yn.exported || yn.kind != ast.SK.Func) {
+        runtimeContractErr(c, p, yn, pkgNode, "runtime package must export func YieldNow() Future<void>");
+    } else {
+        ft := yn.ty;
+        ok := !nilT(ft) && len(yn.typeParams) == 0 && !ft.variadic && len(ft.params) == 0 && len(ft.results) == 1 &&
+            ft.results[0].kind == ast.TK.Future && !nilT(ft.results[0].elem) && ft.results[0].elem.kind == ast.TK.Void;
+        if (!ok) runtimeContractErr(c, p, yn, pkgNode, "runtime.YieldNow must have signature func YieldNow() Future<void>");
+    }
+
+    // 5. interface IoDriver { Park(); Poll(); Unpark(); }
+    ioDrv := p.scope.LookupLocal("IoDriver");
+    ioDrvOk := false;
+    if (nilS(ioDrv) || !ioDrv.exported || ioDrv.kind != ast.SK.Interface || len(ioDrv.typeParams) != 0) {
+        runtimeContractErr(c, p, ioDrv, pkgNode, "runtime package must export interface IoDriver { Park(); Poll(); Unpark(); }");
+    } else {
+        need := []string{"Park", "Poll", "Unpark"};
+        ms := methodsOf(c, ioDrv.self);
+        allOk := len(ms) == len(need);
+        if (allOk) {
+            for (_, mname := range need) {
+                found := false;
+                for (_, m := range ms) {
+                    if (m.name == mname && !nilT(m.ty) && !m.ty.variadic && len(m.ty.params) == 0 && len(m.ty.results) == 0) {
+                        found = true; break;
+                    }
+                }
+                if (!found) { allOk = false; break; }
+            }
+        }
+        if (!allOk) runtimeContractErr(c, p, ioDrv, pkgNode, "runtime.IoDriver must declare methods Park(), Poll(), and Unpark()");
+        else ioDrvOk = true;
+    }
+
+    // 6. SetIoDriver(driver IoDriver) bool
+    setIo := p.scope.LookupLocal("SetIoDriver");
+    if (nilS(setIo) || !setIo.exported || setIo.kind != ast.SK.Func) {
+        runtimeContractErr(c, p, setIo, pkgNode, "runtime package must export func SetIoDriver(driver IoDriver) bool");
+    } else {
+        ft := setIo.ty;
+        ok := !nilT(ft) && len(setIo.typeParams) == 0 && !ft.variadic && len(ft.params) == 1 && len(ft.results) == 1 &&
+            Identical(ft.results[0], tBool);
+        if (ok && ioDrvOk) {
+            ok = Identical(ft.params[0], ioDrv.self);
+        }
+        if (!ok) runtimeContractErr(c, p, setIo, pkgNode, "runtime.SetIoDriver must have signature func SetIoDriver(driver IoDriver) bool");
+    }
+
+    c.pkg = savedPkg;
+    c.src = savedSrc;
+}
 
 func resolveDecls(c *Checker, p *ast.Package) {
     c.pkg = p;
