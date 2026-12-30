@@ -64,19 +64,28 @@ changed. `make clean` removes the build directory.
 
 ## Cross-compilation
 
-Set both `OCOS` and `OCARCH` for `ocean build` and `ocean check`. With neither
-variable set, Ocean targets the host. `ocean run` and `ocean test` require the
-host target.
+Pass `--target=<triple>` to `ocean build` or `ocean check` to select a target.
+Without `--target=`, Ocean targets the host. Pass `-c` to `ocean build` to
+compile to an object file without linking. `ocean run` and `ocean test` require
+the host target. (`OCOS` and `OCARCH` remain supported with a deprecation
+warning and will be removed in v0.11.)
 
-| OCOS | OCARCH |
-| --- | --- |
-| `linux` | `x86_64`, `aarch64`, `riscv64` |
-| `macos` | `x86_64`, `aarch64` |
-| `windows` | `x86_64`, `aarch64` |
-| `js` | `wasm` |
+| Target | Canonical `--target=` triple | Notes |
+| --- | --- | --- |
+| `x86_64-linux` | `x86_64-unknown-linux-gnu` | Linux x86-64 |
+| `aarch64-linux` | `aarch64-unknown-linux-gnu` | Linux AArch64 |
+| `riscv64-linux` | `riscv64-unknown-linux-gnu` | Linux RISC-V 64 |
+| `x86_64-macos` | `x86_64-apple-macosx11.0.0` | macOS x86-64 |
+| `aarch64-macos` | `arm64-apple-macosx11.0.0` | macOS Apple Silicon |
+| `x86_64-windows` | `x86_64-w64-windows-gnu` | Windows x86-64 |
+| `aarch64-windows` | `aarch64-w64-windows-gnu` | Windows ARM64 |
+| `armv7a-none` | `armv7a-none-eabihf` | Bare-metal ARMv7-A (hard-float) |
+| `armv7a-vexv5` | `armv7a-none-eabi` | VEX V5 (Cortex-A9 `softfp`) |
+| `wasm-js` | `wasm32-unknown-unknown` | WebAssembly |
 
 ```sh
-OCOS=linux OCARCH=aarch64 ocean build -o app .
+ocean build --target=aarch64-unknown-linux-gnu -o app .
+ocean build -c --target=armv7a-none-eabi -o app.o .
 ```
 
 Use `ocean target --list` to check which targets can compile and link with
@@ -87,7 +96,7 @@ failed. Install managed components for targets you need.
 ```sh
 ocean target --list
 ocean target x86_64-windows riscv64-linux wasm-js
-OCOS=windows OCARCH=x86_64 ocean build -o app.exe .
+ocean build --target=x86_64-w64-windows-gnu -o app.exe .
 ocean target --remove x86_64-windows riscv64-linux
 ```
 
@@ -130,6 +139,11 @@ libraries are in a separate sysroot.
   `ocean target` or an osxcross toolchain.
 - Windows needs a matching MinGW-w64 toolchain such as LLVM-MinGW. Put
   `llvm-ar` on PATH to build package libraries.
+- Bare-metal ARMv7-A (`none` and `vexv5`) needs Clang with ARM support, LLD
+  (`ld.lld`), and bare-metal libc headers/libraries (such as `arm-none-eabi` /
+  newlib or a PROS/VEXos SDK) via `OCEAN_SYSROOT` or `OCEAN_CLANG`. `none`
+  uses `armv7a-none-eabihf` (hard-float VFPv3/NEON); `vexv5` uses
+  `armv7a-none-eabi` with `-mcpu=cortex-a9 -mfpu=neon-fp16 -mfloat-abi=softfp`.
 - WebAssembly needs Clang with WebAssembly support and the LLD tool `wasm-ld`.
 
 Install target libffi development files for C variadic calls and target libcurl

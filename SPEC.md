@@ -188,7 +188,8 @@ added**. Write `"\0"` explicitly when a C API needs one (§11.6). Both forms hav
 After the tokens `asm IDENT` or `asm IDENT / IDENT`, a `{` begins a raw assembly
 body that extends to the matching `}`. Inside the body the Ocean lexer does not
 run; brace matching ignores braces inside `"`/`'` quotes, `//` and `/* */`
-comments, and (except when the architecture is `aarch64`) `#` line comments.
+comments, `#` line comments (except when the architecture is `aarch64` or
+`armv7a`), and `@` line comments when the architecture is `armv7a`.
 See §10.13.
 
 ---
@@ -875,8 +876,8 @@ declaration does not acquire these rules.
 ```
 TargetSelectors = TargetSelector { ',' TargetSelector } [ ',' ] .
 TargetSelector  = [ '!' ] ( Arch [ '/' Platform ] | Platform | 'native' ) .
-Arch            = 'x86_64' | 'aarch64' | 'riscv64' | 'wasm' .
-Platform        = 'linux' | 'macos' | 'windows' | 'js' .
+Arch            = 'x86_64' | 'aarch64' | 'armv7a' | 'riscv64' | 'wasm' .
+Platform        = 'linux' | 'macos' | 'windows' | 'none' | 'vexv5' | 'js' .
 ```
 
 ```ocean
@@ -1299,7 +1300,7 @@ an immutable `int` header holding the **payload size in bytes**.
   expressions see §3.4.
   Static type layout sizes must not overflow signed pointer width (`isize::MAX`:
   `INT64_MAX` / `2^63 - 1` on 64-bit targets, `INT32_MAX` / `2^31 - 1` (2 GiB)
-  on 32-bit/`wasm32`); larger static types are compile errors.
+  on 32-bit targets such as `armv7a` and `wasm32`); larger static types are compile errors.
 - Empty structs occupy one byte (or their explicit record `@align(n)` when
   over-aligned, §6.7.4) so array lengths remain recoverable and elements remain
   aligned.
@@ -4716,8 +4717,8 @@ See §11.3–§11.5.
 
 ```
 AsmStmt = 'asm' Arch [ '/' Platform ] '{' raw-body '}' [ ';' ] .
-Arch     = 'x86_64' | 'aarch64' | 'riscv64' | 'wasm' .
-Platform = 'linux' | 'macos' | 'windows' .
+Arch     = 'x86_64' | 'aarch64' | 'armv7a' | 'riscv64' | 'wasm' .
+Platform = 'linux' | 'macos' | 'windows' | 'none' | 'vexv5' .
 ```
 
 - Only inside function bodies. Unknown selectors are errors (`wasm/js` is invalid).
@@ -4726,14 +4727,15 @@ Platform = 'linux' | 'macos' | 'windows' .
 - `${name}` (outside asm strings/comments) refers to a mutable local or global
   scalar variable (integer, float, `bool`), pointer, or unsized `buffer<T>` as a
   **memory operand** of its storage width. Repeated uses share one operand. At most 4 distinct operands
-  for `aarch64` and `riscv64`; none for `wasm`; unlimited for `x86_64`.
+  for `aarch64`, `armv7a`, and `riscv64`; none for `wasm`; unlimited for `x86_64`.
 - On x86-64, interpolated operands are staged in stack slots. If the block
   changes an operand variable's original storage through an alias, that change
   takes precedence over writes to its interpolated slot.
 - x86-64 uses Intel syntax. The block is treated as clobbering general and
   vector registers, flags, and memory. It must not return, branch out, or unwind,
   and must restore the stack pointer. Reserved registers: x86-64 `rbp`; AArch64
-  `x18`, `x29`, and `x9`–`x15` when operands are used; RISC-V `gp`, `tp`, `s0`,
+  `x18`, `x29`, and `x9`–`x15` when operands are used; ARMv7-A `r7`, `r11`, `sp`,
+  `pc`, and `r4`–`r10` when operands are used; RISC-V `gp`, `tp`, `s0`,
   and `t3`–`t6` when operands are used.
 
 ---
@@ -4996,7 +4998,8 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   non-transparent struct, cast `(&m) -> buffer<T>` or `(&m) -> buffer<const T>`,
   or copy it to a `buffer<T, N>`).
 - An extern parameter or result may be `varint(n)` or `varuint(n)` (directly or
-  through a defined type or alias) only when `n` is 8, 16, 32, 64, or 128; the
+  through a defined type or alias) only when `n` is 8, 16, 32, 64, or 128
+  (128-bit integers are excluded on `armv7a`, where C has no `__int128`); the
   first four are passed exactly like `i8`…`int` and `u8`…`uint`, including in
   calls whose arguments are expanded at run time, and `varint(128)` and
   `varuint(128)` exactly like C's `__int128` and `unsigned __int128` (on
@@ -5015,7 +5018,7 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   and unions holding either (or `complex<f80>`/`complex<f128>`) pass by value
   as Clang passes the same C aggregates of `long double` or `__float128` on
   the target, on every target that has the C type (`f80` on x86-64; `f128`
-  everywhere but macOS and Windows on ARM64, where they are errors). Where
+  everywhere but macOS, `armv7a`, and Windows on ARM64, where they are errors). Where
   GCC differs, Ocean matches Clang: an x86-64 SysV union of an `f128` and
   members that make both eightbytes SSE (`union { q f128; d buffer<f64, 2>; }`)
   has its low eightbyte in an integer register, as Clang passes it, where GCC
@@ -5028,8 +5031,8 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   run time (a compile error for a parameter or result, a panic for an
   expanded element). C has neither type on WebAssembly, so there they cannot
   appear in an extern declaration, an `extern func`, an extern func type or
-  an extern variable (an error), nor can `f128` (or `complex<f128>`) on macOS
-  and Windows on ARM64, where C has no binary128 type.
+  an extern variable (an error), nor can `f128` (or `complex<f128>`) on macOS,
+  `armv7a`, and Windows on ARM64, where C has no binary128 type.
 - libffi lays a struct out naturally from its members, so in a call whose
   arguments are expanded at run time a fixed parameter or result that is a
   union, or a struct holding one or laid out otherwise (`@pack`, `@align(n)`,
@@ -5078,7 +5081,8 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   one there (on RISC-V variadic structs use integer registers; on Windows on
   ARM64 plain structs of a variadic function use integer registers, and
   `@abi("vector")` structs are rejected as C variadic arguments on Windows on
-  ARM64; `@abi("transparent")` structs unwrap to their inner field's type
+  ARM64; on `armv7a-none` every struct of a variadic function uses integer
+  registers; `@abi("transparent")` structs unwrap to their inner field's type
   before C default argument promotions).
 - `string.data` borrows the original bytes without copying or appending a NUL.
   Pass it to a fixed read-only parameter such as `buffer<const i8>` or
@@ -5315,11 +5319,20 @@ through a foreign ABI.
   `pthread_create` start routine); it converts implicitly to `*void` and
   `*const void`. For a C variadic extern it has type `*void`. It names the same symbol
   `extern.name(...)` calls: an extern func of this package, or the package's
-  `extern` declaration (§11.6), so it also gives the address of a C function. C
-  may call it from any thread, including threads C created: such a call runs
-  ordinary Ocean code (allocation, `defer`, `recover`), but that thread is not
-  an Ocean thread, so the `threads` APIs that need the calling thread's ID
-  panic there.
+  `extern` declaration (§11.6), so it also gives the address of a C function. On
+  hosted targets, C may call it from any thread, including threads C created:
+  such a call runs ordinary Ocean code (allocation, `defer`, `recover`), but
+  that thread is not an Ocean thread, so the `threads` APIs that need the
+  calling thread's ID panic there. On `armv7a-none` and WebAssembly, the runtime
+  uses single-threaded state (no thread-local storage), so `extern func`s must
+  not be entered concurrently from multiple tasks or interrupt handlers without
+  external synchronization. On `armv7a-vexv5`, the runtime obtains per-task
+  state through a weak C hook `void *oc_thread_state(void)` (defaulting to a
+  single static buffer of `size_t oc_thread_state_size(void)` bytes); an RTOS
+  host such as PROS/FreeRTOS may define a strong `oc_thread_state(void)`
+  returning a zero-initialized, 8-byte-aligned buffer of at least
+  `oc_thread_state_size()` bytes per task to allow concurrent `extern func` calls
+  across tasks.
 - It is a package-level declaration (§4.1) and shares the package namespace.
   It is **not exported to other packages** (§4.5), even when capitalized,
   unless declared `@export extern func`. Other packages may then use
@@ -5763,9 +5776,9 @@ executable. File paths are relative to the compiler's working directory.
 
 ## 15. Compilation targets and tools (informative)
 
-- `ocean build [--check|--emit-llvm|--static|-s] [-ldflags flags] [-clangflags flags] [-o out] [--header|-h out.h] [location]`,
+- `ocean build [--check|--emit-llvm|-c|--static|-s] [--target=triple] [-ldflags flags] [-clangflags flags] [-o out] [--header|-h out.h] [location]`,
   `ocean run [--static|-s] [-ldflags flags] [-clangflags flags] [location] [args…] [-- literal args]`,
-  `ocean check [--all-targets] [location]`, `ocean check --lsp`,
+  `ocean check [--target=triple|--all-targets] [location]`, `ocean check --lsp`,
   `ocean test [locations…] [--json] [--outfile|-o path] [--jsonfile path] [--include-passed|-v] [--timeout dur] [-t n] [--single-threaded] [--notty]`,
   `ocean cgen [options] header...` (§11.10),
   `ocean mod init [name]`, `ocean fetch [<url>[@version]]`,
@@ -5784,6 +5797,9 @@ executable. File paths are relative to the compiler's working directory.
   `-flto[=thin|full]`, `-ffp-contract=`, `-ffast-math`, `-f[no-]vectorize`,
   `-f[no-]slp-vectorize`, `-f[no-]unroll-loops`, `-f[no-]omit-frame-pointer`,
   `-f[no-]strict-aliasing`, `-f[no-]PIC`/`-f[no-]PIE`, and `-g[0-3]`).
+  `-c` compiles to an object file without running the final link (defaulting to
+  `<dir>.o` for a `main` package and `<package>.o` for a library; incompatible
+  with `run`, `--check`, `--emit-llvm`, and `--static`/`-s`).
 - `ocean build --header out.h` (also `-h out.h`, `--header=out.h`) also writes
   a C header declaring the `extern func`s (§11.9) of the program's
   non-standard packages, with `<stdint.h>` and `<stdbool.h>` types (and
@@ -5870,21 +5886,32 @@ executable. File paths are relative to the compiler's working directory.
 - `ocean migrate <version> [locations…]` migrates source files in place for
   breaking language changes introduced in `<version>` (when migrations are
   registered for that version).
-- By default, compilation targets the host platform. Setting both `OCOS` and
-  `OCARCH` selects an explicit target for `build` and `check`: Linux supports
-  `x86_64`, `aarch64`, and `riscv64`; macOS and Windows support `x86_64` and
-  `aarch64`; and `OCOS=js OCARCH=wasm` targets `wasm32-unknown-unknown`.
-  Executing code via `run` or `test` is restricted to the host target.
+- By default, compilation targets the host platform. `--target=<triple>` (also
+  `--target <triple>`; single-dash `-target` is not accepted) selects an
+  explicit target for `build` and `check` (incompatible with `--all-targets`):
+  `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+  `riscv64-unknown-linux-gnu`, `x86_64-apple-macosx11.0.0`,
+  `arm64-apple-macosx11.0.0`, `x86_64-w64-windows-gnu`,
+  `aarch64-w64-windows-gnu`, `armv7a-none-eabihf` (hard-float ABI and
+  VFPv3/NEON), `armv7a-none-eabi` (`armv7a-vexv5`, Cortex-A9 `softfp` ABI and
+  NEON/FP16), and `wasm32-unknown-unknown` (common LLVM/Clang spellings and
+  Ocean target names such as `aarch64-linux` or `armv7a-vexv5` are also
+  accepted). Setting `OCOS` and `OCARCH` remains supported as a fallback with a
+  deprecation warning and will be removed in v0.11; `--target=` takes
+  precedence when both are provided. Executing code via `run` or `test` is
+  restricted to the host target.
 - `ocean target` manages cross-compilation toolchains (`--list`, `--sets`,
   `--force`, `--remove`, and target-set flags such as `--all`, `--native`,
-  `--linux`, `--macos`, `--windows`, `--x86_64`, `--aarch64`, `--riscv64`).
+  `--linux`, `--macos`, `--windows`, `--none`, `--vexv5`, `--x86_64`,
+  `--aarch64`, `--armv7a`, `--riscv64`).
   `OCEAN_TARGET_DIR` overrides the default per-user storage location, and
   `OCEAN_MACOS_SDK` selects an external macOS SDK.
-- Running `build --emit-llvm` with an explicit target (`OCOS` and `OCARCH` set)
-  emits only the program's LLVM IR, without needing a target runtime. Producing
-  or checking a full binary requires Clang, a compatible linker, and the target's
-  headers and libraries. `OCEAN_CLANG` overrides the Clang executable, and
-  `OCEAN_SYSROOT` specifies an optional native target sysroot.
+- Running `build --emit-llvm` with an explicit target (`--target=` or
+  `OCOS`/`OCARCH`) emits only the program's LLVM IR, without needing a target
+  runtime. Producing or checking a full binary requires Clang, a compatible
+  linker, and the target's headers and libraries. `OCEAN_CLANG` overrides the
+  Clang executable, and `OCEAN_SYSROOT` specifies an optional native target
+  sysroot.
 - Additional environment variables: `OCEAN_SRC` (standard library root),
   `OCEAN_MOD_CACHE`, `OCEAN_BUILD_CACHE` (path or `off`), `OCEAN_OPT` (Clang
   optimization level, default `1`), `PKG_CONFIG_LIBDIR` (for cross-target
@@ -5896,8 +5923,10 @@ executable. File paths are relative to the compiler's working directory.
 
 - Struct layout follows the target C ABI (natural alignment and padding); value
   parameters are the first fields. `sizeof([]int)` (dynamic array) is the size
-  of its header reference (8 on 64-bit targets, 4 on `wasm32`).
-- `int` is 64-bit on every target, including Wasm (where pointers are 32-bit).
+  of its header reference (8 on 64-bit targets, 4 on 32-bit targets such as
+  `armv7a` and `wasm32`).
+- `int` is 64-bit on every target, including 32-bit targets (`armv7a` and Wasm,
+  where pointers are 32-bit).
 - Parameterized integers lower to LLVM `iN`. Very large widths can take
   substantial compile time and memory, and native code generation for them
   depends on the installed LLVM target.
