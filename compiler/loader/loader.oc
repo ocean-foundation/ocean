@@ -1011,6 +1011,28 @@ func hasExplicitRuntimeConfig(b *Build) bool {
     return b.runtimeOverride != "" || (!NilModule(b.rootMod) && (b.rootMod.runtimePath != "" || hasRootRuntimeReplace(b)));
 }
 
+func nodeHasAwaitOrClosure(n *ast.Node, awaitClosures *map[string]bool) bool {
+    if (ast.Nil(n)) return false;
+    if (n.kind == ast.NK.Call && !ast.Nil(n.a) && n.a.kind == ast.NK.Member && n.a.name == "await" && len(n.list) == 0) return true;
+    if (n.kind == ast.NK.Ident) {
+        if (has, ok := (*awaitClosures)[n.name]; ok && has) return true;
+    }
+    if (nodeHasAwaitOrClosure(n.a, awaitClosures) || nodeHasAwaitOrClosure(n.b, awaitClosures) || nodeHasAwaitOrClosure(n.c, awaitClosures) || nodeHasAwaitOrClosure(n.d, awaitClosures)) return true;
+    for (_, x := range n.list) { if (nodeHasAwaitOrClosure(x, awaitClosures)) return true; }
+    for (_, x := range n.list2) { if (nodeHasAwaitOrClosure(x, awaitClosures)) return true; }
+    for (_, x := range n.list3) { if (nodeHasAwaitOrClosure(x, awaitClosures)) return true; }
+    return false;
+}
+
+func exprIsAwaitClosure(v *ast.Node, awaitClosures *map[string]bool) bool {
+    if (ast.Nil(v)) return false;
+    if (v.kind == ast.NK.FuncLit) return nodeHasAwaitOrClosure(v, awaitClosures);
+    if (v.kind == ast.NK.Ident) {
+        if (has, ok := (*awaitClosures)[v.name]; ok && has) return true;
+    }
+    return false;
+}
+
 // nodeInitHasAwaitCall conservatively detects `.await()` calls that may execute
 // during package initialization. Stored, uncalled closure literals (e.g.
 // `Thunk := func() int { return f().await(); }`) are allowed unless invoked or
@@ -1022,7 +1044,7 @@ func nodeInitHasAwaitCall(n *ast.Node, awaitClosures *map[string]bool) bool {
     if (n.kind == ast.NK.VarDecl) {
         for (i, v := range n.list2) {
             if (nodeInitHasAwaitCall(v, awaitClosures)) return true;
-            if (i < len(n.list) && !ast.Nil(n.list[i]) && n.list[i].kind == ast.NK.Ident && !ast.Nil(v) && v.kind == ast.NK.FuncLit && nodeHasAwaitCall(v)) {
+            if (i < len(n.list) && !ast.Nil(n.list[i]) && n.list[i].kind == ast.NK.Ident && exprIsAwaitClosure(v, awaitClosures)) {
                 (*awaitClosures)[n.list[i].name] = true;
             }
         }
@@ -1030,23 +1052,30 @@ func nodeInitHasAwaitCall(n *ast.Node, awaitClosures *map[string]bool) bool {
     }
     if (n.kind == ast.NK.Assign) {
         if (nodeInitHasAwaitCall(n.a, awaitClosures) || nodeInitHasAwaitCall(n.b, awaitClosures)) return true;
-        if (!ast.Nil(n.a) && n.a.kind == ast.NK.Ident && !ast.Nil(n.b) && n.b.kind == ast.NK.FuncLit && nodeHasAwaitCall(n.b)) {
+        if (!ast.Nil(n.a) && n.a.kind == ast.NK.Ident && exprIsAwaitClosure(n.b, awaitClosures)) {
             (*awaitClosures)[n.a.name] = true;
         }
+        return false;
+    }
+    if (n.kind == ast.NK.MultiAssign) {
+        for (i, v := range n.list2) {
+            if (nodeInitHasAwaitCall(v, awaitClosures)) return true;
+            if (i < len(n.list) && !ast.Nil(n.list[i]) && n.list[i].kind == ast.NK.Ident && exprIsAwaitClosure(v, awaitClosures)) {
+                (*awaitClosures)[n.list[i].name] = true;
+            }
+        }
+        for (_, t := range n.list) { if (nodeInitHasAwaitCall(t, awaitClosures)) return true; }
         return false;
     }
     if (n.kind == ast.NK.Call) {
         if (!ast.Nil(n.a) && n.a.kind == ast.NK.Member && n.a.name == "await" && len(n.list) == 0) return true;
         if (!ast.Nil(n.a) && n.a.kind == ast.NK.FuncLit) {
-            if (nodeHasAwaitCall(n.a)) return true;
+            if (nodeHasAwaitOrClosure(n.a, awaitClosures)) return true;
         } else if (!ast.Nil(n.a) && n.a.kind == ast.NK.Ident) {
             if (has, ok := (*awaitClosures)[n.a.name]; ok && has) return true;
         } else if (nodeInitHasAwaitCall(n.a, awaitClosures)) return true;
         for (_, x := range n.list) {
-            if (nodeHasAwaitCall(x)) return true;
-            if (!ast.Nil(x) && x.kind == ast.NK.Ident) {
-                if (has, ok := (*awaitClosures)[x.name]; ok && has) return true;
-            }
+            if (nodeHasAwaitOrClosure(x, awaitClosures) || nodeInitHasAwaitCall(x, awaitClosures)) return true;
         }
         return false;
     }
@@ -1058,17 +1087,39 @@ func nodeInitHasAwaitCall(n *ast.Node, awaitClosures *map[string]bool) bool {
 }
 
 func pkgInitHasAwaitCall(p *ast.Package) bool {
-    awaitClosures: map[string]bool;
-    for (_, src := range p.files) {
-        if (ast.Nil(src.file)) continue;
-        for (_, d := range src.file.list) {
-            if (d.kind == ast.NK.VarDecl && nodeInitHasAwaitCall(d, &awaitClosures)) return true;
+    pkgClosures: map[string]bool;
+    // Pre-populate package-level closure aliases across all files (fixed-point for re-aliasing).
+    for (changed := true; changed;) {
+        changed = false;
+        for (_, src := range p.files) {
+            if (ast.Nil(src.file)) continue;
+            for (_, d := range src.file.list) {
+                if (d.kind != ast.NK.VarDecl) continue;
+                for (i, v := range d.list2) {
+                    if (i < len(d.list) && !ast.Nil(d.list[i]) && d.list[i].kind == ast.NK.Ident && exprIsAwaitClosure(v, &pkgClosures)) {
+                        if (had, ok := pkgClosures[d.list[i].name]; !ok || !had) {
+                            pkgClosures[d.list[i].name] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
         }
     }
     for (_, src := range p.files) {
         if (ast.Nil(src.file)) continue;
         for (_, d := range src.file.list) {
-            if (d.kind == ast.NK.Func && ast.Nil(d.a) && d.name == "init" && nodeInitHasAwaitCall(d, &awaitClosures)) return true;
+            if (d.kind == ast.NK.VarDecl && nodeInitHasAwaitCall(d, &pkgClosures)) return true;
+        }
+    }
+    for (_, src := range p.files) {
+        if (ast.Nil(src.file)) continue;
+        for (_, d := range src.file.list) {
+            if (d.kind == ast.NK.Func && ast.Nil(d.a) && d.name == "init") {
+                initClosures: map[string]bool;
+                for (k, v := range pkgClosures) initClosures[k] = v;
+                if (nodeInitHasAwaitCall(d, &initClosures)) return true;
+            }
         }
     }
     return false;
