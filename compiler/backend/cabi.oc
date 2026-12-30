@@ -20,6 +20,11 @@ import "github.com/ocean-foundation/ocean/compiler/util";
 //   RISC-V LP64D one float, or a float paired with a float or an integer, in
 //                FPRs/GPRs while they remain; <= 16 bytes: i64 or [2 x i64];
 //                otherwise a pointer to a caller copy, results through sret.
+//   AAPCS        (ARMv7-A): homogeneous float aggregates (1-4 float/double)
+//                as [N x float/double] on armv7a-none (hard-float, non-variadic);
+//                other structs <= 64 bytes as [N x i64] (naturally 8-aligned) or
+//                [N x i32], else byval (align 4..8); results <= 4 bytes as
+//                i8/i16/i32, else sret.
 //   wasm32       a struct with a single scalar: that scalar; otherwise byval
 //                memory, results through sret.
 //
@@ -60,6 +65,7 @@ func cABI() string {
     tg := util.BuildTarget();
     if (tg.Wasm()) return "wasm";
     if (tg.arch == "aarch64") return "aapcs";
+    if (tg.arch == "armv7a") return tg.SoftFP() ? "arm32" : "arm32hf";
     if (tg.arch == "riscv64") return "riscv";
     if (tg.system == "windows") return "win64";
     return "sysv";
@@ -317,6 +323,9 @@ func cWhole(a *CArg, ty string) { a.kind = 1; a.ty = ty; a.pieces = make([]strin
 // cSigOf lowers a concrete extern function type for the build target.
 func cSigOf(g *Gen, ft *ast.Type) *CSig {
     abi := cABI();
+    // On ARMv7-A hard-float (AAPCS-VFP), variadic functions use base AAPCS
+    // for their return value and every parameter (no HFAs).
+    effAbi := abi == "arm32hf" && ft.variadic ? "arm32" : abi;
     sig := new(CSig);
     sig.variadic = ft.variadic;
     gpr := 6; fpr := 8; // argument registers (SysV GPR/SSE, RISC-V GPR/FPR)
@@ -326,7 +335,7 @@ func cSigOf(g *Gen, ft *ast.Type) *CSig {
         eff := check.UnwrapTransparent(g.c, rt);
         r := zero(*CArg);
         if (isCStruct(eff)) {
-            r = cStructResult(g, abi, eff);
+            r = cStructResult(g, effAbi, eff);
             if (r.kind == 2) { sig.sret = true; gpr--; }
         } else if (cWin128(eff)) r = cWin128Result(eff);
         else if (cWinWide(eff)) { r = cWin128Param(eff); sig.sret = true; gpr--; }
@@ -364,7 +373,7 @@ func cSigOf(g *Gen, ft *ast.Type) *CSig {
         a := zero(*CArg);
         // Windows on ARM64 passes every plain struct of a variadic function as integers
         if (ft.variadic && cWinArm64() && !check.IsVectorStruct(eff)) a = cIntStruct(g, abi, eff);
-        else a = cStructParam(g, abi, eff, &gpr, &fpr);
+        else a = cStructParam(g, effAbi, eff, &gpr, &fpr);
         a.orig = p;
         sig.params.append(a);
     }
@@ -390,6 +399,7 @@ func cIntStruct(g *Gen, abi string, t *ast.Type) *CArg {
 func cVarStruct(g *Gen, t *ast.Type, gpr *int, fpr *int) *CArg {
     abi := cABI();
     if (abi == "riscv" || cWinArm64()) return cIntStruct(g, abi, t);
+    if (abi == "arm32hf") abi = "arm32";
     return cStructParam(g, abi, t, gpr, fpr);
 }
 
@@ -500,6 +510,10 @@ func cStructParam(g *Gen, abi string, t *ast.Type, gpr *int, fpr *int) *CArg {
             n := a.size <= 8 ? 1 : 2;
             *gpr = *gpr >= n ? *gpr - n : 0;
         } else if (*gpr > 0) *gpr = *gpr - 1;
+    case "arm32hf":
+        if (!arm32HFA(g, t, a, leaves)) cArm32IntParam(g, a, t);
+    case "arm32":
+        cArm32IntParam(g, a, t);
     case "wasm":
         if (len(leaves) == 1 && leaves[0].size == a.size && !cUnionIn(g, t, true)) cWhole(a, cLeafTy(leaves[0]));
         else a.byval = true;
@@ -535,10 +549,55 @@ func cStructResult(g *Gen, abi string, t *ast.Type) *CArg {
     case "riscv":
         if (!cUnionIn(g, t, false) && riscvFP(a, leaves)) { a.kind = 1; cJoin(a); }
         else if (a.size <= 16) cWhole(a, a.size <= 8 ? "i" + itoa(a.size * 8) : cPairTyFor(g, t, a));
+    case "arm32hf":
+        if (!arm32HFA(g, t, a, leaves)) cArm32IntResult(a);
+    case "arm32":
+        cArm32IntResult(a);
     case "wasm":
         if (len(leaves) == 1 && leaves[0].size == a.size && !cUnionIn(g, t, true)) cWhole(a, cLeafTy(leaves[0]));
     }
     return a;
+}
+
+// arm32HFA applies ARMv7-A AAPCS-VFP homogeneous floating-point aggregates:
+// 1 to 4 float or double elements (ARMv7-A does not treat 16-bit floats as
+// HFA base types).
+func arm32HFA(g *Gen, t *ast.Type, a *CArg, leaves []CLeaf) bool {
+    if (len(leaves) == 0 || (leaves[0].ty != "float" && leaves[0].ty != "double")) return false;
+    return aapcsHFA(g, t, a, leaves);
+}
+
+// cArm32Align returns the alignment AAPCS32 uses to choose between [N x i64]
+// and [N x i32] for a non-HFA composite parameter: the maximum alignment of
+// its fields (1 for a packed field, else the field type's alignment, preserving
+// nested member alignment while honoring pack).
+func cArm32Align(g *Gen, t *ast.Type) int {
+    u := under(t);
+    if (u.kind != ast.TK.Struct) return alignOf(g, u);
+    al := 1;
+    for (_, f := range g.c.FieldsOf(u)) {
+        if (check.IsBlankField(f)) continue;
+        fa := f.pack ? 1 : alignOf(g, f.ty);
+        if (fa > al) al = fa;
+    }
+    return al;
+}
+
+// cArm32IntParam lowers a non-HFA struct parameter on 32-bit ARM AAPCS:
+// up to 64 bytes as [N x i64] (when a non-packed member is at least 8-aligned)
+// or [N x i32], else byval memory.
+func cArm32IntParam(g *Gen, a *CArg, t *ast.Type) {
+    if (a.size > 64) { a.byval = true; return; }
+    if (cArm32Align(g, t) >= 8) cWhole(a, "[" + itoa((a.size + 7) / 8) + " x i64]");
+    else cWhole(a, "[" + itoa((a.size + 3) / 4) + " x i32]");
+}
+
+// cArm32IntResult lowers a non-HFA struct result on 32-bit ARM AAPCS:
+// 1 byte as i8, 2 bytes as i16, 3 or 4 bytes as i32; larger structs use sret.
+func cArm32IntResult(a *CArg) {
+    if (a.size == 1) cWhole(a, "i8");
+    else if (a.size == 2) cWhole(a, "i16");
+    else if (a.size <= 4) cWhole(a, "i32");
 }
 
 // sysvMerge combines two SysV AMD64 eightbyte classes:
@@ -1107,6 +1166,11 @@ func cParamArg(g *Gen, sig *CSig, i int) string {
         if (isCStruct(orig)) return name;
         return load(g, a.t, name).r;   // a Win64 __int128
     }
+    if (a.kind == 2 && a.byval && cByvalAlign(a) < a.align) {
+        buf := alloca(g, a.t);
+        memcpy(g, buf, name, a.size);
+        return buf;
+    }
     if (a.kind != 1) return name;
     buf := cBuf(g, a);
     if (!a.flat) cStorePiece(g, a.ty, name, buf, a.offs[0]);
@@ -1127,8 +1191,13 @@ func cReturn(g *Gen, a *CArg, slot string) {
 }
 func nilCS(s *CSig) bool { return (s -> int) == 0; }
 
-// cByvalAlign: x86-64 stack arguments occupy 8-byte aligned slots, as Clang states.
-func cByvalAlign(a *CArg) int { return cABI() == "sysv" && a.align < 8 ? 8 : a.align; }
+// cByvalAlign: x86-64 stack arguments occupy 8-byte aligned slots, and 32-bit
+// ARM clamps byval alignment to 4..8 bytes, as Clang states.
+func cByvalAlign(a *CArg) int {
+    abi := cABI();
+    if (abi == "arm32" || abi == "arm32hf") return a.align < 4 ? 4 : (a.align > 8 ? 8 : a.align);
+    return abi == "sysv" && a.align < 8 ? 8 : a.align;
+}
 
 // cVarArg passes a promoted C variadic argument; RV64 sign-extends every
 // 32-bit int, as Clang marks it.
