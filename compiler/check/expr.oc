@@ -212,7 +212,7 @@ func pow2(k int) float {
 
 // markCapture records closure capture of a local variable from an outer function.
 func markCapture(c *Checker, s *ast.Symbol) {
-    if (nilF(c.fn) || s.global || s.kind != ast.SK.Var) return;
+    if (nilF(c.fn) || c.fn.isGlobalInit || s.global || s.kind != ast.SK.Var) return;
     if (s.depth >= c.fn.level) return;
     u := Underlying(s.ty);
     if (u.kind == ast.TK.Buffer && u.len == -1) {
@@ -261,9 +261,6 @@ func identExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         if (!nilF(c.fn) && !c.assignTarget) {
             freed, _ := c.fn.freed[s.id];
             if (freed && !c.fn.suppressFreedErrs) err(c, n, freedErrMsg(c, s));
-        } else if (nilF(c.fn) && !c.assignTarget) {
-            freed, _ := c.globalFreed[s.id];
-            if (freed) err(c, n, freedErrMsg(c, s));
         }
         return s.ty;
     case ast.SK.Func:
@@ -1001,11 +998,12 @@ func binaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     if (op == scanner.Kind.AndAnd || op == scanner.Kind.OrOr) {
         a := valueExpr(c, n.a);
         before := !nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool);
+        beforeSeq := !nilF(c.fn) ? copyMoveSeq(c.fn.moveSeq) : make(map[int]int);
         b := valueExpr(c, n.b);
         if (!nilF(c.fn)) {
             alwaysRuns := (op == scanner.Kind.AndAnd && isTrueLit(n.a)) || (op == scanner.Kind.OrOr && isFalseLit(n.a));
             neverRuns := (op == scanner.Kind.AndAnd && isFalseLit(n.a)) || (op == scanner.Kind.OrOr && isTrueLit(n.a));
-            if (neverRuns) c.fn.freed = before;
+            if (neverRuns) { c.fn.freed = before; c.fn.moveSeq = beforeSeq; }
             else if (!alwaysRuns) mergeFreed(&c.fn.freed, before);
         }
         if ((Underlying(a).kind != ast.TK.Bool && a.kind != ast.TK.Invalid) || (Underlying(b).kind != ast.TK.Bool && b.kind != ast.TK.Invalid)) { err(c, n, "invalid operands"); return tInvalid; }
@@ -2104,14 +2102,17 @@ func literalOperand(op scanner.Kind, other *ast.Type, lit *ast.Node) *ast.Type {
 // untypedLiteral reports a {...} literal without a type prefix.
 func untypedLiteral(n *ast.Node) bool { return !nilN(n) && n.kind == ast.NK.Composite && nilN(n.a); }
 
-func finishTernaryFreed(c *Checker, cond *ast.Node, freedB map[int]bool, freedC map[int]bool) {
+func finishTernaryFreed(c *Checker, cond *ast.Node, freedB map[int]bool, freedC map[int]bool, seqB map[int]int, seqC map[int]int) {
     if (nilF(c.fn)) return;
-    if (isTrueLit(cond)) c.fn.freed = freedB;
-    else if (isFalseLit(cond)) c.fn.freed = freedC;
+    if (isTrueLit(cond)) { c.fn.freed = freedB; c.fn.moveSeq = seqB; }
+    else if (isFalseLit(cond)) { c.fn.freed = freedC; c.fn.moveSeq = seqC; }
     else {
         out := copyFreed(freedB);
         mergeFreed(&out, freedC);
         c.fn.freed = out;
+        outSeq := copyMoveSeq(seqB);
+        mergeMoveSeq(&outSeq, seqC);
+        c.fn.moveSeq = outSeq;
     }
 }
 
@@ -2121,8 +2122,11 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     ct := valueExpr(c, n.a);
     if (Underlying(ct).kind != ast.TK.Bool && ct.kind != ast.TK.Invalid) err(c, n.a, "type mismatch: expected bool, got " + TypeString(ct));
     beforeFreed := !nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool);
+    beforeSeq := !nilF(c.fn) ? copyMoveSeq(c.fn.moveSeq) : make(map[int]int);
     freedB := make(map[int]bool);
     freedC := make(map[int]bool);
+    seqB := make(map[int]int);
+    seqC := make(map[int]int);
     // With an assignment destination (§9.11), check each branch independently against it.
     expLit := !nilT(expected) && (literalType(expected) || (IsOptional(expected) && len(expected.args) == 1 && literalType(expected.args[0])));
     if (!nilT(expected) && !lookupOnly && expected.kind != ast.TK.Invalid && expected.kind != ast.TK.Void) {
@@ -2130,16 +2134,16 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         expC := (untypedLiteral(n.c) && !expLit) ? zero(*ast.Type) : expected;
         if (untypedLiteral(n.b) && expLit) allowContext(c, n.b);
         if (untypedLiteral(n.c) && expLit) allowContext(c, n.c);
-        if (!nilF(c.fn)) c.fn.freed = copyFreed(beforeFreed);
+        if (!nilF(c.fn)) { c.fn.freed = copyFreed(beforeFreed); c.fn.moveSeq = copyMoveSeq(beforeSeq); }
         expr(c, n.b, expB);
         validA := checkValue(c, n.b);
         if (validA) coerce(c, n.b, expected, n.b);
-        if (!nilF(c.fn)) { freedB = c.fn.freed; c.fn.freed = copyFreed(beforeFreed); }
+        if (!nilF(c.fn)) { freedB = c.fn.freed; seqB = c.fn.moveSeq; c.fn.freed = copyFreed(beforeFreed); c.fn.moveSeq = copyMoveSeq(beforeSeq); }
         expr(c, n.c, expC);
         validB := checkValue(c, n.c);
         if (validB) coerce(c, n.c, expected, n.c);
-        if (!nilF(c.fn)) freedC = c.fn.freed;
-        finishTernaryFreed(c, n.a, freedB, freedC);
+        if (!nilF(c.fn)) { freedC = c.fn.freed; seqC = c.fn.moveSeq; }
+        finishTernaryFreed(c, n.a, freedB, freedC, seqB, seqC);
         if (!validA || !validB) return tInvalid;
         return expected;
     }
@@ -2147,37 +2151,37 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     ta := zero(*ast.Type); tb := zero(*ast.Type);
     outerLookup := lookupOnly ? expected : zero(*ast.Type);
     if (nilT(expected) && isDefaultDeferring(c, n.b) && !isDefaultDeferring(c, n.c)) {
-        if (!nilF(c.fn)) c.fn.freed = copyFreed(beforeFreed);
+        if (!nilF(c.fn)) { c.fn.freed = copyFreed(beforeFreed); c.fn.moveSeq = copyMoveSeq(beforeSeq); }
         tb = expr(c, n.c, zero(*ast.Type));
-        if (!nilF(c.fn)) { freedC = c.fn.freed; c.fn.freed = copyFreed(beforeFreed); }
+        if (!nilF(c.fn)) { freedC = c.fn.freed; seqC = c.fn.moveSeq; c.fn.freed = copyFreed(beforeFreed); c.fn.moveSeq = copyMoveSeq(beforeSeq); }
         svL := c.lookupOnly; c.lookupOnly = true;
         ta = expr(c, n.b, tb.kind == ast.TK.Enum ? tb : zero(*ast.Type));
         c.lookupOnly = svL;
-        if (!nilF(c.fn)) freedB = c.fn.freed;
-        finishTernaryFreed(c, n.a, freedB, freedC);
+        if (!nilF(c.fn)) { freedB = c.fn.freed; seqB = c.fn.moveSeq; }
+        finishTernaryFreed(c, n.a, freedB, freedC, seqB, seqC);
     } else if (nilT(expected) && isDefaultDeferring(c, n.b) && isDefaultDeferring(c, n.c) && hasDotVariantRoot(n.b) && !hasDotVariantRoot(n.c)) {
-        if (!nilF(c.fn)) c.fn.freed = copyFreed(beforeFreed);
+        if (!nilF(c.fn)) { c.fn.freed = copyFreed(beforeFreed); c.fn.moveSeq = copyMoveSeq(beforeSeq); }
         tb = expr(c, n.c, zero(*ast.Type));
-        if (!nilF(c.fn)) { freedC = c.fn.freed; c.fn.freed = copyFreed(beforeFreed); }
+        if (!nilF(c.fn)) { freedC = c.fn.freed; seqC = c.fn.moveSeq; c.fn.freed = copyFreed(beforeFreed); c.fn.moveSeq = copyMoveSeq(beforeSeq); }
         svL := c.lookupOnly; c.lookupOnly = true;
         ta = expr(c, n.b, tb.kind == ast.TK.Enum ? tb : zero(*ast.Type));
         c.lookupOnly = svL;
-        if (!nilF(c.fn)) freedB = c.fn.freed;
-        finishTernaryFreed(c, n.a, freedB, freedC);
+        if (!nilF(c.fn)) { freedB = c.fn.freed; seqB = c.fn.moveSeq; }
+        finishTernaryFreed(c, n.a, freedB, freedC, seqB, seqC);
     } else if (untypedLiteral(n.b) && !untypedLiteral(n.c)) {
-        if (!nilF(c.fn)) c.fn.freed = copyFreed(beforeFreed);
+        if (!nilF(c.fn)) { c.fn.freed = copyFreed(beforeFreed); c.fn.moveSeq = copyMoveSeq(beforeSeq); }
         tb = expr(c, n.c, expected);
-        if (!nilF(c.fn)) { freedC = c.fn.freed; c.fn.freed = copyFreed(beforeFreed); }
+        if (!nilF(c.fn)) { freedC = c.fn.freed; seqC = c.fn.moveSeq; c.fn.freed = copyFreed(beforeFreed); c.fn.moveSeq = copyMoveSeq(beforeSeq); }
         if (!checkValue(c, n.c) || tb.kind == ast.TK.Invalid) {
-            if (!nilF(c.fn)) freedB = copyFreed(beforeFreed);
-            finishTernaryFreed(c, n.a, freedB, freedC);
+            if (!nilF(c.fn)) { freedB = copyFreed(beforeFreed); seqB = copyMoveSeq(beforeSeq); }
+            finishTernaryFreed(c, n.a, freedB, freedC, seqB, seqC);
             return tInvalid;
         }
         if (IsOptional(tb) && len(tb.args) == 1 && literalType(tb.args[0])) {
             allowContext(c, n.b);
             ta = expr(c, n.b, tb.args[0]);
-            if (!nilF(c.fn)) freedB = c.fn.freed;
-            finishTernaryFreed(c, n.a, freedB, freedC);
+            if (!nilF(c.fn)) { freedB = c.fn.freed; seqB = c.fn.moveSeq; }
+            finishTernaryFreed(c, n.a, freedB, freedC, seqB, seqC);
             coerce(c, n.b, tb, n.b);
             if (!isTrueLit(n.a)) consumeMoveOnly(c, n.c);
             return tb;
@@ -2188,17 +2192,17 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         } else {
             ta = expr(c, n.b, zero(*ast.Type));
         }
-        if (!nilF(c.fn)) freedB = c.fn.freed;
-        finishTernaryFreed(c, n.a, freedB, freedC);
+        if (!nilF(c.fn)) { freedB = c.fn.freed; seqB = c.fn.moveSeq; }
+        finishTernaryFreed(c, n.a, freedB, freedC, seqB, seqC);
         coerce(c, n.b, tb, n.b);
         if (!isTrueLit(n.a)) consumeMoveOnly(c, n.c);
         return tb;
     } else {
-        if (!nilF(c.fn)) c.fn.freed = copyFreed(beforeFreed);
+        if (!nilF(c.fn)) { c.fn.freed = copyFreed(beforeFreed); c.fn.moveSeq = copyMoveSeq(beforeSeq); }
         c.lookupOnly = lookupOnly;
         ta = expr(c, n.b, lookupOnly ? outerLookup : expected);
         c.lookupOnly = false;
-        if (!nilF(c.fn)) { freedB = c.fn.freed; c.fn.freed = copyFreed(beforeFreed); }
+        if (!nilF(c.fn)) { freedB = c.fn.freed; seqB = c.fn.moveSeq; c.fn.freed = copyFreed(beforeFreed); c.fn.moveSeq = copyMoveSeq(beforeSeq); }
         wantB := lookupOnly ? zero(*ast.Type) : expected;
         if (untypedLiteral(n.c)) {
             if (!nilT(ta) && ta.kind != ast.TK.Invalid && (literalType(ta) || (IsOptional(ta) && len(ta.args) == 1 && literalType(ta.args[0])))) {
@@ -2226,8 +2230,8 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
                     c.lookupOnly = false;
                     bVoidOK, bRo = voidPtrCompat(c, tb);
                 }
-                if (!nilF(c.fn)) freedC = c.fn.freed;
-                finishTernaryFreed(c, n.a, freedB, freedC);
+                if (!nilF(c.fn)) { freedC = c.fn.freed; seqC = c.fn.moveSeq; }
+                finishTernaryFreed(c, n.a, freedB, freedC, seqB, seqC);
                 validA := checkValue(c, n.b);
                 validB := checkValue(c, n.c);
                 if (!validA || !validB) return tInvalid;
@@ -2249,8 +2253,8 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         }
         tb = expr(c, n.c, wantB);
         c.lookupOnly = false;
-        if (!nilF(c.fn)) freedC = c.fn.freed;
-        finishTernaryFreed(c, n.a, freedB, freedC);
+        if (!nilF(c.fn)) { freedC = c.fn.freed; seqC = c.fn.moveSeq; }
+        finishTernaryFreed(c, n.a, freedB, freedC, seqB, seqC);
     }
     validA := checkValue(c, n.b);
     validB := checkValue(c, n.c);
