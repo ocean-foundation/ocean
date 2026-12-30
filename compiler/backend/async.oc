@@ -2517,6 +2517,162 @@ func genSyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
     return freshV(g, rv, resT);
 }
 
+func genSyncAwaitFutureV(g *Gen, n *ast.Node, fv V, resT *ast.Type) V {
+    if (nilT(resT)) resT = check.TVoid();
+    blockOn := g.c.RuntimeBlockOn();
+    if (!nilS(blockOn) && curPkg(g) != blockOn.pkg) {
+        if (!g.c.IsMoveOnly(resT)) {
+            targs := []*ast.Type{resT};
+            ft := check.Subst(blockOn.ty, check.MakeEnv(blockOn.typeParams, targs));
+            name := funcRef(g, blockOn, targs);
+            return emitCall(g, n, name, ft, "null", "", []V{fv}, resT);
+        }
+        emitNullFutureCheck(g, n, fv.r);
+        pSz := g.c.PtrSize();
+        outSlot := alloca(g, resT);
+        zeroInto(g, resT, outSlot);
+        outTemp := trackTemp(g, outSlot, resT);
+        g.hasFutureDrop = true;
+        g.hasFutureMoveOut = true;
+        wrap := tmp(g);
+        emit(g, wrap + " = call ptr @oc_alloc(i64 " + itoa(5 * pSz) + ")");
+        emit(g, "store ptr @oc_future_moveout_poll, ptr " + wrap);
+        emit(g, "store ptr @oc_future_moveout_release, ptr " + gep(g, wrap, pSz));
+        framePtr := gep(g, wrap, 3 * pSz);
+        emit(g, "store ptr " + framePtr + ", ptr " + gep(g, wrap, 2 * pSz));
+        emit(g, "store ptr " + fv.r + ", ptr " + framePtr);
+        emit(g, "store ptr " + outSlot + ", ptr " + gep(g, wrap, 4 * pSz));
+        consume(g, fv);
+        wv := freshV(g, wrap, check.FutureOf(check.TVoid()));
+        targs := []*ast.Type{check.TVoid()};
+        ft := check.Subst(blockOn.ty, check.MakeEnv(blockOn.typeParams, targs));
+        name := funcRef(g, blockOn, targs);
+        _ = emitCall(g, n, name, ft, "null", "", []V{wv}, check.TVoid());
+        if (isAgg(resT)) {
+            res: V;
+            res.r = outSlot; res.t = resT; res.fresh = true; res.tmp = outTemp;
+            return res;
+        }
+        rv := tmp(g);
+        emit(g, rv + " = load " + ll(resT) + ", ptr " + outSlot);
+        if (outTemp > 0) {
+            tp := g.fn.temps[outTemp - 1];
+            zeroInto(g, resT, outSlot);
+            clearTempEntry(g, tp);
+            tp.dead = true;
+        }
+        return freshV(g, rv, resT);
+    }
+
+    cxT := g.c.ContextType();
+    cxSlot := alloca(g, cxT);
+    zeroInto(g, cxT, cxSlot);
+    outSlot := "null";
+    if (!isVoidT(resT)) {
+        outSlot = alloca(g, resT);
+        zeroInto(g, resT, outSlot);
+    }
+    h := fv.r;
+    hSlot := alloca(g, fv.t);
+    emit(g, "store ptr " + h + ", ptr " + hSlot);
+    consume(g, fv);
+    hTemp := trackTemp(g, hSlot, fv.t);
+    emitNullFutureCheck(g, n, h);
+    pSz := g.c.PtrSize();
+    pfn := tmp(g);
+    emit(g, pfn + " = load ptr, ptr " + h);
+    cf := tmp(g);
+    emit(g, cf + " = load ptr, ptr " + gep(g, h, 2 * pSz));
+    loopLbl := newLabel(g, "sync.poll");
+    doneLbl := newLabel(g, "sync.done");
+    br(g, loopLbl);
+    label(g, loopLbl);
+    rdy := tmp(g);
+    emit(g, rdy + " = call i1 " + pfn + "(ptr " + cf + ", ptr " + cxSlot + ", ptr " + outSlot + ")");
+    condBr(g, rdy, doneLbl, loopLbl);
+    label(g, doneLbl);
+    emitFutureDrop(g, hSlot);
+    if (hTemp > 0) {
+        tp := g.fn.temps[hTemp - 1];
+        clearTempEntry(g, tp);
+        tp.dead = true;
+    }
+    if (isVoidT(resT)) return mkV("", check.TVoid());
+    if (isAgg(resT)) return freshV(g, outSlot, resT);
+    rv := tmp(g);
+    emit(g, rv + " = load " + ll(resT) + ", ptr " + outSlot);
+    return freshV(g, rv, resT);
+}
+
+func genFuturePollFromVals(g *Gen, n *ast.Node, recvV V, cxV V, pollT *ast.Type) V {
+    recvT := sub(g, recvV.t);
+    innerT := recvT;
+    ptrDepth := 0;
+    for (!nilT(innerT) && under(innerT).kind == ast.TK.Ptr) {
+        ptrDepth++;
+        innerT = sub(g, under(innerT).elem);
+    }
+    if (!nilT(innerT) && under(innerT).kind != ast.TK.Future) {
+        leafPtr := "";
+        if (ptrDepth == 0) {
+            leafPtr = spill(g, recvV);
+        } else {
+            leafPtr = recvV.r;
+            emitNullFutureCheck(g, n, leafPtr);
+            for (d := 1; d < ptrDepth; d++) {
+                nxt := tmp(g);
+                emit(g, nxt + " = load ptr, ptr " + leafPtr);
+                emitNullFutureCheck(g, n, nxt);
+                leafPtr = nxt;
+            }
+        }
+        elemT := check.TVoid();
+        if (len(under(pollT).args) == 1) elemT = sub(g, under(pollT).args[0]);
+        p := alloca(g, pollT);
+        zeroInto(g, pollT, p);
+        outPtr := isVoidT(elemT) ? "null" : gep(g, p, g.c.EnumPayloadOffset(under(pollT)));
+        rdy := emitPollConcreteLeaf(g, innerT, elemT, leafPtr, cxV.r, outPtr);
+        rdyLbl := newLabel(g, "poll.ready");
+        doneLbl := newLabel(g, "poll.done");
+        condBr(g, rdy, rdyLbl, doneLbl);
+        label(g, rdyLbl);
+        emit(g, "store i64 1, ptr " + p);
+        br(g, doneLbl);
+        label(g, doneLbl);
+        return freshV(g, p, pollT);
+    }
+    h := recvV.r;
+    futT := recvT;
+    for (!nilT(futT) && under(futT).kind == ast.TK.Ptr) {
+        emitNullFutureCheck(g, n, h);
+        nextH := tmp(g);
+        emit(g, nextH + " = load ptr, ptr " + h);
+        h = nextH;
+        futT = sub(g, under(futT).elem);
+    }
+    elemT := sub(g, under(futT).elem);
+    p := alloca(g, pollT);
+    zeroInto(g, pollT, p);
+    outPtr := "null";
+    if (!isVoidT(elemT)) outPtr = gep(g, p, g.c.EnumPayloadOffset(under(pollT)));
+    emitNullFutureCheck(g, n, h);
+    pSz := g.c.PtrSize();
+    pfn := tmp(g);
+    emit(g, pfn + " = load ptr, ptr " + h);
+    cf := tmp(g);
+    emit(g, cf + " = load ptr, ptr " + gep(g, h, 2 * pSz));
+    rdy := tmp(g);
+    emit(g, rdy + " = call i1 " + pfn + "(ptr " + cf + ", ptr " + cxV.r + ", ptr " + outPtr + ")");
+    rdyLbl := newLabel(g, "poll.ready");
+    doneLbl := newLabel(g, "poll.done");
+    condBr(g, rdy, rdyLbl, doneLbl);
+    label(g, rdyLbl);
+    emit(g, "store i64 1, ptr " + p);
+    br(g, doneLbl);
+    label(g, doneLbl);
+    return freshV(g, p, pollT);
+}
+
 // genFutureBorrow evaluates a Future<T> receiver for `.poll(&cx)` WITHOUT moving/zeroing it.
 func genFutureBorrow(g *Gen, recv *ast.Node) V {
     if (recv.kind == ast.NK.Ident && (recv.sem == ast.Sem.LocalVar || recv.sem == ast.Sem.GlobalVar)) {
