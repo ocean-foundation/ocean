@@ -73,9 +73,10 @@ func lookupKey(g *Gen, n *ast.Node, key *ast.Type) V {
 }
 
 func mapGetAddr(g *Gen, n *ast.Node) string {
-    mt := under(typeOf(g, n.a));
+    bt := typeOf(g, n.a);
+    mt := under(bt);
     m := genExpr(g, n.a);
-    if (!m.fresh && mayMutate(g, n.b, rootSym(g, n.a))) m = copyV(g, m);
+    if (!m.fresh && mayMutate(g, n.b, rootSym(g, n.a))) m = copyReadOnlyV(g, m);
     k := lookupKey(g, n.b, mt.key);
     r := tmp(g);
     emit(g, r + " = call ptr @oc_map_get(ptr " + m.r + ", ptr " + spill(g, k) + ", ptr " + desc(g, mt.key) + ")");
@@ -143,7 +144,7 @@ func indexAddr(g *Gen, n *ast.Node, readOnly bool) string {
     } else {
         base = indexBaseMode(g, n, readOnly);
         // an index expression that changes the array (or an unstable fixed buffer) reads it as it was
-        if (readOnly && (u.kind != ast.TK.Buffer || (u.len > 0 && !isStableLvalue(g, n.a))) && mayMutate(g, n.b, rootSym(g, n.a))) base = copyV(g, base);
+        if (readOnly && (u.kind != ast.TK.Buffer || (u.len > 0 && !isStableLvalue(g, n.a))) && mayMutate(g, n.b, rootSym(g, n.a))) base = copyReadOnlyV(g, base);
         idxV = genExpr(g, n.b);
     }
     idx := toI64Index(g, idxV.r, idxV.t);
@@ -202,7 +203,7 @@ func genIndexOk(g *Gen, n *ast.Node, t0 *ast.Type) V {
     srcp := "";
     if (u.kind == ast.TK.Map) {
         m := genExpr(g, n.a);
-        if (!m.fresh && mayMutate(g, n.b, rootSym(g, n.a))) m = copyV(g, m);
+        if (!m.fresh && mayMutate(g, n.b, rootSym(g, n.a))) m = copyReadOnlyV(g, m);
         k := lookupKey(g, n.b, u.key);
         r := tmp(g);
         emit(g, r + " = call ptr @oc_map_get(ptr " + m.r + ", ptr " + spill(g, k) + ", ptr " + desc(g, u.key) + ")");
@@ -211,7 +212,7 @@ func genIndexOk(g *Gen, n *ast.Node, t0 *ast.Type) V {
         srcp = r;
     } else {
         base := indexBaseMode(g, n, true);
-        if ((u.kind != ast.TK.Buffer || (u.len > 0 && !isStableLvalue(g, n.a))) && mayMutate(g, n.b, rootSym(g, n.a))) base = copyV(g, base);
+        if ((u.kind != ast.TK.Buffer || (u.len > 0 && !isStableLvalue(g, n.a))) && mayMutate(g, n.b, rootSym(g, n.a))) base = copyReadOnlyV(g, base);
         idxV := genExpr(g, n.b);
         idx := toI64Index(g, idxV.r, idxV.t);
         length := collectionLen(g, base);
@@ -220,14 +221,14 @@ func genIndexOk(g *Gen, n *ast.Node, t0 *ast.Type) V {
         condBr(g, c, found, done);
         label(g, found);
         srcp = gepDyn(g, data, idx, sizeOf(g, elem));
-        store(g, elem, vslot, copyV(g, load(g, elem, srcp)));
+        if (!g.c.IsMoveOnly(elem)) store(g, elem, vslot, copyV(g, load(g, elem, srcp)));
         emit(g, "store i1 true, ptr " + okslot);
         br(g, done);
         label(g, done);
         return freshV(g, out, tt);
     }
     label(g, found);
-    store(g, elem, vslot, copyV(g, load(g, elem, srcp)));
+    if (!g.c.IsMoveOnly(elem)) store(g, elem, vslot, copyV(g, load(g, elem, srcp)));
     emit(g, "store i1 true, ptr " + okslot);
     br(g, done);
     label(g, done);
@@ -271,6 +272,19 @@ func genSlice(g *Gen, n *ast.Node, t *ast.Type) V {
 
 // ---- assignment ----
 
+// emitMapSet stores val into map slot at keyPtr, moving move-only values directly
+// into the map slot without triggering oc_copy on sibling owned fields.
+func emitMapSet(g *Gen, slot string, keyPtr string, keyT *ast.Type, elemT *ast.Type, val V) {
+    if (g.c.IsMoveOnly(elemT)) {
+        vp := tmp(g);
+        emit(g, vp + " = call ptr @oc_map_slot(ptr " + slot + ", ptr " + keyPtr + ", ptr " + desc(g, keyT) + ", ptr " + desc(g, elemT) + ")");
+        emitDrop(g, vp, elemT);
+        store(g, elemT, vp, val);
+        return;
+    }
+    emit(g, "call void @oc_map_set(ptr " + slot + ", ptr " + keyPtr + ", ptr " + spill(g, val) + ", ptr " + desc(g, keyT) + ", ptr " + desc(g, elemT) + ")");
+}
+
 func assignTo(g *Gen, target *ast.Node, v V) V {
     tt := typeOf(g, target);
     if (target.kind == ast.NK.Blank) return v;
@@ -284,7 +298,7 @@ func assignTo(g *Gen, target *ast.Node, v V) V {
         k := genAsBorrow(g, target.b, mt.key);
         val := conv(g, v, mt.elem);
         slot := rtSlot(g, resolveLPath(g, lp), mt);
-        emit(g, "call void @oc_map_set(ptr " + slot + ", ptr " + spill(g, k) + ", ptr " + spill(g, val) + ", ptr " + desc(g, mt.key) + ", ptr " + desc(g, mt.elem) + ")");
+        emitMapSet(g, slot, spill(g, k), mt.key, mt.elem, val);
         rtFlush(g);
         dropLPath(g, lp);
         return val;
@@ -299,6 +313,7 @@ func assignTo(g *Gen, target *ast.Node, v V) V {
     if (target.kind == ast.NK.Ident && target.sem == ast.Sem.LocalVar && !nilS(target.sym)) {
         if (ut.kind == ast.TK.Buffer && ut.len == -1 && val.bufLen != "") setBufLen(g, target.sym, val.bufLen);
     }
+    if (target.moved && g.c.IsMoveOnly(tt)) return extractSlotV(g, tt, p);
     return stored(val);
 }
 
@@ -580,6 +595,61 @@ func genAssign(g *Gen, n *ast.Node) V {
     return res;
 }
 
+func emitArrPinUnpinAndCheck(g *Gen, pinSlot string, pinTemp *Temp, snap string, dst string, dropTy *ast.Type, target *ast.Node, clearSnapOnPanic bool, doDrop bool) string {
+    det := tmp(g); emit(g, det + " = call i64 @oc_arr_unpin(ptr " + pinSlot + ")");
+    if ((pinTemp -> int) != 0) { pinTemp.dead = true; clearTempEntry(g, pinTemp); }
+    snapCur := tmp(g); emit(g, snapCur + " = load ptr, ptr " + snap);
+    dstCur := tmp(g); emit(g, dstCur + " = load ptr, ptr " + dst);
+    diff := tmp(g); emit(g, diff + " = icmp ne ptr " + dstCur + ", " + snapCur);
+    snapNonNull := tmp(g); emit(g, snapNonNull + " = icmp ne ptr " + snapCur + ", null");
+    notDet := tmp(g); emit(g, notDet + " = icmp eq i64 " + det + ", 0");
+    moved0 := tmp(g); emit(g, moved0 + " = and i1 " + diff + ", " + snapNonNull);
+    movedAway := tmp(g); emit(g, movedAway + " = and i1 " + moved0 + ", " + notDet);
+    panicL := newLabel(g, "peq.moved"); okL := newLabel(g, "peq.ok");
+    condBr(g, movedAway, panicL, okL);
+    label(g, panicL);
+    if (clearSnapOnPanic) emit(g, "store ptr null, ptr " + snap);
+    emit(g, "call void @oc_panic(ptr " + strConst(g, "move-only array target was moved while evaluating +=") + ", i64 " + itoa(site(g, target)) + ")");
+    term(g, "unreachable");
+    label(g, okL);
+    if (doDrop) {
+        dropL := newLabel(g, "peq.drop"); storeL := newLabel(g, "peq.store");
+        condBr(g, diff, dropL, storeL);
+        label(g, dropL);
+        emitDrop(g, dst, dropTy);
+        br(g, storeL);
+        label(g, storeL);
+    }
+    return diff;
+}
+
+func emitArrPinMapUnpinAndSlot(g *Gen, lp *LPath, mapSlot string, mt *ast.Type, pinSlot string, pinTemp *Temp, snap string, target *ast.Node, clearSnapOnPanic bool) string {
+    mv := load(g, mt, mapSlot);
+    found := tmp(g);
+    emit(g, found + " = call ptr @oc_map_get(ptr " + mv.r + ", ptr " + lp.keySlot + ", ptr " + desc(g, mt.key) + ")");
+    dstCurSlot := alloca(g, check.TVoidPtr());
+    emit(g, "store ptr null, ptr " + dstCurSlot);
+    hasKey := tmp(g); emit(g, hasKey + " = icmp ne ptr " + found + ", null");
+    hitL := newLabel(g, "peq.mhit"); doneL := newLabel(g, "peq.mdone");
+    condBr(g, hasKey, hitL, doneL);
+    label(g, hitL);
+    hv := tmp(g); emit(g, hv + " = load ptr, ptr " + found);
+    emit(g, "store ptr " + hv + ", ptr " + dstCurSlot);
+    br(g, doneL);
+    label(g, doneL);
+    diff := emitArrPinUnpinAndCheck(g, pinSlot, pinTemp, snap, dstCurSlot, mt.elem, target, clearSnapOnPanic, false);
+    ms := rtSlot(g, mapSlot, mt);
+    vp := tmp(g);
+    emit(g, vp + " = call ptr @oc_map_slot(ptr " + ms + ", ptr " + lp.keySlot + ", ptr " + desc(g, mt.key) + ", ptr " + desc(g, mt.elem) + ")");
+    dropL := newLabel(g, "peq.drop"); storeL := newLabel(g, "peq.store");
+    condBr(g, diff, dropL, storeL);
+    label(g, dropL);
+    emitDrop(g, vp, mt.elem);
+    br(g, storeL);
+    label(g, storeL);
+    return vp;
+}
+
 func genAssignBody(g *Gen, n *ast.Node) V {
     target := n.a;
     tt := typeOf(g, target);
@@ -594,7 +664,7 @@ func genAssignBody(g *Gen, n *ast.Node) V {
                 k := mayMutate(g, n.b, rootSym(g, target.b)) ? genAs(g, target.b, bu.key) : genAsBorrow(g, target.b, bu.key);
                 val := genAs(g, n.b, bu.elem);
                 slot := rtSlot(g, resolveLPath(g, lp), bu);
-                emit(g, "call void @oc_map_set(ptr " + slot + ", ptr " + spill(g, k) + ", ptr " + spill(g, val) + ", ptr " + desc(g, bu.key) + ", ptr " + desc(g, bu.elem) + ")");
+                emitMapSet(g, slot, spill(g, k), bu.key, bu.elem, val);
                 rtFlush(g);
                 dropLPath(g, lp);
                 return val;
@@ -640,13 +710,66 @@ func genAssignBody(g *Gen, n *ast.Node) V {
             return stored(v);
         }
         v: V;
-        if (target.kind == ast.NK.Ident && target.sem == ast.Sem.LocalVar && ownLocalSym(g, target.sym)) v = genLocalValue(g, n.b, tt, symDepth(g, target.sym));
+        if (target.kind == ast.NK.Blank) return genExpr(g, n.b);
+        if (!n.flag3 && target.kind == ast.NK.Ident && target.sem == ast.Sem.LocalVar && ownLocalSym(g, target.sym)) v = genLocalValue(g, n.b, tt, symDepth(g, target.sym));
         else v = genAs(g, n.b, tt);
         return assignTo(g, target, v);
     }
     op := check.CompoundBase(n.op);
     u := under(tt);
     if (op == scanner.Kind.Plus && (u.kind == ast.TK.Dyn || u.kind == ast.TK.Array) && (u.kind == ast.TK.Dyn)) {
+        // Check if this move-only += was pre-pinned across an awaiting RHS in async.oc.
+        if (!nilA(g.fn.asyncInfo)) {
+            if (ap, hasAp := g.fn.asyncInfo.asyncPlusEqInit[n -> int]; hasAp) {
+                lp := captureLPath(g, target);
+                slot := lp.isMap ? mapGetOrPanic(g, lp, target) : resolveLPath(g, lp);
+                cur := tmp(g); emit(g, cur + " = load ptr, ptr " + rtView(g, slot, tt));
+                snapSlot := localStorage(g, ap.snapSym, tt);
+                pinSlot := localStorage(g, ap.pinSym, check.TVoidPtr());
+                emit(g, "call void @oc_drop(ptr " + pinSlot + ", ptr @oc_type_arrpin)");
+                emit(g, "store ptr " + cur + ", ptr " + snapSlot);
+                p := tmp(g); emit(g, p + " = call ptr @oc_arr_pin(ptr " + snapSlot + ", ptr " + desc(g, u.elem) + ")");
+                emit(g, "store ptr " + p + ", ptr " + pinSlot);
+                if (len(g.fn.scopes) > 0) {
+                    pl := new(Local); pl.slot = pinSlot; pl.isArrPin = true;
+                    g.fn.scopes[len(g.fn.scopes) - 1].append(pl);
+                }
+                dropLPath(g, lp);
+                return mkV("null", check.TVoidPtr());
+            }
+            if (ap, hasAp := g.fn.asyncInfo.asyncPlusEqPin[n -> int]; hasAp) {
+                lp := captureLPath(g, target);
+                snap := localStorage(g, ap.snapSym, tt);
+                pinSlot := localStorage(g, ap.pinSym, check.TVoidPtr());
+                arrSide := n.ival == 1 ? true : (n.ival == 2 ? false : isArraySide(g, typeOf(g, n.b), tt));
+                wt := !nilT(n.b.widenTarget) ? sub(g, n.b.widenTarget) : zero(*ast.Type);
+                bv := arrSide ? genExpr(g, n.b) : convOptWiden(g, genForConv(g, n.b, u.elem), u.elem, n.b.optWrap, n.b.widenTarget);
+                if (lp.isMap) {
+                    mapSlot := !nilLPath(lp.parent) ? resolveLPath(g, lp.parent) : lp.fixedPtr;
+                    mt := under(typeOf(g, target.a));
+                    vp := emitArrPinMapUnpinAndSlot(g, lp, mapSlot, mt, pinSlot, zero(*Temp), snap, target, true);
+                    appendSideWiden(g, snap, bv, arrSide, u.elem, arrSide ? wt : zero(*ast.Type));
+                    homCheckSlot(g, tt, snap, "0", "9223372036854775807");
+                    nv := tmp(g); emit(g, nv + " = load ptr, ptr " + snap);
+                    emit(g, "store ptr " + nv + ", ptr " + vp);
+                    emit(g, "store ptr null, ptr " + snap);
+                    rtFlush(g);
+                    dropLPath(g, lp);
+                    return mkV(nv, tt);
+                }
+                dst := rtSlot(g, resolveLPath(g, lp), tt);
+                _ = emitArrPinUnpinAndCheck(g, pinSlot, zero(*Temp), snap, dst, tt, target, true, g.trackTemps);
+                appendSideWiden(g, snap, bv, arrSide, u.elem, arrSide ? wt : zero(*ast.Type));
+                homCheckSlot(g, tt, snap, "0", "9223372036854775807");
+                nv := tmp(g); emit(g, nv + " = load ptr, ptr " + snap);
+                emit(g, "store ptr " + nv + ", ptr " + dst);
+                emit(g, "store ptr null, ptr " + snap);
+                res := (target.moved && g.c.IsMoveOnly(tt)) ? extractSlotV(g, tt, dst) : load(g, tt, dst);
+                rtFlush(g);
+                dropLPath(g, lp);
+                return res;
+            }
+        }
         // dynamic-array += element or array (snapshot first so RHS mutations cannot UAF)
         // a packed field's slot may be misaligned: the runtime and these loads
         // and stores reach it through an aligned slot (rtSlot), written back
@@ -654,10 +777,48 @@ func genAssignBody(g *Gen, n *ast.Node) V {
         slot := lp.isMap ? mapGetOrPanic(g, lp, target) : resolveLPath(g, lp);
         if (mayMutate(g, n.b, rootSym(g, target)) || target.kind != ast.NK.Ident) {
             cur := tmp(g); emit(g, cur + " = load ptr, ptr " + rtView(g, slot, tt));
-            cp := tmp(g); emit(g, cp + " = call ptr @oc_arr_copy(ptr " + cur + ", ptr " + desc(g, u.elem) + ")");
             snap := alloca(g, check.TVoidPtr());
+            pinSlot := "";
+            snapUnwind := "";
+            if (g.c.IsMoveOnly(u.elem)) {
+                // Pin &snap so RHS can still read/grow target while any RHS reassignment
+                // detaches rather than freeing the original array. Track pinSlot as a Temp
+                // so both `try` early returns and panic unwind release the pin.
+                emit(g, "store ptr " + cur + ", ptr " + snap);
+                pinSlot = tempSlot(g, check.TVoidPtr());
+                p := tmp(g); emit(g, p + " = call ptr @oc_arr_pin(ptr " + snap + ", ptr " + desc(g, u.elem) + ")");
+                emit(g, "store ptr " + p + ", ptr " + pinSlot);
+                pinTemp := trackArrPinTemp(g, pinSlot);
+                arrSide := n.ival == 1 ? true : (n.ival == 2 ? false : isArraySide(g, typeOf(g, n.b), tt));
+                wt := !nilT(n.b.widenTarget) ? sub(g, n.b.widenTarget) : zero(*ast.Type);
+                bv := arrSide ? genExpr(g, n.b) : convOptWiden(g, genForConv(g, n.b, u.elem), u.elem, n.b.optWrap, n.b.widenTarget);
+                if (lp.isMap) {
+                    mapSlot := !nilLPath(lp.parent) ? resolveLPath(g, lp.parent) : lp.fixedPtr;
+                    mt := under(typeOf(g, target.a));
+                    vp := emitArrPinMapUnpinAndSlot(g, lp, mapSlot, mt, pinSlot, pinTemp, snap, target, false);
+                    appendSideWiden(g, snap, bv, arrSide, u.elem, arrSide ? wt : zero(*ast.Type));
+                    homCheckSlot(g, tt, snap, "0", "9223372036854775807");
+                    nv := tmp(g); emit(g, nv + " = load ptr, ptr " + snap);
+                    emit(g, "store ptr " + nv + ", ptr " + vp);
+                    rtFlush(g);
+                    dropLPath(g, lp);
+                    return mkV(nv, tt);
+                }
+                // Resolve target slot BEFORE unpinning/appending so any OOB panic unwinds pin cleanly.
+                dst := rtSlot(g, resolveLPath(g, lp), tt);
+                _ = emitArrPinUnpinAndCheck(g, pinSlot, pinTemp, snap, dst, tt, target, false, g.trackTemps);
+                appendSideWiden(g, snap, bv, arrSide, u.elem, arrSide ? wt : zero(*ast.Type));
+                homCheckSlot(g, tt, snap, "0", "9223372036854775807");
+                nv := tmp(g); emit(g, nv + " = load ptr, ptr " + snap);
+                emit(g, "store ptr " + nv + ", ptr " + dst);
+                res := (target.moved && g.c.IsMoveOnly(tt)) ? extractSlotV(g, tt, dst) : load(g, tt, dst);
+                rtFlush(g);
+                dropLPath(g, lp);
+                return res;
+            }
+            cp := tmp(g); emit(g, cp + " = call ptr @oc_arr_copy(ptr " + cur + ", ptr " + desc(g, u.elem) + ")");
             emit(g, "store ptr " + cp + ", ptr " + snap);
-            snapUnwind := registerUnwindSlot(g, snap, tt);
+            snapUnwind = registerUnwindSlot(g, snap, tt);
             arrSide := n.ival == 1 ? true : (n.ival == 2 ? false : isArraySide(g, typeOf(g, n.b), tt));
             wt := !nilT(n.b.widenTarget) ? sub(g, n.b.widenTarget) : zero(*ast.Type);
             bv := arrSide ? copyV(g, genExpr(g, n.b)) : convOptWiden(g, genForConv(g, n.b, u.elem), u.elem, n.b.optWrap, n.b.widenTarget);
@@ -687,11 +848,12 @@ func genAssignBody(g *Gen, n *ast.Node) V {
         }
         arrSide := n.ival == 1 ? true : (n.ival == 2 ? false : isArraySide(g, typeOf(g, n.b), tt));
         wt := !nilT(n.b.widenTarget) ? sub(g, n.b.widenTarget) : zero(*ast.Type);
-        bv := arrSide ? copyV(g, genExpr(g, n.b)) : convOptWiden(g, genForConv(g, n.b, u.elem), u.elem, n.b.optWrap, n.b.widenTarget);
+        bv := arrSide ? (g.c.IsMoveOnly(u.elem) ? genExpr(g, n.b) : copyV(g, genExpr(g, n.b))) : convOptWiden(g, genForConv(g, n.b, u.elem), u.elem, n.b.optWrap, n.b.widenTarget);
+        slot = lp.isMap ? mapGetOrPanic(g, lp, target) : resolveLPath(g, lp);
         slot = rtSlot(g, slot, tt);
         appendSideWiden(g, slot, bv, arrSide, u.elem, arrSide ? wt : zero(*ast.Type));
         homCheckSlot(g, tt, slot, "0", "9223372036854775807");
-        res := load(g, tt, slot);
+        res := (target.moved && g.c.IsMoveOnly(tt)) ? extractSlotV(g, tt, slot) : load(g, tt, slot);
         rtFlush(g);
         dropLPath(g, lp);
         return res;
@@ -805,7 +967,7 @@ func genMultiAssign(g *Gen, n *ast.Node) {
         tv := genExpr(g, values[0]);
         rts := under(tv.t).results;
         for (i, rt := range rts) {
-            v := copyV(g, load(g, rt, gep(g, tv.r, tupleOffset(g, rts, i))));
+            v := extractSlotV(g, rt, gep(g, tv.r, tupleOffset(g, rts, i)));
             if (targets[i].kind != ast.NK.Blank) {
                 tt := typeOf(g, targets[i]);
                 wrap := i < len(n.optWraps) && n.optWraps[i];
@@ -840,7 +1002,7 @@ func genMultiAssign(g *Gen, n *ast.Node) {
             mt := under(typeOf(g, t.a));
             val := conv(g, vals[i], mt.elem);
             ms := rtSlot(g, slot, mt);
-            emit(g, "call void @oc_map_set(ptr " + ms + ", ptr " + lp.keySlot + ", ptr " + spill(g, val) + ", ptr " + desc(g, mt.key) + ", ptr " + desc(g, mt.elem) + ")");
+            emitMapSet(g, ms, lp.keySlot, mt.key, mt.elem, val);
             rtFlush(g);
         } else {
             p := resolveLPath(g, lp);
@@ -848,10 +1010,7 @@ func genMultiAssign(g *Gen, n *ast.Node) {
             storeReplace(g, tt, p, val);
             if (t.kind == ast.NK.Ident && t.sem == ast.Sem.LocalVar && !nilS(t.sym) && under(tt).kind == ast.TK.Buffer && under(tt).len == -1) {
                 if (val.bufLen != "") setBufLen(g, t.sym, val.bufLen);
-                else {
-                    _, has := g.fn.bufLens[t.sym.id];
-                    if (has) setBufLen(g, t.sym, collectionLen(g, load(g, tt, p)));
-                }
+                else if (hasBufLen(g, t.sym)) setBufLen(g, t.sym, collectionLen(g, load(g, tt, p)));
             }
             if (lp.isIdx && homogeneous(typeOf(g, t.a))) {
                 cslot := !nilLPath(lp.parent) ? resolveLPath(g, lp.parent) : lp.fixedPtr;
@@ -1058,7 +1217,7 @@ func genComposite(g *Gen, n *ast.Node, t *ast.Type) V {
         for (_, e := range n.list) {
             k := genAs(g, e.a, u.key);
             v := genAs(g, e.b, u.elem);
-            emit(g, "call void @oc_map_set(ptr " + slot + ", ptr " + spill(g, k) + ", ptr " + spill(g, v) + ", ptr " + desc(g, u.key) + ", ptr " + desc(g, u.elem) + ")");
+            emitMapSet(g, slot, spill(g, k), u.key, u.elem, v);
         }
         result := freshNoTemp(load(g, t, slot).r, t);
         result.tmp = temp;
@@ -1299,16 +1458,36 @@ func typeTest(g *Gen, d string, target0 *ast.Type) string {
 // unboxAs converts boxed data to the target type (after a successful test).
 func unboxAs(g *Gen, d string, data string, iv V, target *ast.Type) V {
     u := under(target);
-    if (isBoxed(target)) { return copyV(g, mkV(iv.r, target)); }
+    if (isBoxed(target)) {
+        if (g.c.IsMoveOnly(target)) {
+            if (iv.tmp > 0 && iv.tmp <= len(g.fn.temps)) {
+                tp := g.fn.temps[iv.tmp - 1];
+                zeroInto(g, iv.t, tp.slot);
+                clearTempEntry(g, tp);
+            }
+            return freshV(g, iv.r, target);
+        }
+        return copyV(g, mkV(iv.r, target));
+    }
     if (u.kind == ast.TK.Dyn && (u.isMixed || isBoxed(u.elem))) {
-        r := tmp(g); emit(g, r + " = call ptr @oc_box_elements(ptr " + d + ", ptr " + data + ")");
+        fn := g.c.IsMoveOnly(u.elem) ? "@oc_box_elements_move" : "@oc_box_elements";
+        r := tmp(g); emit(g, r + " = call ptr " + fn + "(ptr " + d + ", ptr " + data + ")");
         return freshV(g, r, target);
     }
     if (u.kind == ast.TK.Array && u.len < 0 && isBoxed(u.elem)) {
-        r := tmp(g); emit(g, r + " = call ptr @oc_box_elements_block(ptr " + d + ", ptr " + data + ")");
+        fn := g.c.IsMoveOnly(u.elem) ? "@oc_box_elements_block_move" : "@oc_box_elements_block";
+        r := tmp(g); emit(g, r + " = call ptr " + fn + "(ptr " + d + ", ptr " + data + ")");
         return freshV(g, r, target);
     }
     if (u.kind == ast.TK.Array && u.len < 0) {
+        if (g.c.IsMoveOnly(u.elem) && under(u.elem).kind != ast.TK.Array) {
+            if (iv.tmp > 0 && iv.tmp <= len(g.fn.temps)) {
+                tp := g.fn.temps[iv.tmp - 1];
+                zeroInto(g, iv.t, tp.slot);
+                clearTempEntry(g, tp);
+            }
+            return freshV(g, data, target);
+        }
         r := tmp(g);
         if (under(u.elem).kind == ast.TK.Array) emit(g, r + " = call ptr " + blockUnboxerFor(g, target) + "(ptr " + d + ", ptr " + data + ")");
         else emit(g, r + " = call ptr @oc_block_copy(ptr " + data + ", ptr " + desc(g, u.elem) + ")");
@@ -1318,7 +1497,7 @@ func unboxAs(g *Gen, d string, data string, iv V, target *ast.Type) V {
         // boxed buffers: a sized buffer's data is its storage; unsized holds a pointer
         return mkV(data, target);
     }
-    return copyV(g, load(g, target, data));
+    return extractSlotV(g, target, data);
 }
 
 func assertValue(g *Gen, n *ast.Node, iv V, target *ast.Type, convertNumeric bool) V {
@@ -1392,17 +1571,15 @@ func extractPayloadFromEnum(g *Gen, ev V, vidx int, t *ast.Type) V {
     fs := g.c.VariantFields(v);
     l := g.c.VariantLayout(under(et), vidx);
     base := gep(g, ev.r, g.c.EnumPayloadOffset(under(et)));
-    if (v.vkind == 3 || (v.vkind == 1 && len(fs) == 1)) return copyV(g, load(g, fs[0].ty, base));
+    if (v.vkind == 3 || (v.vkind == 1 && len(fs) == 1)) return extractSlotV(g, fs[0].ty, base);
     if (v.vkind == 2) {
-        p := alloca(g, t);
-        memcpy(g, p, base, sizeOf(g, t));
-        return copyV(g, mkV(p, t));
+        return extractSlotV(g, t, base);
     }
     rts := make([]*ast.Type);
     for (_, f := range fs) rts.append(f.ty);
     tt := tupleType(rts);
     out := alloca(g, tt);
-    for (i, f := range fs) store(g, f.ty, gep(g, out, tupleOffset(g, rts, i)), copyV(g, load(g, f.ty, gep(g, base, l.places[i].offset))));
+    for (i, f := range fs) store(g, f.ty, gep(g, out, tupleOffset(g, rts, i)), extractSlotV(g, f.ty, gep(g, base, l.places[i].offset)));
     return freshV(g, out, tt);
 }
 

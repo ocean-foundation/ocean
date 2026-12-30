@@ -117,12 +117,20 @@ func argCheckOne(c *Checker, a *ast.Node, ft *ast.Type, i int, isExtern bool, pr
             coerceWithMove(c, a, params[i], a, !borrowsSized);
             checkSizedBufArg(c, a, params[i], true);
             checkExternArg(c, a, params[i]);
-            if (call == c.deferredCall) checkDeferredStringView(c, a, true);
+            if (call == c.deferredCall) {
+                checkDeferredStringView(c, a, true);
+                if (borrowsSized && !nilT(a.ty) && c.IsMoveOnly(a.ty) && !isStableDeferredLvalue(c, a)) {
+                    err(c, a, "cannot defer a call borrowing a non-stable move-only sized buffer");
+                }
+            }
             return (!nilT(a.ty) && c.IsMoveOnly(a.ty) && borrowsSized) || borrowsMoveOnlyBuf(c, a, params[i]);
         } else {
             t := prechecked ? defaultType(c, a, a.ty) : valueExpr(c, a);
             checkCVariadic(c, a, t, false, false);
             ut := Underlying(UnwrapTransparent(c, t));
+            if (call == c.deferredCall && !nilT(t) && c.IsMoveOnly(t) && ut.kind == ast.TK.Buffer && (ut.len > 0 || ut.len == -1) && isAddressableStorage(c, a) && !isStableDeferredLvalue(c, a)) {
+                err(c, a, "cannot defer a call borrowing a non-stable move-only sized buffer");
+            }
             return (!nilT(t) && c.IsMoveOnly(t) && ut.kind == ast.TK.Buffer && (ut.len > 0 || ut.len == -1) && isAddressableStorage(c, a)) || borrowsMoveOnlyBuf(c, a, t);
         }
         return false;
@@ -143,7 +151,104 @@ func argCheckOne(c *Checker, a *ast.Node, ft *ast.Type, i int, isExtern bool, pr
     borrowsSizedBuf := !(ft.variadic && i >= len(params) - 1) && isSizedBufBorrowArg(c, a, pt);
     coerceWithMove(c, a, pt, a, !borrowsSizedBuf);
     if (!(ft.variadic && i >= len(params) - 1)) checkSizedBufArg(c, a, pt, false);
+    if (call == c.deferredCall && borrowsSizedBuf && !nilT(at) && c.IsMoveOnly(at) && !isStableDeferredLvalue(c, a)) {
+        err(c, a, "cannot defer a call borrowing a non-stable move-only sized buffer");
+    }
     return (!nilT(at) && c.IsMoveOnly(at) && borrowsSizedBuf) || borrowsMoveOnlyBuf(c, a, pt);
+}
+
+func isStableDeferredLvalue(c *Checker, n *ast.Node) bool {
+    if (nilN(n)) return false;
+    switch (n.kind) {
+    case ast.NK.Ident: return true;
+    case ast.NK.ExternRef: return n.sem == ast.Sem.ExternGlobal;
+    case ast.NK.Unary: return n.op == scanner.Kind.Star;
+    case ast.NK.Member:
+        if (n.sem == ast.Sem.PkgMember) return true;
+        if (!nilN(n.a) && !nilT(n.a.ty) && Underlying(paramBound(n.a.ty)).kind == ast.TK.Ptr) return true;
+        return isStableDeferredLvalue(c, n.a);
+    case ast.NK.Index:
+        if (!nilN(n.a) && !nilT(n.a.ty)) {
+            bt := n.a.ty;
+            u := Underlying(bt);
+            if (u.kind == ast.TK.Param) {
+                terms := expandedConcreteTerms(c, bt);
+                if (len(terms) == 0) return false;
+                allPtrOrView := true;
+                for (_, term := range terms) {
+                    tu := Underlying(term.ty);
+                    if (tu.kind == ast.TK.Dyn || tu.kind == ast.TK.Map || (tu.kind == ast.TK.Array && tu.len < 0)) return false;
+                    if (!(tu.kind == ast.TK.Ptr || (tu.kind == ast.TK.Buffer && tu.len <= 0))) allPtrOrView = false;
+                }
+                if (allPtrOrView) return true;
+            } else {
+                if (u.kind == ast.TK.Dyn || u.kind == ast.TK.Map || (u.kind == ast.TK.Array && u.len < 0)) return false;
+                if (u.kind == ast.TK.Ptr || (u.kind == ast.TK.Buffer && u.len <= 0)) return true;
+            }
+        }
+        return isStableDeferredLvalue(c, n.a);
+    case ast.NK.Cast:
+        if (!n.flag2) return false;
+        if (!nilN(n.a) && !nilT(n.a.ty) && isDirectFixedBuf(n.a.ty)) return isStableDeferredLvalue(c, n.a);
+        return true;
+    }
+    return false;
+}
+
+func moveTargetRootSym(c *Checker, n *ast.Node) *ast.Symbol {
+    cur := n;
+    for (!nilN(cur)) {
+        switch (cur.kind) {
+        case ast.NK.Ident:
+            return cur.sem == ast.Sem.LocalVar ? cur.sym : zero(*ast.Symbol);
+        case ast.NK.Member, ast.NK.Index:
+            if (!nilN(cur.a) && !nilT(cur.a.ty) && isPointerIndirection(cur.a.ty) && !borrowsFreeableOrMoveOnly(c, cur.a)) return zero(*ast.Symbol);
+            cur = cur.a;
+        case ast.NK.Cast:
+            cur = cur.a;
+        case ast.NK.Unary:
+            if (cur.op == scanner.Kind.Star) {
+                if (!nilN(cur.a) && !nilT(cur.a.ty) && isPointerIndirection(cur.a.ty) && !borrowsFreeableOrMoveOnly(c, cur.a)) return zero(*ast.Symbol);
+                cur = cur.a;
+            } else if (cur.op == scanner.Kind.Amp) cur = cur.a;
+            else return zero(*ast.Symbol);
+        case ast.NK.Comma:
+            if (len(cur.list) > 0) cur = cur.list[len(cur.list) - 1];
+            else return zero(*ast.Symbol);
+        default:
+            return zero(*ast.Symbol);
+        }
+    }
+    return zero(*ast.Symbol);
+}
+
+func exprMovesSym(n *ast.Node, s *ast.Symbol) bool {
+    if (nilN(n) || nilS(s)) return false;
+    if (n.kind == ast.NK.Ident && n.sym == s && n.moved) return true;
+    if (n.kind == ast.NK.Binary && (n.op == scanner.Kind.AndAnd || n.op == scanner.Kind.OrOr)) {
+        if (exprMovesSym(n.a, s)) return true;
+        if (n.op == scanner.Kind.AndAnd && isFalseLit(n.a)) return false;
+        if (n.op == scanner.Kind.OrOr && isTrueLit(n.a)) return false;
+        return exprMovesSym(n.b, s);
+    }
+    if (n.kind == ast.NK.Ternary) {
+        if (exprMovesSym(n.a, s)) return true;
+        if (isTrueLit(n.a)) return exprMovesSym(n.b, s);
+        if (isFalseLit(n.a)) return exprMovesSym(n.c, s);
+        return exprMovesSym(n.b, s) || exprMovesSym(n.c, s);
+    }
+    if (n.kind == ast.NK.MatchExpr) {
+        if (exprMovesSym(n.a, s)) return true;
+        for (_, arm := range n.list) {
+            if (arm.flag2) continue;
+            if (exprMovesSym(arm.b, s)) return true;
+        }
+        return false;
+    }
+    if (exprMovesSym(n.a, s) || exprMovesSym(n.b, s) || exprMovesSym(n.c, s) || exprMovesSym(n.d, s)) return true;
+    for (_, x := range n.list) { if (exprMovesSym(x, s)) return true; }
+    for (_, x := range n.list2) { if (exprMovesSym(x, s)) return true; }
+    return false;
 }
 
 func isSizedBufBorrowArg(c *Checker, a *ast.Node, pt *ast.Type) bool {
@@ -1263,6 +1368,14 @@ func assignExpr(c *Checker, n *ast.Node) *ast.Type {
                 err(c, n, "array addition requires matching arrays or a compatible element");
             }
             checkTargetNotMoved(c, target, beforeRhs);
+            if (c.IsMoveOnly(tt)) {
+                rs := moveTargetRootSym(c, target);
+                freedNow := false;
+                if (!nilS(rs) && !nilF(c.fn)) { fv, _ := c.fn.freed[rs.id]; freedNow = fv; }
+                if (!nilS(rs) && !freedNow && exprMovesSym(n.b, rs)) {
+                    err(c, target, "use of moved value '" + rs.name + "'");
+                }
+            }
             return tt;
         }
         beforeRhs := !nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool);
@@ -1286,6 +1399,14 @@ func assignExpr(c *Checker, n *ast.Node) *ast.Type {
             if (!(ur.kind == ast.TK.Dyn && isBorrowingBufConv(c, vt, ur.elem))) consumeMoveOnly(c, n.b);
         }
         checkTargetNotMoved(c, target, beforeRhs);
+        if (n.op == scanner.Kind.PlusEq && c.IsMoveOnly(tt)) {
+            rs := moveTargetRootSym(c, target);
+            freedNow := false;
+            if (!nilS(rs) && !nilF(c.fn)) { fv, _ := c.fn.freed[rs.id]; freedNow = fv; }
+            if (!nilS(rs) && !freedNow && exprMovesSym(n.b, rs)) {
+                err(c, target, "use of moved value '" + rs.name + "'");
+            }
+        }
         return tt;
     }
     checkWritable(c, target, "assignment requires a writable value");

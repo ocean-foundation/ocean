@@ -8,14 +8,14 @@ import "strings";
 
 // V is a generated value. Scalars are SSA operands; aggregates live in memory
 // and r is a pointer to their storage. fresh marks temporaries we own.
-struct V { r string; t *ast.Type; fresh bool; tmp int; borrowed bool; bufLen string; }
+struct V { r string; t *ast.Type; fresh bool; tmp int; borrowed bool; noFuture bool; bufLen string; }
 
 // Temp is an owned temporary awaiting a move; Local an owned variable slot.
-struct Temp { slot string; t *ast.Type; unwindSlot string; dead bool; scopeDepth int; }
+struct Temp { slot string; t *ast.Type; unwindSlot string; dead bool; noFuture bool; isArrPin bool; scopeDepth int; }
 // keep: in a function with defer, a local that deferred calls may still reach
 // (through its address, or as the operand of a deferred builtin), so it is
 // released in the epilogue instead of at the end of its block.
-struct Local { slot string; t *ast.Type; isBufList bool; isCellList bool; isEnvPin bool; isResultEsc bool; isResMark bool; keep bool; }
+struct Local { slot string; t *ast.Type; isBufList bool; isCellList bool; isEnvPin bool; isArrPin bool; isResultEsc bool; isResMark bool; noFuture bool; keep bool; }
 
 struct Inst {
     sym *ast.Symbol;       // function or method (nil for literals)
@@ -108,6 +108,7 @@ struct Fn {
     arrLenVar map[int]int;       // immutable local int sym id -> arr sym id when initialized from len(arr) / len(*arr)
     nonNegSafe map[int]bool;     // local int sym id proven 0 <= v < 2^62 (cannot be negative)
     posLenArr map[int]bool;      // arr sym id proven len(arr) > 0 in current branch
+    asyncInfo *AsyncInfo;        // non-nil while emitting an async func's @<fn>.poll body
 }
 
 struct Gen {
@@ -164,6 +165,13 @@ struct Gen {
     nextLocalSpec int;
     resMark string;
     curPkg *ast.Package;
+    asyncInfo map[string]*AsyncInfo;
+    asyncEmitted map[string]bool;
+    futureAdapters map[string]*FutureAdapter;
+    futureAdapterList []*FutureAdapter;
+    futureAdapterEmitted int;
+    hasFutureDrop bool;
+    futureDropEmitted bool;
 }
 
 struct Matcher { name string; term *ast.Type; tilde bool; pkg *ast.Package; }
@@ -461,7 +469,7 @@ func zeroLit(t *ast.Type) string {
 func owned(g *Gen, t *ast.Type) bool {
     u := under(t);
     k := u.kind;
-    if (k != ast.TK.Struct && k != ast.TK.Enum && k != ast.TK.Array && k != ast.TK.Tuple && k != ast.TK.Buffer) return k == ast.TK.Dyn || k == ast.TK.Map || k == ast.TK.String || k == ast.TK.Interface || k == ast.TK.Union || k == ast.TK.Func || k == ast.TK.Family;
+    if (k != ast.TK.Struct && k != ast.TK.Enum && k != ast.TK.Array && k != ast.TK.Tuple && k != ast.TK.Buffer) return k == ast.TK.Dyn || k == ast.TK.Map || k == ast.TK.String || k == ast.TK.Interface || k == ast.TK.Union || k == ast.TK.Func || k == ast.TK.Family || k == ast.TK.Future;
     key := check.TypeKey(u);
     v, ok := g.ownedMemo[key];
     if (ok) return v;
@@ -472,7 +480,7 @@ func owned(g *Gen, t *ast.Type) bool {
 }
 func owned1(g *Gen, u *ast.Type) bool {
     switch (u.kind) {
-    case ast.TK.Dyn, ast.TK.Map, ast.TK.String, ast.TK.Interface, ast.TK.Union, ast.TK.Func, ast.TK.Family: return true;
+    case ast.TK.Dyn, ast.TK.Map, ast.TK.String, ast.TK.Interface, ast.TK.Union, ast.TK.Func, ast.TK.Family, ast.TK.Future: return true;
     case ast.TK.Array: return u.len < 0 || owned(g, u.elem);
     case ast.TK.Buffer: return nilT(u.elem) || (u.len > 0 && owned(g, u.elem));
     case ast.TK.Struct:
@@ -834,26 +842,29 @@ func freshNoTemp(r string, t *ast.Type) V { v: V; v.r = r; v.t = t; v.fresh = tr
 
 // freshV creates a fresh owned value; owned temporaries are registered so they
 // are released at the end of the statement unless moved.
-func freshV(g *Gen, r string, t *ast.Type) V {
+func freshVMode(g *Gen, r string, t *ast.Type, noFuture bool) V {
     v := freshNoTemp(r, t);
+    v.noFuture = noFuture;
     if (nilT(t) || !owned(g, t) || !g.trackTemps) return v;
     slot := r;
     if (!isAgg(t)) {
         slot = tempSlot(g, t);
         storeRaw(g, t, slot, v);
     }
-    v.tmp = trackTemp(g, slot, t);
+    v.tmp = trackTempMode(g, slot, t, noFuture);
     return v;
 }
+func freshV(g *Gen, r string, t *ast.Type) V { return freshVMode(g, r, t, false); }
 
-func registerUnwindSlotRaw(g *Gen, slot string, t *ast.Type) string {
+func registerUnwindSlotRawMode(g *Gen, slot string, t *ast.Type, noFuture bool) string {
     if (!g.trackTemps || !owned(g, t) || g.fn.frame == "") return "";
     uSlot := "%loctab." + itoa(len(g.fn.allLocals));
-    l := new(Local); l.slot = "null"; l.t = t;
+    l := new(Local); l.slot = "null"; l.t = t; l.noFuture = noFuture;
     g.fn.allLocals.append(l);
     emit(g, "store ptr " + slot + ", ptr " + uSlot);
     return uSlot;
 }
+func registerUnwindSlotRaw(g *Gen, slot string, t *ast.Type) string { return registerUnwindSlotRawMode(g, slot, t, false); }
 
 func registerUnwindSlot(g *Gen, slot string, t *ast.Type) string {
     uSlot := registerUnwindSlotRaw(g, slot, t);
@@ -887,13 +898,29 @@ func dropActiveUnwinds(g *Gen) {
 
 // trackTemp registers storage whose contents remain owned until the next move
 // or drop. The unwind entry can be cleared independently of the value's bytes.
-func trackTemp(g *Gen, slot string, t *ast.Type) int {
+func trackTempMode(g *Gen, slot string, t *ast.Type, noFuture bool) int {
     if (!g.trackTemps || !owned(g, t)) return 0;
     tp := new(Temp);
-    tp.slot = slot; tp.t = t; tp.scopeDepth = len(g.fn.scopes);
-    tp.unwindSlot = registerUnwindSlotRaw(g, slot, t);
+    tp.slot = slot; tp.t = t; tp.noFuture = noFuture; tp.scopeDepth = len(g.fn.scopes);
+    tp.unwindSlot = registerUnwindSlotRawMode(g, slot, t, noFuture);
     g.fn.temps.append(tp);
     return len(g.fn.temps);
+}
+func trackTemp(g *Gen, slot string, t *ast.Type) int { return trackTempMode(g, slot, t, false); }
+
+func trackArrPinTemp(g *Gen, slot string) *Temp {
+    if (!g.trackTemps) return zero(*Temp);
+    tp := new(Temp);
+    tp.slot = slot; tp.isArrPin = true; tp.scopeDepth = len(g.fn.scopes);
+    if (g.fn.frame != "") {
+        uSlot := "%loctab." + itoa(len(g.fn.allLocals));
+        l := new(Local); l.slot = "null"; l.isArrPin = true;
+        g.fn.allLocals.append(l);
+        emit(g, "store ptr " + slot + ", ptr " + uSlot);
+        tp.unwindSlot = uSlot;
+    }
+    g.fn.temps.append(tp);
+    return tp;
 }
 
 // tempSlot is a zero-initialized (at function entry) slot for a temporary.
@@ -920,6 +947,10 @@ func clearTempEntry(g *Gen, tp *Temp) {
 
 func emitDrop(g *Gen, slot string, t *ast.Type) {
     u := under(t);
+    if (u.kind == ast.TK.Future) {
+        emitFutureDrop(g, slot);
+        return;
+    }
     if (u.kind == ast.TK.String) {
         emit(g, "call void @oc_str_free(ptr " + slot + ")");
         return;
@@ -934,13 +965,25 @@ func emitDrop(g *Gen, slot string, t *ast.Type) {
     emit(g, "call void @oc_drop(ptr " + slot + ", ptr " + desc(g, t) + ")");
 }
 
+func emitDropTemp(g *Gen, tp *Temp) {
+    if (tp.isArrPin) {
+        emit(g, "call void @oc_drop(ptr " + tp.slot + ", ptr @oc_type_arrpin)");
+        return;
+    }
+    if (tp.noFuture) {
+        emit(g, "call void @oc_drop(ptr " + tp.slot + ", ptr " + noFutureDesc(g, tp.t) + ")");
+        return;
+    }
+    emitDrop(g, tp.slot, tp.t);
+}
+
 // dropTemps releases live temporaries registered at index mark or later.
 func dropTemps(g *Gen, mark int, forget bool) {
     if (!g.fn.terminated) {
         for (i := len(g.fn.temps) - 1; i >= mark; i--) {
             tp := g.fn.temps[i];
             if (!tp.dead) {
-                emitDrop(g, tp.slot, tp.t);
+                emitDropTemp(g, tp);
                 clearTempEntry(g, tp);
             }
         }
@@ -954,7 +997,7 @@ func dropTempsTo(g *Gen, depth int) {
     for (i := len(g.fn.temps) - 1; i >= 0; i--) {
         tp := g.fn.temps[i];
         if (!tp.dead && tp.scopeDepth >= depth) {
-            emitDrop(g, tp.slot, tp.t);
+            emitDropTemp(g, tp);
             clearTempEntry(g, tp);
         }
     }
@@ -974,6 +1017,8 @@ func dropScope(g *Gen, i int) {
         if (g.fn.hasDefer && (sc[k].isCellList || sc[k].isBufList || sc[k].keep)) continue;
         if (sc[k].isBufList) emit(g, "call void @oc_buf_drop(ptr " + sc[k].slot + ")");
         else if (sc[k].isCellList) emit(g, "call void @oc_cell_drop(ptr " + sc[k].slot + ")");
+        else if (sc[k].isArrPin) emit(g, "call void @oc_drop(ptr " + sc[k].slot + ", ptr @oc_type_arrpin)");
+        else if (sc[k].noFuture) emit(g, "call void @oc_drop(ptr " + sc[k].slot + ", ptr " + noFutureDesc(g, sc[k].t) + ")");
         else emitDrop(g, sc[k].slot, sc[k].t);
     }
 }
@@ -1000,12 +1045,30 @@ func dropAllLocals(g *Gen) {
         else if (l.isBufList) emit(g, "call void @oc_buf_drop(ptr " + l.slot + ")");
         else if (l.isCellList) emit(g, "call void @oc_cell_drop(ptr " + l.slot + ")");
         else if (l.isEnvPin) emit(g, "call void @oc_drop(ptr " + l.slot + ", ptr @oc_type_envpin)");
+        else if (l.isArrPin) emit(g, "call void @oc_drop(ptr " + l.slot + ", ptr @oc_type_arrpin)");
+        else if (l.noFuture) emit(g, "call void @oc_drop(ptr " + l.slot + ", ptr " + noFutureDesc(g, l.t) + ")");
         else emitDrop(g, l.slot, l.t);
     }
 }
 func scopeBufList(g *Gen) string {
     idx := len(g.fn.scopeBufs) - 1;
     for (idx >= 0 && g.fn.scopeBufs[idx] == "*") idx--;
+    if (!nilA(g.fn.asyncInfo)) {
+        if (idx >= 0) {
+            if (sl, ok := g.fn.asyncInfo.slotByKey["async.buflist." + itoa(idx)]; ok) {
+                slot := g.fn.asyncInfo.slotPtrs[sl.off];
+                if (g.fn.scopeBufs[idx] == "") {
+                    g.fn.scopeBufs[idx] = slot;
+                    l := new(Local); l.slot = slot; l.isBufList = true;
+                    g.fn.scopes[idx].append(l);
+                }
+                return slot;
+            }
+        }
+        if (sl, ok := g.fn.asyncInfo.slotByKey["async.buflist"]; ok) {
+            return g.fn.asyncInfo.slotPtrs[sl.off];
+        }
+    }
     if (idx < 0) {
         if (g.fn.fnBufList == "") {
             slot := allocaBytes(g, g.c.PtrSize(), 8);
@@ -1076,6 +1139,14 @@ func isKeptInLoop(g *Gen, s *ast.Symbol) bool {
 
 func setBufLen(g *Gen, s *ast.Symbol, lenReg string) {
     if (nilS(s) || lenReg == "") return;
+    if (!nilA(g.fn.asyncInfo)) {
+        if (sl, ok := g.fn.asyncInfo.slotByKey["buflen." + itoa(s.id)]; ok) {
+            slot := g.fn.asyncInfo.slotPtrs[sl.off];
+            emit(g, "store i64 " + lenReg + ", ptr " + slot);
+            return;
+        }
+        return;
+    }
     slot, ok := g.fn.bufLens[s.id];
     if (!ok) {
         slot = alloca(g, check.TInt());
@@ -1086,8 +1157,27 @@ func setBufLen(g *Gen, s *ast.Symbol, lenReg string) {
     emit(g, "store " + (isVol(g, slot) ? "volatile " : "") + "i64 " + lenReg + ", ptr " + slot);
 }
 
+func hasBufLen(g *Gen, s *ast.Symbol) bool {
+    if (nilS(s)) return false;
+    if (!nilA(g.fn.asyncInfo)) {
+        _, ok := g.fn.asyncInfo.slotByKey["buflen." + itoa(s.id)];
+        return ok;
+    }
+    _, ok := g.fn.bufLens[s.id];
+    return ok;
+}
+
 func getBufLen(g *Gen, s *ast.Symbol) string {
     if (nilS(s)) return "";
+    if (!nilA(g.fn.asyncInfo)) {
+        if (sl, ok := g.fn.asyncInfo.slotByKey["buflen." + itoa(s.id)]; ok) {
+            slot := g.fn.asyncInfo.slotPtrs[sl.off];
+            r := tmp(g);
+            emit(g, r + " = load i64, ptr " + slot);
+            return r;
+        }
+        return "";
+    }
     slot, ok := g.fn.bufLens[s.id];
     if (!ok) return "";
     r := tmp(g);
@@ -1107,6 +1197,7 @@ func ownedLocal(g *Gen, s *ast.Symbol, t *ast.Type) string {
     p := localStorage(g, s, t);
     if (!s.captured && !isKeptInLoop(g, s)) {
         l := ownLocal(g, p, t);
+        if ((l -> int) != 0 && isAsyncNoFutureSym(g.fn.asyncInfo, s.id)) l.noFuture = true;
         _, addr := g.fn.addressed[s.id];
         _, root := g.fn.deferRoots[s.id];
         if ((l -> int) != 0 && g.fn.hasDefer && (addr || root)) l.keep = true;
@@ -1150,6 +1241,36 @@ func zeroV(g *Gen, t *ast.Type) V {
 }
 
 // copyV returns an independent copy of v (deep for owned contents).
+// copyReadOnlyV snapshots a container for a read-only indexed lookup before key/index
+// evaluation. For move-only containers, nested Future<T> pointers are preserved intact
+// for reads/comparisons, while the temporary is dropped with K_NOFUTDROP so Futures
+// are never double-released.
+func copyReadOnlyV(g *Gen, v V) V {
+    if (!g.c.IsMoveOnly(v.t)) return copyV(g, v);
+    t := v.t;
+    if (v.fresh || !owned(g, t)) return v;
+    u := under(t);
+    if (u.kind == ast.TK.Future) return v;
+    if (u.kind == ast.TK.Dyn) {
+        r := tmp(g);
+        emit(g, r + " = call ptr @oc_arr_copy(ptr " + v.r + ", ptr " + desc(g, u.elem) + ")");
+        return freshVMode(g, r, t, true);
+    }
+    if (u.kind == ast.TK.Map) {
+        r := tmp(g);
+        emit(g, r + " = call ptr @oc_map_copy(ptr " + v.r + ")");
+        return freshVMode(g, r, t, true);
+    }
+    if (u.kind == ast.TK.Array && u.len < 0) {
+        r := tmp(g);
+        emit(g, r + " = call ptr @oc_block_copy(ptr " + v.r + ", ptr " + desc(g, u.elem) + ")");
+        return freshVMode(g, r, t, true);
+    }
+    p := alloca(g, t);
+    emit(g, "call void @oc_copy(ptr " + p + ", ptr " + rtView(g, v.r, t) + ", ptr " + desc(g, t) + ")");
+    return freshVMode(g, p, t, true);
+}
+
 func copyV(g *Gen, v V) V {
     t := v.t;
     if (v.fresh || !owned(g, t)) {
@@ -1161,6 +1282,9 @@ func copyV(g *Gen, v V) V {
         return v;
     }
     u := under(t);
+    if (u.kind == ast.TK.Future) {
+        return v;
+    }
     if (u.kind == ast.TK.Dyn) {
         r := tmp(g);
         emit(g, r + " = call ptr @oc_arr_copy(ptr " + v.r + ", ptr " + desc(g, u.elem) + ")");

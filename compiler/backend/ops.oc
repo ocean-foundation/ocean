@@ -278,7 +278,7 @@ func genBinary(g *Gen, n *ast.Node, t *ast.Type) V {
     }
     a := genExpr(g, n.a);
     // keep the left value stable against side effects of the right operand
-    if ((isAgg(a.t) || owned(g, a.t)) && !a.fresh && !pureExpr(n.b)) a = copyV(g, a);
+    if ((isAgg(a.t) || owned(g, a.t)) && !a.fresh && !pureExpr(n.b)) a = copyReadOnlyV(g, a);
     b := genExpr(g, n.b);
     return binaryValues(g, n, op, a, b, t);
 }
@@ -465,6 +465,14 @@ func isByteCollection(g *Gen, u *ast.Type) bool {
     return eu.kind == ast.TK.Int && eu.bits == 8 && sizeOf(g, u.elem) == 1;
 }
 
+func anyView(g *Gen, v V) (string, string) {
+    u := under(v.t);
+    if (isBoxed(u)) return extract(g, v.r, 0), extract(g, v.r, 1);
+    if (u.kind == ast.TK.Null) return "null", "null";
+    if ((u.kind == ast.TK.Buffer && u.len <= 0) || (u.kind == ast.TK.Array && u.len < 0)) return desc(g, v.t), v.r;
+    return desc(g, v.t), spill(g, v);
+}
+
 func equality(g *Gen, n *ast.Node, a V, b V) string {
     ua := under(a.t); ub := under(b.t);
     // enum compared with a variant selector tests only the tag
@@ -495,11 +503,12 @@ func equality(g *Gen, n *ast.Node, a V, b V) string {
         if (uo.kind == ast.TK.Enum) { t := tagOf(g, o); r := tmp(g); emit(g, r + " = icmp eq i64 " + t + ", 0"); return r; }
         r := tmp(g); emit(g, r + " = icmp eq ptr " + o.r + ", null"); return r;
     }
-    // boxed interface, union, family, or bare buffer on either side: compare boxes
+    // boxed interface, union, family, or bare buffer on either side: compare views without owning boxes
     if (isBoxed(ua) || isBoxed(ub)) {
-        x := box(g, a); y := box(g, b);
+        ta, da := anyView(g, a);
+        tb, db := anyView(g, b);
         r := tmp(g);
-        emit(g, r + " = call i64 @oc_any_equal(ptr " + extract(g, x.r, 0) + ", ptr " + extract(g, x.r, 1) + ", ptr " + extract(g, y.r, 0) + ", ptr " + extract(g, y.r, 1) + ")");
+        emit(g, r + " = call i64 @oc_any_equal(ptr " + ta + ", ptr " + da + ", ptr " + tb + ", ptr " + db + ")");
         c := tmp(g); emit(g, c + " = icmp ne i64 " + r + ", 0");
         return c;
     }
@@ -586,7 +595,7 @@ func appendSideWiden(g *Gen, slot string, v V, isArray bool, elem *ast.Type, ele
     su := under(v.t);
     data := arrayDataPtr(g, v);
     n := collectionLen(g, v);
-    if (check.Identical(su.elem, elem) && nilT(elemWiden)) {
+    if (check.Identical(su.elem, elem) && nilT(elemWiden) && !g.c.IsMoveOnly(su.elem)) {
         cur := tmp(g); emit(g, cur + " = load ptr, ptr " + slot);
         l := tmp(g); emit(g, l + " = call i64 @oc_arr_len(ptr " + cur + ")");
         emit(g, "call void @oc_arr_insert_from(ptr " + slot + ", i64 " + l + ", ptr " + data + ", i64 " + n + ", ptr " + desc(g, elem) + ", i64 0)");
@@ -601,7 +610,8 @@ func appendSideWiden(g *Gen, slot string, v V, isArray bool, elem *ast.Type, ele
     c := tmp(g); emit(g, c + " = icmp slt i64 " + i + ", " + n);
     condBr(g, c, body, done);
     label(g, body);
-    rawEv := load(g, su.elem, gepDyn(g, data, i, sizeOf(g, su.elem)));
+    ep := gepDyn(g, data, i, sizeOf(g, su.elem));
+    rawEv := g.c.IsMoveOnly(su.elem) ? extractSlotV(g, su.elem, ep) : load(g, su.elem, ep);
     if (!nilT(elemWiden)) rawEv = conv(g, rawEv, elemWiden);
     ev := copyV(g, conv(g, rawEv, elem));
     dst := tmp(g);
@@ -618,6 +628,22 @@ func finishConcat(g *Gen, slot string, t *ast.Type) V {
     elem := u.elem;
     r := tmp(g); emit(g, r + " = load ptr, ptr " + slot);
     if (u.kind == ast.TK.Dyn) return freshV(g, r, t);
+    if (g.c.IsMoveOnly(elem)) {
+        dynV := freshV(g, r, check.DynOf(elem));
+        if (u.len >= 0) {
+            p := alloca(g, t);
+            zeroInto(g, t, p);
+            srcData := arrayDataPtr(g, dynV);
+            dstData := gep(g, p, g.c.ArrayDataOffset(elem));
+            es := sizeOf(g, elem);
+            for (i := 0; i < u.len; i++) {
+                ev := extractSlotV(g, elem, gep(g, srcData, i * es));
+                store(g, elem, gep(g, dstData, i * es), ev);
+            }
+            return freshV(g, p, t);
+        }
+        return convertBlock(g, dynV, t);
+    }
     freshV(g, r, check.DynOf(elem));
     blk := tmp(g);
     emit(g, blk + " = call ptr @oc_arr_to_block(ptr " + r + ", ptr " + desc(g, elem) + ")");

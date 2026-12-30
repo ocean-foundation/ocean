@@ -419,6 +419,16 @@ func resolveFuncSig(c *Checker, s *ast.Symbol) {
         if (len(s.ty.results) > 1) err(c, n, "async functions cannot have multiple return values yet");
         if (!nilN(ast.FindAttr(n, "test"))) err(c, n, "@test functions cannot be async yet");
         if (nilS(s.owner) && s.name == "main" && !nilPkg(s.pkg) && s.pkg.name == "main") err(c, n, "main cannot be async yet");
+        for (_, pt := range s.ty.params) {
+            if (typeMayBeMoveOnlySizedBuf(c, pt)) {
+                err(c, n, "async function cannot take a move-only sized buffer parameter");
+            }
+        }
+        if (!nilS(s.owner) && !s.recvPtr) {
+            if (typeMayBeMoveOnlySizedBuf(c, receiverType(c, s))) {
+                err(c, n, "async method cannot have a move-only sized buffer value receiver");
+            }
+        }
         out := len(s.ty.results) == 1 ? s.ty.results[0] : tVoid;
         s.ty = FuncOf(s.ty.params, []*ast.Type{futureTypeOf(c, out)}, s.ty.variadic);
     }
@@ -426,6 +436,28 @@ func resolveFuncSig(c *Checker, s *ast.Symbol) {
     for (i := 0; i < pushed; i++) pop(c);
     leave(c, sv);
     s.state = 2;
+}
+
+func typeMayBeMoveOnlySizedBuf(c *Checker, t *ast.Type) bool {
+    seen := make(map[string]bool);
+    return typeMayBeMoveOnlySizedBufWalk(c, t, &seen);
+}
+
+func typeMayBeMoveOnlySizedBufWalk(c *Checker, t *ast.Type, seen *map[string]bool) bool {
+    if (nilT(t)) return false;
+    // Defined buffer types (`type B buffer<Future<int>, 2>`) are passed by-value, not borrowed.
+    if (t.kind == ast.TK.Named) return false;
+    if (t.kind == ast.TK.Buffer && t.len > 0 && c.IsMoveOnly(t.elem)) return true;
+    k := TypeKey(t);
+    if (v, ok := (*seen)[k]; ok && v) return false;
+    (*seen)[k] = true;
+    if (t.kind == ast.TK.Param && !nilS(t.sym)) return typeMayBeMoveOnlySizedBufWalk(c, t.sym.constraint, seen);
+    if (t.kind == ast.TK.Union || t.kind == ast.TK.Interface) {
+        for (_, term := range t.terms) {
+            if (typeMayBeMoveOnlySizedBufWalk(c, term, seen)) return true;
+        }
+    }
+    return false;
 }
 
 // receiverType gives the type of a method receiver within its own declaration.
@@ -1052,8 +1084,129 @@ func instantiate(c *Checker, n *ast.Node, s *ast.Symbol, args []*ast.Type) *ast.
     }
     if (c.CheckLayoutSize(n, t)) return tInvalid;
     checkInstanceBitfields(c, n, t);
+    checkInstanceMapKeys(c, n, t);
     recordBodyInstType(c, t);
     return t;
+}
+
+func checkMapKeyNotMoveOnly(c *Checker, n *ast.Node, k *ast.Type) {
+    if (c.resolvingDecls) {
+        c.pendingDeclChecks.append(PendingDeclCheck{kind: 8, node: n, ty: k});
+        return;
+    }
+    checkMapKeyNotMoveOnlyNow(c, n, k);
+}
+
+func checkMapKeyNotMoveOnlyNow(c *Checker, n *ast.Node, k *ast.Type) {
+    if (c.IsMoveOnly(k)) err(c, n, "map key type cannot be move-only");
+}
+
+func checkInstanceMapKeys(c *Checker, n *ast.Node, t *ast.Type) {
+    if (c.resolvingDecls) {
+        c.pendingDeclChecks.append(PendingDeclCheck{kind: 9, node: n, ty: t});
+        return;
+    }
+    checkInstanceMapKeysNow(c, n, t);
+}
+
+func checkInstanceMapKeysNow(c *Checker, n *ast.Node, t *ast.Type) {
+    seen := make(map[string]bool);
+    symCount := make(map[int]int);
+    visits := 0;
+    budgetReported := false;
+    _ = checkInstanceMapKeysWalk(c, n, t, &seen, &symCount, &visits, &budgetReported, 0);
+}
+
+func checkInstanceMapKeysWalk(c *Checker, n *ast.Node, t *ast.Type, seen *map[string]bool, symCount *map[int]int, visits *int, budgetReported *bool, depth int) bool {
+    if (nilT(t) || t.kind == ast.TK.Invalid) return false;
+    if (*budgetReported) return false;
+    *visits = *visits + 1;
+    if (*visits > 4096) {
+        *budgetReported = true;
+        err(c, n, "generic type expansion exceeds compiler limits");
+        return false;
+    }
+    if (depth > 256) {
+        err(c, n, "generic type nesting too deep while validating map key types");
+        return false;
+    }
+    u := Underlying(t);
+    key := TypeKey(u);
+    if (v, ok := (*seen)[key]; ok && v) return false;
+    (*seen)[key] = true;
+    trunc := false;
+    switch (u.kind) {
+    case ast.TK.Map:
+        if (c.IsMoveOnly(u.key)) err(c, n, "map key type cannot be move-only");
+        if (checkInstanceMapKeysWalk(c, n, u.key, seen, symCount, visits, budgetReported, depth + 1)) trunc = true;
+        if (checkInstanceMapKeysWalk(c, n, u.elem, seen, symCount, visits, budgetReported, depth + 1)) trunc = true;
+    case ast.TK.Ptr, ast.TK.Dyn, ast.TK.Array, ast.TK.Buffer, ast.TK.Future:
+        if (checkInstanceMapKeysWalk(c, n, u.elem, seen, symCount, visits, budgetReported, depth + 1)) trunc = true;
+    case ast.TK.Struct:
+        for (_, a := range u.args) { if (checkInstanceMapKeysWalk(c, n, a, seen, symCount, visits, budgetReported, depth + 1)) trunc = true; }
+        if (checkInstanceTypeParamMapKeys(c, n, u, seen, symCount, visits, budgetReported, depth + 1)) trunc = true;
+        sid := !nilS(u.sym) ? u.sym.id : 0;
+        limit := !nilS(u.sym) && len(u.sym.typeParams) + 2 > 4 ? len(u.sym.typeParams) + 2 : 4;
+        if (sid != 0) {
+            cnt, _ := (*symCount)[sid];
+            if (cnt >= limit) { delete(*seen, key); return true; }
+            (*symCount)[sid] = cnt + 1;
+            defer func() { (*symCount)[sid] = (*symCount)[sid] - 1; }();
+        }
+        for (_, f := range c.FieldsOf(u)) { if (checkInstanceMapKeysWalk(c, n, f.ty, seen, symCount, visits, budgetReported, depth + 1)) trunc = true; }
+    case ast.TK.Enum:
+        for (_, a := range u.args) { if (checkInstanceMapKeysWalk(c, n, a, seen, symCount, visits, budgetReported, depth + 1)) trunc = true; }
+        if (checkInstanceTypeParamMapKeys(c, n, u, seen, symCount, visits, budgetReported, depth + 1)) trunc = true;
+        sid := !nilS(u.sym) ? u.sym.id : 0;
+        limit := !nilS(u.sym) && len(u.sym.typeParams) + 2 > 4 ? len(u.sym.typeParams) + 2 : 4;
+        if (sid != 0) {
+            cnt, _ := (*symCount)[sid];
+            if (cnt >= limit) { delete(*seen, key); return true; }
+            (*symCount)[sid] = cnt + 1;
+            defer func() { (*symCount)[sid] = (*symCount)[sid] - 1; }();
+        }
+        for (_, v := range c.VariantsOf(u)) {
+            if (checkInstanceMapKeysWalk(c, n, v.fixedType, seen, symCount, visits, budgetReported, depth + 1)) trunc = true;
+            for (_, f := range v.fields) { if (checkInstanceMapKeysWalk(c, n, f.ty, seen, symCount, visits, budgetReported, depth + 1)) trunc = true; }
+            for (_, pt := range v.types) { if (checkInstanceMapKeysWalk(c, n, pt, seen, symCount, visits, budgetReported, depth + 1)) trunc = true; }
+        }
+    case ast.TK.Func, ast.TK.Tuple:
+        for (_, p := range u.params) { if (checkInstanceMapKeysWalk(c, n, p, seen, symCount, visits, budgetReported, depth + 1)) trunc = true; }
+        for (_, r := range u.results) { if (checkInstanceMapKeysWalk(c, n, r, seen, symCount, visits, budgetReported, depth + 1)) trunc = true; }
+    case ast.TK.Union:
+        for (_, term := range u.terms) { if (checkInstanceMapKeysWalk(c, n, term, seen, symCount, visits, budgetReported, depth + 1)) trunc = true; }
+    case ast.TK.Interface:
+        for (_, a := range u.args) { if (checkInstanceMapKeysWalk(c, n, a, seen, symCount, visits, budgetReported, depth + 1)) trunc = true; }
+        if (checkInstanceTypeParamMapKeys(c, n, u, seen, symCount, visits, budgetReported, depth + 1)) trunc = true;
+        sid := !nilS(u.sym) ? u.sym.id : 0;
+        limit := !nilS(u.sym) && len(u.sym.typeParams) + 2 > 4 ? len(u.sym.typeParams) + 2 : 4;
+        if (sid != 0) {
+            cnt, _ := (*symCount)[sid];
+            if (cnt >= limit) { delete(*seen, key); return true; }
+            (*symCount)[sid] = cnt + 1;
+            defer func() { (*symCount)[sid] = (*symCount)[sid] - 1; }();
+        }
+        for (_, term := range u.terms) { if (checkInstanceMapKeysWalk(c, n, term, seen, symCount, visits, budgetReported, depth + 1)) trunc = true; }
+        for (_, m := range methodsOf(c, u)) {
+            if (checkInstanceMapKeysWalk(c, n, m.ty, seen, symCount, visits, budgetReported, depth + 1)) trunc = true;
+            for (_, tp := range m.typeParams) {
+                if (checkInstanceMapKeysWalk(c, n, tp.constraint, seen, symCount, visits, budgetReported, depth + 1)) trunc = true;
+                if (checkInstanceMapKeysWalk(c, n, tp.defaultType, seen, symCount, visits, budgetReported, depth + 1)) trunc = true;
+            }
+        }
+    }
+    if (trunc) delete(*seen, key);
+    return trunc;
+}
+
+func checkInstanceTypeParamMapKeys(c *Checker, n *ast.Node, u *ast.Type, seen *map[string]bool, symCount *map[int]int, visits *int, budgetReported *bool, depth int) bool {
+    if (nilS(u.sym) || len(u.sym.typeParams) == 0 || len(u.args) != len(u.sym.typeParams)) return false;
+    env := makeEnv(u.sym.typeParams, u.args);
+    trunc := false;
+    for (_, tp := range u.sym.typeParams) {
+        if (!nilT(tp.constraint) && checkInstanceMapKeysWalk(c, n, Subst(tp.constraint, env), seen, symCount, visits, budgetReported, depth)) trunc = true;
+    }
+    return trunc;
 }
 
 func symToType(c *Checker, n *ast.Node, s *ast.Symbol) *ast.Type {
@@ -1203,6 +1356,7 @@ func resolveTypeOrFamily(c *Checker, n *ast.Node) *ast.Type {
         v := resolveTypeOrUnion(c, n.b);
         c.inConstraint = prevCons;
         if (k.kind == ast.TK.Void || v.kind == ast.TK.Void) err(c, n, "void is not a map storage type");
+        checkMapKeyNotMoveOnly(c, n, k);
         if (hasInferredArray(k) || hasInferredArray(v)) { err(c, n, "Inferred array length requires a literal body"); return tInvalid; }
         return MapOf(k, v);
     case ast.NK.TFunc:

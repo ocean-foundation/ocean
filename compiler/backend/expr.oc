@@ -57,14 +57,26 @@ func numConv(g *Gen, val string, from *ast.Type, to *ast.Type) string {
     return val;
 }
 
-// box converts a concrete value to an interface pair (deep copy into a box).
+// box converts a concrete value to an interface pair (deep copy into a box, or move for move-only types).
 func box(g *Gen, v V) V {
     t := under(v.t);
     if (isBoxed(t)) return v;
     if (v.t.kind == ast.TK.Null) return mkV("zeroinitializer", check.TAny());
     d := desc(g, v.t);
-    p := spill(g, v);
     data := tmp(g);
+    if (g.c.IsMoveOnly(v.t)) {
+        if (t.kind == ast.TK.Array && t.len < 0) {
+            consume(g, v);
+            return pair(g, d, v.r, check.TAny());
+        }
+        if (t.kind == ast.TK.Buffer && t.len <= 0) {
+            return pair(g, d, v.r, check.TAny());
+        }
+        emitAlloc(g, data, sizeOf(g, v.t), alignOf(g, v.t));
+        store(g, v.t, data, v);
+        return pair(g, d, data, check.TAny());
+    }
+    p := spill(g, v);
     emit(g, data + " = call ptr @oc_box(ptr " + d + ", ptr " + p + ")");
     return pair(g, d, data, check.TAny());
 }
@@ -160,7 +172,8 @@ func convOpt(g *Gen, v V, dest0 *ast.Type, forceWrap bool) V {
                 ss := sizeOf(g, ut.elem);
                 ds := sizeOf(g, ud.elem);
                 for (i := 0; i < ud.len; i++) {
-                    ev := load(g, ut.elem, gep(g, srcData, i * ss));
+                    ep := gep(g, srcData, i * ss);
+                    ev := g.c.IsMoveOnly(ut.elem) ? extractSlotV(g, ut.elem, ep) : load(g, ut.elem, ep);
                     cv := copyV(g, conv(g, ev, ud.elem));
                     store(g, ud.elem, gep(g, dstData, i * ds), cv);
                 }
@@ -171,6 +184,18 @@ func convOpt(g *Gen, v V, dest0 *ast.Type, forceWrap bool) V {
             return freshV(g, p, dest);
         }
         if (ut.len >= 0 && ud.len < 0) {
+            if (g.c.IsMoveOnly(ud.elem)) {
+                blk := tmp(g);
+                emit(g, blk + " = call ptr @oc_block_new(i64 " + itoa(ut.len) + ", ptr " + desc(g, ud.elem) + ")");
+                srcData := gep(g, v.r, g.c.ArrayDataOffset(ut.elem));
+                dstData := gep(g, blk, g.c.ArrayDataOffset(ud.elem));
+                es := sizeOf(g, ud.elem);
+                for (i := 0; i < ut.len; i++) {
+                    ev := extractSlotV(g, ut.elem, gep(g, srcData, i * es));
+                    store(g, ud.elem, gep(g, dstData, i * es), ev);
+                }
+                return freshV(g, blk, dest);
+            }
             r := tmp(g);
             emit(g, r + " = call ptr @oc_block_copy(ptr " + rtView(g, v.r, v.t) + ", ptr " + desc(g, ud.elem) + ")");
             return freshV(g, r, dest);
@@ -191,6 +216,16 @@ func convOpt(g *Gen, v V, dest0 *ast.Type, forceWrap bool) V {
             }
             p := alloca(g, dest);
             zeroInto(g, dest, p);
+            if (g.c.IsMoveOnly(ud.elem)) {
+                srcData := gep(g, v.r, g.c.ArrayDataOffset(ut.elem));
+                dstData := gep(g, p, g.c.ArrayDataOffset(ud.elem));
+                es := sizeOf(g, ud.elem);
+                for (i := 0; i < ud.len; i++) {
+                    ev := extractSlotV(g, ut.elem, gep(g, srcData, i * es));
+                    store(g, ud.elem, gep(g, dstData, i * es), ev);
+                }
+                return freshV(g, p, dest);
+            }
             memcpy(g, gep(g, p, g.c.ArrayDataOffset(ud.elem)), gep(g, v.r, g.c.ArrayDataOffset(ut.elem)), req);
             if (owned(g, dest)) {
                 emit(g, "call void @oc_copy(ptr " + p + ", ptr " + p + ", ptr " + desc(g, dest) + ")");
@@ -238,9 +273,8 @@ func convOpt(g *Gen, v V, dest0 *ast.Type, forceWrap bool) V {
         }
         v.t = dest; return v;
     }
-    if (dest.kind == ast.TK.Future && v.t.kind != ast.TK.Future) {
-        fail(g, zero(*ast.Node), "concrete-to-Future conversion is not implemented yet");
-        return mkV("null", dest);
+    if (ud.kind == ast.TK.Future && ut.kind != ast.TK.Future) {
+        return boxConcreteFuture(g, v, dest);
     }
     v.t = dest;
     return v;
@@ -622,8 +656,19 @@ func funcValue(g *Gen, s *ast.Symbol, targs []*ast.Type, t *ast.Type) V {
 func genIdent(g *Gen, n *ast.Node, t *ast.Type) V {
     switch (n.sem) {
     case ast.Sem.LocalVar, ast.Sem.GlobalVar:
-        v := load(g, t, storageOf(g, n.sym, n));
+        slot := storageOf(g, n.sym, n);
+        v := load(g, t, slot);
         if (n.sem == ast.Sem.LocalVar) v.bufLen = getBufLen(g, n.sym);
+        if (n.moved && g.c.IsMoveOnly(t)) {
+            if (isAgg(t)) {
+                p := alloca(g, t);
+                memcpyPlain(g, p, slot, sizeOf(g, t));
+                zeroInto(g, t, slot);
+                return freshV(g, p, t);
+            }
+            zeroInto(g, t, slot);
+            return freshV(g, v.r, t);
+        }
         return v;
     case ast.Sem.FuncValue: return funcValue(g, n.sym, n.targs, t);
     case ast.Sem.BuiltinName:
@@ -1131,7 +1176,9 @@ func convertBlock(g *Gen, v V, dest *ast.Type) V {
         c := tmp(g); emit(g, c + " = icmp slt i64 " + i + ", " + n);
         condBr(g, c, body, done);
         label(g, body);
-        ev := copyV(g, conv(g, load(g, ut.elem, gepDyn(g, data, i, sizeOf(g, ut.elem))), ud.elem));
+        ep := gepDyn(g, data, i, sizeOf(g, ut.elem));
+        raw := g.c.IsMoveOnly(ut.elem) ? extractSlotV(g, ut.elem, ep) : load(g, ut.elem, ep);
+        ev := copyV(g, conv(g, raw, ud.elem));
         store(g, ud.elem, gepDyn(g, out, i, sizeOf(g, ud.elem)), ev);
         i2 := tmp(g); emit(g, i2 + " = add i64 " + i + ", 1");
         emit(g, "store i64 " + i2 + ", ptr " + idx);

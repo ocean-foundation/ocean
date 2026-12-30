@@ -38,7 +38,7 @@ struct OcType {
     int64_t nmethods; const OcMethod *methods;
     const OcType *under;
 };
-enum { K_INT = 1, K_FLOAT, K_BOOL, K_STRING, K_PTR, K_DYN, K_ARRAY, K_BUFFER, K_MAP, K_STRUCT, K_ENUM, K_IFACE, K_FUNC, K_BUFLIST, K_CELLLIST, K_ENVPIN, K_RESULTESC };
+enum { K_INT = 1, K_FLOAT, K_BOOL, K_STRING, K_PTR, K_DYN, K_ARRAY, K_BUFFER, K_MAP, K_STRUCT, K_ENUM, K_IFACE, K_FUNC, K_BUFLIST, K_CELLLIST, K_ENVPIN, K_RESULTESC, K_FUTURE, K_NOFUTDROP, K_ARRPIN };
 enum { F_SIGNED = 1, F_OWNED = 2, F_VARW = 4, F_MIXED = 8, F_NAMED = 16, F_UNION = 32, F_CFUNC = 64, F_BFLOAT = 128, F_ABI = 256 };
 
 typedef struct __attribute__((packed)) { uint64_t addr, meta; } OcStr;
@@ -1237,7 +1237,7 @@ uint64_t oc_hash(const void *p, const OcType *t) {
         for (int64_t i = 0; i < a->len; i++) h = mix(h * 31 + oc_hash(a->data + i * t->elem->size, t->elem));
         return h;
     }
-    case K_PTR: return mix(load_u(p, t->size));
+    case K_PTR: case K_FUTURE: return mix(load_u(p, t->size));
     case K_FUNC: { void *const *pair = p; uint64_t k[2] = { (uint64_t)(uintptr_t)pair[0], oc_env_id(pair[1]) }; return hash_bytes(k, sizeof k); }
     case K_ARRAY: {
         if (t->bits < 0) { p = *(void *const *)p; if (!p) return 11; }
@@ -1313,7 +1313,7 @@ int64_t oc_equal(const void *a, const void *b, const OcType *t) {
         return oc_load_float(t, a) == oc_load_float(t, b);
     case K_BOOL: return (*(const unsigned char *)a & 1) == (*(const unsigned char *)b & 1);
     case K_STRING: return oc_str_eq(a, b);
-    case K_PTR: return load_u(a, t->size) == load_u(b, t->size);
+    case K_PTR: case K_FUTURE: return load_u(a, t->size) == load_u(b, t->size);
     case K_FUNC: { void *const *x = a, *const *y = b; return x[0] == y[0] && oc_env_id(x[1]) == oc_env_id(y[1]); }
     case K_DYN: {
         const OcArr *x = *(OcArr *const *)a, *y = *(OcArr *const *)b;
@@ -1411,13 +1411,16 @@ struct OcMap {
 typedef struct { const OcMap *m; uint64_t ver; int64_t idx; } OcMapCache;
 static uint64_t oc_map_ver_gen;
 static __thread OcMapCache oc_map_tls;
-static void destroy_boxed(const OcType *t, void *data);
+static void destroy_boxed_mode(const OcType *t, void *data, int skip_future);
+static void arr_free_mode(OcArr **slot, const OcType *elem, int skip_future);
+static void arr_pin_drop(void **slot);
 /* Release everything owned by the value stored at slot (slot itself stays). */
-void oc_destroy(void *slot, const OcType *t) {
+static void destroy_val(void *slot, const OcType *t, int skip_future) {
     if (!t || !owned(t)) return;
     switch (t->kind) {
+    case K_NOFUTDROP: destroy_val(slot, t->elem, 1); break;
     case K_STRING: { OcStr s; memcpy(&s, slot, sizeof s); oc_str_free(&s); break; }
-    case K_DYN: { OcArr *a = *(OcArr **)slot; oc_arr_free(&a, t->elem); break; }
+    case K_DYN: { OcArr *a = *(OcArr **)slot; arr_free_mode(&a, t->elem, skip_future); break; }
     case K_MAP: {
         OcMap *m = *(OcMap **)slot;
         if (!m) break;
@@ -1434,8 +1437,8 @@ void oc_destroy(void *slot, const OcType *t) {
         }
         for (int64_t i = 0; i < m->cap; i++) {
             if (m->hashes[i] < 2) continue;
-            oc_destroy(m->keys + i * m->kt->size, m->kt);
-            oc_destroy(m->vals + i * m->vt->size, m->vt);
+            destroy_val(m->keys + i * m->kt->size, m->kt, skip_future);
+            destroy_val(m->vals + i * m->vt->size, m->vt, skip_future);
         }
         oc_free(m->ctrl); oc_free(m->hashes); oc_free(m->keys); oc_free(m->vals); oc_free(m);
         break;
@@ -1444,19 +1447,19 @@ void oc_destroy(void *slot, const OcType *t) {
         char *blk = t->bits < 0 ? *(char **)slot : slot;
         if (!blk) break;
         int64_t off = array_elems_offset(t->elem), n = block_count(blk, t->elem);
-        if (owned(t->elem)) for (int64_t i = 0; i < n; i++) oc_destroy(blk + off + i * t->elem->size, t->elem);
+        if (owned(t->elem)) for (int64_t i = 0; i < n; i++) destroy_val(blk + off + i * t->elem->size, t->elem, skip_future);
         if (t->bits < 0) oc_free(blk);
         break;
     }
     case K_BUFFER:
-        if (t->bits > 0) for (int64_t i = 0; i < t->bits; i++) oc_destroy((char *)slot + i * t->elem->size, t->elem);
+        if (t->bits > 0) for (int64_t i = 0; i < t->bits; i++) destroy_val((char *)slot + i * t->elem->size, t->elem, skip_future);
         break;
     case K_STRUCT:
         for (int64_t i = 0; i < t->nfields; i++) {
             const OcField *f = &t->fields[i];
             if (f->bits || !owned(f->type)) continue;
             OcAligned al; char *q = aligned_in(&al, (char *)slot + f->offset, f->type);
-            oc_destroy(q, f->type);
+            destroy_val(q, f->type, skip_future);
             aligned_out(&al, (char *)slot + f->offset, f->type, 1);
         }
         break;
@@ -1468,22 +1471,32 @@ void oc_destroy(void *slot, const OcType *t) {
             if (!owned(v->fields[i].type)) continue;
             char *fp = (char *)slot + t->payloadOffset + v->fields[i].offset;
             OcAligned al; char *q = aligned_in(&al, fp, v->fields[i].type);
-            oc_destroy(q, v->fields[i].type);
+            destroy_val(q, v->fields[i].type, skip_future);
             aligned_out(&al, fp, v->fields[i].type, 1);
         }
         break;
     }
-    case K_IFACE: { OcAny *x = slot; if (x->t) destroy_boxed(x->t, x->data); break; }
+    case K_IFACE: { OcAny *x = slot; if (x->t) destroy_boxed_mode(x->t, x->data, skip_future); break; }
     case K_BUFLIST: oc_buf_drop((void **)slot); break;
     case K_CELLLIST: oc_cell_drop((void **)slot); break;
     case K_ENVPIN: { void *env = *(void **)slot; if (env) { *(void **)slot = NULL; oc_env_unpin(env); } break; }
+    case K_ARRPIN: arr_pin_drop((void **)slot); break;
     case K_FUNC: oc_env_release(((void **)slot)[1]); break;
+    case K_FUTURE: {
+        if (!skip_future) {
+            typedef struct { uint8_t (*poll)(void *, void *, void *); void (*release)(void *); void *frame; } OcFuture;
+            OcFuture *f = *(OcFuture **)slot;
+            if (f) { *(OcFuture **)slot = NULL; f->release(f->frame); oc_free(f); }
+        }
+        break;
+    }
     }
 }
-static void destroy_boxed(const OcType *t, void *data) {
+void oc_destroy(void *slot, const OcType *t) { destroy_val(slot, t, 0); }
+static void destroy_boxed_mode(const OcType *t, void *data, int skip_future) {
     if (!data || (t->kind == K_BUFFER && t->bits <= 0)) return;
-    if (t->kind == K_ARRAY && t->bits < 0) { oc_destroy(&data, t); return; }
-    oc_destroy(data, t);
+    if (t->kind == K_ARRAY && t->bits < 0) { destroy_val(&data, t, skip_future); return; }
+    destroy_val(data, t, skip_future);
     oc_free(data);
 }
 /* Destroy then clear a slot (temporaries, reassignment, scope exit). */
@@ -1660,6 +1673,7 @@ const OcType oc_type_celllist = { K_CELLLIST, (int64_t)sizeof(void *), (int64_t)
 /* An unwind slot holding an environment pinned by a call in progress: a panic
  * that unwinds through the call unpins it. */
 const OcType oc_type_envpin = { K_ENVPIN, (int64_t)sizeof(void *), (int64_t)sizeof(void *), 0, F_OWNED, NULL, NULL, "<envpin>", 0, NULL, 0, NULL, 0, 0, NULL, NULL };
+const OcType oc_type_arrpin = { K_ARRPIN, (int64_t)sizeof(void *), (int64_t)sizeof(void *), 0, F_OWNED, NULL, NULL, "<arrpin>", 0, NULL, 0, NULL, 0, 0, NULL, NULL };
 /* A function-typed named result to copy (oc_func_escape) before the frame's
  * locals are released, when the frame recovers a panic and returns it. */
 const OcType oc_type_resultesc = { K_RESULTESC, (int64_t)(2 * sizeof(void *)), (int64_t)sizeof(void *), 0, 0, NULL, NULL, "<resultesc>", 0, NULL, 0, NULL, 0, 0, NULL, NULL };
@@ -1713,6 +1727,23 @@ void *oc_box(const OcType *t, const void *value) {
 void oc_unbox(void *dst, const OcType *t, const void *data) { oc_copy(dst, data, t); }
 
 /* ---------------- dynamic arrays ---------------- */
+typedef struct OcArrPin {
+    OcArr **snap;
+    const OcType *elem;
+    int detached;
+    struct OcArrPin *prev;
+} OcArrPin;
+static OcArrPin *oc_arr_pins;
+static _Atomic int oc_arr_pin_count;
+static _Atomic int oc_arr_pin_lock;
+
+static void arr_pin_lock(void) {
+    while (atomic_exchange_explicit(&oc_arr_pin_lock, 1, memory_order_acquire)) {}
+}
+static void arr_pin_unlock(void) {
+    atomic_store_explicit(&oc_arr_pin_lock, 0, memory_order_release);
+}
+
 static void reserve_aligned_mode(OcArr **slot, int64_t need, int64_t es, int64_t align, int zero_tail) {
     OcArr *a = *slot;
     int64_t a_al = (a && a->cap >= 0) ? (int64_t)(a->data - (char *)a) : 0;
@@ -1730,6 +1761,13 @@ static void reserve_aligned_mode(OcArr **slot, int64_t need, int64_t es, int64_t
     /* malloc/free only (no realloc): allocation tracking tools see every block. */
     OcArr *b = zero_tail ? arr_make_aligned(a->len, cap, es, al) : arr_make_raw_aligned(a->len, cap, es, al);
     if (a->len) memcpy(b->data, a->data, checked_mul(checked_i64_size(a->len), checked_i64_size(es)));
+    if (atomic_load_explicit(&oc_arr_pin_count, memory_order_acquire) > 0) {
+        arr_pin_lock();
+        for (OcArrPin *p = oc_arr_pins; p; p = p->prev) {
+            if (p->snap && *p->snap == a) *p->snap = b;
+        }
+        arr_pin_unlock();
+    }
     if (a->cap >= 0) oc_free(a);
     *slot = b;
 }
@@ -1875,9 +1913,90 @@ OcArr *oc_concat(const void *da, int64_t na, const void *db, int64_t nb, const O
     return a;
 }
 void oc_destroy(void *slot, const OcType *t);
-void oc_arr_free(OcArr **slot, const OcType *elem) {
+void *oc_arr_pin(OcArr **snap, const OcType *elem) {
+    if (!snap || !*snap) return NULL;
+    OcArrPin *p = xmalloc(sizeof(OcArrPin));
+    p->snap = snap;
+    p->elem = elem;
+    p->detached = 0;
+    arr_pin_lock();
+    p->prev = oc_arr_pins;
+    oc_arr_pins = p;
+    atomic_fetch_add_explicit(&oc_arr_pin_count, 1, memory_order_release);
+    arr_pin_unlock();
+    return p;
+}
+
+static void arr_pin_unlink_locked(OcArrPin *target) {
+    OcArrPin **pp = &oc_arr_pins;
+    while (*pp) {
+        if (*pp == target) {
+            *pp = target->prev;
+            atomic_fetch_sub_explicit(&oc_arr_pin_count, 1, memory_order_release);
+            return;
+        }
+        pp = &(*pp)->prev;
+    }
+}
+
+int64_t oc_arr_unpin(void **slot) {
+    if (!slot || !*slot) return 0;
+    OcArrPin *p = (OcArrPin *)*slot;
+    *slot = NULL;
+    arr_pin_lock();
+    arr_pin_unlink_locked(p);
+    OcArr *a = p->snap ? *p->snap : NULL;
+    int detached = p->detached;
+    if (a) {
+        /* This pin is restoring ownership of 'a' to the target slot; any remaining
+         * overlapping pins on 'a' are no longer detached. */
+        for (OcArrPin *q = oc_arr_pins; q; q = q->prev) {
+            if (q->snap && *q->snap == a) q->detached = 0;
+        }
+    }
+    arr_pin_unlock();
+    oc_free(p);
+    return detached;
+}
+
+static void arr_pin_drop(void **slot) {
+    if (!slot || !*slot) return;
+    OcArrPin *p = (OcArrPin *)*slot;
+    *slot = NULL;
+    arr_pin_lock();
+    arr_pin_unlink_locked(p);
+    OcArr *a = p->snap ? *p->snap : NULL;
+    const OcType *elem = p->elem;
+    int detached = p->detached;
+    if (detached && a) {
+        /* Keep 'a' alive if another overlapping pin still references it. */
+        for (OcArrPin *q = oc_arr_pins; q; q = q->prev) {
+            if (q->snap && *q->snap == a) { detached = 0; break; }
+        }
+    }
+    arr_pin_unlock();
+    oc_free(p);
+    if (detached && a) arr_free_mode(&a, elem, 0);
+}
+
+static void arr_free_mode(OcArr **slot, const OcType *elem, int skip_future) {
     OcArr *a = *slot;
     if (a && a->cap >= 0) {
+        if (!skip_future && atomic_load_explicit(&oc_arr_pin_count, memory_order_acquire) > 0) {
+            arr_pin_lock();
+            int pinned = 0;
+            for (OcArrPin *p = oc_arr_pins; p; p = p->prev) {
+                if (p->snap && *p->snap == a) {
+                    p->detached = 1;
+                    pinned = 1;
+                }
+            }
+            arr_pin_unlock();
+            if (pinned) {
+                *slot = NULL;
+                return;
+            }
+        }
         if (owned(elem)) {
             if (elem->kind == K_DYN && !owned(elem->elem)) {
                 OcArr **ps = (OcArr **)a->data;
@@ -1886,13 +2005,14 @@ void oc_arr_free(OcArr **slot, const OcType *elem) {
                     if (sub && sub->cap >= 0) oc_free(sub);
                 }
             } else {
-                for (int64_t i = 0; i < a->len; i++) oc_destroy(a->data + i * elem->size, elem);
+                for (int64_t i = 0; i < a->len; i++) destroy_val(a->data + i * elem->size, elem, skip_future);
             }
         }
         oc_free(a);
     }
     *slot = NULL;
 }
+void oc_arr_free(OcArr **slot, const OcType *elem) { arr_free_mode(slot, elem, 0); }
 __attribute__((always_inline)) void oc_arr_free_plain(OcArr *a) {
     if (a && a->cap >= 0) oc_free(a);
 }
@@ -2687,6 +2807,52 @@ void *oc_box_elements_block(const OcType *t, const void *data) {
     *(int64_t *)r = payload;
     if (n) memcpy(r + 8, a->data, (size_t)payload);
     if (a) oc_free(a); /* elements were moved into the block */
+    return r;
+}
+
+/* Move elements of a boxed move-only array into a dynamic array of boxes, zeroing source slots. */
+OcArr *oc_box_elements_move(const OcType *t, void *data) {
+    char *elems; int64_t n; const OcType *e = t->elem;
+    if (t->kind == K_DYN) { if (!data) return NULL; OcArr *a = *(OcArr **)data; n = alen(a); elems = a ? (char *)a->data : NULL; }
+    else if (t->kind == K_ARRAY) { if (!data) return NULL; n = block_count(data, e); elems = (char *)data + array_elems_offset(e); }
+    else return NULL;
+    if (!n) return NULL;
+    OcArr *r = arr_make(n, n, sizeof(OcAny));
+    OcAny *out = (OcAny *)r->data;
+    for (int64_t i = 0; i < n; i++) {
+        char *src = elems + i * e->size;
+        if (e->kind == K_IFACE) {
+            memcpy(&out[i], src, sizeof(OcAny));
+            memset(src, 0, sizeof(OcAny));
+        } else if (e->kind == K_ARRAY && e->bits < 0) {
+            out[i].t = e;
+            out[i].data = *(void **)src;
+            *(void **)src = NULL;
+        } else if (e->kind == K_BUFFER && e->bits <= 0) {
+            out[i].t = e;
+            out[i].data = *(void **)src;
+        } else {
+            void *box = oc_alloc_aligned(e->size ? e->size : 1, e->align);
+            if (e->size) {
+                memcpy(box, src, (size_t)e->size);
+                memset(src, 0, (size_t)e->size);
+            }
+            out[i].t = e;
+            out[i].data = box;
+        }
+    }
+    return r;
+}
+
+/* Move elements of a boxed move-only array into a runtime-sized block of boxes, zeroing source slots. */
+void *oc_box_elements_block_move(const OcType *t, void *data) {
+    OcArr *a = oc_box_elements_move(t, data);
+    int64_t n = alen(a);
+    int64_t payload = checked_i64_mul(n, (int64_t)sizeof(OcAny));
+    char *r = oc_alloc(checked_i64_add(8, payload));
+    *(int64_t *)r = payload;
+    if (n) memcpy(r + 8, a->data, (size_t)payload);
+    if (a) oc_free(a);
     return r;
 }
 
