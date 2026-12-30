@@ -5776,9 +5776,9 @@ executable. File paths are relative to the compiler's working directory.
 
 ## 15. Compilation targets and tools (informative)
 
-- `ocean build [--check|--emit-llvm|--static|-s] [-ldflags flags] [-clangflags flags] [-o out] [--header|-h out.h] [location]`,
+- `ocean build [--check|--emit-llvm|-c|--static|-s] [--target=triple] [-ldflags flags] [-clangflags flags] [-o out] [--header|-h out.h] [location]`,
   `ocean run [--static|-s] [-ldflags flags] [-clangflags flags] [location] [args…] [-- literal args]`,
-  `ocean check [--all-targets] [location]`, `ocean check --lsp`,
+  `ocean check [--target=triple|--all-targets] [location]`, `ocean check --lsp`,
   `ocean test [locations…] [--json] [--outfile|-o path] [--jsonfile path] [--include-passed|-v] [--timeout dur] [-t n] [--single-threaded] [--notty]`,
   `ocean cgen [options] header...` (§11.10),
   `ocean mod init [name]`, `ocean fetch [<url>[@version]]`,
@@ -5797,6 +5797,9 @@ executable. File paths are relative to the compiler's working directory.
   `-flto[=thin|full]`, `-ffp-contract=`, `-ffast-math`, `-f[no-]vectorize`,
   `-f[no-]slp-vectorize`, `-f[no-]unroll-loops`, `-f[no-]omit-frame-pointer`,
   `-f[no-]strict-aliasing`, `-f[no-]PIC`/`-f[no-]PIE`, and `-g[0-3]`).
+  `-c` compiles to an object file without running the final link (defaulting to
+  `<dir>.o` for a `main` package and `<package>.o` for a library; incompatible
+  with `run`, `--check`, `--emit-llvm`, and `--static`/`-s`).
 - `ocean build --header out.h` (also `-h out.h`, `--header=out.h`) also writes
   a C header declaring the `extern func`s (§11.9) of the program's
   non-standard packages, with `<stdint.h>` and `<stdbool.h>` types (and
@@ -5883,13 +5886,19 @@ executable. File paths are relative to the compiler's working directory.
 - `ocean migrate <version> [locations…]` migrates source files in place for
   breaking language changes introduced in `<version>` (when migrations are
   registered for that version).
-- By default, compilation targets the host platform. Setting both `OCOS` and
-  `OCARCH` selects an explicit target for `build` and `check`: Linux supports
-  `x86_64`, `aarch64`, and `riscv64`; macOS and Windows support `x86_64` and
-  `aarch64`; bare-metal `none` and `vexv5` support `armv7a` (`armv7a-none-eabihf`
-  with hard-float ABI and VFPv3/NEON for `none`, and `armv7a-none-eabi` with
-  Cortex-A9 `softfp` ABI and NEON/FP16 for `vexv5`); and `OCOS=js OCARCH=wasm`
-  targets `wasm32-unknown-unknown`. Executing code via `run` or `test` is
+- By default, compilation targets the host platform. `--target=<triple>` (also
+  `--target <triple>`; single-dash `-target` is not accepted) selects an
+  explicit target for `build` and `check` (incompatible with `--all-targets`):
+  `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+  `riscv64-unknown-linux-gnu`, `x86_64-apple-macosx11.0.0`,
+  `arm64-apple-macosx11.0.0`, `x86_64-w64-windows-gnu`,
+  `aarch64-w64-windows-gnu`, `armv7a-none-eabihf` (hard-float ABI and
+  VFPv3/NEON), `armv7a-none-eabi` (`armv7a-vexv5`, Cortex-A9 `softfp` ABI and
+  NEON/FP16), and `wasm32-unknown-unknown` (common LLVM/Clang spellings and
+  Ocean target names such as `aarch64-linux` or `armv7a-vexv5` are also
+  accepted). Setting `OCOS` and `OCARCH` remains supported as a fallback with a
+  deprecation warning and will be removed in v0.11; `--target=` takes
+  precedence when both are provided. Executing code via `run` or `test` is
   restricted to the host target.
 - `ocean target` manages cross-compilation toolchains (`--list`, `--sets`,
   `--force`, `--remove`, and target-set flags such as `--all`, `--native`,
@@ -5897,11 +5906,12 @@ executable. File paths are relative to the compiler's working directory.
   `--aarch64`, `--armv7a`, `--riscv64`).
   `OCEAN_TARGET_DIR` overrides the default per-user storage location, and
   `OCEAN_MACOS_SDK` selects an external macOS SDK.
-- Running `build --emit-llvm` with an explicit target (`OCOS` and `OCARCH` set)
-  emits only the program's LLVM IR, without needing a target runtime. Producing
-  or checking a full binary requires Clang, a compatible linker, and the target's
-  headers and libraries. `OCEAN_CLANG` overrides the Clang executable, and
-  `OCEAN_SYSROOT` specifies an optional native target sysroot.
+- Running `build --emit-llvm` with an explicit target (`--target=` or
+  `OCOS`/`OCARCH`) emits only the program's LLVM IR, without needing a target
+  runtime. Producing or checking a full binary requires Clang, a compatible
+  linker, and the target's headers and libraries. `OCEAN_CLANG` overrides the
+  Clang executable, and `OCEAN_SYSROOT` specifies an optional native target
+  sysroot.
 - Additional environment variables: `OCEAN_SRC` (standard library root),
   `OCEAN_MOD_CACHE`, `OCEAN_BUILD_CACHE` (path or `off`), `OCEAN_OPT` (Clang
   optimization level, default `1`), `PKG_CONFIG_LIBDIR` (for cross-target
