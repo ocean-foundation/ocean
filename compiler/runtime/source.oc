@@ -1764,7 +1764,7 @@ static void reserve_aligned_mode(OcArr **slot, int64_t need, int64_t es, int64_t
     if (atomic_load_explicit(&oc_arr_pin_count, memory_order_acquire) > 0) {
         arr_pin_lock();
         for (OcArrPin *p = oc_arr_pins; p; p = p->prev) {
-            if (!p->detached && p->snap && *p->snap == a) *p->snap = b;
+            if (p->snap && *p->snap == a) *p->snap = b;
         }
         arr_pin_unlock();
     }
@@ -1945,7 +1945,15 @@ int64_t oc_arr_unpin(void **slot) {
     *slot = NULL;
     arr_pin_lock();
     arr_pin_unlink_locked(p);
+    OcArr *a = p->snap ? *p->snap : NULL;
     int detached = p->detached;
+    if (a) {
+        /* This pin is restoring ownership of 'a' to the target slot; any remaining
+         * overlapping pins on 'a' are no longer detached. */
+        for (OcArrPin *q = oc_arr_pins; q; q = q->prev) {
+            if (q->snap && *q->snap == a) q->detached = 0;
+        }
+    }
     arr_pin_unlock();
     oc_free(p);
     return detached;
@@ -1960,6 +1968,12 @@ static void arr_pin_drop(void **slot) {
     OcArr *a = p->snap ? *p->snap : NULL;
     const OcType *elem = p->elem;
     int detached = p->detached;
+    if (detached && a) {
+        /* Keep 'a' alive if another overlapping pin still references it. */
+        for (OcArrPin *q = oc_arr_pins; q; q = q->prev) {
+            if (q->snap && *q->snap == a) { detached = 0; break; }
+        }
+    }
     arr_pin_unlock();
     oc_free(p);
     if (detached && a) arr_free_mode(&a, elem, 0);
@@ -1970,15 +1984,18 @@ static void arr_free_mode(OcArr **slot, const OcType *elem, int skip_future) {
     if (a && a->cap >= 0) {
         if (!skip_future && atomic_load_explicit(&oc_arr_pin_count, memory_order_acquire) > 0) {
             arr_pin_lock();
+            int pinned = 0;
             for (OcArrPin *p = oc_arr_pins; p; p = p->prev) {
-                if (!p->detached && p->snap && *p->snap == a) {
+                if (p->snap && *p->snap == a) {
                     p->detached = 1;
-                    arr_pin_unlock();
-                    *slot = NULL;
-                    return;
+                    pinned = 1;
                 }
             }
             arr_pin_unlock();
+            if (pinned) {
+                *slot = NULL;
+                return;
+            }
         }
         if (owned(elem)) {
             if (elem->kind == K_DYN && !owned(elem->elem)) {
