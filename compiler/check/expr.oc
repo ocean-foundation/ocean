@@ -35,6 +35,10 @@ func checkValue(c *Checker, n *ast.Node) bool {
         err(c, n, "bound method values are not supported");
     } else if (n.kind == ast.NK.Member && n.sem == ast.Sem.CallEnumExtract) {
         err(c, n, "enum variant extraction must be called: use ." + n.name + "()");
+    } else if (n.kind == ast.NK.Member && n.sem == ast.Sem.CallAwait) {
+        err(c, n, "await must be called as .await()");
+    } else if (n.kind == ast.NK.Member && n.sem == ast.Sem.CallFuturePoll) {
+        err(c, n, "bound method values are not supported");
     } else if ((n.kind == ast.NK.Member || n.kind == ast.NK.Ident || n.kind == ast.NK.DotVariant) && n.sem == ast.Sem.EnumSelector) {
         err(c, n, enumSelectorErr(c, n));
     } else if (n.sem == ast.Sem.TypeName && (n.kind == ast.NK.Ident || n.kind == ast.NK.Member || n.kind == ast.NK.Inst)) {
@@ -208,11 +212,15 @@ func pow2(k int) float {
 
 // markCapture records closure capture of a local variable from an outer function.
 func markCapture(c *Checker, s *ast.Symbol) {
-    if (nilF(c.fn) || s.global || s.kind != ast.SK.Var) return;
+    if (nilF(c.fn) || c.fn.isGlobalInit || s.global || s.kind != ast.SK.Var) return;
     if (s.depth >= c.fn.level) return;
     u := Underlying(s.ty);
     if (u.kind == ast.TK.Buffer && u.len == -1) {
         err(c, c.fn.node, "cannot capture a runtime-sized buffer; capture an unsized view instead");
+        return;
+    }
+    if (c.IsMoveOnly(s.ty)) {
+        err(c, c.fn.node, "cannot capture move-only variable '" + s.name + "' in a function literal");
         return;
     }
     s.captured = true;
@@ -252,7 +260,7 @@ func identExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         markCapture(c, s);
         if (!nilF(c.fn) && !c.assignTarget) {
             freed, _ := c.fn.freed[s.id];
-            if (freed) err(c, n, "dynamic array has been freed; re-create it before use");
+            if (freed && !c.fn.suppressFreedErrs) err(c, n, freedErrMsg(c, s));
         }
         return s.ty;
     case ast.SK.Func:
@@ -264,12 +272,13 @@ func identExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
             if (allParamsDefaulted(s.typeParams)) {
                 args, ok := completeTypeArgs(c, n, s.typeParams, make([]*ast.Type));
                 if (!ok || !checkTypeArgConstraints(c, n, s.typeParams, args)) return tInvalid;
+                env := makeEnv(s.typeParams, args);
+                if (!checkMoveOnlyTypeArgs(c, n, s.typeParams, args, env)) return tInvalid;
                 for (_, a := range args) {
                     c.CheckLayoutSize(n, a);
                     checkInstanceBitfields(c, n, a);
                 }
                 n.targs = args;
-                env := makeEnv(s.typeParams, args);
                 recordGenericInst(c, n, s, env);
                 ft := Subst(s.ty, env);
                 if (c.CheckLayoutSize(n, ft)) return tInvalid;
@@ -453,12 +462,13 @@ func memberExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
                     if (allParamsDefaulted(s.typeParams)) {
                         args, ok := completeTypeArgs(c, n, s.typeParams, make([]*ast.Type));
                         if (!ok || !checkTypeArgConstraints(c, n, s.typeParams, args)) return tInvalid;
+                        env := makeEnv(s.typeParams, args);
+                        if (!checkMoveOnlyTypeArgs(c, n, s.typeParams, args, env)) return tInvalid;
                         for (_, a := range args) {
                             c.CheckLayoutSize(n, a);
                             checkInstanceBitfields(c, n, a);
                         }
                         n.targs = args;
-                        env := makeEnv(s.typeParams, args);
                         recordGenericInst(c, n, s, env);
                         ft := Subst(s.ty, env);
                         if (c.CheckLayoutSize(n, ft)) return tInvalid;
@@ -520,6 +530,34 @@ func memberExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     if (base.kind == ast.TK.Null) { err(c, n, "null needs a typed pointer before member access"); return tInvalid; }
     b := Underlying(base);
     // builtin collection fields
+    if (b.kind == ast.TK.Future) {
+        if (n.name == "await") {
+            if (Underlying(paramBound(n.a.ty)).kind == ast.TK.Ptr) {
+                err(c, n.a, "cannot move out of dereferenced pointer");
+                return tInvalid;
+            }
+            n.sem = ast.Sem.CallAwait;
+            n.tyAlt = b.elem;
+            return tVoid;
+        }
+        if (n.name == "poll") {
+            isPtrRecv := Underlying(paramBound(n.a.ty)).kind == ast.TK.Ptr;
+            if ((isPtrRecv && IsReadOnly(memberPtr(n.a.ty))) || (!isPtrRecv && constPath(n.a))) {
+                err(c, n, "cannot poll read-only or const Future");
+                return tInvalid;
+            }
+            pollSym := new(ast.Symbol);
+            pollSym.name = "poll";
+            pollSym.recvPtr = true;
+            receiverOK(c, n.a, pollSym);
+            if (nilS(c.contextSym)) { err(c, n, "Context type is unavailable"); return tInvalid; }
+            resolveSymType(c, c.contextSym);
+            n.sem = ast.Sem.CallFuturePoll;
+            return FuncOf([]*ast.Type{PtrTo(c.contextSym.self)}, []*ast.Type{pollTypeOf(c, b.elem)}, false);
+        }
+        err(c, n, "Future has no member '" + n.name + "'");
+        return tInvalid;
+    }
     if (b.kind == ast.TK.Dyn || b.kind == ast.TK.String) {
         if (n.name == "length" || (n.name == "capacity") || n.name == "size") {
             n.sem = n.name == "length" ? ast.Sem.ArrayLength : (n.name == "capacity" ? ast.Sem.ArrayCapacity : ast.Sem.ArraySize);
@@ -618,6 +656,32 @@ func memberExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     }
     if (base.kind == ast.TK.Param) {
         cons := unwrapParamConstraint(base);
+        if (!nilT(cons) && cons.kind == ast.TK.Future) {
+            if (n.name == "await") {
+                if (Underlying(paramBound(n.a.ty)).kind == ast.TK.Ptr) {
+                    err(c, n.a, "cannot move out of dereferenced pointer");
+                    return tInvalid;
+                }
+                n.sem = ast.Sem.CallAwait;
+                n.tyAlt = cons.elem;
+                return tVoid;
+            }
+            if (n.name == "poll") {
+                isPtrRecv := Underlying(paramBound(n.a.ty)).kind == ast.TK.Ptr;
+                if ((isPtrRecv && IsReadOnly(memberPtr(n.a.ty))) || (!isPtrRecv && constPath(n.a))) {
+                    err(c, n, "cannot poll read-only or const Future");
+                    return tInvalid;
+                }
+                pollSym := new(ast.Symbol);
+                pollSym.name = "poll";
+                pollSym.recvPtr = true;
+                receiverOK(c, n.a, pollSym);
+                if (nilS(c.contextSym)) { err(c, n, "Context type is unavailable"); return tInvalid; }
+                resolveSymType(c, c.contextSym);
+                n.sem = ast.Sem.CallFuturePoll;
+                return FuncOf([]*ast.Type{PtrTo(c.contextSym.self)}, []*ast.Type{pollTypeOf(c, cons.elem)}, false);
+            }
+        }
         if (!nilT(cons) && cons.kind == ast.TK.Interface) {
             for (_, m := range methodsOf(c, cons)) {
                 if (m.name == n.name) {
@@ -629,6 +693,17 @@ func memberExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         if (!nilT(cons) && (cons.kind == ast.TK.Struct || cons.kind == ast.TK.Family)) {
             err(c, n, "narrow a generic family to concrete type arguments before member access");
             return tInvalid;
+        }
+    }
+    if (n.name == "await") {
+        if (out, ok := c.FutureOutputType(paramBound(n.a.ty)); ok) {
+            if (Underlying(paramBound(n.a.ty)).kind == ast.TK.Ptr && c.IsMoveOnly(base)) {
+                err(c, n.a, "cannot move out of dereferenced pointer");
+                return tInvalid;
+            }
+            n.sem = ast.Sem.CallAwait;
+            n.tyAlt = out;
+            return tVoid;
         }
     }
     if (base.kind == ast.TK.Enum) {
@@ -923,11 +998,12 @@ func binaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     if (op == scanner.Kind.AndAnd || op == scanner.Kind.OrOr) {
         a := valueExpr(c, n.a);
         before := !nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool);
+        beforeSeq := !nilF(c.fn) ? copyMoveSeq(c.fn.moveSeq) : make(map[int]int);
         b := valueExpr(c, n.b);
         if (!nilF(c.fn)) {
             alwaysRuns := (op == scanner.Kind.AndAnd && isTrueLit(n.a)) || (op == scanner.Kind.OrOr && isFalseLit(n.a));
             neverRuns := (op == scanner.Kind.AndAnd && isFalseLit(n.a)) || (op == scanner.Kind.OrOr && isTrueLit(n.a));
-            if (neverRuns) c.fn.freed = before;
+            if (neverRuns) { c.fn.freed = before; c.fn.moveSeq = beforeSeq; }
             else if (!alwaysRuns) mergeFreed(&c.fn.freed, before);
         }
         if ((Underlying(a).kind != ast.TK.Bool && a.kind != ast.TK.Invalid) || (Underlying(b).kind != ast.TK.Bool && b.kind != ast.TK.Invalid)) { err(c, n, "invalid operands"); return tInvalid; }
@@ -935,6 +1011,8 @@ func binaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         return a;
     }
     // an untyped {...} operand takes the other operand's type (p == {1, 2})
+    beforeBinary := !nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool);
+    beforeBinarySeq := !nilF(c.fn) ? copyMoveSeq(c.fn.moveSeq) : make(map[int]int);
     ta := zero(*ast.Type); tb := zero(*ast.Type);
     if (isCompare(op) && isDefaultDeferring(c, n.a) && !isDefaultDeferring(c, n.b)) {
         tb = expr(c, n.b, zero(*ast.Type));
@@ -1035,6 +1113,7 @@ func binaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
                             rightFreed = copyFreed(c.fn.freed);
                             c.fn.freed = copyFreed(snap.freed);
                         }
+                        for (mi := snap.movedLogLen; mi < snap2.movedLogLen; mi++) c.movedLog[mi].moved = false;
                         resetProbeState(cand);
                         ta1, ok1 := probeArrayAddOperand(c, tb0, cand);
                         if (ok1) {
@@ -1084,6 +1163,7 @@ func binaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
                     rightFreed = copyFreed(c.fn.freed);
                     c.fn.freed = copyFreed(snap.freed);
                 }
+                for (mi := snap.movedLogLen; mi < snap2.movedLogLen; mi++) c.movedLog[mi].moved = false;
                 resetProbeState(cand);
                 ta1, ok1 := probeArrayAddOperand(c, tb0, cand);
                 if (ok1) {
@@ -1139,7 +1219,55 @@ func binaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         } else { ta = defaultType(c, n.a, ta); tb = defaultType(c, n.b, tb); }
     } else if (isUntyped(ta)) ta = unifyLiteral(c, n.a, tb);
     else if (isUntyped(tb)) tb = unifyLiteral(c, n.b, ta);
-    return binaryTypes(c, n, op, ta, tb);
+    rt := binaryTypes(c, n, op, ta, tb);
+    if ((op == scanner.Kind.Plus || op == scanner.Kind.Minus) && rt.kind != ast.TK.Invalid) {
+        ur := Underlying(paramBound(rt));
+        ua := Underlying(paramBound(ta));
+        if (op == scanner.Kind.Plus && (c.IsMoveOnly(ta) || c.IsMoveOnly(tb) || ((ur.kind == ast.TK.Dyn || ur.kind == ast.TK.Array) && borrowsMoveOnlyBuf(c, n.a, ur.elem)))) {
+            consumeBinaryAdd(c, n, ta, tb, rt, beforeBinary, beforeBinarySeq);
+        } else if ((ua.kind == ast.TK.Ptr || ua.kind == ast.TK.Buffer) && borrowsMoveOnlyBuf(c, n.a, ta) && !nilF(c.fn)) {
+            c.fn.freed = copyFreed(beforeBinary);
+            c.fn.moveSeq = copyMoveSeq(beforeBinarySeq);
+            savedSup := c.fn.suppressFreedErrs;
+            c.fn.suppressFreedErrs = true;
+            checkFreedInExpr(c, n.a, beforeBinary);
+            afterA := copyFreed(c.fn.freed);
+            afterASeq := copyMoveSeq(c.fn.moveSeq);
+            checkFreedInExpr(c, n.b, afterA);
+            c.fn.suppressFreedErrs = savedSup;
+            checkTargetNotMovedWithSeq(c, n.a, afterA, afterASeq);
+        }
+    }
+    return rt;
+}
+
+func consumeBinaryAdd(c *Checker, n *ast.Node, ta *ast.Type, tb *ast.Type, rt *ast.Type, before map[int]bool, beforeSeq map[int]int) {
+    ur := Underlying(paramBound(rt));
+    borrowA := (ur.kind == ast.TK.Dyn || ur.kind == ast.TK.Array) && isBorrowingBufConv(c, ta, ur.elem);
+    borrowB := (ur.kind == ast.TK.Dyn || ur.kind == ast.TK.Array) && isBorrowingBufConv(c, tb, ur.elem);
+    if (nilF(c.fn)) {
+        if (!borrowA) consumeMoveOnly(c, n.a);
+        if (!borrowB) consumeMoveOnly(c, n.b);
+        return;
+    }
+    c.fn.freed = copyFreed(before);
+    c.fn.moveSeq = copyMoveSeq(beforeSeq);
+    savedSup := c.fn.suppressFreedErrs;
+    c.fn.suppressFreedErrs = true;
+    checkFreedInExpr(c, n.a, before);
+    c.fn.suppressFreedErrs = savedSup;
+    afterA := copyFreed(c.fn.freed);
+    afterASeq := copyMoveSeq(c.fn.moveSeq);
+    if (!borrowA) consumeMoveOnly(c, n.a);
+    if (!borrowA && c.IsMoveOnly(ta)) {
+        checkFreedInExpr(c, n.b, afterA);
+    } else {
+        c.fn.suppressFreedErrs = true;
+        checkFreedInExpr(c, n.b, afterA);
+        c.fn.suppressFreedErrs = savedSup;
+    }
+    if ((borrowA && c.IsMoveOnly(ta)) || ((ur.kind == ast.TK.Dyn || ur.kind == ast.TK.Array) && borrowsMoveOnlyBuf(c, n.a, ur.elem))) checkTargetNotMovedWithSeq(c, n.a, afterA, afterASeq);
+    if (!borrowB) consumeMoveOnly(c, n.b);
 }
 
 // complexCallNode reports a complex(re, im) call (of the builtin complex).
@@ -1157,7 +1285,10 @@ struct ProbeSnap {
     live bool;
     depKeys map[string]bool;
     freed map[int]bool;
+    moveSeq map[int]int;
     fnSymsLen []int;
+    probeDepth int;
+    movedLogLen int;
 }
 
 func beginProbe(c *Checker) ProbeSnap {
@@ -1169,11 +1300,17 @@ func beginProbe(c *Checker) ProbeSnap {
     s.live = c.diags.live;
     s.depKeys = make(map[string]bool);
     for (k, v := range c.depWarned) { if (v) s.depKeys[k] = true; }
-    if (!nilF(c.fn)) s.freed = copyFreed(c.fn.freed);
+    if (!nilF(c.fn)) {
+        s.freed = copyFreed(c.fn.freed);
+        s.moveSeq = copyMoveSeq(c.fn.moveSeq);
+    }
     s.fnSymsLen = make([]int);
     for (f := c.fn; !nilF(f); f = f.outer) {
         s.fnSymsLen.append(!nilN(f.node) ? len(f.node.syms) : 0);
     }
+    s.probeDepth = c.probeDepth;
+    s.movedLogLen = len(c.movedLog);
+    c.probeDepth++;
     c.diags.live = false;
     return s;
 }
@@ -1181,6 +1318,8 @@ func beginProbe(c *Checker) ProbeSnap {
 func commitProbe(c *Checker, s ProbeSnap) {
     c.diags.live = s.live;
     c.diags.FlushFrom(s.diagItems);
+    c.probeDepth = s.probeDepth;
+    if (c.probeDepth == 0) c.movedLog = make([]*ast.Node);
 }
 
 func resetProbeState(n *ast.Node) {
@@ -1211,12 +1350,18 @@ func rollbackProbe(c *Checker, s ProbeSnap, n1 *ast.Node, n2 *ast.Node) {
         _, had := s.depKeys[k];
         if (!had) delete(c.depWarned, k);
     }
-    if (!nilF(c.fn)) c.fn.freed = s.freed;
+    if (!nilF(c.fn)) {
+        c.fn.freed = s.freed;
+        c.fn.moveSeq = s.moveSeq;
+    }
     fi := 0;
     for (f := c.fn; !nilF(f) && fi < len(s.fnSymsLen); f = f.outer) {
         if (!nilN(f.node) && len(f.node.syms) > s.fnSymsLen[fi]) f.node.syms = f.node.syms[0:s.fnSymsLen[fi]];
         fi++;
     }
+    for (mi := s.movedLogLen; mi < len(c.movedLog); mi++) c.movedLog[mi].moved = false;
+    c.movedLog = c.movedLog[0:s.movedLogLen];
+    c.probeDepth = s.probeDepth;
     resetProbeState(n1);
     resetProbeState(n2);
 }
@@ -1872,9 +2017,9 @@ func comparableNodes(c *Checker, n *ast.Node, na *ast.Node, nb *ast.Node, ta *as
         infosB := constraintTermInfos(c, tb);
         if (len(infosA) == 0 || len(infosB) == 0) return false;
         for (_, x := range infosA) {
-            if (x.tilde || (x.ty.kind == ast.TK.Interface && !isTypeList(x.ty)) || isFamilyConstraintTerm(c, x.ty) || hasNestedConstPtr(x.ty)) return false;
+            if (x.tilde || (x.ty.kind == ast.TK.Interface && !isTypeList(x.ty)) || x.ty.kind == ast.TK.Future || isFamilyConstraintTerm(c, x.ty) || hasNestedConstPtr(x.ty)) return false;
             for (_, y := range infosB) {
-                if (y.tilde || (y.ty.kind == ast.TK.Interface && !isTypeList(y.ty)) || isFamilyConstraintTerm(c, y.ty) || hasNestedConstPtr(y.ty)) return false;
+                if (y.tilde || (y.ty.kind == ast.TK.Interface && !isTypeList(y.ty)) || y.ty.kind == ast.TK.Future || isFamilyConstraintTerm(c, y.ty) || hasNestedConstPtr(y.ty)) return false;
                 if (!comparableNodes(c, n, na, nb, x.ty, y.ty)) return false;
             }
         }
@@ -1894,7 +2039,7 @@ func comparableNodes(c *Checker, n *ast.Node, na *ast.Node, nb *ast.Node, ta *as
             if (!ti.tilde && ti.ty.kind == ast.TK.Family && !nilS(ti.ty.sym) && ti.ty.sym.kind == ast.SK.Enum && other.kind == ast.TK.Family && other.sym == ti.ty.sym && isEnumSelector(c, otherNode)) {
                 continue;
             }
-            if (ti.tilde || (ti.ty.kind == ast.TK.Interface && !isTypeList(ti.ty)) || isFamilyConstraintTerm(c, ti.ty) || hasNestedConstPtr(ti.ty)) return false;
+            if (ti.tilde || (ti.ty.kind == ast.TK.Interface && !isTypeList(ti.ty)) || ti.ty.kind == ast.TK.Future || isFamilyConstraintTerm(c, ti.ty) || hasNestedConstPtr(ti.ty)) return false;
             ok := ta.kind == ast.TK.Param ? comparableNodes(c, n, na, nb, ti.ty, tb) : comparableNodes(c, n, na, nb, ta, ti.ty);
             if (!ok) return false;
         }
@@ -1962,14 +2107,17 @@ func literalOperand(op scanner.Kind, other *ast.Type, lit *ast.Node) *ast.Type {
 // untypedLiteral reports a {...} literal without a type prefix.
 func untypedLiteral(n *ast.Node) bool { return !nilN(n) && n.kind == ast.NK.Composite && nilN(n.a); }
 
-func finishTernaryFreed(c *Checker, cond *ast.Node, freedB map[int]bool, freedC map[int]bool) {
+func finishTernaryFreed(c *Checker, cond *ast.Node, freedB map[int]bool, freedC map[int]bool, seqB map[int]int, seqC map[int]int) {
     if (nilF(c.fn)) return;
-    if (isTrueLit(cond)) c.fn.freed = freedB;
-    else if (isFalseLit(cond)) c.fn.freed = freedC;
+    if (isTrueLit(cond)) { c.fn.freed = freedB; c.fn.moveSeq = seqB; }
+    else if (isFalseLit(cond)) { c.fn.freed = freedC; c.fn.moveSeq = seqC; }
     else {
         out := copyFreed(freedB);
         mergeFreed(&out, freedC);
         c.fn.freed = out;
+        outSeq := copyMoveSeq(seqB);
+        mergeMoveSeq(&outSeq, seqC);
+        c.fn.moveSeq = outSeq;
     }
 }
 
@@ -1979,8 +2127,11 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
     ct := valueExpr(c, n.a);
     if (Underlying(ct).kind != ast.TK.Bool && ct.kind != ast.TK.Invalid) err(c, n.a, "type mismatch: expected bool, got " + TypeString(ct));
     beforeFreed := !nilF(c.fn) ? copyFreed(c.fn.freed) : make(map[int]bool);
+    beforeSeq := !nilF(c.fn) ? copyMoveSeq(c.fn.moveSeq) : make(map[int]int);
     freedB := make(map[int]bool);
     freedC := make(map[int]bool);
+    seqB := make(map[int]int);
+    seqC := make(map[int]int);
     // With an assignment destination (§9.11), check each branch independently against it.
     expLit := !nilT(expected) && (literalType(expected) || (IsOptional(expected) && len(expected.args) == 1 && literalType(expected.args[0])));
     if (!nilT(expected) && !lookupOnly && expected.kind != ast.TK.Invalid && expected.kind != ast.TK.Void) {
@@ -1988,55 +2139,56 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         expC := (untypedLiteral(n.c) && !expLit) ? zero(*ast.Type) : expected;
         if (untypedLiteral(n.b) && expLit) allowContext(c, n.b);
         if (untypedLiteral(n.c) && expLit) allowContext(c, n.c);
-        if (!nilF(c.fn)) c.fn.freed = copyFreed(beforeFreed);
+        if (!nilF(c.fn)) { c.fn.freed = copyFreed(beforeFreed); c.fn.moveSeq = copyMoveSeq(beforeSeq); }
         expr(c, n.b, expB);
-        if (!nilF(c.fn)) { freedB = c.fn.freed; c.fn.freed = copyFreed(beforeFreed); }
-        expr(c, n.c, expC);
-        if (!nilF(c.fn)) freedC = c.fn.freed;
-        finishTernaryFreed(c, n.a, freedB, freedC);
         validA := checkValue(c, n.b);
+        if (validA) coerce(c, n.b, expected, n.b);
+        if (!nilF(c.fn)) { freedB = c.fn.freed; seqB = c.fn.moveSeq; c.fn.freed = copyFreed(beforeFreed); c.fn.moveSeq = copyMoveSeq(beforeSeq); }
+        expr(c, n.c, expC);
         validB := checkValue(c, n.c);
+        if (validB) coerce(c, n.c, expected, n.c);
+        if (!nilF(c.fn)) { freedC = c.fn.freed; seqC = c.fn.moveSeq; }
+        finishTernaryFreed(c, n.a, freedB, freedC, seqB, seqC);
         if (!validA || !validB) return tInvalid;
-        coerce(c, n.b, expected, n.b);
-        coerce(c, n.c, expected, n.c);
         return expected;
     }
     // without an enum/optional/literal destination, an untyped {...} or default-deferring branch takes the other's
     ta := zero(*ast.Type); tb := zero(*ast.Type);
     outerLookup := lookupOnly ? expected : zero(*ast.Type);
     if (nilT(expected) && isDefaultDeferring(c, n.b) && !isDefaultDeferring(c, n.c)) {
-        if (!nilF(c.fn)) c.fn.freed = copyFreed(beforeFreed);
+        if (!nilF(c.fn)) { c.fn.freed = copyFreed(beforeFreed); c.fn.moveSeq = copyMoveSeq(beforeSeq); }
         tb = expr(c, n.c, zero(*ast.Type));
-        if (!nilF(c.fn)) { freedC = c.fn.freed; c.fn.freed = copyFreed(beforeFreed); }
+        if (!nilF(c.fn)) { freedC = c.fn.freed; seqC = c.fn.moveSeq; c.fn.freed = copyFreed(beforeFreed); c.fn.moveSeq = copyMoveSeq(beforeSeq); }
         svL := c.lookupOnly; c.lookupOnly = true;
         ta = expr(c, n.b, tb.kind == ast.TK.Enum ? tb : zero(*ast.Type));
         c.lookupOnly = svL;
-        if (!nilF(c.fn)) freedB = c.fn.freed;
-        finishTernaryFreed(c, n.a, freedB, freedC);
+        if (!nilF(c.fn)) { freedB = c.fn.freed; seqB = c.fn.moveSeq; }
+        finishTernaryFreed(c, n.a, freedB, freedC, seqB, seqC);
     } else if (nilT(expected) && isDefaultDeferring(c, n.b) && isDefaultDeferring(c, n.c) && hasDotVariantRoot(n.b) && !hasDotVariantRoot(n.c)) {
-        if (!nilF(c.fn)) c.fn.freed = copyFreed(beforeFreed);
+        if (!nilF(c.fn)) { c.fn.freed = copyFreed(beforeFreed); c.fn.moveSeq = copyMoveSeq(beforeSeq); }
         tb = expr(c, n.c, zero(*ast.Type));
-        if (!nilF(c.fn)) { freedC = c.fn.freed; c.fn.freed = copyFreed(beforeFreed); }
+        if (!nilF(c.fn)) { freedC = c.fn.freed; seqC = c.fn.moveSeq; c.fn.freed = copyFreed(beforeFreed); c.fn.moveSeq = copyMoveSeq(beforeSeq); }
         svL := c.lookupOnly; c.lookupOnly = true;
         ta = expr(c, n.b, tb.kind == ast.TK.Enum ? tb : zero(*ast.Type));
         c.lookupOnly = svL;
-        if (!nilF(c.fn)) freedB = c.fn.freed;
-        finishTernaryFreed(c, n.a, freedB, freedC);
+        if (!nilF(c.fn)) { freedB = c.fn.freed; seqB = c.fn.moveSeq; }
+        finishTernaryFreed(c, n.a, freedB, freedC, seqB, seqC);
     } else if (untypedLiteral(n.b) && !untypedLiteral(n.c)) {
-        if (!nilF(c.fn)) c.fn.freed = copyFreed(beforeFreed);
+        if (!nilF(c.fn)) { c.fn.freed = copyFreed(beforeFreed); c.fn.moveSeq = copyMoveSeq(beforeSeq); }
         tb = expr(c, n.c, expected);
-        if (!nilF(c.fn)) { freedC = c.fn.freed; c.fn.freed = copyFreed(beforeFreed); }
+        if (!nilF(c.fn)) { freedC = c.fn.freed; seqC = c.fn.moveSeq; c.fn.freed = copyFreed(beforeFreed); c.fn.moveSeq = copyMoveSeq(beforeSeq); }
         if (!checkValue(c, n.c) || tb.kind == ast.TK.Invalid) {
-            if (!nilF(c.fn)) freedB = copyFreed(beforeFreed);
-            finishTernaryFreed(c, n.a, freedB, freedC);
+            if (!nilF(c.fn)) { freedB = copyFreed(beforeFreed); seqB = copyMoveSeq(beforeSeq); }
+            finishTernaryFreed(c, n.a, freedB, freedC, seqB, seqC);
             return tInvalid;
         }
         if (IsOptional(tb) && len(tb.args) == 1 && literalType(tb.args[0])) {
             allowContext(c, n.b);
             ta = expr(c, n.b, tb.args[0]);
-            if (!nilF(c.fn)) freedB = c.fn.freed;
-            finishTernaryFreed(c, n.a, freedB, freedC);
+            if (!nilF(c.fn)) { freedB = c.fn.freed; seqB = c.fn.moveSeq; }
+            finishTernaryFreed(c, n.a, freedB, freedC, seqB, seqC);
             coerce(c, n.b, tb, n.b);
+            if (!isTrueLit(n.a)) consumeMoveOnly(c, n.c);
             return tb;
         }
         if (literalType(tb)) {
@@ -2045,16 +2197,17 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         } else {
             ta = expr(c, n.b, zero(*ast.Type));
         }
-        if (!nilF(c.fn)) freedB = c.fn.freed;
-        finishTernaryFreed(c, n.a, freedB, freedC);
+        if (!nilF(c.fn)) { freedB = c.fn.freed; seqB = c.fn.moveSeq; }
+        finishTernaryFreed(c, n.a, freedB, freedC, seqB, seqC);
         coerce(c, n.b, tb, n.b);
+        if (!isTrueLit(n.a)) consumeMoveOnly(c, n.c);
         return tb;
     } else {
-        if (!nilF(c.fn)) c.fn.freed = copyFreed(beforeFreed);
+        if (!nilF(c.fn)) { c.fn.freed = copyFreed(beforeFreed); c.fn.moveSeq = copyMoveSeq(beforeSeq); }
         c.lookupOnly = lookupOnly;
         ta = expr(c, n.b, lookupOnly ? outerLookup : expected);
         c.lookupOnly = false;
-        if (!nilF(c.fn)) { freedB = c.fn.freed; c.fn.freed = copyFreed(beforeFreed); }
+        if (!nilF(c.fn)) { freedB = c.fn.freed; seqB = c.fn.moveSeq; c.fn.freed = copyFreed(beforeFreed); c.fn.moveSeq = copyMoveSeq(beforeSeq); }
         wantB := lookupOnly ? zero(*ast.Type) : expected;
         if (untypedLiteral(n.c)) {
             if (!nilT(ta) && ta.kind != ast.TK.Invalid && (literalType(ta) || (IsOptional(ta) && len(ta.args) == 1 && literalType(ta.args[0])))) {
@@ -2082,35 +2235,41 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
                     c.lookupOnly = false;
                     bVoidOK, bRo = voidPtrCompat(c, tb);
                 }
-                if (!nilF(c.fn)) freedC = c.fn.freed;
-                finishTernaryFreed(c, n.a, freedB, freedC);
+                if (!nilF(c.fn)) { freedC = c.fn.freed; seqC = c.fn.moveSeq; }
+                finishTernaryFreed(c, n.a, freedB, freedC, seqB, seqC);
                 validA := checkValue(c, n.b);
                 validB := checkValue(c, n.c);
                 if (!validA || !validB) return tInvalid;
                 ta = defaultType(c, n.b, ta);
                 if (isUntyped(tb)) { coerce(c, n.c, ta, n); return ta; }
                 if (!c.Assignable(tb, ta) && !(IsVoidPtr(ta) || IsVoidPtr(tb))) { mismatch(c, n, ta, tb); return ta; }
+                if (!isFalseLit(n.a)) consumeMoveOnly(c, n.b);
                 if (IsVoidPtr(ta) || IsVoidPtr(tb)) {
                     if (aVoidOK && bVoidOK) {
+                        if (!isTrueLit(n.a)) consumeMoveOnly(c, n.c);
                         return aRo || bRo ? ConstPtrTo(tVoid) : tVoidPtr;
                     }
                     if (!c.Assignable(tb, ta)) { mismatch(c, n, ta, tb); return ta; }
                 }
-                coerce(c, n.c, ta, n.c);
+                coerceWithMove(c, n.c, ta, n.c, !isTrueLit(n.a));
                 return ta;
             }
             wantB = ta;
         }
         tb = expr(c, n.c, wantB);
         c.lookupOnly = false;
-        if (!nilF(c.fn)) freedC = c.fn.freed;
-        finishTernaryFreed(c, n.a, freedB, freedC);
+        if (!nilF(c.fn)) { freedC = c.fn.freed; seqC = c.fn.moveSeq; }
+        finishTernaryFreed(c, n.a, freedB, freedC, seqB, seqC);
     }
     validA := checkValue(c, n.b);
     validB := checkValue(c, n.c);
     if (!validA || !validB) return tInvalid;
     if (ta.kind == ast.TK.Null && tb.kind == ast.TK.Null) { err(c, n, "cannot infer type from two null literals"); return tInvalid; }
-    if (ta.kind == ast.TK.Null && tb.kind != ast.TK.Null) { coerce(c, n.b, tb, n.b); return defaultType(c, n.c, tb); }
+    if (ta.kind == ast.TK.Null && tb.kind != ast.TK.Null) {
+        coerce(c, n.b, tb, n.b);
+        if (!isTrueLit(n.a)) consumeMoveOnly(c, n.c);
+        return defaultType(c, n.c, tb);
+    }
     if (isUntyped(ta) && !isUntyped(tb)) {
         if (!isTernaryRule5Type(c, tb)) { dt := defaultType(c, n.b, ta); mismatch(c, n, dt, tb); return dt; }
         coerce(c, n.b, tb, n.b); return tb;
@@ -2130,19 +2289,25 @@ func ternaryExpr(c *Checker, n *ast.Node, expected *ast.Type) *ast.Type {
         return ta;
     }
     ta = defaultType(c, n.b, ta);
-    if (isUntyped(tb)) { coerce(c, n.c, ta, n); return ta; }
+    if (isUntyped(tb)) {
+        coerce(c, n.c, ta, n);
+        if (!isFalseLit(n.a)) consumeMoveOnly(c, n.b);
+        return ta;
+    }
     if (!c.Assignable(tb, ta) && !(IsVoidPtr(ta) || IsVoidPtr(tb))) { mismatch(c, n, ta, tb); return ta; }
+    if (!isFalseLit(n.a)) consumeMoveOnly(c, n.b);
     if (IsVoidPtr(ta) || IsVoidPtr(tb)) {
         // a read-only arm keeps the result read-only (*const void): only pointers,
         // unsized buffers, and extern func types widen with *void (§9.11)
         aOK, aRo := voidPtrCompat(c, ta);
         bOK, bRo := voidPtrCompat(c, tb);
         if (aOK && bOK) {
+            if (!isTrueLit(n.a)) consumeMoveOnly(c, n.c);
             return aRo || bRo ? ConstPtrTo(tVoid) : tVoidPtr;
         }
         if (!c.Assignable(tb, ta)) { mismatch(c, n, ta, tb); return ta; }
     }
-    coerce(c, n.c, ta, n.c);
+    coerceWithMove(c, n.c, ta, n.c, !isTrueLit(n.a));
     return ta;
 }
 
@@ -2641,13 +2806,14 @@ func instExpr(c *Checker, n *ast.Node) *ast.Type {
         args, ok := completeTypeArgs(c, n, fs.typeParams, typeArgsOf(c, n.list));
         if (!ok) return tInvalid;
         if (!checkTypeArgConstraints(c, n, fs.typeParams, args)) return tInvalid;
+        env := makeEnv(fs.typeParams, args);
+        if (!checkMoveOnlyTypeArgs(c, n, fs.typeParams, args, env)) return tInvalid;
         for (_, a := range args) {
             c.CheckLayoutSize(n, a);
             checkInstanceBitfields(c, n, a);
         }
         n.targs = args;
         n.sem = ast.Sem.FuncValue;
-        env := makeEnv(fs.typeParams, args);
         recordGenericInst(c, n, fs, env);
         ft := Subst(fs.ty, env);
         if (c.CheckLayoutSize(n, ft)) return tInvalid;

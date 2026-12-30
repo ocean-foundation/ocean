@@ -1,0 +1,3028 @@
+package backend;
+
+import "github.com/ocean-foundation/ocean/compiler/ast";
+import "github.com/ocean-foundation/ocean/compiler/check";
+import "github.com/ocean-foundation/ocean/compiler/scanner";
+import "github.com/ocean-foundation/ocean/compiler/util";
+
+// ---- Phase 3: Explicit async state-machine lowering & LLVM IR codegen ----
+//
+// Boxed OcFuture header layout (compatible with Phase 4 runtime):
+//   offset 0:          ptr poll(ptr frame, ptr cx, ptr out) -> i1
+//   offset PtrSize:    ptr release(ptr frame) -> void
+//   offset 2*PtrSize:  ptr frame (points to aligned frame/leaf bytes inside the allocation)
+//
+// Frame layout for an async func:
+//   offset 0:          i32 state  (0 = initial, 1..N = suspended at await #k, -1 = completed)
+//   aligned slots:     params, locals, hoisted await temps, range-loop state, child await slots
+
+struct AsyncAwait {
+    id int;
+    call *ast.Node;
+    kind int; // 0 = embedded async child, 1 = embedded leaf future, 2 = boxed Future<T>
+    calleeSym *ast.Symbol;
+    leafType *ast.Type;
+    resType *ast.Type;
+    slotOff int;
+    slotSize int;
+    slotAlign int;
+    resumeLbl string;
+}
+
+struct AsyncSlot {
+    symId int;
+    key string;
+    t *ast.Type;
+    off int;
+    size int;
+    align int;
+    isOwned bool;
+    noFuture bool;
+    isArrPin bool;
+    isEnvPin bool;
+    isBufList bool;
+}
+
+struct AsyncPlusEqPin {
+    snapSym *ast.Symbol;
+    pinSym *ast.Symbol;
+}
+
+struct AsyncInfo {
+    sym *ast.Symbol;
+    inst *Inst;
+    noFutureSyms map[int]bool;
+    arrPinSyms map[int]bool;
+    arrSnapSyms map[int]bool;
+    envPinSyms map[int]bool;
+    calleeSnapSyms map[int]bool;
+    asyncPlusEqInit map[int]*AsyncPlusEqPin;
+    asyncPlusEqPin map[int]*AsyncPlusEqPin;
+    env *check.Env;
+    baseName string;
+    initName string;
+    pollName string;
+    releaseName string;
+    resType *ast.Type;
+    recvSym *ast.Symbol;
+    recvType *ast.Type;
+    params []*ast.Symbol;
+    paramTypes []*ast.Type;
+    body *ast.Node;
+    awaits []*AsyncAwait;
+    awaitByNode map[int]*AsyncAwait;
+    slots []*AsyncSlot;
+    slotBySym map[int]*AsyncSlot;
+    slotByKey map[string]*AsyncSlot;
+    frameSize int;
+    frameAlign int;
+    namedRetSym *ast.Symbol;
+    synthId int;
+    remapped map[int]*ast.Node;
+    cloned map[int]bool;
+    hoistedSymTypes map[int]*ast.Type;
+    framePtr string;
+    cxPtr string;
+    outPtr string;
+    slotPtrs map[int]string;
+}
+
+struct FutureAdapter {
+    key string;
+    srcType *ast.Type;
+    destType *ast.Type;
+    pollName string;
+    releaseName string;
+}
+
+func nilA(a *AsyncInfo) bool { return (a -> int) == 0; }
+func isVoidT(t *ast.Type) bool { return nilT(t) || under(t).kind == ast.TK.Void; }
+
+func asyncRoundUp(n int, a int) int {
+    if (a <= 1) return n;
+    rem := n % a;
+    return rem == 0 ? n : n + (a - rem);
+}
+
+func asyncHeaderSize(g *Gen) int { return 3 * g.c.PtrSize(); }
+
+func asyncTypeHasAwait(t *ast.Type) bool {
+    if (nilT(t)) return false;
+    if (!nilN(t.lenNode) && asyncNodeHasAwait(t.lenNode)) return true;
+    return asyncTypeHasAwait(t.elem);
+}
+
+func isAsyncSkippedNode(n *ast.Node) bool {
+    if (nilN(n)) return true;
+    switch (n.kind) {
+    case ast.NK.FuncLit, ast.NK.Sizeof, ast.NK.Zero, ast.NK.Make, ast.NK.Struct, ast.NK.Enum, ast.NK.Interface, ast.NK.TypeDecl:
+        return true;
+    }
+    return false;
+}
+
+func asyncNodeHasAwait(n *ast.Node) bool {
+    if (isAsyncSkippedNode(n)) return false;
+    if (n.kind == ast.NK.Call && n.sem == ast.Sem.CallAwait) return true;
+    if (n.kind == ast.NK.Assert) return asyncNodeHasAwait(n.a);
+    if (n.kind == ast.NK.Inst) return asyncNodeHasAwait(n.a);
+    if (n.kind == ast.NK.TypeSwitch) {
+        if (asyncNodeHasAwait(n.a) || asyncNodeHasAwait(n.b)) return true;
+        for (_, cl := range n.list) {
+            for (_, x := range cl.list2) { if (asyncNodeHasAwait(x)) return true; }
+        }
+        return false;
+    }
+    if (asyncNodeHasAwait(n.a) || asyncNodeHasAwait(n.b) || asyncNodeHasAwait(n.c) || asyncNodeHasAwait(n.d)) return true;
+    if (n.kind == ast.NK.Cast || n.kind == ast.NK.Composite || n.kind == ast.NK.TArray || n.kind == ast.NK.TBuffer) {
+        if (asyncTypeHasAwait(n.ty)) return true;
+    }
+    if (n.kind == ast.NK.New || n.kind == ast.NK.TArray || n.kind == ast.NK.TBuffer) {
+        if (asyncTypeHasAwait(n.tyAlt)) return true;
+    }
+    for (_, x := range n.list) { if (asyncNodeHasAwait(x)) return true; }
+    for (_, x := range n.list2) { if (asyncNodeHasAwait(x)) return true; }
+    return false;
+}
+
+// ---- 1. AST Expression Hoisting ----
+//
+// Flattens `.await()` out of nested expressions into sequential statements
+// binding synthetic local variables, preserving left-to-right evaluation order
+// and short-circuiting (`&&`, `||`, `?:`). Non-awaiting subtrees are untouched.
+
+func cloneNodeShallow(n *ast.Node) *ast.Node {
+    c := new(ast.Node);
+    *c = *n;
+    return c;
+}
+
+func cloneNodeTracked(info *AsyncInfo, n *ast.Node) *ast.Node {
+    c := cloneNodeShallow(n);
+    info.remapped[n -> int] = c;
+    info.cloned[c -> int] = true;
+    return c;
+}
+
+func cloneNodeTrackedPin(info *AsyncInfo, n *ast.Node) *ast.Node {
+    c := cloneNodeShallow(n);
+    if (ap, ok := info.asyncPlusEqPin[n -> int]; ok) {
+        info.asyncPlusEqPin[c -> int] = ap;
+        info.cloned[c -> int] = true;
+    }
+    if (ap, ok := info.asyncPlusEqInit[n -> int]; ok) {
+        info.asyncPlusEqInit[c -> int] = ap;
+        info.cloned[c -> int] = true;
+    }
+    return c;
+}
+
+func remapAsyncRefs(n *ast.Node, remapped *map[int]*ast.Node, cloned *map[int]bool) *ast.Node {
+    if (nilN(n) || len(*remapped) == 0 || n.kind == ast.NK.FuncLit || n.kind == ast.NK.Sizeof) return n;
+    c := n;
+    _, alreadyCloned := (*cloned)[n -> int];
+    changed := alreadyCloned;
+    if (!nilN(n.ref)) {
+        cur := n.ref;
+        for (true) {
+            nr, ok := (*remapped)[cur -> int];
+            if (!ok || nr == cur) break;
+            cur = nr;
+        }
+        if (cur != n.ref) {
+            if (!changed) { c = cloneNodeShallow(n); changed = true; }
+            c.ref = cur;
+        }
+    }
+    na := remapAsyncRefs(c.a, remapped, cloned);
+    nb := remapAsyncRefs(c.b, remapped, cloned);
+    nc := remapAsyncRefs(c.c, remapped, cloned);
+    nd := remapAsyncRefs(c.d, remapped, cloned);
+    if (na != c.a || nb != c.b || nc != c.c || nd != c.d) {
+        if (!changed) { c = cloneNodeShallow(c); changed = true; }
+        c.a = na; c.b = nb; c.c = nc; c.d = nd;
+    }
+    if (len(c.list) > 0) {
+        listCh := false;
+        nl := make([]*ast.Node);
+        for (_, x := range c.list) {
+            nx := remapAsyncRefs(x, remapped, cloned);
+            if (nx != x) listCh = true;
+            nl.append(nx);
+        }
+        if (listCh) {
+            if (!changed) { c = cloneNodeShallow(c); changed = true; }
+            c.list = nl;
+        }
+    }
+    if (len(c.list2) > 0) {
+        listCh := false;
+        nl := make([]*ast.Node);
+        for (_, x := range c.list2) {
+            nx := remapAsyncRefs(x, remapped, cloned);
+            if (nx != x) listCh = true;
+            nl.append(nx);
+        }
+        if (listCh) {
+            if (!changed) { c = cloneNodeShallow(c); changed = true; }
+            c.list2 = nl;
+        }
+    }
+    if (c != n) {
+        (*remapped)[n -> int] = c;
+        (*cloned)[c -> int] = true;
+    }
+    return c;
+}
+
+func newAsyncTempSym(info *AsyncInfo, t *ast.Type) *ast.Symbol {
+    info.synthId++;
+    s := new(ast.Symbol);
+    s.id = -1000000 - info.synthId;
+    s.kind = ast.SK.Var;
+    s.name = "__aw_tmp_" + itoa(info.synthId);
+    s.ty = t;
+    s.state = 2;
+    return s;
+}
+
+func makeIdentNode(s *ast.Symbol, ref *ast.Node) *ast.Node {
+    id := new(ast.Node);
+    id.kind = ast.NK.Ident;
+    id.name = s.name;
+    id.sym = s;
+    id.sem = ast.Sem.LocalVar;
+    id.ty = s.ty;
+    if (!nilN(ref)) { id.src = ref.src; id.line = ref.line; id.col = ref.col; id.off = ref.off; id.end = ref.end; }
+    return id;
+}
+
+func makeVarDeclStmt(s *ast.Symbol, init *ast.Node, ref *ast.Node) *ast.Node {
+    d := new(ast.Node);
+    d.kind = ast.NK.VarDecl;
+    d.list = []*ast.Node{makeIdentNode(s, ref)};
+    if (!nilN(init)) d.list2 = []*ast.Node{init};
+    if (!nilN(ref)) { d.src = ref.src; d.line = ref.line; d.col = ref.col; d.off = ref.off; d.end = ref.end; }
+    return d;
+}
+
+func makeAssignStmt(s *ast.Symbol, rhs *ast.Node, ref *ast.Node) *ast.Node {
+    asgn := new(ast.Node);
+    asgn.kind = ast.NK.Assign;
+    asgn.op = scanner.Kind.Assign;
+    asgn.a = makeIdentNode(s, ref);
+    asgn.b = rhs;
+    asgn.ty = s.ty;
+    if (!nilN(ref)) { asgn.src = ref.src; asgn.line = ref.line; asgn.col = ref.col; asgn.off = ref.off; asgn.end = ref.end; }
+    es := new(ast.Node);
+    es.kind = ast.NK.ExprStmt;
+    es.a = asgn;
+    if (!nilN(ref)) { es.src = ref.src; es.line = ref.line; es.col = ref.col; es.off = ref.off; es.end = ref.end; }
+    return es;
+}
+
+func makeEscapingAssignStmt(s *ast.Symbol, rhs *ast.Node, ref *ast.Node) *ast.Node {
+    es := makeAssignStmt(s, rhs, ref);
+    es.a.flag3 = true;
+    return es;
+}
+
+func makeBlockNode(stmts []*ast.Node, ref *ast.Node) *ast.Node {
+    b := new(ast.Node);
+    b.kind = ast.NK.Block;
+    b.list = stmts;
+    if (!nilN(ref)) { b.src = ref.src; b.line = ref.line; b.col = ref.col; b.off = ref.off; b.end = ref.end; }
+    return b;
+}
+
+func makeExprBlockNode(stmts []*ast.Node, ref *ast.Node) *ast.Node {
+    b := makeBlockNode(stmts, ref);
+    b.flag2 = true;
+    return b;
+}
+
+func makeVoidDoneNode(ref *ast.Node) *ast.Node {
+    e := new(ast.Node);
+    e.kind = ast.NK.Empty;
+    if (!nilN(ref)) { e.src = ref.src; e.line = ref.line; e.col = ref.col; e.off = ref.off; e.end = ref.end; }
+    return e;
+}
+
+func makeExprStmtNode(e *ast.Node, ref *ast.Node) *ast.Node {
+    es := new(ast.Node);
+    es.kind = ast.NK.ExprStmt;
+    es.a = e;
+    if (!nilN(ref)) { es.src = ref.src; es.line = ref.line; es.col = ref.col; es.off = ref.off; es.end = ref.end; }
+    return es;
+}
+
+// isHoistSimple reports whether e can be kept inline without changing evaluation
+// order when a later sibling expression contains `.await()`.
+func isHoistSimple(e *ast.Node) bool {
+    if (nilN(e)) return true;
+    if (isSelectorNode(e)) return true;
+    switch (e.kind) {
+    case ast.NK.IntLit, ast.NK.FloatLit, ast.NK.StrLit, ast.NK.Null:
+        return true;
+    case ast.NK.Ident:
+        return e.sem == ast.Sem.BuiltinName || e.sem == ast.Sem.EnumUnit || e.sem == ast.Sem.EnumSelector || e.sem == ast.Sem.FuncValue;
+    }
+    return false;
+}
+
+// hoistAsyncTypeWithAst clones t on demand and replaces any awaiting lenNode
+// along its elem chain, reusing already-hoisted length nodes from typeAst when
+// available so no awaiting length expression is evaluated twice.
+func hoistAsyncTypeWithAst(g *Gen, info *AsyncInfo, t *ast.Type, typeAst *ast.Node, pre *[]*ast.Node) *ast.Type {
+    if (!asyncTypeHasAwait(t)) return t;
+    nt := new(ast.Type);
+    *nt = *t;
+    isArrBuf := !nilN(typeAst) && (typeAst.kind == ast.NK.TArray || typeAst.kind == ast.NK.TBuffer);
+    if (!nilN(t.lenNode)) {
+        if (isArrBuf && !nilN(typeAst.b) && !asyncNodeHasAwait(typeAst.b)) nt.lenNode = typeAst.b;
+        else if (asyncNodeHasAwait(t.lenNode)) nt.lenNode = hoistAsyncExpr(g, info, t.lenNode, pre);
+        else if (!nilT(t.elem) && asyncTypeHasAwait(t.elem) && !isHoistSimple(t.lenNode)) nt.lenNode = hoistBindTemp(g, info, t.lenNode, pre);
+    }
+    if (!nilT(t.elem) && asyncTypeHasAwait(t.elem)) {
+        subAst := isArrBuf ? typeAst.a : zero(*ast.Node);
+        nt.elem = hoistAsyncTypeWithAst(g, info, t.elem, subAst, pre);
+    }
+    return nt;
+}
+
+// hoistBindTemp evaluates e (hoisting any awaits inside it) into a fresh
+// synthetic local variable appended to pre, and returns an Ident referencing it.
+func isLvaluePath(g *Gen, n *ast.Node) bool {
+    if (nilN(n)) return false;
+    switch (n.kind) {
+    case ast.NK.Ident:
+        return n.sem == ast.Sem.LocalVar || n.sem == ast.Sem.GlobalVar;
+    case ast.NK.ExternRef:
+        return n.sem == ast.Sem.ExternGlobal;
+    case ast.NK.Member:
+        return n.sem == ast.Sem.Field || n.sem == ast.Sem.PkgMember;
+    case ast.NK.Index:
+        return true;
+    case ast.NK.Unary:
+        return n.op == scanner.Kind.Star;
+    case ast.NK.Cast:
+        return n.flag2 && isSizedBuffer(typeOf(g, n));
+    case ast.NK.Comma:
+        return len(n.list) > 0 && isLvaluePath(g, n.list[len(n.list) - 1]);
+    }
+    return false;
+}
+
+func isAsyncNoFutureSym(info *AsyncInfo, symId int) bool {
+    if (nilA(info)) return false;
+    nf, ok := info.noFutureSyms[symId];
+    return ok && nf;
+}
+
+func isBorrowedMoveOnlyExpr(g *Gen, n *ast.Node) bool {
+    if (nilN(n)) return false;
+    switch (n.kind) {
+    case ast.NK.Assign:
+        return !nilN(n.a) && n.a.kind != ast.NK.Blank && !n.a.moved;
+    case ast.NK.Comma:
+        return len(n.list) > 0 && isBorrowedMoveOnlyExpr(g, n.list[len(n.list) - 1]);
+    case ast.NK.Ternary:
+        return false;
+    }
+    return isLvaluePath(g, n) && !n.moved;
+}
+
+func hoistBindReadOnlyTemp(g *Gen, info *AsyncInfo, e *ast.Node, pre *[]*ast.Node) *ast.Node {
+    he := hoistAsyncExpr(g, info, e, pre);
+    et := typeOf(g, e);
+    if (isVoidT(et)) {
+        if (he.kind != ast.NK.Empty) (*pre).append(makeExprStmtNode(he, e));
+        return he;
+    }
+    s := newAsyncTempSym(info, et);
+    info.noFutureSyms[s.id] = true;
+    heClean := cloneNodeTrackedPin(info, he);
+    heClean.optWrap = false;
+    heClean.widenTarget = zero(*ast.Type);
+    vd := makeVarDeclStmt(s, heClean, e);
+    (*pre).append(vd);
+    id := makeIdentNode(s, e);
+    id.optWrap = e.optWrap;
+    id.widenTarget = e.widenTarget;
+    return id;
+}
+
+func makeAsyncPreCheckStmt(kind int, target *ast.Node, ref *ast.Node) *ast.Node {
+    es := new(ast.Node);
+    es.kind = ast.NK.ExprStmt;
+    es.flag2 = true;
+    es.ival = kind;
+    es.a = target;
+    if (!nilN(ref)) { es.src = ref.src; es.line = ref.line; es.col = ref.col; es.off = ref.off; es.end = ref.end; }
+    return es;
+}
+
+func genAsyncPreCheck(g *Gen, n *ast.Node) {
+    if (n.ival == 1) {
+        fv := genExpr(g, n.a);
+        fn := extract(g, fv.r, 0);
+        c := tmp(g); emit(g, c + " = icmp eq ptr " + fn + ", null");
+        bad := newLabel(g, "nofn"); ok := newLabel(g, "fn");
+        condBr(g, c, bad, ok);
+        label(g, bad);
+        setSite(g, n);
+        emit(g, "call void @oc_uninit_func(i64 " + itoa(site(g, n)) + ")");
+        term(g, "unreachable");
+        label(g, ok);
+    } else if (n.ival == 2) {
+        fv := genExpr(g, n.a);
+        c := tmp(g); emit(g, c + " = icmp eq ptr " + fv.r + ", null");
+        bad := newLabel(g, "nocfn"); ok := newLabel(g, "cfn");
+        condBr(g, c, bad, ok);
+        label(g, bad);
+        setSite(g, n);
+        emit(g, "call void @oc_uninit_func(i64 " + itoa(site(g, n)) + ")");
+        term(g, "unreachable");
+        label(g, ok);
+    } else if (n.ival == 3) {
+        lp := captureLPath(g, n.a);
+        _ = resolveLPath(g, lp);
+        dropLPath(g, lp);
+    }
+}
+
+func hoistBindCalleeTemp(g *Gen, info *AsyncInfo, e *ast.Node, pre *[]*ast.Node) *ast.Node {
+    he := hoistAsyncExpr(g, info, e, pre);
+    et := typeOf(g, e);
+    if (!nilT(et) && under(et).kind == ast.TK.Ptr) et = under(et).elem;
+    calleeSym := newAsyncTempSym(info, et);
+    ownSym := newAsyncTempSym(info, et);
+    pinSym := newAsyncTempSym(info, check.TVoidPtr());
+    info.calleeSnapSyms[calleeSym.id] = true;
+    info.envPinSyms[pinSym.id] = true;
+    heClean := cloneNodeTrackedPin(info, he);
+    heClean.optWrap = false;
+    heClean.widenTarget = zero(*ast.Type);
+    vd := new(ast.Node);
+    vd.kind = ast.NK.VarDecl;
+    vd.flag2 = true;
+    vd.list = []*ast.Node{makeIdentNode(calleeSym, e), makeIdentNode(ownSym, e), makeIdentNode(pinSym, e)};
+    vd.list2 = []*ast.Node{heClean};
+    if (!nilN(e)) { vd.src = e.src; vd.line = e.line; vd.col = e.col; vd.off = e.off; vd.end = e.end; }
+    (*pre).append(vd);
+    id := makeIdentNode(calleeSym, e);
+    id.moved = g.c.IsMoveOnly(et);
+    id.optWrap = e.optWrap;
+    id.widenTarget = e.widenTarget;
+    return id;
+}
+
+func hoistBindTemp(g *Gen, info *AsyncInfo, e *ast.Node, pre *[]*ast.Node) *ast.Node {
+    return hoistBindTempMode(g, info, e, pre, true);
+}
+
+func hoistBindTempMode(g *Gen, info *AsyncInfo, e *ast.Node, pre *[]*ast.Node, escape bool) *ast.Node {
+    he := hoistAsyncExpr(g, info, e, pre);
+    et := typeOf(g, e);
+    if (isVoidT(et)) {
+        if (he.kind != ast.NK.Empty) (*pre).append(makeExprStmtNode(he, e));
+        return he;
+    }
+    s := newAsyncTempSym(info, et);
+    heClean := cloneNodeTrackedPin(info, he);
+    heClean.optWrap = false;
+    heClean.widenTarget = zero(*ast.Type);
+    vd := makeVarDeclStmt(s, heClean, e);
+    if (escape) vd.flag3 = true;
+    (*pre).append(vd);
+    id := makeIdentNode(s, e);
+    id.moved = g.c.IsMoveOnly(et);
+    id.optWrap = e.optWrap;
+    id.widenTarget = e.widenTarget;
+    return id;
+}
+
+func isValMethodRecv(g *Gen, n *ast.Node) bool {
+    if (n.sem == ast.Sem.CallMethod && !nilS(n.sym) && !n.sym.recvPtr) return true;
+    if (n.sem == ast.Sem.CallIface) return true;
+    if (n.sem == ast.Sem.CallBuiltin && n.text == "contains") return true;
+    if (n.sem == ast.Sem.CallParamMethod) {
+        m, _, ok := callParamMethodTarget(g, n);
+        return ok && !m.recvPtr;
+    }
+    return false;
+}
+
+func hoistAsyncExpr(g *Gen, info *AsyncInfo, n *ast.Node, pre *[]*ast.Node) *ast.Node {
+    if (nilN(n) || !asyncNodeHasAwait(n)) return n;
+    switch (n.kind) {
+    case ast.NK.Call:
+        if (n.sem == ast.Sem.CallAwait) {
+            // Receiver is n.a.a (since n.a is Member(recv, "await")).
+            c := cloneNodeShallow(n);
+            if (!nilN(n.a) && n.a.kind == ast.NK.Member && asyncNodeHasAwait(n.a.a)) {
+                m := cloneNodeShallow(n.a);
+                m.a = hoistAsyncExpr(g, info, n.a.a, pre);
+                c.a = m;
+            }
+            et := typeOf(g, n);
+            if (isVoidT(et)) {
+                (*pre).append(makeExprStmtNode(c, n));
+                return makeVoidDoneNode(n);
+            }
+            c.optWrap = false;
+            c.widenTarget = zero(*ast.Type);
+            s := newAsyncTempSym(info, et);
+            (*pre).append(makeVarDeclStmt(s, c, n));
+            id := makeIdentNode(s, n);
+            id.moved = g.c.IsMoveOnly(et);
+            id.optWrap = n.optWrap;
+            id.widenTarget = n.widenTarget;
+            return id;
+        }
+        // Regular / method / builtin / enum call with `.await()` in callee/receiver or args.
+        c := cloneNodeShallow(n);
+        lastAw := -1;
+        for (i, arg := range n.list) { if (asyncNodeHasAwait(arg)) lastAw = i; }
+        // Handle callee / method receiver.
+        if (asyncNodeHasAwait(n.a)) {
+            isValRecv := isValMethodRecv(g, n);
+            if (n.a.kind == ast.NK.Member) {
+                m := cloneNodeShallow(n.a);
+                if (!isValRecv && isLvaluePath(g, n.a.a)) m.a = hoistLvalueSubexprs(g, info, n.a.a, pre);
+                else m.a = hoistAsyncExpr(g, info, n.a.a, pre);
+                c.a = m;
+            } else if (n.a.kind == ast.NK.Inst && !nilN(n.a.a) && n.a.a.kind == ast.NK.Member) {
+                ins := cloneNodeShallow(n.a);
+                m := cloneNodeShallow(n.a.a);
+                if (!isValRecv && isLvaluePath(g, n.a.a.a)) m.a = hoistLvalueSubexprs(g, info, n.a.a.a, pre);
+                else m.a = hoistAsyncExpr(g, info, n.a.a.a, pre);
+                ins.a = m;
+                c.a = ins;
+            } else {
+                c.a = hoistAsyncExpr(g, info, n.a, pre);
+            }
+        }
+        if (lastAw >= 0 && !nilN(c.a)) {
+            // If the callee or non-lvalue method receiver is a non-trivial expression,
+            // preserve left-to-right evaluation before awaiting arguments.
+            // Never value-hoist an addressable lvalue receiver (e.g. `o.sub.add(...)`),
+            // which would silently discard pointer-receiver mutations.
+            if (n.sem == ast.Sem.CallValue || n.sem == ast.Sem.CallCFunc) {
+                if (c.a.kind == ast.NK.FuncLit) {
+                    if (!isHoistSimple(c.a)) c.a = hoistBindTempMode(g, info, c.a, pre, false);
+                } else if (n.sem == ast.Sem.CallValue) {
+                    c.a = hoistBindCalleeTemp(g, info, c.a, pre);
+                    (*pre).append(makeAsyncPreCheckStmt(1, c.a, n));
+                } else {
+                    c.a = hoistBindTempMode(g, info, c.a, pre, true);
+                    (*pre).append(makeAsyncPreCheckStmt(2, c.a, n));
+                }
+            } else if (c.a.kind == ast.NK.Member && n.sem != ast.Sem.CallFunc && n.sem != ast.Sem.CallEnum && n.sem != ast.Sem.CallExtern && !nilN(c.a.a)) {
+                recvT := typeOf(g, c.a.a);
+                isPtrRecv := !nilT(recvT) && under(recvT).kind == ast.TK.Ptr;
+                isValRecv := isValMethodRecv(g, n);
+                canHoistVal := isValRecv && !nilT(recvT) && !g.c.IsMoveOnly(recvT) && !isSizedBuffer(recvT);
+                if ((!isLvaluePath(g, c.a.a) || isPtrRecv || canHoistVal) && !isHoistSimple(c.a.a)) {
+                    m := cloneNodeShallow(c.a);
+                    m.a = hoistBindTemp(g, info, c.a.a, pre);
+                    c.a = m;
+                } else if (isLvaluePath(g, c.a.a)) {
+                    m := cloneNodeShallow(c.a);
+                    m.a = hoistLvalueSubexprs(g, info, c.a.a, pre);
+                    c.a = m;
+                    (*pre).append(makeAsyncPreCheckStmt(3, m.a, n));
+                }
+            } else if (c.a.kind == ast.NK.Inst && !nilN(c.a.a) && c.a.a.kind == ast.NK.Member && n.sem != ast.Sem.CallFunc && n.sem != ast.Sem.CallEnum && n.sem != ast.Sem.CallExtern && !nilN(c.a.a.a)) {
+                recvT := typeOf(g, c.a.a.a);
+                isPtrRecv := !nilT(recvT) && under(recvT).kind == ast.TK.Ptr;
+                isValRecv := isValMethodRecv(g, n);
+                canHoistVal := isValRecv && !nilT(recvT) && !g.c.IsMoveOnly(recvT) && !isSizedBuffer(recvT);
+                if ((!isLvaluePath(g, c.a.a.a) || isPtrRecv || canHoistVal) && !isHoistSimple(c.a.a.a)) {
+                    ins := cloneNodeShallow(c.a);
+                    m := cloneNodeShallow(c.a.a);
+                    m.a = hoistBindTemp(g, info, c.a.a.a, pre);
+                    ins.a = m;
+                    c.a = ins;
+                } else if (isLvaluePath(g, c.a.a.a)) {
+                    ins := cloneNodeShallow(c.a);
+                    m := cloneNodeShallow(c.a.a);
+                    m.a = hoistLvalueSubexprs(g, info, c.a.a.a, pre);
+                    ins.a = m;
+                    c.a = ins;
+                    (*pre).append(makeAsyncPreCheckStmt(3, m.a, n));
+                }
+            }
+        }
+        if (lastAw >= 0) {
+            newArgs := make([]*ast.Node);
+            for (i, arg := range n.list) {
+                argT := typeOf(g, arg);
+                isFreeArg := n.sem == ast.Sem.CallBuiltin && n.text == "free" && i == 0 && !nilT(argT) && (under(argT).kind == ast.TK.Dyn || under(argT).kind == ast.TK.String);
+                isDeleteArg := n.sem == ast.Sem.CallBuiltin && n.text == "delete" && i == 0 && !nilT(argT) && under(argT).kind == ast.TK.Map;
+                isMutLvalArg := (isSizedBuffer(argT) || isDeleteArg || isFreeArg) && isLvaluePath(g, arg);
+                if (isMutLvalArg && (i < lastAw || asyncNodeHasAwait(arg))) {
+                    newArgs.append(hoistLvalueSubexprs(g, info, arg, pre));
+                } else if (i < lastAw && !isHoistSimple(arg)) {
+                    newArgs.append(hoistBindTemp(g, info, arg, pre));
+                } else if (asyncNodeHasAwait(arg)) {
+                    newArgs.append(hoistAsyncExpr(g, info, arg, pre));
+                } else {
+                    newArgs.append(arg);
+                }
+            }
+            c.list = newArgs;
+        }
+        return c;
+
+    case ast.NK.Binary:
+        if ((n.op == scanner.Kind.AndAnd || n.op == scanner.Kind.OrOr) && asyncNodeHasAwait(n.b)) {
+            // Short-circuiting: evaluate LHS first; only evaluate RHS if needed.
+            lhs := hoistAsyncExpr(g, info, n.a, pre);
+            et := typeOf(g, n);
+            if (nilT(et)) et = check.TBool();
+            s := newAsyncTempSym(info, et);
+            initLit := new(ast.Node);
+            initLit.kind = ast.NK.Ident;
+            initLit.sem = ast.Sem.BuiltinName;
+            initLit.name = n.op == scanner.Kind.AndAnd ? "false" : "true";
+            initLit.ty = check.TBool();
+            (*pre).append(makeVarDeclStmt(s, initLit, n));
+            cond := lhs;
+            if (n.op == scanner.Kind.OrOr) {
+                notN := new(ast.Node);
+                notN.kind = ast.NK.Unary;
+                notN.op = scanner.Kind.Bang;
+                notN.a = lhs;
+                notN.ty = check.TBool();
+                cond = notN;
+            }
+            rhsPre := make([]*ast.Node);
+            rhs := hoistAsyncExpr(g, info, n.b, &rhsPre);
+            rhsPre.append(makeAssignStmt(s, rhs, n.b));
+            ifN := new(ast.Node);
+            ifN.kind = ast.NK.If;
+            ifN.b = cond;
+            ifN.c = makeExprBlockNode(rhsPre, n.b);
+            ifN.src = n.src; ifN.line = n.line; ifN.col = n.col; ifN.off = n.off; ifN.end = n.end;
+            (*pre).append(ifN);
+            id := makeIdentNode(s, n);
+            id.optWrap = n.optWrap;
+            id.widenTarget = n.widenTarget;
+            return id;
+        }
+        c := cloneNodeShallow(n);
+        if (asyncNodeHasAwait(n.b)) {
+            if ((n.op == scanner.Kind.EqEq || n.op == scanner.Kind.NotEq) && g.c.IsMoveOnly(typeOf(g, n.a)) && isBorrowedMoveOnlyExpr(g, n.a)) {
+                c.a = hoistBindReadOnlyTemp(g, info, n.a, pre);
+            } else if (!isHoistSimple(n.a)) {
+                if (g.c.IsMoveOnly(typeOf(g, n.a)) && isLvaluePath(g, n.a) && !n.a.moved) c.a = hoistLvalueSubexprs(g, info, n.a, pre);
+                else c.a = hoistBindTemp(g, info, n.a, pre);
+            }
+            c.b = hoistAsyncExpr(g, info, n.b, pre);
+        } else {
+            c.a = hoistAsyncExpr(g, info, n.a, pre);
+        }
+        return c;
+
+    case ast.NK.Ternary:
+        cond := hoistAsyncExpr(g, info, n.a, pre);
+        if (!asyncNodeHasAwait(n.b) && !asyncNodeHasAwait(n.c)) {
+            c := cloneNodeShallow(n);
+            c.a = cond;
+            return c;
+        }
+        et := typeOf(g, n);
+        if (isVoidT(et)) {
+            thenPre := make([]*ast.Node);
+            tb := hoistAsyncExpr(g, info, n.b, &thenPre);
+            if (tb.kind != ast.NK.Empty) thenPre.append(makeExprStmtNode(tb, n.b));
+            elsePre := make([]*ast.Node);
+            eb := hoistAsyncExpr(g, info, n.c, &elsePre);
+            if (eb.kind != ast.NK.Empty) elsePre.append(makeExprStmtNode(eb, n.c));
+            ifN := new(ast.Node);
+            ifN.kind = ast.NK.If;
+            ifN.b = cond;
+            ifN.c = makeExprBlockNode(thenPre, n.b);
+            ifN.d = makeExprBlockNode(elsePre, n.c);
+            ifN.src = n.src; ifN.line = n.line; ifN.col = n.col; ifN.off = n.off; ifN.end = n.end;
+            (*pre).append(ifN);
+            return makeVoidDoneNode(n);
+        }
+        s := newAsyncTempSym(info, et);
+        vd := makeVarDeclStmt(s, zero(*ast.Node), n);
+        vd.flag3 = true;
+        (*pre).append(vd);
+        thenPre := make([]*ast.Node);
+        tb := hoistAsyncExpr(g, info, n.b, &thenPre);
+        thenPre.append(makeEscapingAssignStmt(s, tb, n.b));
+        elsePre := make([]*ast.Node);
+        eb := hoistAsyncExpr(g, info, n.c, &elsePre);
+        elsePre.append(makeEscapingAssignStmt(s, eb, n.c));
+        ifN := new(ast.Node);
+        ifN.kind = ast.NK.If;
+        ifN.b = cond;
+        ifN.c = makeExprBlockNode(thenPre, n.b);
+        ifN.d = makeExprBlockNode(elsePre, n.c);
+        ifN.src = n.src; ifN.line = n.line; ifN.col = n.col; ifN.off = n.off; ifN.end = n.end;
+        (*pre).append(ifN);
+        id := makeIdentNode(s, n);
+        id.moved = g.c.IsMoveOnly(et);
+        id.optWrap = n.optWrap;
+        id.widenTarget = n.widenTarget;
+        return id;
+
+    case ast.NK.Unary:
+        c := cloneNodeShallow(n);
+        if (n.op == scanner.Kind.Amp || n.op == scanner.Kind.PlusPlus || n.op == scanner.Kind.MinusMinus) c.a = hoistLvalueSubexprs(g, info, n.a, pre);
+        else c.a = hoistAsyncExpr(g, info, n.a, pre);
+        return c;
+
+    case ast.NK.PostInc:
+        c := cloneNodeShallow(n);
+        c.a = hoistLvalueSubexprs(g, info, n.a, pre);
+        return c;
+
+    case ast.NK.Member, ast.NK.Assert:
+        c := cloneNodeShallow(n);
+        c.a = hoistAsyncExpr(g, info, n.a, pre);
+        return c;
+
+    case ast.NK.Cast:
+        c := cloneNodeShallow(n);
+        hasLenAw := (!nilN(n.b) && asyncNodeHasAwait(n.b)) || asyncTypeHasAwait(n.ty);
+        if (hasLenAw) {
+            if (!isHoistSimple(n.a)) {
+                if (isSizedBuffer(typeOf(g, n.a)) && isLvaluePath(g, n.a)) c.a = hoistLvalueSubexprs(g, info, n.a, pre);
+                else c.a = hoistBindTemp(g, info, n.a, pre);
+            } else {
+                c.a = hoistAsyncExpr(g, info, n.a, pre);
+            }
+            if (!nilN(n.b) && asyncNodeHasAwait(n.b)) c.b = hoistAsyncExpr(g, info, n.b, pre);
+            if (asyncTypeHasAwait(n.ty)) c.ty = hoistAsyncTypeWithAst(g, info, n.ty, c.b, pre);
+        } else {
+            c.a = hoistAsyncExpr(g, info, n.a, pre);
+        }
+        return c;
+
+    case ast.NK.New:
+        c := cloneNodeShallow(n);
+        if (!nilN(n.a) && asyncNodeHasAwait(n.a)) c.a = hoistAsyncExpr(g, info, n.a, pre);
+        if (asyncTypeHasAwait(n.tyAlt)) c.tyAlt = hoistAsyncTypeWithAst(g, info, n.tyAlt, c.a, pre);
+        return c;
+
+    case ast.NK.Index:
+        c := cloneNodeShallow(n);
+        if (asyncNodeHasAwait(n.b)) {
+            baseT := typeOf(g, n.a);
+            bu := !nilT(baseT) ? under(baseT) : zero(*ast.Type);
+            if (!nilT(baseT) && g.c.IsMoveOnly(baseT) && !isSizedBuffer(baseT) && bu.kind != ast.TK.Ptr && !(bu.kind == ast.TK.Buffer && bu.len <= 0) && isBorrowedMoveOnlyExpr(g, n.a)) {
+                c.a = hoistBindReadOnlyTemp(g, info, n.a, pre);
+            } else {
+                canHoistBase := !nilT(baseT) && !g.c.IsMoveOnly(baseT) && !isSizedBuffer(baseT);
+                if ((canHoistBase || !isLvaluePath(g, n.a)) && !isHoistSimple(n.a)) c.a = hoistBindTemp(g, info, n.a, pre);
+                else if (isLvaluePath(g, n.a)) c.a = hoistLvalueSubexprs(g, info, n.a, pre);
+                else c.a = hoistAsyncExpr(g, info, n.a, pre);
+            }
+            c.b = hoistAsyncExpr(g, info, n.b, pre);
+        } else {
+            c.a = hoistAsyncExpr(g, info, n.a, pre);
+        }
+        return c;
+
+    case ast.NK.Slice:
+        c := cloneNodeShallow(n);
+        lastAw := -1;
+        if (asyncNodeHasAwait(n.c)) lastAw = 2;
+        else if (asyncNodeHasAwait(n.b)) lastAw = 1;
+        else if (asyncNodeHasAwait(n.a)) lastAw = 0;
+        if (lastAw >= 0) {
+            if (0 < lastAw && !isHoistSimple(n.a)) {
+                if (isSizedBuffer(typeOf(g, n.a)) && isLvaluePath(g, n.a)) c.a = hoistLvalueSubexprs(g, info, n.a, pre);
+                else c.a = hoistBindTemp(g, info, n.a, pre);
+            } else {
+                c.a = hoistAsyncExpr(g, info, n.a, pre);
+            }
+        }
+        if (lastAw >= 1 && !nilN(n.b)) {
+            if (1 < lastAw && !isHoistSimple(n.b)) c.b = hoistBindTemp(g, info, n.b, pre);
+            else c.b = hoistAsyncExpr(g, info, n.b, pre);
+        }
+        if (lastAw >= 2 && !nilN(n.c)) {
+            c.c = hoistAsyncExpr(g, info, n.c, pre);
+        }
+        return c;
+
+    case ast.NK.Composite:
+        c := cloneNodeShallow(n);
+        ct := !nilT(n.ty) ? sub(g, n.ty) : zero(*ast.Type);
+        cu := !nilT(ct) ? under(ct) : zero(*ast.Type);
+        needCompLens := !nilT(cu) && cu.kind == ast.TK.Array && cu.len >= 0 && len(n.list) < cu.len && hasRuntimeElems(ct);
+        if (needCompLens) {
+            if (!nilN(n.a) && asyncNodeHasAwait(n.a)) c.a = hoistAsyncExpr(g, info, n.a, pre);
+            if (asyncTypeHasAwait(n.ty)) c.ty = hoistAsyncTypeWithAst(g, info, n.ty, c.a, pre);
+        } else {
+            if (!nilN(n.a) && asyncNodeHasAwait(n.a)) c.a = zero(*ast.Node);
+        }
+        isNamedFields := n.sem == ast.Sem.CallEnum || (!nilT(c.ty) && under(sub(g, c.ty)).kind == ast.TK.Struct);
+        lastAw := -1;
+        for (i, e := range n.list) { if (asyncNodeHasAwait(e)) lastAw = i; }
+        newList := make([]*ast.Node);
+        for (i, e := range n.list) {
+            ec := cloneNodeShallow(e);
+            if (!nilN(e.a) && (!isNamedFields || e.a.kind != ast.NK.Ident)) {
+                if ((i < lastAw || asyncNodeHasAwait(e.b)) && !isHoistSimple(e.a)) ec.a = hoistBindTemp(g, info, e.a, pre);
+                else if (asyncNodeHasAwait(e.a)) ec.a = hoistAsyncExpr(g, info, e.a, pre);
+            }
+            if (!nilN(e.b)) {
+                if (i < lastAw && !isHoistSimple(e.b)) ec.b = hoistBindTemp(g, info, e.b, pre);
+                else if (asyncNodeHasAwait(e.b)) ec.b = hoistAsyncExpr(g, info, e.b, pre);
+            }
+            newList.append(ec);
+        }
+        c.list = newList;
+        return c;
+
+    case ast.NK.TArray, ast.NK.TBuffer:
+        c := cloneNodeShallow(n);
+        if (!nilN(n.a) && asyncNodeHasAwait(n.a)) {
+            if (!nilN(n.b) && !isHoistSimple(n.b)) c.b = hoistBindTemp(g, info, n.b, pre);
+            else if (asyncNodeHasAwait(n.b)) c.b = hoistAsyncExpr(g, info, n.b, pre);
+            c.a = hoistAsyncExpr(g, info, n.a, pre);
+        } else if (asyncNodeHasAwait(n.b)) {
+            c.b = hoistAsyncExpr(g, info, n.b, pre);
+        }
+        if (asyncTypeHasAwait(n.tyAlt)) c.tyAlt = hoistAsyncTypeWithAst(g, info, n.tyAlt, c.a, pre);
+        if (asyncTypeHasAwait(n.ty)) c.ty = hoistAsyncTypeWithAst(g, info, n.ty, c, pre);
+        return c;
+
+    case ast.NK.Comma:
+        c := cloneNodeShallow(n);
+        for (i := 0; i < len(n.list) - 1; i++) {
+            e := hoistAsyncExpr(g, info, n.list[i], pre);
+            if (e.kind != ast.NK.Empty) (*pre).append(makeExprStmtNode(e, n.list[i]));
+        }
+        if (len(n.list) > 0) {
+            last := n.list[len(n.list) - 1];
+            lt := typeOf(g, last);
+            res := (!nilT(lt) && under(lt).kind == ast.TK.Func) ? hoistBindTemp(g, info, last, pre) : hoistAsyncExpr(g, info, last, pre);
+            if (n.optWrap || !nilT(n.widenTarget)) {
+                res = cloneNodeTrackedPin(info, res);
+                res.optWrap = n.optWrap;
+                res.widenTarget = n.widenTarget;
+            }
+            return res;
+        }
+        return c;
+
+    case ast.NK.Assign:
+        c := cloneNodeShallow(n);
+        if (asyncNodeHasAwait(n.b)) {
+            lhs := hoistLvalueSubexprs(g, info, n.a, pre);
+            tt := typeOf(g, n.a);
+            if (n.op != scanner.Kind.Assign && !nilT(tt) && !g.c.IsMoveOnly(tt) && under(tt).kind != ast.TK.Dyn) {
+                oldId := hoistBindTemp(g, info, lhs, pre);
+                rhs := hoistAsyncExpr(g, info, n.b, pre);
+                bin := new(ast.Node);
+                bin.kind = ast.NK.Binary;
+                bin.op = check.CompoundBase(n.op);
+                bin.a = oldId;
+                bin.b = rhs;
+                bin.ty = binaryResult(g, bin.op, tt, typeOf(g, n.b), tt);
+                bin.src = n.src; bin.line = n.line; bin.col = n.col; bin.off = n.off; bin.end = n.end;
+                c.op = scanner.Kind.Assign;
+                c.a = lhs;
+                c.b = bin;
+            } else if (n.op == scanner.Kind.PlusEq && !nilT(tt) && !g.c.IsMoveOnly(tt) && under(tt).kind == ast.TK.Dyn) {
+                oldId := hoistBindTemp(g, info, lhs, pre);
+                rhs := hoistAsyncExpr(g, info, n.b, pre);
+                app := cloneNodeShallow(n);
+                app.a = oldId;
+                app.b = rhs;
+                (*pre).append(makeExprStmtNode(app, n));
+                c.op = scanner.Kind.Assign;
+                c.a = lhs;
+                c.b = oldId;
+            } else if (n.op == scanner.Kind.PlusEq && !nilT(tt) && g.c.IsMoveOnly(tt) && under(tt).kind == ast.TK.Dyn) {
+                snapSym := newAsyncTempSym(info, tt);
+                pinSym := newAsyncTempSym(info, check.TVoidPtr());
+                info.arrSnapSyms[snapSym.id] = true;
+                info.arrPinSyms[pinSym.id] = true;
+                ap := new(AsyncPlusEqPin);
+                ap.snapSym = snapSym;
+                ap.pinSym = pinSym;
+                initAsgn := cloneNodeShallow(n);
+                initAsgn.a = lhs;
+                initAsgn.b = zero(*ast.Node);
+                info.cloned[initAsgn -> int] = true;
+                info.asyncPlusEqInit[initAsgn -> int] = ap;
+                (*pre).append(makeExprStmtNode(initAsgn, n));
+                c.a = lhs;
+                c.b = hoistAsyncExpr(g, info, n.b, pre);
+                info.cloned[c -> int] = true;
+                info.asyncPlusEqPin[c -> int] = ap;
+            } else {
+                c.a = lhs;
+                c.b = hoistAsyncExpr(g, info, n.b, pre);
+            }
+        } else {
+            c.a = hoistLvalueSubexprs(g, info, n.a, pre);
+        }
+        return c;
+
+    case ast.NK.MultiAssign:
+        c := cloneNodeShallow(n);
+        lastAw := -1;
+        for (i, v := range n.list2) { if (asyncNodeHasAwait(v)) lastAw = i; }
+        lastLhsAw := -1;
+        for (i, l := range n.list) { if (asyncNodeHasAwait(l)) lastLhsAw = i; }
+        if (lastAw >= 0 || lastLhsAw >= 0) {
+            newRhs := make([]*ast.Node);
+            for (i, v := range n.list2) {
+                if ((lastLhsAw >= 0 || i < lastAw) && !isHoistSimple(v)) newRhs.append(hoistBindTemp(g, info, v, pre));
+                else if (asyncNodeHasAwait(v)) newRhs.append(hoistAsyncExpr(g, info, v, pre));
+                else newRhs.append(v);
+            }
+            c.list2 = newRhs;
+        }
+        if (lastLhsAw >= 0) {
+            newLhs := make([]*ast.Node);
+            for (i, l := range n.list) {
+                if (i <= lastLhsAw) newLhs.append(hoistLvalueSubexprs(g, info, l, pre));
+                else newLhs.append(l);
+            }
+            c.list = newLhs;
+        }
+        return c;
+
+    case ast.NK.MatchExpr:
+        // Lower MatchExpr with awaits in arms into a temp VarDecl + NK.Match statement.
+        et := typeOf(g, n);
+        scrut := hoistAsyncExpr(g, info, n.a, pre);
+        s := newAsyncTempSym(info, et);
+        vd := makeVarDeclStmt(s, zero(*ast.Node), n);
+        vd.flag3 = true;
+        (*pre).append(vd);
+        m := new(ast.Node);
+        m.kind = ast.NK.Match;
+        m.flag2 = true;
+        m.a = scrut;
+        m.src = n.src; m.line = n.line; m.col = n.col; m.off = n.off; m.end = n.end;
+        arms := make([]*ast.Node);
+        for (_, arm := range n.list) {
+            ac := cloneNodeShallow(arm);
+            armPre := make([]*ast.Node);
+            av := hoistAsyncExpr(g, info, arm.b, &armPre);
+            armPre.append(makeEscapingAssignStmt(s, av, arm.b));
+            ac.b = makeExprBlockNode(armPre, arm.b);
+            arms.append(ac);
+        }
+        m.list = arms;
+        (*pre).append(m);
+        id := makeIdentNode(s, n);
+        id.moved = g.c.IsMoveOnly(et);
+        id.optWrap = n.optWrap;
+        id.widenTarget = n.widenTarget;
+        return id;
+
+    case ast.NK.Try:
+        c := cloneNodeShallow(n);
+        c.a = hoistAsyncExpr(g, info, n.a, pre);
+        if (!nilN(n.b)) {
+            c.b = hoistAsyncStmt(g, info, n.b);
+            if (asyncNodeHasAwait(n.b)) {
+                et := typeOf(g, n);
+                if (isVoidT(et)) {
+                    (*pre).append(makeExprStmtNode(c, n));
+                    return makeVoidDoneNode(n);
+                }
+                c.optWrap = false;
+                c.widenTarget = zero(*ast.Type);
+                s := newAsyncTempSym(info, et);
+                (*pre).append(makeVarDeclStmt(s, c, n));
+                id := makeIdentNode(s, n);
+                id.moved = g.c.IsMoveOnly(et);
+                id.optWrap = n.optWrap;
+                id.widenTarget = n.widenTarget;
+                return id;
+            }
+        }
+        return c;
+    }
+    return n;
+}
+
+func hoistLvalueSubexprs(g *Gen, info *AsyncInfo, n *ast.Node, pre *[]*ast.Node) *ast.Node {
+    if (nilN(n)) return n;
+    switch (n.kind) {
+    case ast.NK.Index:
+        c := cloneNodeShallow(n);
+        baseT := typeOf(g, n.a);
+        baseU := !nilT(baseT) ? under(baseT) : zero(*ast.Type);
+        isPtrBase := !nilT(baseU) && (baseU.kind == ast.TK.Ptr || (baseU.kind == ast.TK.Buffer && baseU.len <= 0));
+        if ((!isLvaluePath(g, n.a) || isPtrBase) && !isHoistSimple(n.a)) c.a = hoistBindTemp(g, info, n.a, pre);
+        else c.a = hoistLvalueSubexprs(g, info, n.a, pre);
+        if (!isHoistSimple(n.b)) c.b = hoistBindTemp(g, info, n.b, pre);
+        return c;
+    case ast.NK.Member:
+        c := cloneNodeShallow(n);
+        if (!nilN(n.a)) {
+            baseT := typeOf(g, n.a);
+            isPtrBase := !nilT(baseT) && under(baseT).kind == ast.TK.Ptr;
+            if ((!isLvaluePath(g, n.a) || isPtrBase) && !isHoistSimple(n.a)) c.a = hoistBindTemp(g, info, n.a, pre);
+            else c.a = hoistLvalueSubexprs(g, info, n.a, pre);
+        }
+        return c;
+    case ast.NK.Unary:
+        if (n.op == scanner.Kind.Star && !isHoistSimple(n.a)) {
+            c := cloneNodeShallow(n);
+            c.a = hoistBindTemp(g, info, n.a, pre);
+            return c;
+        }
+    case ast.NK.Cast:
+        if (n.flag2 && isSizedBuffer(typeOf(g, n))) {
+            c := cloneNodeShallow(n);
+            if (isSizedBuffer(typeOf(g, n.a)) && isLvaluePath(g, n.a)) c.a = hoistLvalueSubexprs(g, info, n.a, pre);
+            else if (!isHoistSimple(n.a)) c.a = hoistBindTemp(g, info, n.a, pre);
+            else c.a = hoistAsyncExpr(g, info, n.a, pre);
+            return c;
+        }
+    case ast.NK.Comma:
+        for (i := 0; i < len(n.list) - 1; i++) {
+            e := hoistAsyncExpr(g, info, n.list[i], pre);
+            if (e.kind != ast.NK.Empty) (*pre).append(makeExprStmtNode(e, n.list[i]));
+        }
+        if (len(n.list) > 0) return hoistLvalueSubexprs(g, info, n.list[len(n.list) - 1], pre);
+        return n;
+    }
+    return hoistAsyncExpr(g, info, n, pre);
+}
+
+func hoistAsyncStmtList(g *Gen, info *AsyncInfo, list []*ast.Node) []*ast.Node {
+    out := make([]*ast.Node);
+    for (_, s := range list) {
+        if (!nilN(s) && s.kind == ast.NK.VarDecl && asyncNodeHasAwait(s)) {
+            hoistAsyncVarDeclInto(g, info, s, &out);
+            continue;
+        }
+        if (!nilN(s) && s.kind == ast.NK.Forward && !nilN(s.a) && s.a.kind == ast.NK.VarDecl && asyncNodeHasAwait(s.a)) {
+            tmp := make([]*ast.Node);
+            hoistAsyncVarDeclInto(g, info, s.a, &tmp);
+            for (_, ts := range tmp) {
+                fc := cloneNodeShallow(s);
+                fc.a = ts;
+                out.append(fc);
+            }
+            continue;
+        }
+        hs := hoistAsyncStmt(g, info, s);
+        if (!nilN(hs)) out.append(hs);
+    }
+    return out;
+}
+
+func hoistAsyncVarDeclInto(g *Gen, info *AsyncInfo, s *ast.Node, out *[]*ast.Node) {
+    c := cloneNodeShallow(s);
+    if (len(s.list2) == 0) {
+        if (!nilN(s.a) && asyncNodeHasAwait(s.a)) {
+            c.a = hoistAsyncExpr(g, info, s.a, out);
+        }
+        // Record hoisted runtime-sized array/buffer types per AsyncInfo (never mutate shared AST symbols).
+        for (_, id := range s.list) {
+            if (nilN(id) || nilS(id.sym) || nilT(id.sym.ty)) continue;
+            if (asyncTypeHasAwait(id.sym.ty)) {
+                info.hoistedSymTypes[id.sym.id] = hoistAsyncTypeWithAst(g, info, id.sym.ty, c.a, out);
+            }
+        }
+    } else if (!nilN(s.a) && asyncNodeHasAwait(s.a)) {
+        // genVarDecl ignores s.a when initializers are present; clear it so collectAsyncNode does not register phantom awaits.
+        c.a = zero(*ast.Node);
+    }
+    newVals := make([]*ast.Node);
+    // Fast path: single `x := recv.await()` keeps the await directly on the VarDecl.
+    if (len(s.list) == 1 && len(s.list2) == 1 && s.list2[0].kind == ast.NK.Call && s.list2[0].sem == ast.Sem.CallAwait) {
+        aw := cloneNodeShallow(s.list2[0]);
+        if (!nilN(aw.a) && aw.a.kind == ast.NK.Member && asyncNodeHasAwait(aw.a.a)) {
+            m := cloneNodeShallow(aw.a);
+            m.a = hoistAsyncExpr(g, info, aw.a.a, out);
+            aw.a = m;
+        }
+        newVals.append(aw);
+        c.list2 = newVals;
+        (*out).append(c);
+        return;
+    }
+    lastAw := -1;
+    for (i, v := range s.list2) { if (asyncNodeHasAwait(v)) lastAw = i; }
+    for (i, v := range s.list2) {
+        if (i < lastAw && !isHoistSimple(v)) {
+            esc := !(i < len(s.list) && !nilN(s.list[i]) && s.list[i].kind != ast.NK.Blank);
+            newVals.append(hoistBindTempMode(g, info, v, out, esc));
+        } else if (asyncNodeHasAwait(v)) newVals.append(hoistAsyncExpr(g, info, v, out));
+        else newVals.append(v);
+    }
+    c.list2 = newVals;
+    (*out).append(c);
+}
+
+func hoistAsyncStmt(g *Gen, info *AsyncInfo, s *ast.Node) *ast.Node {
+    if (nilN(s) || !asyncNodeHasAwait(s)) return s;
+    switch (s.kind) {
+    case ast.NK.Block:
+        c := cloneNodeShallow(s);
+        c.list = hoistAsyncStmtList(g, info, s.list);
+        return c;
+
+    case ast.NK.ExprStmt:
+        if (!nilN(s.a) && s.a.kind == ast.NK.Call && s.a.sem == ast.Sem.CallAwait) {
+            pre := make([]*ast.Node);
+            c := cloneNodeShallow(s.a);
+            if (!nilN(s.a.a) && s.a.a.kind == ast.NK.Member && asyncNodeHasAwait(s.a.a.a)) {
+                m := cloneNodeShallow(s.a.a);
+                m.a = hoistAsyncExpr(g, info, s.a.a.a, &pre);
+                c.a = m;
+            }
+            es := cloneNodeShallow(s);
+            es.a = c;
+            if (len(pre) == 0) return es;
+            pre.append(es);
+            return makeExprBlockNode(pre, s);
+        }
+        pre := make([]*ast.Node);
+        he := hoistAsyncExpr(g, info, s.a, &pre);
+        if (he.kind == ast.NK.Empty) {
+            return len(pre) == 1 ? pre[0] : makeExprBlockNode(pre, s);
+        }
+        es := cloneNodeShallow(s);
+        es.a = he;
+        if (len(pre) == 0) return es;
+        pre.append(es);
+        return makeExprBlockNode(pre, s);
+
+    case ast.NK.VarDecl:
+        pre := make([]*ast.Node);
+        hoistAsyncVarDeclInto(g, info, s, &pre);
+        if (len(pre) == 1) return pre[0];
+        return makeExprBlockNode(pre, s);
+
+    case ast.NK.Return:
+        pre := make([]*ast.Node);
+        c := cloneNodeShallow(s);
+        newList := make([]*ast.Node);
+        for (_, v := range s.list) newList.append(hoistAsyncExpr(g, info, v, &pre));
+        c.list = newList;
+        if (len(pre) == 0) return c;
+        pre.append(c);
+        return makeExprBlockNode(pre, s);
+
+    case ast.NK.If:
+        pre := make([]*ast.Node);
+        c := cloneNodeShallow(s);
+        if (s.flag3) {
+            // Pattern-binding `if (x := expr.variant(); guard)` — keep c.a + c.flag3 intact!
+            if (!nilN(s.a) && asyncNodeHasAwait(s.a) && s.a.kind == ast.NK.VarDecl && len(s.a.list2) == 1) {
+                callN := s.a.list2[0];
+                if (!nilN(callN) && callN.kind == ast.NK.Call && !nilN(callN.a) && callN.a.kind == ast.NK.Member && asyncNodeHasAwait(callN.a.a)) {
+                    da := cloneNodeShallow(s.a);
+                    cc := cloneNodeShallow(callN);
+                    mm := cloneNodeShallow(callN.a);
+                    mm.a = hoistAsyncExpr(g, info, callN.a.a, &pre);
+                    cc.a = mm;
+                    da.list2 = []*ast.Node{cc};
+                    c.a = da;
+                }
+            }
+            c.c = hoistAsyncStmt(g, info, s.c);
+            if (!nilN(s.d)) c.d = hoistAsyncStmt(g, info, s.d);
+            if (!nilN(s.b) && asyncNodeHasAwait(s.b)) {
+                // Move awaiting guard inside the bound then-branch without duplicating c.d!
+                origElse := c.d;
+                c.d = zero(*ast.Node);
+                guardPre := make([]*ast.Node);
+                gb := hoistAsyncExpr(g, info, s.b, &guardPre);
+                innerIf := new(ast.Node);
+                innerIf.kind = ast.NK.If;
+                innerIf.b = gb;
+                innerIf.src = s.src; innerIf.line = s.line; innerIf.col = s.col; innerIf.off = s.off; innerIf.end = s.end;
+                if (!nilN(origElse)) {
+                    elseFlag := newAsyncTempSym(info, check.TBool());
+                    trueLit := new(ast.Node);
+                    trueLit.kind = ast.NK.Ident; trueLit.sem = ast.Sem.BuiltinName; trueLit.name = "true"; trueLit.ty = check.TBool();
+                    falseLit := new(ast.Node);
+                    falseLit.kind = ast.NK.Ident; falseLit.sem = ast.Sem.BuiltinName; falseLit.name = "false"; falseLit.ty = check.TBool();
+                    pre.append(makeVarDeclStmt(elseFlag, trueLit, s));
+                    innerIf.c = makeExprBlockNode([]*ast.Node{makeAssignStmt(elseFlag, falseLit, s), c.c}, s.c);
+                    guardPre.append(innerIf);
+                    c.b = zero(*ast.Node);
+                    c.c = makeExprBlockNode(guardPre, s.c);
+                    pre.append(c);
+                    elseIf := new(ast.Node);
+                    elseIf.kind = ast.NK.If;
+                    elseIf.b = makeIdentNode(elseFlag, s);
+                    elseIf.c = origElse;
+                    elseIf.src = s.src; elseIf.line = s.line; elseIf.col = s.col; elseIf.off = s.off; elseIf.end = s.end;
+                    pre.append(elseIf);
+                    return makeExprBlockNode(pre, s);
+                }
+                innerIf.c = c.c;
+                guardPre.append(innerIf);
+                c.b = zero(*ast.Node);
+                c.c = makeExprBlockNode(guardPre, s.c);
+            }
+            if (len(pre) == 0) return c;
+            pre.append(c);
+            return makeExprBlockNode(pre, s);
+        }
+        if (!nilN(s.a) && (asyncNodeHasAwait(s.a) || asyncNodeHasAwait(s.b))) {
+            // Preserve `init` before `cond` whenever either contains `.await()`.
+            if (s.a.kind == ast.NK.VarDecl && asyncNodeHasAwait(s.a)) hoistAsyncVarDeclInto(g, info, s.a, &pre);
+            else pre.append(hoistAsyncStmt(g, info, s.a));
+            c.a = zero(*ast.Node);
+        }
+        if (asyncNodeHasAwait(s.b)) {
+            c.b = hoistAsyncExpr(g, info, s.b, &pre);
+        }
+        c.c = hoistAsyncStmt(g, info, s.c);
+        if (!nilN(s.d)) c.d = hoistAsyncStmt(g, info, s.d);
+        if (len(pre) == 0) return c;
+        pre.append(c);
+        return !nilN(s.a) ? makeBlockNode(pre, s) : makeExprBlockNode(pre, s);
+
+    case ast.NK.For:
+        pre := make([]*ast.Node);
+        c := cloneNodeTracked(info, s);
+        if (s.flag3) {
+            // Pattern-binding `for (x := expr.variant(); guard)` — hoist receiver inside loop body.
+            if (!nilN(s.c) && asyncNodeHasAwait(s.c)) {
+                postPre := make([]*ast.Node);
+                hc := hoistAsyncExpr(g, info, s.c, &postPre);
+                if (hc.kind != ast.NK.Empty) {
+                    postPre.append(makeExprStmtNode(hc, s.c));
+                }
+                c.c = makeExprBlockNode(postPre, s.c);
+            }
+            if ((!nilN(s.a) && asyncNodeHasAwait(s.a)) || (!nilN(s.b) && asyncNodeHasAwait(s.b))) {
+                // Rewrite `for (x := expr.variant(); guard) { body }` into `for (; ; post) { if (x := expr.variant(); guard) { body } else { break; } }`
+                brk := new(ast.Node);
+                brk.kind = ast.NK.Break;
+                ifN := new(ast.Node);
+                ifN.kind = ast.NK.If;
+                ifN.flag3 = true;
+                ifN.a = s.a;
+                ifN.b = s.b;
+                ifN.c = s.d;
+                ifN.d = makeBlockNode([]*ast.Node{brk}, s);
+                ifN.src = s.src; ifN.line = s.line; ifN.col = s.col; ifN.off = s.off; ifN.end = s.end;
+                c.flag3 = false;
+                c.a = zero(*ast.Node);
+                c.b = zero(*ast.Node);
+                c.d = hoistAsyncStmt(g, info, ifN);
+            } else {
+                c.d = hoistAsyncStmt(g, info, s.d);
+                if (c.d.kind == ast.NK.Block && c.d.flag2) c.d = makeBlockNode([]*ast.Node{c.d}, s.d);
+            }
+            if (len(pre) == 0) return c;
+            pre.append(c);
+            return makeExprBlockNode(pre, s);
+        }
+        if (!nilN(s.a) && asyncNodeHasAwait(s.a)) {
+            if (s.a.kind == ast.NK.VarDecl) hoistAsyncVarDeclInto(g, info, s.a, &pre);
+            else pre.append(hoistAsyncStmt(g, info, s.a));
+            c.a = zero(*ast.Node);
+        }
+        c.d = hoistAsyncStmt(g, info, s.d);
+        if (c.d.kind == ast.NK.Block && c.d.flag2) c.d = makeBlockNode([]*ast.Node{c.d}, s.d);
+        if (!nilN(s.c) && asyncNodeHasAwait(s.c)) {
+            postPre := make([]*ast.Node);
+            hc := hoistAsyncExpr(g, info, s.c, &postPre);
+            if (hc.kind != ast.NK.Empty) {
+                postPre.append(makeExprStmtNode(hc, s.c));
+            }
+            c.c = makeExprBlockNode(postPre, s.c);
+        }
+        if (!nilN(s.b) && asyncNodeHasAwait(s.b)) {
+            condPre := make([]*ast.Node);
+            cond := hoistAsyncExpr(g, info, s.b, &condPre);
+            notN := new(ast.Node);
+            notN.kind = ast.NK.Unary;
+            notN.op = scanner.Kind.Bang;
+            notN.a = cond;
+            notN.ty = check.TBool();
+            brk := new(ast.Node);
+            brk.kind = ast.NK.Break;
+            ifBrk := new(ast.Node);
+            ifBrk.kind = ast.NK.If;
+            ifBrk.b = notN;
+            ifBrk.c = makeBlockNode([]*ast.Node{brk}, s.b);
+            condPre.append(ifBrk);
+            if (s.flag) {
+                // `do { body } while (cond.await())`: skip condition on first iteration!
+                firstSym := newAsyncTempSym(info, check.TBool());
+                trueLit := new(ast.Node);
+                trueLit.kind = ast.NK.Ident; trueLit.sem = ast.Sem.BuiltinName; trueLit.name = "true"; trueLit.ty = check.TBool();
+                falseLit := new(ast.Node);
+                falseLit.kind = ast.NK.Ident; falseLit.sem = ast.Sem.BuiltinName; falseLit.name = "false"; falseLit.ty = check.TBool();
+                pre.append(makeVarDeclStmt(firstSym, trueLit, s));
+                notFirst := new(ast.Node);
+                notFirst.kind = ast.NK.Unary; notFirst.op = scanner.Kind.Bang; notFirst.a = makeIdentNode(firstSym, s); notFirst.ty = check.TBool();
+                guardIf := new(ast.Node);
+                guardIf.kind = ast.NK.If;
+                guardIf.b = notFirst;
+                guardIf.c = makeExprBlockNode(condPre, s.b);
+                body := (c.d.kind == ast.NK.Block && !c.d.flag2) ? c.d : makeBlockNode([]*ast.Node{c.d}, s.d);
+                bodyStmts := []*ast.Node{guardIf, makeAssignStmt(firstSym, falseLit, s), body};
+                c.flag = false;
+                c.b = zero(*ast.Node);
+                c.d = makeExprBlockNode(bodyStmts, s.d);
+            } else {
+                body := (c.d.kind == ast.NK.Block && !c.d.flag2) ? c.d : makeBlockNode([]*ast.Node{c.d}, s.d);
+                condPre.append(body);
+                c.b = zero(*ast.Node);
+                c.d = makeExprBlockNode(condPre, s.d);
+            }
+        }
+        if (len(pre) == 0) return c;
+        pre.append(c);
+        return !nilN(s.a) ? makeBlockNode(pre, s) : makeExprBlockNode(pre, s);
+
+    case ast.NK.ForRange:
+        pre := make([]*ast.Node);
+        c := cloneNodeTracked(info, s);
+        if (asyncNodeHasAwait(s.a)) c.a = hoistAsyncExpr(g, info, s.a, &pre);
+        c.d = hoistAsyncStmt(g, info, s.d);
+        if (len(pre) == 0) return c;
+        pre.append(c);
+        return makeExprBlockNode(pre, s);
+
+    case ast.NK.Switch, ast.NK.TypeSwitch:
+        pre := make([]*ast.Node);
+        c := cloneNodeTracked(info, s);
+        caseHasAwait := false;
+        if (s.kind == ast.NK.Switch) {
+            for (_, cl := range s.list) {
+                for (_, e := range cl.list) { if (asyncNodeHasAwait(e)) { caseHasAwait = true; break; } }
+                if (caseHasAwait) break;
+            }
+        }
+        if (!nilN(s.a) && (asyncNodeHasAwait(s.a) || asyncNodeHasAwait(s.b) || caseHasAwait)) {
+            if (s.a.kind == ast.NK.VarDecl && asyncNodeHasAwait(s.a)) hoistAsyncVarDeclInto(g, info, s.a, &pre);
+            else pre.append(hoistAsyncStmt(g, info, s.a));
+            c.a = zero(*ast.Node);
+        }
+        if (caseHasAwait) {
+            // Lower switch with awaiting case expressions into:
+            //   1. An awaiting if/else-if chain computing `matchedIdx` (defaultIdx if none match)
+            //   2. A standard Switch on `matchedIdx` preserving exact clause order, `default:`
+            //      at any position, `fallthrough`, `break` / `break label`, and `continue`.
+            tagSym := zero(*ast.Symbol);
+            tagLval := zero(*ast.Node);
+            tagTy := zero(*ast.Type);
+            if (!nilN(s.b)) {
+                tagTy = typeOf(g, s.b);
+                if (g.c.IsMoveOnly(tagTy) && isBorrowedMoveOnlyExpr(g, s.b)) {
+                    tagLval = hoistBindReadOnlyTemp(g, info, s.b, &pre);
+                } else {
+                    tagExpr := hoistAsyncExpr(g, info, s.b, &pre);
+                    tagSym = newAsyncTempSym(info, tagTy);
+                    pre.append(makeVarDeclStmt(tagSym, tagExpr, s.b));
+                }
+            }
+            defIdx := len(s.list);
+            for (i, cl := range s.list) {
+                if (cl.flag) { defIdx = i; break; }
+            }
+            idxSym := newAsyncTempSym(info, check.TInt());
+            initIdx := new(ast.Node);
+            initIdx.kind = ast.NK.IntLit; initIdx.flag = true; initIdx.ival = defIdx; initIdx.text = itoa(defIdx); initIdx.ty = check.TInt();
+            pre.append(makeVarDeclStmt(idxSym, initIdx, s));
+
+            chain := zero(*ast.Node);
+            for (i := len(s.list) - 1; i >= 0; i--) {
+                cl := s.list[i];
+                if (cl.flag) continue;
+                cond := zero(*ast.Node);
+                for (_, e := range cl.list) {
+                    termN := e;
+                    if (!nilS(tagSym) || !nilN(tagLval)) {
+                        rhs := e;
+                        et := typeOf(g, e);
+                        if (!(isSelectorNode(e) && !e.optWrap) && (e.optWrap || !nilT(e.widenTarget) || (!nilT(et) && g.c.Assignable(et, tagTy) && !check.Identical(sub(g, et), sub(g, tagTy))))) {
+                            ce := cloneNodeShallow(e);
+                            ce.optWrap = false;
+                            ce.widenTarget = zero(*ast.Type);
+                            castN := new(ast.Node);
+                            castN.kind = ast.NK.Cast;
+                            castN.a = ce;
+                            castN.ty = tagTy;
+                            castN.castOptWrap = e.optWrap;
+                            castN.castWidenTarget = e.widenTarget;
+                            castN.src = e.src; castN.line = e.line; castN.col = e.col; castN.off = e.off; castN.end = e.end;
+                            rhs = castN;
+                        }
+                        eq := new(ast.Node);
+                        eq.kind = ast.NK.Binary; eq.op = scanner.Kind.EqEq;
+                        eq.a = !nilS(tagSym) ? makeIdentNode(tagSym, e) : tagLval;
+                        eq.b = rhs;
+                        eq.ty = check.TBool();
+                        termN = eq;
+                    }
+                    if (nilN(cond)) cond = termN;
+                    else {
+                        orN := new(ast.Node);
+                        orN.kind = ast.NK.Binary; orN.op = scanner.Kind.OrOr;
+                        orN.a = cond; orN.b = termN; orN.ty = check.TBool();
+                        cond = orN;
+                    }
+                }
+                iLit := new(ast.Node);
+                iLit.kind = ast.NK.IntLit; iLit.flag = true; iLit.ival = i; iLit.text = itoa(i); iLit.ty = check.TInt();
+                ifN := new(ast.Node);
+                ifN.kind = ast.NK.If;
+                ifN.b = cond;
+                ifN.c = makeBlockNode([]*ast.Node{makeAssignStmt(idxSym, iLit, cl)}, cl);
+                ifN.d = chain;
+                ifN.src = cl.src; ifN.line = cl.line; ifN.col = cl.col; ifN.off = cl.off; ifN.end = cl.end;
+                chain = hoistAsyncStmt(g, info, ifN);
+            }
+            if (!nilN(chain)) pre.append(chain);
+
+            dispClauses := make([]*ast.Node);
+            for (i, cl := range s.list) {
+                dc := new(ast.Node);
+                dc.kind = ast.NK.Case;
+                dc.src = cl.src; dc.line = cl.line; dc.col = cl.col; dc.off = cl.off; dc.end = cl.end;
+                iLit := new(ast.Node);
+                iLit.kind = ast.NK.IntLit; iLit.flag = true; iLit.ival = i; iLit.text = itoa(i); iLit.ty = check.TInt();
+                dc.list = []*ast.Node{iLit};
+                dc.list2 = hoistAsyncStmtList(g, info, cl.list2);
+                dispClauses.append(dc);
+            }
+            dispSw := new(ast.Node);
+            dispSw.kind = ast.NK.Switch;
+            dispSw.b = makeIdentNode(idxSym, s);
+            dispSw.list = dispClauses;
+            dispSw.src = s.src; dispSw.line = s.line; dispSw.col = s.col; dispSw.off = s.off; dispSw.end = s.end;
+            info.remapped[s -> int] = dispSw;
+            info.cloned[dispSw -> int] = true;
+            pre.append(dispSw);
+            return !nilN(s.a) ? makeBlockNode(pre, s) : makeExprBlockNode(pre, s);
+        }
+        if (!nilN(s.b) && asyncNodeHasAwait(s.b)) {
+            c.b = hoistAsyncExpr(g, info, s.b, &pre);
+        }
+        newClauses := make([]*ast.Node);
+        for (_, cl := range s.list) {
+            cc := cloneNodeShallow(cl);
+            cc.list2 = hoistAsyncStmtList(g, info, cl.list2);
+            newClauses.append(cc);
+        }
+        c.list = newClauses;
+        if (len(pre) == 0) return c;
+        pre.append(c);
+        return !nilN(s.a) ? makeBlockNode(pre, s) : makeExprBlockNode(pre, s);
+
+    case ast.NK.Match:
+        pre := make([]*ast.Node);
+        c := cloneNodeTracked(info, s);
+        if (asyncNodeHasAwait(s.a)) c.a = hoistAsyncExpr(g, info, s.a, &pre);
+        newArms := make([]*ast.Node);
+        for (_, arm := range s.list) {
+            ac := cloneNodeShallow(arm);
+            ac.b = hoistAsyncStmt(g, info, arm.b);
+            newArms.append(ac);
+        }
+        c.list = newArms;
+        if (len(pre) == 0) return c;
+        pre.append(c);
+        return makeExprBlockNode(pre, s);
+
+    case ast.NK.Labeled:
+        c := cloneNodeTracked(info, s);
+        c.a = hoistAsyncStmt(g, info, s.a);
+        return c;
+
+    case ast.NK.Panic, ast.NK.ReturnPanic:
+        pre := make([]*ast.Node);
+        c := cloneNodeShallow(s);
+        c.a = hoistAsyncExpr(g, info, s.a, &pre);
+        if (len(pre) == 0) return c;
+        pre.append(c);
+        return makeExprBlockNode(pre, s);
+
+    case ast.NK.Forward:
+        c := cloneNodeShallow(s);
+        c.a = hoistAsyncStmt(g, info, s.a);
+        return c;
+    }
+    return s;
+}
+
+// ---- 2. Cycle Detection, Await Numbering & Frame Layout ----
+
+func directAsyncCallee(n *ast.Node) *ast.Symbol {
+    if (nilN(n) || n.kind != ast.NK.Call || n.sem != ast.Sem.CallAwait) return zero(*ast.Symbol);
+    if (nilN(n.a) || n.a.kind != ast.NK.Member || nilN(n.a.a)) return zero(*ast.Symbol);
+    recv := n.a.a;
+    if (recv.kind == ast.NK.Call && recv.sem == ast.Sem.CallFunc && !nilS(recv.sym) && recv.sym.isAsync && len(recv.targs) == 0 && len(recv.sym.typeParams) == 0 && nilS(recv.sym.owner)) {
+        return recv.sym;
+    }
+    return zero(*ast.Symbol);
+}
+
+func asyncReachesWalk(cur *ast.Symbol, target *ast.Symbol, visited *map[int]bool) bool {
+    if (nilS(cur) || nilS(target) || nilN(cur.node) || nilN(cur.node.b)) return false;
+    if (cur.id == target.id) return true;
+    if (_, seen := (*visited)[cur.id]; seen) return false;
+    (*visited)[cur.id] = true;
+    return asyncNodeReaches(cur.node.b, target, visited);
+}
+
+func asyncNodeReaches(n *ast.Node, target *ast.Symbol, visited *map[int]bool) bool {
+    if (isAsyncSkippedNode(n)) return false;
+    if (n.kind == ast.NK.Assert || n.kind == ast.NK.Inst) return asyncNodeReaches(n.a, target, visited);
+    if (n.kind == ast.NK.TypeSwitch) {
+        if (asyncNodeReaches(n.a, target, visited) || asyncNodeReaches(n.b, target, visited)) return true;
+        for (_, cl := range n.list) {
+            for (_, x := range cl.list2) { if (asyncNodeReaches(x, target, visited)) return true; }
+        }
+        return false;
+    }
+    if (callee := directAsyncCallee(n); !nilS(callee)) {
+        if (asyncReachesWalk(callee, target, visited)) return true;
+    }
+    if (asyncNodeReaches(n.a, target, visited) || asyncNodeReaches(n.b, target, visited) ||
+        asyncNodeReaches(n.c, target, visited) || asyncNodeReaches(n.d, target, visited)) return true;
+    for (_, x := range n.list) { if (asyncNodeReaches(x, target, visited)) return true; }
+    for (_, x := range n.list2) { if (asyncNodeReaches(x, target, visited)) return true; }
+    return false;
+}
+
+func addAsyncSlot(g *Gen, info *AsyncInfo, symId int, key string, t *ast.Type) *AsyncSlot {
+    if (symId != 0) {
+        if (existing, ok := info.slotBySym[symId]; ok) return existing;
+    }
+    if (key != "") {
+        if (existing, ok := info.slotByKey[key]; ok) return existing;
+    }
+    st := sub(g, t);
+    sz := isVoidT(st) ? 0 : sizeOf(g, st);
+    al := isVoidT(st) ? 1 : alignOf(g, st);
+    if (al < 1) al = 1;
+    off := asyncRoundUp(info.frameSize, al);
+    info.frameSize = off + sz;
+    if (al > info.frameAlign) info.frameAlign = al;
+    sl := new(AsyncSlot);
+    sl.symId = symId;
+    sl.key = key;
+    sl.t = st;
+    sl.off = off;
+    sl.size = sz;
+    sl.align = al;
+    sl.isOwned = !isVoidT(st) && owned(g, st);
+    if (symId != 0 && isAsyncNoFutureSym(info, symId)) sl.noFuture = true;
+    if (symId != 0) {
+        if (ap, ok := info.arrPinSyms[symId]; ok && ap) { sl.isOwned = false; sl.isArrPin = true; }
+        if (isSnap, ok := info.arrSnapSyms[symId]; ok && isSnap) sl.isOwned = false;
+        if (ep, ok := info.envPinSyms[symId]; ok && ep) { sl.isOwned = false; sl.isEnvPin = true; }
+        if (cs, ok := info.calleeSnapSyms[symId]; ok && cs) sl.isOwned = false;
+    }
+    info.slots.append(sl);
+    if (symId != 0) info.slotBySym[symId] = sl;
+    if (key != "") info.slotByKey[key] = sl;
+    return sl;
+}
+
+func collectAsyncNode(g *Gen, info *AsyncInfo, n *ast.Node) {
+    if (isAsyncSkippedNode(n)) return;
+    if (n.kind == ast.NK.Assert || n.kind == ast.NK.Inst) { collectAsyncNode(g, info, n.a); return; }
+    switch (n.kind) {
+    case ast.NK.Assign:
+        if (ap, ok := info.asyncPlusEqInit[n -> int]; ok) {
+            addAsyncSlot(g, info, ap.snapSym.id, "", ap.snapSym.ty);
+            addAsyncSlot(g, info, ap.pinSym.id, "", ap.pinSym.ty);
+        }
+    case ast.NK.VarDecl:
+        for (_, id := range n.list) {
+            if (!nilN(id) && !nilS(id.sym) && !nilT(id.sym.ty)) {
+                addAsyncSlot(g, info, id.sym.id, "", id.sym.ty);
+                vt := sub(g, id.sym.ty);
+                u := under(vt);
+                if (u.kind == ast.TK.Buffer && u.len == -1) {
+                    addAsyncSlot(g, info, 0, "async.buflist", check.TVoidPtr());
+                    addAsyncSlot(g, info, 0, "buflen." + itoa(id.sym.id), check.TInt());
+                }
+            }
+        }
+    case ast.NK.ForRange:
+        for (_, id := range n.list) {
+            if (!nilN(id) && !nilS(id.sym) && !nilT(id.sym.ty)) {
+                addAsyncSlot(g, info, id.sym.id, "", id.sym.ty);
+            }
+        }
+        if (asyncNodeHasAwait(n.d)) {
+            rk := "rng." + itoa(n -> int);
+            addAsyncSlot(g, info, 0, rk + ".idx", check.TInt());
+            addAsyncSlot(g, info, 0, rk + ".cnt", check.TInt());
+            ct := sub(g, typeOf(g, n.a));
+            u := under(ct);
+            needK := !nilS(n.list[0].sym);
+            needV := len(n.list) > 1 && !nilS(n.list[1].sym);
+            if (u.kind == ast.TK.Map) {
+                if (needK) addAsyncSlot(g, info, 0, rk + ".keys", check.DynOf(u.key));
+                if (needV) addAsyncSlot(g, info, 0, rk + ".vals", check.DynOf(u.elem));
+            } else if (needV || !g.c.IsMoveOnly(ct)) {
+                addAsyncSlot(g, info, 0, rk + ".col", ct);
+            }
+        }
+    case ast.NK.Composite:
+        if (!nilT(n.ty)) {
+            cu := under(sub(g, n.ty));
+            if (cu.kind == ast.TK.Buffer && cu.len <= 0) {
+                addAsyncSlot(g, info, 0, "async.buflist", check.TVoidPtr());
+            }
+        }
+    case ast.NK.TBuffer:
+        if (!nilN(n.b)) {
+            addAsyncSlot(g, info, 0, "async.buflist", check.TVoidPtr());
+        }
+    case ast.NK.Match:
+        for (_, arm := range n.list) {
+            collectMatchPatternSyms(g, info, arm.a);
+            for (_, p := range arm.list) collectMatchPatternSyms(g, info, p);
+        }
+    case ast.NK.TypeSwitch:
+        collectAsyncNode(g, info, n.a);
+        collectAsyncNode(g, info, n.b);
+        for (_, cl := range n.list) {
+            if (!nilS(cl.sym) && !nilT(cl.sym.ty)) addAsyncSlot(g, info, cl.sym.id, "", cl.sym.ty);
+            for (_, x := range cl.list2) collectAsyncNode(g, info, x);
+        }
+        return;
+    case ast.NK.Try:
+        if (!nilS(n.sym) && !nilT(n.sym.ty)) addAsyncSlot(g, info, n.sym.id, "", n.sym.ty);
+    case ast.NK.Call:
+        if (n.sem == ast.Sem.CallAwait) {
+            aw := new(AsyncAwait);
+            aw.id = len(info.awaits) + 1;
+            aw.call = n;
+            aw.resType = sub(g, typeOf(g, n));
+            if (nilT(aw.resType)) aw.resType = check.TVoid();
+            aw.resumeLbl = "async.resume." + itoa(aw.id);
+            recv := (!nilN(n.a) && n.a.kind == ast.NK.Member) ? n.a.a : zero(*ast.Node);
+            recvT := !nilN(recv) ? sub(g, typeOf(g, recv)) : check.FutureOf(aw.resType);
+            callee := directAsyncCallee(n);
+            if (!nilS(callee)) {
+                vis: map[int]bool;
+                if (callee.id == info.sym.id || asyncReachesWalk(callee, info.sym, &vis)) {
+                    // Recursive edge: auto-box to keep frame sizes finite.
+                    aw.kind = 2;
+                    aw.slotSize = g.c.PtrSize();
+                    aw.slotAlign = g.c.PtrSize();
+                } else {
+                    childInfo := getAsyncInfo(g, callee);
+                    aw.kind = 0;
+                    aw.calleeSym = callee;
+                    aw.slotSize = childInfo.frameSize;
+                    aw.slotAlign = childInfo.frameAlign;
+                }
+            } else if (!nilT(recvT) && under(recvT).kind != ast.TK.Future) {
+                // Concrete user-implemented leaf future: embed inline!
+                aw.kind = 1;
+                aw.leafType = recvT;
+                aw.slotSize = sizeOf(g, recvT);
+                aw.slotAlign = alignOf(g, recvT);
+            } else {
+                // Boxed Future<T> handle
+                aw.kind = 2;
+                aw.slotSize = g.c.PtrSize();
+                aw.slotAlign = g.c.PtrSize();
+            }
+            if (aw.slotAlign < 1) aw.slotAlign = 1;
+            aw.slotOff = asyncRoundUp(info.frameSize, aw.slotAlign);
+            info.frameSize = aw.slotOff + aw.slotSize;
+            if (aw.slotAlign > info.frameAlign) info.frameAlign = aw.slotAlign;
+            info.awaits.append(aw);
+            info.awaitByNode[n -> int] = aw;
+        }
+    }
+    collectAsyncNode(g, info, n.a);
+    collectAsyncNode(g, info, n.b);
+    collectAsyncNode(g, info, n.c);
+    collectAsyncNode(g, info, n.d);
+    for (_, x := range n.list) collectAsyncNode(g, info, x);
+    for (_, x := range n.list2) collectAsyncNode(g, info, x);
+}
+
+func maxAsyncScopeDepth(n *ast.Node, cur int) int {
+    if (nilN(n) || n.kind == ast.NK.FuncLit || n.kind == ast.NK.Sizeof) return cur;
+    next := cur;
+    switch (n.kind) {
+    case ast.NK.Block, ast.NK.For, ast.NK.ForRange, ast.NK.If, ast.NK.Switch, ast.NK.TypeSwitch, ast.NK.Match, ast.NK.Case:
+        next = cur + 1;
+    }
+    best := next;
+    d := maxAsyncScopeDepth(n.a, next); if (d > best) best = d;
+    d = maxAsyncScopeDepth(n.b, next); if (d > best) best = d;
+    d = maxAsyncScopeDepth(n.c, next); if (d > best) best = d;
+    d = maxAsyncScopeDepth(n.d, next); if (d > best) best = d;
+    for (_, x := range n.list) { d = maxAsyncScopeDepth(x, next); if (d > best) best = d; }
+    for (_, x := range n.list2) { d = maxAsyncScopeDepth(x, next); if (d > best) best = d; }
+    return best;
+}
+
+func collectMatchPatternSyms(g *Gen, info *AsyncInfo, p *ast.Node) {
+    if (nilN(p)) return;
+    if (!nilS(p.sym) && !nilT(p.sym.ty)) addAsyncSlot(g, info, p.sym.id, "", p.sym.ty);
+    for (_, x := range p.list) {
+        if (!nilN(x) && !nilS(x.sym) && !nilT(x.sym.ty)) addAsyncSlot(g, info, x.sym.id, "", x.sym.ty);
+    }
+}
+
+func stripQuotes(s string) string {
+    if (len(s) >= 3 && s[0] == '@' && s[1] == '"' && s[len(s) - 1] == '"') return s[2:len(s) - 1];
+    return mangle(s);
+}
+
+func getAsyncInfo(g *Gen, sym *ast.Symbol) *AsyncInfo {
+    funcRef(g, sym, make([]*ast.Type));
+    inst := g.funcs["F" + itoa(sym.id)];
+    return getAsyncInfoForInst(g, inst);
+}
+
+func getAsyncInfoForInst(g *Gen, inst *Inst) *AsyncInfo {
+    key := inst.name;
+    if (existing, ok := g.asyncInfo[key]; ok) return existing;
+    sym := inst.sym;
+    info := new(AsyncInfo);
+    info.sym = sym;
+    info.inst = inst;
+    info.env = inst.env;
+    info.baseName = stripQuotes(inst.name);
+    info.initName = "@\"" + info.baseName + ".init\"";
+    info.pollName = "@\"" + info.baseName + ".poll\"";
+    info.releaseName = "@\"" + info.baseName + ".release\"";
+    info.frameSize = 4; // offset 0: i32 state
+    info.frameAlign = 4;
+
+    savedEnv := g.env;
+    g.env = inst.env;
+
+    ft := sym.ty;
+    // External return type of `async func` is Future<T>; inner return type is T.
+    resT := check.TVoid();
+    if (len(ft.results) == 1 && !nilT(ft.results[0]) && under(sub(g, ft.results[0])).kind == ast.TK.Future) {
+        resT = sub(g, under(sub(g, ft.results[0])).elem);
+    }
+    info.resType = resT;
+
+    n := sym.node;
+    // Register method receiver in frame if present.
+    if (!nilS(sym.owner) && !nilT(inst.recvType)) {
+        rt := inst.recvType;
+        if (sym.recvPtr) rt = check.PtrTo(rt);
+        info.recvType = rt;
+        if (!nilN(n.a) && !nilS(n.a.sym)) {
+            info.recvSym = n.a.sym;
+            addAsyncSlot(g, info, n.a.sym.id, "", rt);
+        }
+    }
+    // Register parameters in frame.
+    for (i, p := range n.list) {
+        pt := sub(g, ft.params[i]);
+        info.paramTypes.append(pt);
+        if (!nilN(p) && !nilS(p.sym)) {
+            info.params.append(p.sym);
+            addAsyncSlot(g, info, p.sym.id, "", pt);
+        } else {
+            info.params.append(zero(*ast.Symbol));
+        }
+    }
+    // Register named result in frame if present.
+    if (len(n.list2) == 1 && !nilS(n.list2[0].sym) && n.list2[0].sym.name != "_") {
+        info.namedRetSym = n.list2[0].sym;
+        addAsyncSlot(g, info, info.namedRetSym.id, "", resT);
+    }
+
+    // Hoist awaits out of nested expressions, remap break/continue label refs, then collect all frame slots & awaits.
+    info.body = hoistAsyncStmt(g, info, n.b);
+    for (;;) {
+        prevRemap := len(info.remapped);
+        info.body = remapAsyncRefs(info.body, &info.remapped, &info.cloned);
+        if (len(info.remapped) == prevRemap) break;
+    }
+    collectAsyncNode(g, info, info.body);
+    if (bsl, hasB := info.slotByKey["async.buflist"]; hasB) {
+        bsl.isBufList = true;
+        md := maxAsyncScopeDepth(info.body, 0) + 2;
+        for (d := 0; d <= md; d++) {
+            sl := addAsyncSlot(g, info, 0, "async.buflist." + itoa(d), check.TVoidPtr());
+            sl.isBufList = true;
+        }
+    }
+    g.env = savedEnv;
+
+    info.frameSize = asyncRoundUp(info.frameSize, info.frameAlign);
+    if (info.frameSize < 4) info.frameSize = 4;
+    g.asyncInfo[key] = info;
+    return info;
+}
+
+// ---- 3. Emit init / poll / release / boxed entry ----
+
+func emitAsyncFunc(g *Gen, inst *Inst) {
+    if (_, done := g.asyncEmitted[inst.name]; done) return;
+    g.asyncEmitted[inst.name] = true;
+    info := getAsyncInfoForInst(g, inst);
+    savedEnv := g.env;
+    g.env = inst.env;
+    emitAsyncInit(g, info);
+    emitAsyncPoll(g, info);
+    emitAsyncRelease(g, info);
+    emitAsyncEntry(g, inst, info);
+    g.env = savedEnv;
+}
+
+func emitDropParamVal(g *Gen, pt *ast.Type, reg string, isParam bool) {
+    if (!g.trackTemps || !owned(g, pt) || (isParam && isSizedBuffer(pt))) return;
+    pl := oceanPassLL(g, pt);
+    if (pl != "") {
+        sl := alloca(g, pt);
+        emit(g, "store " + pl + " " + reg + ", ptr " + sl);
+        emitDrop(g, sl, pt);
+    } else if (isAgg(pt)) {
+        emitDrop(g, reg, pt);
+    } else {
+        sl := alloca(g, pt);
+        emit(g, "store " + ll(pt) + " " + reg + ", ptr " + sl);
+        emitDrop(g, sl, pt);
+    }
+}
+
+func emitAsyncInit(g *Gen, info *AsyncInfo) {
+    f := newFn(g, info.inst, info.initName);
+    f.cur = "entry";
+    g.fn = f;
+    hdr: util.Buf;
+    hdr.Add("define internal void ").Add(info.initName).Add("(ptr %frame");
+    if (!nilT(info.recvType)) {
+        hdr.Add(", ").Add(paramLL(g, info.recvType)).Add(" %recv");
+    }
+    for (i, pt := range info.paramTypes) {
+        if (isVoidT(pt)) continue;
+        hdr.Add(", ").Add(paramLL(g, pt)).Add(" %p").AddInt(i);
+    }
+    hdr.Add(") {\n");
+    memset0(g, "%frame", info.frameSize);
+    emit(g, "store i32 0, ptr %frame");
+    if (!nilS(info.namedRetSym) && !isVoidT(info.resType) && needsInit(g, info.resType)) {
+        zeroInto(g, info.resType, gep(g, "%frame", info.slotBySym[info.namedRetSym.id].off));
+    }
+    if (!nilT(info.recvType)) {
+        if (nilS(info.recvSym) || info.recvSym.name == "_") {
+            emitDropParamVal(g, info.recvType, "%recv", false);
+        } else {
+            sl := info.slotBySym[info.recvSym.id];
+            dst := gep(g, "%frame", sl.off);
+            if (oceanPassLL(g, info.recvType) != "") {
+                emit(g, "store " + oceanPassLL(g, info.recvType) + " %recv, ptr " + dst);
+            } else if (isSizedBuffer(info.recvType) && g.c.IsMoveOnly(info.recvType)) {
+                fail(g, info.sym.node, "async method cannot have a move-only sized buffer value receiver");
+            } else if (isAgg(info.recvType)) {
+                memcpyPlain(g, dst, "%recv", sizeOf(g, info.recvType));
+            } else {
+                emit(g, "store " + ll(info.recvType) + " %recv, ptr " + dst);
+            }
+        }
+    }
+    for (i, ps := range info.params) {
+        pt := info.paramTypes[i];
+        if (isVoidT(pt)) continue;
+        if (nilS(ps) || ps.name == "_") {
+            emitDropParamVal(g, pt, "%p" + itoa(i), true);
+            continue;
+        }
+        sl := info.slotBySym[ps.id];
+        dst := gep(g, "%frame", sl.off);
+        if (oceanPassLL(g, pt) != "") {
+            emit(g, "store " + oceanPassLL(g, pt) + " %p" + itoa(i) + ", ptr " + dst);
+        } else if (isSizedBuffer(pt) && g.c.IsMoveOnly(pt)) {
+            fail(g, info.sym.node, "async function cannot take a move-only sized buffer parameter");
+        } else if (isSizedBuffer(pt) && owned(g, pt)) {
+            // Sized-buffer parameters are borrowed from caller; deep-copy into frame so the frame owns its elements.
+            emit(g, "call void @oc_copy(ptr " + dst + ", ptr %p" + itoa(i) + ", ptr " + desc(g, pt) + ")");
+        } else if (isAgg(pt)) {
+            memcpyPlain(g, dst, "%p" + itoa(i), sizeOf(g, pt));
+        } else {
+            emit(g, "store " + ll(pt) + " %p" + itoa(i) + ", ptr " + dst);
+        }
+    }
+    term(g, "ret void");
+    g.mod.AddBuf(&hdr);
+    g.mod.Add("entry:\n").AddBuf(f.allocas).AddBuf(f.body).Add("}\n\n");
+}
+
+func emitAsyncPoll(g *Gen, info *AsyncInfo) {
+    f := newFn(g, info.inst, info.pollName);
+    f.cur = "entry";
+    f.asyncInfo = info;
+    if (!isVoidT(info.resType)) f.resultTypes = []*ast.Type{info.resType};
+    g.fn = f;
+    f.hasGoto = nodeHasGoto(info.body);
+    collectLabelDepths(f, info.body, 0);
+    collectAddressed(g, f, info.body);
+    collectMutated(f, info.body);
+    info.framePtr = "%frame";
+    info.cxPtr = "%cx";
+    info.outPtr = "%out";
+    info.slotPtrs = make(map[int]string);
+
+    hdr: util.Buf;
+    hdr.Add("define internal i1 ").Add(info.pollName).Add("(ptr %frame, ptr %cx, ptr %out) {\n");
+
+    // Push OcFrame scoped strictly to this poll invocation (safe across worker thread migration).
+    prologue(g, frameName(info.inst));
+
+    // Precompute frame GEP pointers in f.allocas so they dominate %loctab and every resume block.
+    for (_, sl := range info.slots) {
+        p := tmp(g);
+        f.allocas.Add("  ").Add(p).Add(" = getelementptr inbounds i8, ptr %frame, i64 ").AddInt(sl.off).Add("\n");
+        info.slotPtrs[sl.off] = p;
+        if (sl.symId != 0) f.locals[sl.symId] = p;
+    }
+    for (_, aw := range info.awaits) {
+        p := tmp(g);
+        f.allocas.Add("  ").Add(p).Add(" = getelementptr inbounds i8, ptr %frame, i64 ").AddInt(aw.slotOff).Add("\n");
+        info.slotPtrs[aw.slotOff] = p;
+    }
+
+    // Set up return slot for `genReturn`.
+    if (!isVoidT(info.resType)) {
+        if (!nilS(info.namedRetSym)) {
+            f.resultSlots.append(f.locals[info.namedRetSym.id]);
+        } else {
+            rslot := alloca(g, info.resType);
+            zeroInto(g, info.resType, rslot);
+            f.resultSlots.append(rslot);
+        }
+    }
+
+    // Dispatch on state.
+    stVal := tmp(g);
+    emit(g, stVal + " = load i32, ptr %frame");
+    sw: util.Buf;
+    sw.Add("switch i32 ").Add(stVal).Add(", label %async.panicked [\n");
+    sw.Add("    i32 0, label %async.start\n");
+    for (_, aw := range info.awaits) {
+        sw.Add("    i32 ").AddInt(aw.id).Add(", label %").Add(aw.resumeLbl).Add("\n");
+    }
+    sw.Add("  ]");
+    term(g, sw.String());
+
+    // Panicked state (polled after completion).
+    label(g, "async.panicked");
+    emit(g, "call void @oc_panic(ptr " + strConst(g, "polled completed future") + ", i64 0)");
+    term(g, "unreachable");
+
+    // Main body starting at state 0.
+    label(g, "async.start");
+    emit(g, "store i32 -2, ptr %frame");
+    f.exit = "exit";
+    genBlock(g, info.body);
+    if (!f.terminated) br(g, "exit");
+
+    // Exit (ready) block.
+    label(g, "exit");
+    if (!isVoidT(info.resType)) {
+        rslot := f.resultSlots[0];
+        if (!nilS(info.namedRetSym) && under(info.resType).kind == ast.TK.Func) {
+            emit(g, "call void @oc_func_escape(ptr " + rslot + ")");
+        }
+        if (isAgg(info.resType)) {
+            memcpyPlain(g, "%out", rslot, sizeOf(g, info.resType));
+        } else {
+            rv := tmp(g);
+            emit(g, rv + " = load " + ll(info.resType) + ", ptr " + rslot);
+            emit(g, "store " + ll(info.resType) + " " + rv + ", ptr %out");
+        }
+        // Zero out named return slot in frame so drop_locals below does not free the returned value.
+        if (!nilS(info.namedRetSym)) {
+            zeroInto(g, info.resType, rslot);
+        }
+    }
+    // Release all remaining live owned frame slots, runtime-sized buffers, and capture cell lists.
+    for (i := len(info.slots) - 1; i >= 0; i--) {
+        sl := info.slots[i];
+        if (sl.isArrPin) emit(g, "call void @oc_drop(ptr " + info.slotPtrs[sl.off] + ", ptr @oc_type_arrpin)");
+        else if (sl.isEnvPin) emit(g, "call void @oc_drop(ptr " + info.slotPtrs[sl.off] + ", ptr @oc_type_envpin)");
+        else if (sl.isOwned) {
+            if (sl.noFuture) emit(g, "call void @oc_drop(ptr " + info.slotPtrs[sl.off] + ", ptr " + noFutureDesc(g, sl.t) + ")");
+            else emitDrop(g, info.slotPtrs[sl.off], sl.t);
+        }
+    }
+    for (k := len(f.allLocals) - 1; k >= 0; k--) {
+        l := f.allLocals[k];
+        if (l.isBufList) emit(g, "call void @oc_buf_drop(ptr " + l.slot + ")");
+        else if (l.isCellList) emit(g, "call void @oc_cell_drop(ptr " + l.slot + ")");
+    }
+    for (i := len(info.slots) - 1; i >= 0; i--) {
+        sl := info.slots[i];
+        if (sl.isBufList) emit(g, "call void @oc_buf_drop(ptr " + info.slotPtrs[sl.off] + ")");
+    }
+    emit(g, "store i32 -1, ptr %frame");
+    emitPopOcFrame(g);
+    term(g, "ret i1 1");
+
+    emitLocalTable(g);
+    g.mod.AddBuf(&hdr);
+    g.mod.Add("entry:\n").AddBuf(f.allocas).AddBuf(f.body).Add("}\n\n");
+}
+
+func emitPopOcFrame(g *Gen) {
+    if (g.fn.frame == "") return;
+    prev := tmp(g);
+    emit(g, prev + " = load ptr, ptr " + g.fn.frame);
+    emit(g, "store ptr " + prev + ", ptr " + ocTopPtr(g));
+}
+
+func emitAsyncRelease(g *Gen, info *AsyncInfo) {
+    f := newFn(g, info.inst, info.releaseName);
+    f.cur = "entry";
+    g.fn = f;
+    hdr: util.Buf;
+    hdr.Add("define internal void ").Add(info.releaseName).Add("(ptr %frame) {\n");
+    stVal := tmp(g);
+    emit(g, stVal + " = load i32, ptr %frame");
+    done := tmp(g);
+    emit(g, done + " = icmp eq i32 " + stVal + ", -1");
+    condBr(g, done, "rel.ret", "rel.cleanup");
+
+    label(g, "rel.cleanup");
+    if (len(info.awaits) > 0) {
+        sw: util.Buf;
+        sw.Add("switch i32 ").Add(stVal).Add(", label %rel.locals [\n");
+        for (_, aw := range info.awaits) {
+            sw.Add("    i32 ").AddInt(aw.id).Add(", label %rel.child.").AddInt(aw.id).Add("\n");
+            sw.Add("    i32 ").AddInt(-(aw.id + 2)).Add(", label %rel.child.").AddInt(aw.id).Add("\n");
+        }
+        sw.Add("  ]");
+        term(g, sw.String());
+        for (_, aw := range info.awaits) {
+            label(g, "rel.child." + itoa(aw.id));
+            cslot := gep(g, "%frame", aw.slotOff);
+            if (aw.kind == 0) {
+                childInfo := getAsyncInfo(g, aw.calleeSym);
+                emit(g, "call void " + childInfo.releaseName + "(ptr " + cslot + ")");
+            } else if (aw.kind == 1) {
+                if (owned(g, aw.leafType)) emitDrop(g, cslot, aw.leafType);
+            } else {
+                emitFutureDrop(g, cslot);
+            }
+            br(g, "rel.locals");
+        }
+    } else {
+        br(g, "rel.locals");
+    }
+
+    label(g, "rel.locals");
+    for (i := len(info.slots) - 1; i >= 0; i--) {
+        sl := info.slots[i];
+        if (sl.isArrPin) emit(g, "call void @oc_drop(ptr " + gep(g, "%frame", sl.off) + ", ptr @oc_type_arrpin)");
+        else if (sl.isEnvPin) emit(g, "call void @oc_drop(ptr " + gep(g, "%frame", sl.off) + ", ptr @oc_type_envpin)");
+        else if (sl.isOwned) {
+            if (sl.noFuture) emit(g, "call void @oc_drop(ptr " + gep(g, "%frame", sl.off) + ", ptr " + noFutureDesc(g, sl.t) + ")");
+            else emitDrop(g, gep(g, "%frame", sl.off), sl.t);
+        }
+    }
+    for (i := len(info.slots) - 1; i >= 0; i--) {
+        sl := info.slots[i];
+        if (sl.isBufList) emit(g, "call void @oc_buf_drop(ptr " + gep(g, "%frame", sl.off) + ")");
+    }
+    emit(g, "store i32 -1, ptr %frame");
+    br(g, "rel.ret");
+
+    label(g, "rel.ret");
+    term(g, "ret void");
+
+    g.mod.AddBuf(&hdr);
+    g.mod.Add("entry:\n").AddBuf(f.allocas).AddBuf(f.body).Add("}\n\n");
+}
+
+func emitAsyncEntry(g *Gen, inst *Inst, info *AsyncInfo) {
+    f := newFn(g, inst, inst.name);
+    f.cur = "entry";
+    g.fn = f;
+    hdr: util.Buf;
+    hdr.Add("define ").Add(inst.sym_linkage(g)).Add("ptr ").Add(inst.name).Add("(ptr %env");
+    if (!nilT(info.recvType)) {
+        hdr.Add(", ").Add(paramLL(g, info.recvType)).Add(" %recv");
+    }
+    for (i, pt := range info.paramTypes) {
+        if (isVoidT(pt)) continue;
+        hdr.Add(", ").Add(paramLL(g, pt)).Add(" %p").AddInt(i);
+    }
+    hdr.Add(") {\n");
+    pSz := g.c.PtrSize();
+    payloadOff := asyncRoundUp(asyncHeaderSize(g), info.frameAlign);
+    totalSize := payloadOff + info.frameSize;
+    h := tmp(g);
+    emitAlloc(g, h, totalSize, info.frameAlign);
+    emit(g, "store ptr " + info.pollName + ", ptr " + h);
+    emit(g, "store ptr " + info.releaseName + ", ptr " + gep(g, h, pSz));
+    fp := gep(g, h, payloadOff);
+    emit(g, "store ptr " + fp + ", ptr " + gep(g, h, 2 * pSz));
+    callArgs := "ptr " + fp;
+    if (!nilT(info.recvType)) {
+        callArgs += ", " + paramLL(g, info.recvType) + " %recv";
+    }
+    for (i, pt := range info.paramTypes) {
+        if (isVoidT(pt)) continue;
+        callArgs += ", " + paramLL(g, pt) + " %p" + itoa(i);
+    }
+    emit(g, "call void " + info.initName + "(" + callArgs + ")");
+    term(g, "ret ptr " + h);
+    g.mod.AddBuf(&hdr);
+    g.mod.Add("entry:\n").AddBuf(f.allocas).AddBuf(f.body).Add("}\n\n");
+}
+
+// ---- 4. Await & Poll Codegen ----
+
+func emitFutureDrop(g *Gen, slot string) {
+    g.hasFutureDrop = true;
+    emit(g, "call void @oc_future_drop(ptr " + slot + ")");
+}
+
+// genAsyncAwait emits state-machine suspension/resumption for `.await()` inside an async func.
+func genAsyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
+    info := g.fn.asyncInfo;
+    aw, ok := info.awaitByNode[n -> int];
+    if (!ok) {
+        fail(g, n, "internal error: missing await state for .await()");
+        return isVoidT(t) ? mkV("", check.TVoid()) : zeroV(g, t);
+    }
+    cslot := info.slotPtrs[aw.slotOff];
+    recv := n.a.a;
+
+    // 1. Initialize child slot before suspending.
+    if (aw.kind == 0) {
+        // Direct embedded async child call (zero heap allocation).
+        childInfo := getAsyncInfo(g, aw.calleeSym);
+        args := argValues(g, recv, aw.calleeSym.ty);
+        callArgs := "ptr " + cslot;
+        for (i, a := range args) {
+            pt := childInfo.paramTypes[i];
+            if (isVoidT(pt)) continue;
+            if (oceanPassLL(g, pt) != "") {
+                v := tmp(g);
+                emit(g, v + " = load " + oceanPassLL(g, pt) + ", ptr " + a.r + lowAlign(g, a.r));
+                callArgs += ", " + oceanPassLL(g, pt) + " " + v;
+            } else if (isAgg(pt)) {
+                callArgs += ", ptr " + a.r;
+            } else {
+                callArgs += ", " + ll(pt) + " " + a.r;
+            }
+            if (!isSizedBuffer(pt)) consume(g, a);
+        }
+        emit(g, "call void " + childInfo.initName + "(" + callArgs + ")");
+    } else if (aw.kind == 1) {
+        // Concrete leaf future embedded inline in parent frame.
+        lv := genAs(g, recv, aw.leafType);
+        storeReplace(g, aw.leafType, cslot, lv);
+    } else {
+        // Boxed Future<T> handle.
+        fv := genExpr(g, recv);
+        consume(g, fv);
+        emit(g, "store ptr " + fv.r + ", ptr " + cslot);
+    }
+
+    // Drop any statement-level temps before entering resume block.
+    dropTemps(g, 0, true);
+    br(g, aw.resumeLbl);
+
+    // 2. Resume block (also targeted directly by the entry switch!).
+    label(g, aw.resumeLbl);
+    // Poison state to -(aw.id + 2) while polling the child/leaf so a panic
+    // during poll prevents subsequent re-polling while still identifying the
+    // active child for release. Restored to aw.id on Pending.
+    emit(g, "store i32 " + itoa(-(aw.id + 2)) + ", ptr " + info.framePtr);
+    outSlot := "null";
+    if (!isVoidT(aw.resType)) {
+        outSlot = alloca(g, aw.resType);
+        zeroInto(g, aw.resType, outSlot);
+    }
+    pendLbl := newLabel(g, "async.pend");
+    readyLbl := newLabel(g, "async.ready");
+
+    if (aw.kind == 0) {
+        childInfo := getAsyncInfo(g, aw.calleeSym);
+        rdy := tmp(g);
+        emit(g, rdy + " = call i1 " + childInfo.pollName + "(ptr " + cslot + ", ptr " + info.cxPtr + ", ptr " + outSlot + ")");
+        condBr(g, rdy, readyLbl, pendLbl);
+    } else if (aw.kind == 1) {
+        rdy := emitPollConcreteLeaf(g, aw.leafType, aw.resType, cslot, info.cxPtr, outSlot);
+        condBr(g, rdy, readyLbl, pendLbl);
+    } else {
+        pSz := g.c.PtrSize();
+        h := tmp(g);
+        emit(g, h + " = load ptr, ptr " + cslot);
+        emitNullFutureCheck(g, n, h);
+        pfn := tmp(g);
+        emit(g, pfn + " = load ptr, ptr " + h);
+        cf := tmp(g);
+        emit(g, cf + " = load ptr, ptr " + gep(g, h, 2 * pSz));
+        rdy := tmp(g);
+        emit(g, rdy + " = call i1 " + pfn + "(ptr " + cf + ", ptr " + info.cxPtr + ", ptr " + outSlot + ")");
+        freeLbl := newLabel(g, "async.free");
+        condBr(g, rdy, freeLbl, pendLbl);
+        label(g, freeLbl);
+        emit(g, "store ptr null, ptr " + cslot);
+        relFn := tmp(g);
+        emit(g, relFn + " = load ptr, ptr " + gep(g, h, pSz));
+        emit(g, "call void " + relFn + "(ptr " + cf + ")");
+        emit(g, "call void @oc_free(ptr " + h + ")");
+        br(g, readyLbl);
+    }
+
+    // 3. Pending return path.
+    label(g, pendLbl);
+    emit(g, "store i32 " + itoa(aw.id) + ", ptr " + info.framePtr);
+    emitPopOcFrame(g);
+    term(g, "ret i1 0");
+
+    // 4. Ready continuation.
+    label(g, readyLbl);
+    emit(g, "store i32 -2, ptr " + info.framePtr);
+    if (aw.kind == 1 && owned(g, aw.leafType)) {
+        emitDrop(g, cslot, aw.leafType);
+    }
+    if (isVoidT(aw.resType)) return mkV("", check.TVoid());
+    if (isAgg(aw.resType)) return freshV(g, outSlot, aw.resType);
+    rv := tmp(g);
+    emit(g, rv + " = load " + ll(aw.resType) + ", ptr " + outSlot);
+    return freshV(g, rv, aw.resType);
+}
+
+func emitNullFutureCheck(g *Gen, at *ast.Node, h string) {
+    isNull := tmp(g);
+    emit(g, isNull + " = icmp eq ptr " + h + ", null");
+    bad := newLabel(g, "fut.null");
+    ok := newLabel(g, "fut.ok");
+    condBr(g, isNull, bad, ok);
+    label(g, bad);
+    setSite(g, at);
+    emit(g, "call void @oc_panic(ptr " + strConst(g, "poll of uninitialized or moved Future") + ", i64 " + itoa(site(g, at)) + ")");
+    term(g, "unreachable");
+    label(g, ok);
+}
+
+// emitPollConcreteLeaf invokes S.poll(&leaf, cx) -> Poll<T>, writes ready payload
+// into outSlot (moving ownership out of Poll<T>), and returns i1 ready flag.
+// Supports both value leaf types `S` and pointer-to-leaf types `*S` / `**S`.
+func emitPollConcreteLeaf(g *Gen, leafT *ast.Type, resT *ast.Type, leafPtr string, cxPtr string, outSlot string) string {
+    base := sub(g, leafT);
+    recvPtr := leafPtr;
+    for (!nilT(base) && under(base).kind == ast.TK.Ptr) {
+        loaded := tmp(g);
+        emit(g, loaded + " = load ptr, ptr " + recvPtr);
+        emitNullFutureCheck(g, zero(*ast.Node), loaded);
+        recvPtr = loaded;
+        base = sub(g, under(base).elem);
+    }
+    mr := g.c.FindMethod(base, "poll");
+    if (!mr.ok || nilS(mr.sym)) {
+        fail(g, zero(*ast.Node), "leaf Future type missing poll method");
+        return "false";
+    }
+    m := mr.sym;
+    mname := methodRef(g, m, base, make([]*ast.Type));
+    mft := m.ty;
+    if (len(m.recvParams) > 0) mft = check.Subst(mft, check.MakeEnv(m.recvParams, base.args));
+    pollT := sub(g, mft.results[0]);
+
+    pollSlot := alloca(g, pollT);
+    zeroInto(g, pollT, pollSlot);
+    recvArg := "";
+    if (m.recvPtr) {
+        recvArg = "ptr " + recvPtr;
+    } else if (g.c.IsMoveOnly(base)) {
+        fail(g, zero(*ast.Node), "move-only leaf Future type requires pointer receiver poll method");
+        return "false";
+    } else {
+        recvCopy := copyV(g, load(g, base, recvPtr));
+        consume(g, recvCopy);
+        if (oceanPassLL(g, base) != "") {
+            v := tmp(g);
+            emit(g, v + " = load " + oceanPassLL(g, base) + ", ptr " + recvCopy.r);
+            recvArg = oceanPassLL(g, base) + " " + v;
+        } else if (isAgg(base)) {
+            recvArg = "ptr " + recvCopy.r;
+        } else {
+            recvArg = ll(base) + " " + recvCopy.r;
+        }
+    }
+    emit(g, "call void " + mname + "(ptr null, ptr " + pollSlot + ", " + recvArg + ", ptr " + cxPtr + ")");
+    tag := tmp(g);
+    emit(g, tag + " = load i64, ptr " + pollSlot);
+    isRdy := tmp(g);
+    emit(g, isRdy + " = icmp eq i64 " + tag + ", 1");
+    if (!isVoidT(resT)) {
+        cpLbl := newLabel(g, "leaf.copy");
+        doneLbl := newLabel(g, "leaf.done");
+        condBr(g, isRdy, cpLbl, doneLbl);
+        label(g, cpLbl);
+        payOff := g.c.EnumPayloadOffset(under(pollT));
+        payPtr := gep(g, pollSlot, payOff);
+        if (isAgg(resT)) {
+            memcpyPlain(g, outSlot, payPtr, sizeOf(g, resT));
+        } else {
+            pv := tmp(g);
+            emit(g, pv + " = load " + ll(resT) + ", ptr " + payPtr);
+            emit(g, "store " + ll(resT) + " " + pv + ", ptr " + outSlot);
+        }
+        // Zero pollSlot so moved payload is never double-freed.
+        zeroInto(g, pollT, pollSlot);
+        br(g, doneLbl);
+        label(g, doneLbl);
+    }
+    return isRdy;
+}
+
+// genAwait dispatches `.await()` inside either an async func or a sync func.
+func genAwait(g *Gen, n *ast.Node, t *ast.Type) V {
+    if (!nilA(g.fn.asyncInfo)) return genAsyncAwait(g, n, t);
+    return genSyncAwait(g, n, t);
+}
+
+// asyncNeedsRelease reports whether an async state machine holds any resources
+// that must be cleaned up by release() if poll() panics and a caller recovers.
+func asyncNeedsRelease(g *Gen, info *AsyncInfo) bool {
+    if (len(info.awaits) > 0) return true;
+    for (_, sl := range info.slots) {
+        if (sl.isBufList) return true;
+        if (!nilT(sl.t) && owned(g, sl.t)) return true;
+    }
+    return false;
+}
+
+// genSyncAwait drives a future to completion from a synchronous caller.
+// When a `runtime` package is linked, lowers to `runtime.BlockOn<T>(f)` (except
+// inside the `runtime` package itself); otherwise uses a built-in fallback poll loop.
+func genSyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
+    resT := sub(g, t);
+    if (nilT(resT)) resT = check.TVoid();
+    recv := n.a.a;
+    recvT := sub(g, typeOf(g, recv));
+
+    blockOn := g.c.RuntimeBlockOn();
+    if (!nilS(blockOn) && curPkg(g) != blockOn.pkg) {
+        futT := check.FutureOf(resT);
+        fv := genAs(g, recv, futT);
+        if (!g.c.IsMoveOnly(resT)) {
+            targs := []*ast.Type{resT};
+            ft := check.Subst(blockOn.ty, check.MakeEnv(blockOn.typeParams, targs));
+            name := funcRef(g, blockOn, targs);
+            return emitCall(g, n, name, ft, "null", "", []V{fv}, resT);
+        }
+        // Move-only output: wrap `fv` in a type-erased Future<void> that writes
+        // directly into caller-owned `outSlot`, and drive it through `runtime.BlockOn<void>`.
+        emitNullFutureCheck(g, n, fv.r);
+        pSz := g.c.PtrSize();
+        outSlot := alloca(g, resT);
+        zeroInto(g, resT, outSlot);
+        outTemp := trackTemp(g, outSlot, resT);
+        g.hasFutureDrop = true;
+        g.hasFutureMoveOut = true;
+        wrap := tmp(g);
+        emit(g, wrap + " = call ptr @oc_alloc(i64 " + itoa(5 * pSz) + ")");
+        emit(g, "store ptr @oc_future_moveout_poll, ptr " + wrap);
+        emit(g, "store ptr @oc_future_moveout_release, ptr " + gep(g, wrap, pSz));
+        framePtr := gep(g, wrap, 3 * pSz);
+        emit(g, "store ptr " + framePtr + ", ptr " + gep(g, wrap, 2 * pSz));
+        emit(g, "store ptr " + fv.r + ", ptr " + framePtr);
+        emit(g, "store ptr " + outSlot + ", ptr " + gep(g, wrap, 4 * pSz));
+        consume(g, fv);
+        wv := freshV(g, wrap, check.FutureOf(check.TVoid()));
+        targs := []*ast.Type{check.TVoid()};
+        ft := check.Subst(blockOn.ty, check.MakeEnv(blockOn.typeParams, targs));
+        name := funcRef(g, blockOn, targs);
+        _ = emitCall(g, n, name, ft, "null", "", []V{wv}, check.TVoid());
+        if (isAgg(resT)) {
+            res: V;
+            res.r = outSlot; res.t = resT; res.fresh = true; res.tmp = outTemp;
+            return res;
+        }
+        rv := tmp(g);
+        emit(g, rv + " = load " + ll(resT) + ", ptr " + outSlot);
+        if (outTemp > 0) {
+            tp := g.fn.temps[outTemp - 1];
+            zeroInto(g, resT, outSlot);
+            clearTempEntry(g, tp);
+            tp.dead = true;
+        }
+        return freshV(g, rv, resT);
+    }
+
+    cxT := g.c.ContextType();
+    cxSlot := alloca(g, cxT);
+    zeroInto(g, cxT, cxSlot);
+    outSlot := "null";
+    if (!isVoidT(resT)) {
+        outSlot = alloca(g, resT);
+        zeroInto(g, resT, outSlot);
+    }
+
+    callee := directAsyncCallee(n);
+    if (!nilS(callee) && (!g.trackTemps || !asyncNeedsRelease(g, getAsyncInfo(g, callee)))) {
+        // Direct stack-allocated frame fast path (zero heap allocation when no defer/recover can unwind it).
+        childInfo := getAsyncInfo(g, callee);
+        frameSlot := allocaBytes(g, childInfo.frameSize, childInfo.frameAlign);
+        args := argValues(g, recv, callee.ty);
+        callArgs := "ptr " + frameSlot;
+        for (i, a := range args) {
+            pt := childInfo.paramTypes[i];
+            if (isVoidT(pt)) continue;
+            if (oceanPassLL(g, pt) != "") {
+                v := tmp(g);
+                emit(g, v + " = load " + oceanPassLL(g, pt) + ", ptr " + a.r + lowAlign(g, a.r));
+                callArgs += ", " + oceanPassLL(g, pt) + " " + v;
+            } else if (isAgg(pt)) {
+                callArgs += ", ptr " + a.r;
+            } else {
+                callArgs += ", " + ll(pt) + " " + a.r;
+            }
+            if (!isSizedBuffer(pt)) consume(g, a);
+        }
+        emit(g, "call void " + childInfo.initName + "(" + callArgs + ")");
+        loopLbl := newLabel(g, "sync.poll");
+        doneLbl := newLabel(g, "sync.done");
+        br(g, loopLbl);
+        label(g, loopLbl);
+        rdy := tmp(g);
+        emit(g, rdy + " = call i1 " + childInfo.pollName + "(ptr " + frameSlot + ", ptr " + cxSlot + ", ptr " + outSlot + ")");
+        condBr(g, rdy, doneLbl, loopLbl);
+        label(g, doneLbl);
+    } else if (!nilT(recvT) && under(recvT).kind != ast.TK.Future) {
+        // Concrete leaf future on stack (tracked as unwindable temp when owned).
+        leafSlot := alloca(g, recvT);
+        zeroInto(g, recvT, leafSlot);
+        lv := genAs(g, recv, recvT);
+        storeReplace(g, recvT, leafSlot, lv);
+        leafTemp := owned(g, recvT) ? trackTemp(g, leafSlot, recvT) : 0;
+        loopLbl := newLabel(g, "sync.poll");
+        doneLbl := newLabel(g, "sync.done");
+        br(g, loopLbl);
+        label(g, loopLbl);
+        rdy := emitPollConcreteLeaf(g, recvT, resT, leafSlot, cxSlot, outSlot);
+        condBr(g, rdy, doneLbl, loopLbl);
+        label(g, doneLbl);
+        if (leafTemp > 0) {
+            tp := g.fn.temps[leafTemp - 1];
+            emitDrop(g, leafSlot, recvT);
+            clearTempEntry(g, tp);
+            tp.dead = true;
+        }
+    } else {
+        // Boxed Future<T> handle (tracked as unwindable temp across the poll loop).
+        fv := genExpr(g, recv);
+        h := fv.r;
+        hSlot := alloca(g, fv.t);
+        emit(g, "store ptr " + h + ", ptr " + hSlot);
+        consume(g, fv);
+        hTemp := trackTemp(g, hSlot, fv.t);
+        emitNullFutureCheck(g, n, h);
+        pSz := g.c.PtrSize();
+        pfn := tmp(g);
+        emit(g, pfn + " = load ptr, ptr " + h);
+        cf := tmp(g);
+        emit(g, cf + " = load ptr, ptr " + gep(g, h, 2 * pSz));
+        loopLbl := newLabel(g, "sync.poll");
+        doneLbl := newLabel(g, "sync.done");
+        br(g, loopLbl);
+        label(g, loopLbl);
+        rdy := tmp(g);
+        emit(g, rdy + " = call i1 " + pfn + "(ptr " + cf + ", ptr " + cxSlot + ", ptr " + outSlot + ")");
+        condBr(g, rdy, doneLbl, loopLbl);
+        label(g, doneLbl);
+        emitFutureDrop(g, hSlot);
+        if (hTemp > 0) {
+            tp := g.fn.temps[hTemp - 1];
+            clearTempEntry(g, tp);
+            tp.dead = true;
+        }
+    }
+
+    if (isVoidT(resT)) return mkV("", check.TVoid());
+    if (isAgg(resT)) return freshV(g, outSlot, resT);
+    rv := tmp(g);
+    emit(g, rv + " = load " + ll(resT) + ", ptr " + outSlot);
+    return freshV(g, rv, resT);
+}
+
+func genSyncAwaitFutureV(g *Gen, n *ast.Node, fv V, resT *ast.Type, deferOwned bool, deferOutSlot string) V {
+    if (nilT(resT)) resT = check.TVoid();
+    blockOn := g.c.RuntimeBlockOn();
+    if (!nilS(blockOn) && curPkg(g) != blockOn.pkg) {
+        if (!g.c.IsMoveOnly(resT)) {
+            targs := []*ast.Type{resT};
+            ft := check.Subst(blockOn.ty, check.MakeEnv(blockOn.typeParams, targs));
+            name := funcRef(g, blockOn, targs);
+            return emitCall(g, n, name, ft, "null", "", []V{fv}, resT);
+        }
+        emitNullFutureCheck(g, n, fv.r);
+        pSz := g.c.PtrSize();
+        outSlot := deferOutSlot != "" ? deferOutSlot : alloca(g, resT);
+        if (deferOutSlot == "") zeroInto(g, resT, outSlot);
+        outTemp := deferOutSlot != "" ? 0 : trackTemp(g, outSlot, resT);
+        g.hasFutureDrop = true;
+        g.hasFutureMoveOut = true;
+        wrap := tmp(g);
+        emit(g, wrap + " = call ptr @oc_alloc(i64 " + itoa(5 * pSz) + ")");
+        emit(g, "store ptr @oc_future_moveout_poll, ptr " + wrap);
+        emit(g, "store ptr @oc_future_moveout_release, ptr " + gep(g, wrap, pSz));
+        framePtr := gep(g, wrap, 3 * pSz);
+        emit(g, "store ptr " + framePtr + ", ptr " + gep(g, wrap, 2 * pSz));
+        emit(g, "store ptr " + fv.r + ", ptr " + framePtr);
+        emit(g, "store ptr " + outSlot + ", ptr " + gep(g, wrap, 4 * pSz));
+        consume(g, fv);
+        wv := freshV(g, wrap, check.FutureOf(check.TVoid()));
+        targs := []*ast.Type{check.TVoid()};
+        ft := check.Subst(blockOn.ty, check.MakeEnv(blockOn.typeParams, targs));
+        name := funcRef(g, blockOn, targs);
+        _ = emitCall(g, n, name, ft, "null", "", []V{wv}, check.TVoid());
+        if (deferOutSlot != "") return mkV("", check.TVoid());
+        if (isAgg(resT)) {
+            res: V;
+            res.r = outSlot; res.t = resT; res.fresh = true; res.tmp = outTemp;
+            return res;
+        }
+        rv := tmp(g);
+        emit(g, rv + " = load " + ll(resT) + ", ptr " + outSlot);
+        if (outTemp > 0) {
+            tp := g.fn.temps[outTemp - 1];
+            zeroInto(g, resT, outSlot);
+            clearTempEntry(g, tp);
+            tp.dead = true;
+        }
+        return freshV(g, rv, resT);
+    }
+
+    cxT := g.c.ContextType();
+    cxSlot := alloca(g, cxT);
+    zeroInto(g, cxT, cxSlot);
+    outSlot := "null";
+    if (!isVoidT(resT)) {
+        if (deferOutSlot != "") outSlot = deferOutSlot;
+        else {
+            outSlot = alloca(g, resT);
+            zeroInto(g, resT, outSlot);
+        }
+    }
+    h := fv.r;
+    hSlot := alloca(g, fv.t);
+    emit(g, "store ptr " + h + ", ptr " + hSlot);
+    consume(g, fv);
+    hTemp := trackTemp(g, hSlot, fv.t);
+    emitNullFutureCheck(g, n, h);
+    pSz := g.c.PtrSize();
+    pfn := tmp(g);
+    emit(g, pfn + " = load ptr, ptr " + h);
+    cf := tmp(g);
+    emit(g, cf + " = load ptr, ptr " + gep(g, h, 2 * pSz));
+    loopLbl := newLabel(g, "sync.poll");
+    doneLbl := newLabel(g, "sync.done");
+    br(g, loopLbl);
+    label(g, loopLbl);
+    rdy := tmp(g);
+    emit(g, rdy + " = call i1 " + pfn + "(ptr " + cf + ", ptr " + cxSlot + ", ptr " + outSlot + ")");
+    condBr(g, rdy, doneLbl, loopLbl);
+    label(g, doneLbl);
+    if (!deferOwned) emitFutureDrop(g, hSlot);
+    if (hTemp > 0) {
+        tp := g.fn.temps[hTemp - 1];
+        clearTempEntry(g, tp);
+        tp.dead = true;
+    }
+    if (isVoidT(resT) || deferOutSlot != "") return mkV("", check.TVoid());
+    if (isAgg(resT)) return freshV(g, outSlot, resT);
+    rv := tmp(g);
+    emit(g, rv + " = load " + ll(resT) + ", ptr " + outSlot);
+    return freshV(g, rv, resT);
+}
+
+func genFuturePollFromVals(g *Gen, n *ast.Node, recvV V, cxV V, pollT *ast.Type) V {
+    recvT := sub(g, recvV.t);
+    innerT := recvT;
+    ptrDepth := 0;
+    for (!nilT(innerT) && under(innerT).kind == ast.TK.Ptr) {
+        ptrDepth++;
+        innerT = sub(g, under(innerT).elem);
+    }
+    if (!nilT(innerT) && under(innerT).kind != ast.TK.Future) {
+        leafPtr := "";
+        if (ptrDepth == 0) {
+            leafPtr = spill(g, recvV);
+        } else {
+            leafPtr = recvV.r;
+            emitNullFutureCheck(g, n, leafPtr);
+            for (d := 1; d < ptrDepth; d++) {
+                nxt := tmp(g);
+                emit(g, nxt + " = load ptr, ptr " + leafPtr);
+                emitNullFutureCheck(g, n, nxt);
+                leafPtr = nxt;
+            }
+        }
+        elemT := check.TVoid();
+        if (len(under(pollT).args) == 1) elemT = sub(g, under(pollT).args[0]);
+        p := alloca(g, pollT);
+        zeroInto(g, pollT, p);
+        outPtr := isVoidT(elemT) ? "null" : gep(g, p, g.c.EnumPayloadOffset(under(pollT)));
+        rdy := emitPollConcreteLeaf(g, innerT, elemT, leafPtr, cxV.r, outPtr);
+        rdyLbl := newLabel(g, "poll.ready");
+        doneLbl := newLabel(g, "poll.done");
+        condBr(g, rdy, rdyLbl, doneLbl);
+        label(g, rdyLbl);
+        emit(g, "store i64 1, ptr " + p);
+        br(g, doneLbl);
+        label(g, doneLbl);
+        return freshV(g, p, pollT);
+    }
+    h := recvV.r;
+    futT := recvT;
+    for (!nilT(futT) && under(futT).kind == ast.TK.Ptr) {
+        emitNullFutureCheck(g, n, h);
+        nextH := tmp(g);
+        emit(g, nextH + " = load ptr, ptr " + h);
+        h = nextH;
+        futT = sub(g, under(futT).elem);
+    }
+    elemT := sub(g, under(futT).elem);
+    p := alloca(g, pollT);
+    zeroInto(g, pollT, p);
+    outPtr := "null";
+    if (!isVoidT(elemT)) outPtr = gep(g, p, g.c.EnumPayloadOffset(under(pollT)));
+    emitNullFutureCheck(g, n, h);
+    pSz := g.c.PtrSize();
+    pfn := tmp(g);
+    emit(g, pfn + " = load ptr, ptr " + h);
+    cf := tmp(g);
+    emit(g, cf + " = load ptr, ptr " + gep(g, h, 2 * pSz));
+    rdy := tmp(g);
+    emit(g, rdy + " = call i1 " + pfn + "(ptr " + cf + ", ptr " + cxV.r + ", ptr " + outPtr + ")");
+    rdyLbl := newLabel(g, "poll.ready");
+    doneLbl := newLabel(g, "poll.done");
+    condBr(g, rdy, rdyLbl, doneLbl);
+    label(g, rdyLbl);
+    emit(g, "store i64 1, ptr " + p);
+    br(g, doneLbl);
+    label(g, doneLbl);
+    return freshV(g, p, pollT);
+}
+
+// genFutureBorrow evaluates a Future<T> receiver for `.poll(&cx)` WITHOUT moving/zeroing it.
+func genFutureBorrow(g *Gen, recv *ast.Node) V {
+    if (recv.kind == ast.NK.Ident && (recv.sem == ast.Sem.LocalVar || recv.sem == ast.Sem.GlobalVar)) {
+        t := typeOf(g, recv);
+        return load(g, t, storageOf(g, recv.sym, recv));
+    }
+    return genExpr(g, recv);
+}
+
+// genFuturePoll lowers `f.poll(cx)` on a boxed `Future<T>`, `*Future<T>`, or
+// generic-constrained concrete leaf future `F` / `*F` to `Poll<T>`.
+func genFuturePoll(g *Gen, n *ast.Node, t *ast.Type) V {
+    pollT := sub(g, t);
+    recv := n.a.a;
+    recvT := sub(g, typeOf(g, recv));
+    innerT := recvT;
+    ptrDepth := 0;
+    for (!nilT(innerT) && under(innerT).kind == ast.TK.Ptr) {
+        ptrDepth++;
+        innerT = sub(g, under(innerT).elem);
+    }
+
+    // Concrete leaf future reached via a generic `F Future<T>` constraint.
+    if (!nilT(innerT) && under(innerT).kind != ast.TK.Future) {
+        leafPtr := "";
+        leafLP := zero(*LPath);
+        if (ptrDepth == 0) {
+            if (isLvalue(g, recv)) {
+                leafLP = captureLPath(g, recv);
+                _ = resolveLPath(g, leafLP);
+            } else leafPtr = spill(g, genExpr(g, recv));
+        } else {
+            pv := genExpr(g, recv);
+            leafPtr = pv.r;
+            emitNullFutureCheck(g, n, leafPtr);
+            for (d := 1; d < ptrDepth; d++) {
+                nxt := tmp(g);
+                emit(g, nxt + " = load ptr, ptr " + leafPtr);
+                emitNullFutureCheck(g, n, nxt);
+                leafPtr = nxt;
+            }
+        }
+        cxV := genExpr(g, n.list[0]);
+        if (!nilLPath(leafLP)) leafPtr = resolveLPath(g, leafLP);
+        elemT := check.TVoid();
+        if (len(under(pollT).args) == 1) elemT = sub(g, under(pollT).args[0]);
+        p := alloca(g, pollT);
+        zeroInto(g, pollT, p);
+        outPtr := isVoidT(elemT) ? "null" : gep(g, p, g.c.EnumPayloadOffset(under(pollT)));
+        rdy := emitPollConcreteLeaf(g, innerT, elemT, leafPtr, cxV.r, outPtr);
+        if (!nilLPath(leafLP)) dropLPath(g, leafLP);
+        rdyLbl := newLabel(g, "poll.ready");
+        doneLbl := newLabel(g, "poll.done");
+        condBr(g, rdy, rdyLbl, doneLbl);
+        label(g, rdyLbl);
+        emit(g, "store i64 1, ptr " + p);
+        br(g, doneLbl);
+        label(g, doneLbl);
+        return freshV(g, p, pollT);
+    }
+
+    h := "";
+    cxV: V;
+    futT := recvT;
+    if (ptrDepth == 0 && isLvalue(g, recv)) {
+        lp := captureLPath(g, recv);
+        _ = resolveLPath(g, lp);
+        cxV = genExpr(g, n.list[0]);
+        h = load(g, recvT, resolveLPath(g, lp)).r;
+        dropLPath(g, lp);
+    } else {
+        fv := genFutureBorrow(g, recv);
+        cxV = genExpr(g, n.list[0]);
+        h = fv.r;
+        for (!nilT(futT) && under(futT).kind == ast.TK.Ptr) {
+            emitNullFutureCheck(g, n, h);
+            nextH := tmp(g);
+            emit(g, nextH + " = load ptr, ptr " + h);
+            h = nextH;
+            futT = sub(g, under(futT).elem);
+        }
+    }
+    elemT := sub(g, under(futT).elem);
+
+    p := alloca(g, pollT);
+    zeroInto(g, pollT, p);
+    outPtr := "null";
+    if (!isVoidT(elemT)) {
+        outPtr = gep(g, p, g.c.EnumPayloadOffset(under(pollT)));
+    }
+    emitNullFutureCheck(g, n, h);
+    pSz := g.c.PtrSize();
+    pfn := tmp(g);
+    emit(g, pfn + " = load ptr, ptr " + h);
+    cf := tmp(g);
+    emit(g, cf + " = load ptr, ptr " + gep(g, h, 2 * pSz));
+    rdy := tmp(g);
+    emit(g, rdy + " = call i1 " + pfn + "(ptr " + cf + ", ptr " + cxV.r + ", ptr " + outPtr + ")");
+    rdyLbl := newLabel(g, "poll.ready");
+    doneLbl := newLabel(g, "poll.done");
+    condBr(g, rdy, rdyLbl, doneLbl);
+    label(g, rdyLbl);
+    // Write ready tag (1) without clearing payload written into outPtr!
+    emit(g, "store i64 1, ptr " + p);
+    br(g, doneLbl);
+    label(g, doneLbl);
+    return freshV(g, p, pollT);
+}
+
+// ---- 5. Concrete Leaf Future Boxing ----
+
+func getFutureAdapter(g *Gen, srcT *ast.Type, destT *ast.Type) *FutureAdapter {
+    st := sub(g, srcT);
+    dt := sub(g, destT);
+    key := check.TypeKey(st) + "=>" + check.TypeKey(dt);
+    if (existing, ok := g.futureAdapters[key]; ok) return existing;
+    ad := new(FutureAdapter);
+    ad.key = key;
+    ad.srcType = st;
+    ad.destType = dt;
+    idx := len(g.futureAdapterList) + 1;
+    ad.pollName = "@\"future.adapter." + itoa(idx) + ".poll\"";
+    ad.releaseName = "@\"future.adapter." + itoa(idx) + ".release\"";
+    g.futureAdapters[key] = ad;
+    g.futureAdapterList.append(ad);
+    return ad;
+}
+
+func boxConcreteFuture(g *Gen, v V, dest *ast.Type) V {
+    srcT := sub(g, v.t);
+    dt := sub(g, dest);
+    ad := getFutureAdapter(g, srcT, dt);
+    pSz := g.c.PtrSize();
+    al := alignOf(g, srcT);
+    if (al < pSz) al = pSz;
+    sz := sizeOf(g, srcT);
+    payloadOff := asyncRoundUp(asyncHeaderSize(g), al);
+    totalSize := payloadOff + sz;
+    h := tmp(g);
+    emitAlloc(g, h, totalSize, al);
+    emit(g, "store ptr " + ad.pollName + ", ptr " + h);
+    emit(g, "store ptr " + ad.releaseName + ", ptr " + gep(g, h, pSz));
+    fp := gep(g, h, payloadOff);
+    emit(g, "store ptr " + fp + ", ptr " + gep(g, h, 2 * pSz));
+    cv := copyV(g, v);
+    store(g, srcT, fp, cv);
+    return freshV(g, h, dt);
+}
+
+// ---- 6. Async-safe ForRange ----
+
+func genAsyncRange(g *Gen, n *ast.Node) {
+    info := g.fn.asyncInfo;
+    rk := "rng." + itoa(n -> int);
+    idxSlot := info.slotPtrs[info.slotByKey[rk + ".idx"].off];
+    cntSlot := info.slotPtrs[info.slotByKey[rk + ".cnt"].off];
+
+    cv := genExpr(g, n.a);
+    u := under(cv.t);
+    kt := check.TInt();
+    vt := zero(*ast.Type);
+    needK := !nilS(n.list[0].sym);
+    needV := len(n.list) > 1 && !nilS(n.list[1].sym);
+
+    keysSlot := "";
+    valsSlot := "";
+    colSlot := "";
+
+    emit(g, "store i64 0, ptr " + idxSlot);
+    if (u.kind == ast.TK.Map) {
+        if (!needK && !needV) {
+            cnt := tmp(g);
+            emit(g, cnt + " = call i64 @oc_map_len(ptr " + cv.r + ")");
+            emit(g, "store i64 " + cnt + ", ptr " + cntSlot);
+        } else {
+            ks := needK ? info.slotPtrs[info.slotByKey[rk + ".keys"].off] : "null";
+            vs := needV ? info.slotPtrs[info.slotByKey[rk + ".vals"].off] : "null";
+            keysSlot = ks;
+            valsSlot = vs;
+            if (needK) emitDrop(g, ks, check.DynOf(u.key));
+            if (needV) emitDrop(g, vs, check.DynOf(u.elem));
+            emit(g, "call void @oc_map_snapshot(ptr " + cv.r + ", ptr " + desc(g, u.key) + ", ptr " + desc(g, u.elem) + ", ptr " + ks + ", ptr " + vs + ")");
+            lenSrc := tmp(g);
+            emit(g, lenSrc + " = load ptr, ptr " + (needK ? ks : vs));
+            cnt := tmp(g);
+            emit(g, cnt + " = call i64 @oc_arr_len(ptr " + lenSrc + ")");
+            emit(g, "store i64 " + cnt + ", ptr " + cntSlot);
+        }
+        kt = u.key;
+        vt = u.elem;
+    } else {
+        vt = u.kind == ast.TK.String ? check.TI8() : u.elem;
+        if (needV || !g.c.IsMoveOnly(cv.t)) {
+            colSlot = info.slotPtrs[info.slotByKey[rk + ".col"].off];
+            if (!cv.fresh) cv = copyV(g, cv);
+            storeReplace(g, cv.t, colSlot, cv);
+            loadedCol := load(g, cv.t, colSlot);
+            loadedCol.bufLen = cv.bufLen;
+            cnt := collectionLen(g, loadedCol);
+            emit(g, "store i64 " + cnt + ", ptr " + cntSlot);
+        } else {
+            cnt := collectionLen(g, cv);
+            emit(g, "store i64 " + cnt + ", ptr " + cntSlot);
+        }
+    }
+    dropTemps(g, 0, true);
+
+    head := newLabel(g, "arange");
+    body := newLabel(g, "arbody");
+    post := newLabel(g, "arpost");
+    done := newLabel(g, "ardone");
+    br(g, head);
+
+    label(g, head);
+    i := tmp(g); emit(g, i + " = load i64, ptr " + idxSlot);
+    cnt := tmp(g); emit(g, cnt + " = load i64, ptr " + cntSlot);
+    cmp := tmp(g); emit(g, cmp + " = icmp slt i64 " + i + ", " + cnt);
+    condBr(g, cmp, body, done);
+
+    label(g, body);
+    if (g.usesThreads) emit(g, "call void @ocean_threads_checkpoint()");
+    pushLoop(g, n, done, post);
+    pushScope(g);
+    iBody := tmp(g); emit(g, iBody + " = load i64, ptr " + idxSlot);
+    if (needK) {
+        p := ownedLocal(g, n.list[0].sym, kt);
+        if (u.kind == ast.TK.Map) {
+            kv := tmp(g); emit(g, kv + " = load ptr, ptr " + keysSlot);
+            kd := tmp(g); emit(g, kd + " = call ptr @oc_arr_data(ptr " + kv + ")");
+            storeReplace(g, kt, p, copyV(g, load(g, kt, gepDyn(g, kd, iBody, sizeOf(g, kt)))));
+        } else {
+            emit(g, "store i64 " + iBody + ", ptr " + p);
+        }
+    }
+    if (needV) {
+        p := ownedLocal(g, n.list[1].sym, vt);
+        src := "";
+        if (u.kind == ast.TK.Map) {
+            vv := tmp(g); emit(g, vv + " = load ptr, ptr " + valsSlot);
+            vd := tmp(g); emit(g, vd + " = call ptr @oc_arr_data(ptr " + vv + ")");
+            src = gepDyn(g, vd, iBody, sizeOf(g, vt));
+        } else {
+            loadedCol := load(g, cv.t, colSlot);
+            data := u.kind == ast.TK.Buffer ? loadedCol.r : arrayDataPtr(g, loadedCol);
+            src = gepDyn(g, data, iBody, sizeOf(g, vt));
+        }
+        storeReplace(g, vt, p, copyV(g, load(g, vt, src)));
+    }
+    dropTemps(g, 0, true);
+    genStmt(g, n.d);
+    popScope(g);
+    popLoop(g);
+    br(g, post);
+
+    label(g, post);
+    iCur := tmp(g); emit(g, iCur + " = load i64, ptr " + idxSlot);
+    iNext := tmp(g); emit(g, iNext + " = add nuw nsw i64 " + iCur + ", 1");
+    emit(g, "store i64 " + iNext + ", ptr " + idxSlot);
+    br(g, head);
+
+    label(g, done);
+    if (u.kind == ast.TK.Map) {
+        if (needK) emitDrop(g, keysSlot, check.DynOf(u.key));
+        if (needV) emitDrop(g, valsSlot, check.DynOf(u.elem));
+    } else if (colSlot != "" && owned(g, cv.t)) {
+        emitDrop(g, colSlot, cv.t);
+    }
+}
+
+// ---- 7. Module-Level Helpers (@oc_future_drop & Leaf Adapters) ----
+
+func emitAsyncHelpers(g *Gen) {
+    // Emit any newly queued leaf-future poll/release adapters.
+    for (g.futureAdapterEmitted < len(g.futureAdapterList)) {
+        ad := g.futureAdapterList[g.futureAdapterEmitted];
+        g.futureAdapterEmitted = g.futureAdapterEmitted + 1;
+        emitFutureAdapter(g, ad);
+    }
+    if (g.hasFutureDrop && !g.futureDropEmitted) {
+        g.futureDropEmitted = true;
+        pSz := g.c.PtrSize();
+        g.mod.Add("define internal void @oc_future_drop(ptr %slot) {\n");
+        g.mod.Add("entry:\n");
+        g.mod.Add("  %h = load ptr, ptr %slot\n");
+        g.mod.Add("  %is_null = icmp eq ptr %h, null\n");
+        g.mod.Add("  br i1 %is_null, label %done, label %do_drop\n");
+        g.mod.Add("do_drop:\n");
+        g.mod.Add("  store ptr null, ptr %slot\n");
+        g.mod.Add("  %rel_ptr = getelementptr i8, ptr %h, i64 ").AddInt(pSz).Add("\n");
+        g.mod.Add("  %rel = load ptr, ptr %rel_ptr\n");
+        g.mod.Add("  %frame_ptr = getelementptr i8, ptr %h, i64 ").AddInt(2 * pSz).Add("\n");
+        g.mod.Add("  %frame = load ptr, ptr %frame_ptr\n");
+        g.mod.Add("  call void %rel(ptr %frame)\n");
+        g.mod.Add("  call void @oc_free(ptr %h)\n");
+        g.mod.Add("  br label %done\n");
+        g.mod.Add("done:\n");
+        g.mod.Add("  ret void\n");
+        g.mod.Add("}\n\n");
+    }
+    if (g.hasFutureMoveOut && !g.futureMoveOutEmitted) {
+        g.futureMoveOutEmitted = true;
+        pSz := g.c.PtrSize();
+        g.mod.Add("define internal i1 @oc_future_moveout_poll(ptr %frame, ptr %cx, ptr %ignored) {\n");
+        g.mod.Add("entry:\n");
+        g.mod.Add("  %child = load ptr, ptr %frame\n");
+        g.mod.Add("  %out_ptr_addr = getelementptr i8, ptr %frame, i64 ").AddInt(pSz).Add("\n");
+        g.mod.Add("  %out_ptr = load ptr, ptr %out_ptr_addr\n");
+        g.mod.Add("  %pfn = load ptr, ptr %child\n");
+        g.mod.Add("  %cf_addr = getelementptr i8, ptr %child, i64 ").AddInt(2 * pSz).Add("\n");
+        g.mod.Add("  %cf = load ptr, ptr %cf_addr\n");
+        g.mod.Add("  %rdy = call i1 %pfn(ptr %cf, ptr %cx, ptr %out_ptr)\n");
+        g.mod.Add("  ret i1 %rdy\n");
+        g.mod.Add("}\n\n");
+        g.mod.Add("define internal void @oc_future_moveout_release(ptr %frame) {\n");
+        g.mod.Add("entry:\n");
+        g.mod.Add("  call void @oc_future_drop(ptr %frame)\n");
+        g.mod.Add("  ret void\n");
+        g.mod.Add("}\n\n");
+    }
+}
+
+func emitFutureAdapter(g *Gen, ad *FutureAdapter) {
+    resT := under(ad.destType).elem;
+    // Poll adapter
+    inst := new(Inst);
+    inst.kind = 3;
+    inst.env = check.MakeEnv(make([]*ast.Symbol), make([]*ast.Type));
+    g.env = inst.env;
+    f := newFn(g, inst, ad.pollName);
+    f.cur = "entry";
+    g.fn = f;
+    hdr: util.Buf;
+    hdr.Add("define internal i1 ").Add(ad.pollName).Add("(ptr %val, ptr %cx, ptr %out) {\n");
+    rdy := emitPollConcreteLeaf(g, ad.srcType, resT, "%val", "%cx", "%out");
+    term(g, "ret i1 " + rdy);
+    g.mod.AddBuf(&hdr);
+    g.mod.Add("entry:\n").AddBuf(f.allocas).AddBuf(f.body).Add("}\n\n");
+
+    // Release adapter
+    fr := newFn(g, inst, ad.releaseName);
+    fr.cur = "entry";
+    g.fn = fr;
+    rhdr: util.Buf;
+    rhdr.Add("define internal void ").Add(ad.releaseName).Add("(ptr %val) {\n");
+    if (owned(g, ad.srcType)) emitDrop(g, "%val", ad.srcType);
+    term(g, "ret void");
+    g.mod.AddBuf(&rhdr);
+    g.mod.Add("entry:\n").AddBuf(fr.allocas).AddBuf(fr.body).Add("}\n\n");
+}

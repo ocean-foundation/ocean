@@ -16,8 +16,12 @@ func argValues(g *Gen, n *ast.Node, ft *ast.Type) []V {
         tv := genExpr(g, n.list[0]);
         rts := under(tv.t).results;
         vals := make([]V);
-        for (i, rt := range rts) vals.append(load(g, rt, gep(g, tv.r, tupleOffset(g, rts, i))));
+        for (i, rt := range rts) {
+            if (isVoidT(rt)) vals.append(mkV("", check.TVoid()));
+            else vals.append(extractSlotV(g, rt, gep(g, tv.r, tupleOffset(g, rts, i))));
+        }
         for (i := 0; i < fixed; i++) {
+            if (isVoidT(params[i])) { out.append(mkV("", check.TVoid())); continue; }
             wrap := i < len(n.optWraps) && n.optWraps[i];
             wt := i < len(n.widenTargets) ? n.widenTargets[i] : zero(*ast.Type);
             if (isSizedBuffer(params[i])) {
@@ -39,6 +43,11 @@ func argValues(g *Gen, n *ast.Node, ft *ast.Type) []V {
         return out;
     }
     for (i := 0; i < fixed && i < len(n.list); i++) {
+        if (isVoidT(params[i])) {
+            _ = genExpr(g, n.list[i]);
+            out.append(mkV("", check.TVoid()));
+            continue;
+        }
         out.append(argValue(g, n.list[i], params[i]));
     }
     if (ft.variadic) {
@@ -198,7 +207,7 @@ func packVariadic(g *Gen, vt *ast.Type, items []V, spread *ast.Node) V {
     sn := collectionLen(g, sv);
     se := su.elem;
     spWiden := !nilT(spread.widenTarget) ? sub(g, spread.widenTarget) : zero(*ast.Type);
-    if (check.Identical(se, elem) && nilT(spWiden)) {
+    if (check.Identical(se, elem) && nilT(spWiden) && !g.c.IsMoveOnly(se)) {
         emit(g, "call void @oc_arr_insert_from(ptr " + slot + ", i64 " + itoa(len(items)) + ", ptr " + sd + ", i64 " + sn + ", ptr " + desc(g, elem) + ", i64 0)");
     } else {
         packVariadicConverted(g, slot, sd, sn, se, elem, spWiden);
@@ -220,7 +229,7 @@ func packVariadicConverted(g *Gen, slot string, data string, count string, sourc
     condBr(g, c, body, done);
     label(g, body);
     ep := gepDyn(g, data, i, sizeOf(g, source));
-    rawEv := load(g, source, ep);
+    rawEv := g.c.IsMoveOnly(source) ? extractSlotV(g, source, ep) : load(g, source, ep);
     if (!nilT(elemWiden)) rawEv = conv(g, rawEv, elemWiden);
     ev := copyV(g, conv(g, rawEv, elem));
     dst := tmp(g);
@@ -251,6 +260,7 @@ func emitCall(g *Gen, n *ast.Node, callee string, ft *ast.Type, lead string, rec
     // Arguments remain owned here until evaluation and dispatch have succeeded.
     // Borrowed sized buffers are not consumed so caller-created rvalue temps are still dropped.
     for (_, v := range args) {
+        if (isVoidT(v.t)) continue;
         call += ", " + argText(g, v);
         if (!v.borrowed) consume(g, v);
     }
@@ -343,6 +353,8 @@ func genCall(g *Gen, n *ast.Node, t *ast.Type) V {
     case ast.Sem.CallCFunc: return genCFuncCall(g, n, t);
     case ast.Sem.CallBuiltin: return genBuiltin(g, n, t);
     case ast.Sem.CallEnum: return genEnumCall(g, n, t);
+    case ast.Sem.CallAwait: return genAwait(g, n, t);
+    case ast.Sem.CallFuturePoll: return genFuturePoll(g, n, t);
     case ast.Sem.CallEnumExtract: return genEnumExtractCall(g, n, t);
     }
     fail(g, n, "unsupported call");
@@ -525,7 +537,7 @@ func genIfaceCall(g *Gen, n *ast.Node, t *ast.Type) V {
     mem := memberOf(n);
     iv := genExpr(g, mem.a);
     for (under(iv.t).kind == ast.TK.Ptr) iv = load(g, under(iv.t).elem, iv.r);
-    if (!iv.fresh) iv = copyV(g, iv);
+    if (!iv.fresh && !g.c.IsMoveOnly(iv.t)) iv = copyV(g, iv);
     ft := sub(g, mem.ty);
     if (n.a.kind == ast.NK.Inst && !nilT(n.a.ty)) ft = sub(g, n.a.ty);
     d := extract(g, iv.r, 0);
@@ -1042,8 +1054,8 @@ func genBuiltin0(g *Gen, n *ast.Node, t *ast.Type) V {
         // An argument that could mutate the receiver (directly, through a pointer
         // alias, or via a call) must not affect the search or free the header
         // being read, so snapshot unless the argument is side-effect free.
-        if (!v.fresh && !pureExpr(n.list[0])) v = copyV(g, v);
-        x := genAs(g, n.list[0], elem);
+        if (!v.fresh && !pureExpr(n.list[0])) v = copyReadOnlyV(g, v);
+        x := g.c.IsMoveOnly(elem) ? genAsBorrow(g, n.list[0], elem) : genAs(g, n.list[0], elem);
         r := tmp(g);
         emit(g, r + " = call i64 @oc_arr_contains(ptr " + v.r + ", ptr " + spill(g, x) + ", ptr " + desc(g, elem) + ")");
         c := tmp(g); emit(g, c + " = icmp ne i64 " + r + ", 0");
@@ -1053,7 +1065,7 @@ func genBuiltin0(g *Gen, n *ast.Node, t *ast.Type) V {
     snapUnwind := "";
     snapPtr := "";
     snapLP := zero(*LPath);
-    if (rt.kind == ast.TK.Dyn && impureArgs(g, n, recv)) { snap, snapUnwind, snapPtr, snapLP = snapshotSlot(g, recv, elem); }
+    if (rt.kind == ast.TK.Dyn && !g.c.IsMoveOnly(elem) && impureArgs(g, n, recv)) { snap, snapUnwind, snapPtr, snapLP = snapshotSlot(g, recv, elem); }
     if (name == "pop" || name == "remove") {
         out := alloca(g, elem);
         if (name == "pop") {
@@ -1075,12 +1087,16 @@ func genBuiltin0(g *Gen, n *ast.Node, t *ast.Type) V {
         } else {
             isPtrRecv := under(typeOf(g, recv)).kind == ast.TK.Ptr;
             rawSlot := "";
+            recvLP := zero(*LPath);
             if (snap == "") {
-                rawSlot = isPtrRecv ? derefChain(g, genExpr(g, recv)).r : lvalueAddr(g, recv);
+                if (!isPtrRecv && g.c.IsMoveOnly(elem) && impureArgs(g, n, recv)) recvLP = captureLPath(g, recv);
+                else rawSlot = isPtrRecv ? derefChain(g, genExpr(g, recv)).r : lvalueAddr(g, recv);
             }
             idx := genI64Index(g, n.list[0]);
+            if (!nilLPath(recvLP)) rawSlot = recvLP.isMap ? mapGetOrPanic(g, recvLP, recv) : resolveLPath(g, recvLP);
             slot := snap != "" ? snap : (isPtrRecv ? rawSlot : rtSlot(g, rawSlot, rt));
             emit(g, "call void @oc_arr_remove(ptr " + slot + ", i64 " + idx.r + ", i64 " + itoa(es) + ", ptr " + out + ", i64 " + itoa(site(g, n)) + ")");
+            if (!nilLPath(recvLP)) { rtFlush(g); dropLPath(g, recvLP); }
         }
         outUnwind := snap != "" ? registerUnwindSlot(g, out, elem) : "";
         if (snap != "") writeBack(g, recv, snap, snapUnwind, snapPtr, snapLP, rt);
@@ -1092,8 +1108,10 @@ func genBuiltin0(g *Gen, n *ast.Node, t *ast.Type) V {
     // defer rtSlot until after arguments so argument evaluation cannot rtFlush the temporary slot early.
     isPtrRecv := under(typeOf(g, recv)).kind == ast.TK.Ptr;
     rawSlot := "";
+    recvLP := zero(*LPath);
     if (snap == "") {
-        rawSlot = isPtrRecv ? derefChain(g, genExpr(g, recv)).r : lvalueAddr(g, recv);
+        if (!isPtrRecv && g.c.IsMoveOnly(elem) && impureArgs(g, n, recv)) recvLP = captureLPath(g, recv);
+        else rawSlot = isPtrRecv ? derefChain(g, genExpr(g, recv)).r : lvalueAddr(g, recv);
     }
     start := 0;
     index := "";
@@ -1104,12 +1122,13 @@ func genBuiltin0(g *Gen, n *ast.Node, t *ast.Type) V {
     for (i := start; i < len(n.list); i++) {
         if (n.flag && i == len(n.list) - 1) {
             spread = genExpr(g, n.list[i]);
-            if (!spread.fresh) spread = copyV(g, spread);
+            if (!spread.fresh && !g.c.IsMoveOnly(spread.t)) spread = copyV(g, spread);
             hasSpread = true;
             break;
         }
         vals.append(genAs(g, n.list[i], elem));
     }
+    if (!nilLPath(recvLP)) rawSlot = recvLP.isMap ? mapGetOrPanic(g, recvLP, recv) : resolveLPath(g, recvLP);
     slot := snap != "" ? snap : (isPtrRecv ? rawSlot : rtSlot(g, rawSlot, rt));
     if (name == "append" && len(vals) == 1 && !hasSpread) {
         p := tmp(g);
@@ -1122,6 +1141,7 @@ func genBuiltin0(g *Gen, n *ast.Node, t *ast.Type) V {
             homCheckSlot(g, rt, slot, idx, "1");
         }
         if (snap != "") writeBack(g, recv, snap, snapUnwind, snapPtr, snapLP, rt);
+        if (!nilLPath(recvLP)) { rtFlush(g); dropLPath(g, recvLP); }
         return mkV("", t);
     }
     if (name == "append") { l := tmp(g); cur := tmp(g); emit(g, cur + " = load ptr, ptr " + slot); emit(g, l + " = call i64 @oc_arr_len(ptr " + cur + ")"); index = l; }
@@ -1139,6 +1159,7 @@ func genBuiltin0(g *Gen, n *ast.Node, t *ast.Type) V {
         insertArraySpread(g, rt, slot, index, spread, itoa(site(g, n)), spW);
     }
     if (snap != "") writeBack(g, recv, snap, snapUnwind, snapPtr, snapLP, rt);
+    if (!nilLPath(recvLP)) { rtFlush(g); dropLPath(g, recvLP); }
     return mkV("", t);
 }
 
@@ -1146,8 +1167,8 @@ func insertArraySpread(g *Gen, rt *ast.Type, slot string, index string, spread V
     elem := rt.elem;
     source := under(spread.t);
     sourceElem := source.kind == ast.TK.String ? check.TI8() : source.elem;
-    same := check.Identical(sourceElem, elem) && nilT(elemWiden);
-    if (!same && !spread.fresh) spread = copyV(g, spread);
+    same := check.Identical(sourceElem, elem) && nilT(elemWiden) && !g.c.IsMoveOnly(sourceElem);
+    if (!same && !spread.fresh && !g.c.IsMoveOnly(spread.t)) spread = copyV(g, spread);
     data := arrayDataPtr(g, spread);
     count := collectionLen(g, spread);
     if (same) {
@@ -1166,7 +1187,7 @@ func insertArraySpread(g *Gen, rt *ast.Type, slot string, index string, spread V
         condBr(g, more, body, done);
         label(g, body);
         src := gepDyn(g, data, iv, sizeOf(g, sourceElem));
-        rawVal := load(g, sourceElem, src);
+        rawVal := g.c.IsMoveOnly(sourceElem) ? extractSlotV(g, sourceElem, src) : load(g, sourceElem, src);
         if (!nilT(elemWiden)) rawVal = conv(g, rawVal, elemWiden);
         value := copyV(g, conv(g, rawVal, elem));
         store(g, elem, gepDyn(g, dest, iv, elemSize), value);

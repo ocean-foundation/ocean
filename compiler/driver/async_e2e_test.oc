@@ -1,0 +1,144 @@
+package driver;
+
+import "github.com/ocean-foundation/ocean/compiler/loader";
+import "github.com/ocean-foundation/ocean/compiler/util";
+import "os";
+import "strings";
+import "testing";
+
+@test
+func TestAsyncEndToEndNativeAndAllTargets(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-driver-async-e2e-");
+    if (!ok) t.Fatal("tempdir");
+    defer util.RemoveAll(dir);
+    if (!util.MkdirAll(dir + "/rt")) t.Fatal("mkdir rt");
+    if (!util.WriteFile(dir + "/ocean.mod", "module example.com/asynce2e\nruntime ./rt\n")) t.Fatal("write ocean.mod");
+    if (!util.WriteFile(dir + "/rt/rt.oc", customRuntimeSource("E2E"))) t.Fatal("write rt");
+
+    // Comprehensive v1 async program:
+    // - doDownloads pattern (for-range + responses.append(getResponse(url).await()))
+    // - custom leaf Future<int> stepped via .poll(&cx) and .await()
+    // - recursive async func (auto-boxed cycle edge)
+    // - []Future<int> slice of boxed futures
+    // - cancellation/drop of an un-awaited Future holding owned string/[]string locals
+    src := "package main;\n" +
+        "import \"io\";\n" +
+        "import \"runtime\";\n" +
+        "\n" +
+        "struct countdownFuture {\n" +
+        "    remaining int;\n" +
+        "    value int;\n" +
+        "}\n" +
+        "func (c *countdownFuture) poll(cx *Context) Poll<int> {\n" +
+        "    _ = cx;\n" +
+        "    if (c.remaining > 0) {\n" +
+        "        c.remaining--;\n" +
+        "        return Poll<int>.pending;\n" +
+        "    }\n" +
+        "    return Poll<int>.ready(c.value);\n" +
+        "}\n" +
+        "\n" +
+        "async func getResponse(url string) string {\n" +
+        "    runtime.YieldNow().await();\n" +
+        "    return \"ok:\" + url;\n" +
+        "}\n" +
+        "\n" +
+        "async func doDownloads(urls []string) []string {\n" +
+        "    responses := []string{};\n" +
+        "    for (_, url := range urls) {\n" +
+        "        responses.append(getResponse(url).await());\n" +
+        "    }\n" +
+        "    return responses;\n" +
+        "}\n" +
+        "\n" +
+        "async func fibAsync(n int) int {\n" +
+        "    if (n <= 1) return n;\n" +
+        "    runtime.YieldNow().await();\n" +
+        "    a := fibAsync(n - 1).await();\n" +
+        "    b := fibAsync(n - 2).await();\n" +
+        "    return a + b;\n" +
+        "}\n" +
+        "\n" +
+        "async func holdOwnedAndSuspend(tag string) string {\n" +
+        "    items := []string{tag + \"-1\", tag + \"-2\"};\n" +
+        "    runtime.YieldNow().await();\n" +
+        "    return items[0] + \",\" + items[1];\n" +
+        "}\n" +
+        "\n" +
+        "func dropSuspendedFuture() bool {\n" +
+        "    cx := zero(Context);\n" +
+        "    f := holdOwnedAndSuspend(\"cancel\");\n" +
+        "    // Poll once so owned locals live in the frame, then drop without awaiting.\n" +
+        "    return f.poll(&cx).isPending();\n" +
+        "}\n" +
+        "\n" +
+        "func main() {\n" +
+        "    // 1. doDownloads pattern\n" +
+        "    res := doDownloads([]string{\"a\", \"b\"}).await();\n" +
+        "    io.Println(\"dl=\", res[0], \",\", res[1]);\n" +
+        "\n" +
+        "    // 2. Custom leaf Future stepped manually via .poll(&cx) and via .await()\n" +
+        "    cx := zero(Context);\n" +
+        "    leaf := countdownFuture{2, 77};\n" +
+        "    polls := 0;\n" +
+        "    leafVal := 0;\n" +
+        "    leafDone := false;\n" +
+        "    for (!leafDone) {\n" +
+        "        polls++;\n" +
+        "        match (leaf.poll(&cx)) {\n" +
+        "            Poll<int>.ready(v) => { leafVal = v; leafDone = true; }\n" +
+        "            Poll<int>.pending => {}\n" +
+        "        }\n" +
+        "    }\n" +
+        "    leafAwait := countdownFuture{1, 33}.await();\n" +
+        "    io.Println(\"leaf=\", polls, \":\", leafVal, \":\", leafAwait);\n" +
+        "\n" +
+        "    // 3. Recursive async func\n" +
+        "    io.Println(\"fib=\", fibAsync(6).await());\n" +
+        "\n" +
+        "    // 4. []Future<int>\n" +
+        "    futs := []Future<int>{};\n" +
+        "    futs.append(countdownFuture{1, 10});\n" +
+        "    futs.append(fibAsync(5));\n" +
+        "    sum := 0;\n" +
+        "    for (i := 0; i < len(futs); i++) {\n" +
+        "        // Poll each boxed future to completion.\n" +
+        "        done := false;\n" +
+        "        for (!done) {\n" +
+        "            match (futs[i].poll(&cx)) {\n" +
+        "                Poll<int>.ready(v) => { sum += v; done = true; }\n" +
+        "                Poll<int>.pending => {}\n" +
+        "            }\n" +
+        "        }\n" +
+        "    }\n" +
+        "    io.Println(\"sum=\", sum);\n" +
+        "\n" +
+        "    // 5. Cancellation/drop of suspended future holding owned locals\n" +
+        "    if (dropSuspendedFuture()) io.Println(\"drop=ok\");\n" +
+        "    else io.Println(\"drop=unexpected-ready\");\n" +
+        "}\n";
+
+    if (!util.WriteFile(dir + "/main.oc", src)) t.Fatal("write main.oc");
+
+    // 1. Check all 8 targets (including wasm-js)
+    prevRt := loader.RuntimeOverride();
+    loader.SetRuntimeOverride("");
+    defer loader.SetRuntimeOverride(prevRt);
+    if (packageMain([]string{"ocean", "check", "--all-targets", dir}) != 0) {
+        t.Fatal("ocean check --all-targets failed");
+    }
+
+    // 2. Build & run native executable
+    exe := dir + "/app" + os.ExeSuffix();
+    if (packageMain([]string{"ocean", "build", "-o", exe, dir}) != 0) {
+        t.Fatal("ocean build failed");
+    }
+    st, out := util.RunCapture([...]string{exe});
+    if (st.Failed || st.Code != 0) t.Fatal("run failed: ", out);
+    norm := "\n" + strings.ReplaceAll(out, "\r\n", "\n") + "\n";
+    if (!strings.Contains(norm, "\ndl=ok:a,ok:b\n")) t.Error("missing dl output: ", out);
+    if (!strings.Contains(norm, "\nleaf=3:77:33\n")) t.Error("missing leaf output: ", out);
+    if (!strings.Contains(norm, "\nfib=8\n")) t.Error("missing fib output: ", out);
+    if (!strings.Contains(norm, "\nsum=15\n")) t.Error("missing sum output: ", out);
+    if (!strings.Contains(norm, "\ndrop=ok\n")) t.Error("missing drop output: ", out);
+}

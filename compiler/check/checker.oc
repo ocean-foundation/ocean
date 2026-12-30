@@ -19,12 +19,18 @@ struct FuncCtx {
     switchDepth int;
     forwardDepth int;
     hasDefer bool;
+    isAsync bool;
+    hasAwait bool;
     locals []*ast.Symbol;
     isLiteral bool;
+    isGlobalInit bool;
     typeParams []*ast.Symbol;
     returnsSeen int;
     branchTargets []*ast.Node;
     freed map[int]bool;
+    moveSeq map[int]int;
+    checkBeforeSeq map[int]int;
+    useCheckSeq bool;
     freedAtLabel map[string]map[int]bool;
     freedAtBreak map[int]map[int]bool;
     freedAtContinue map[int]map[int]bool;
@@ -67,6 +73,10 @@ struct Checker {
     optionalSym *ast.Symbol;
     errorSym *ast.Symbol;
     complexSym *ast.Symbol;           // the builtin complex<T>
+    pollSym *ast.Symbol;
+    wakerSym *ast.Symbol;
+    contextSym *ast.Symbol;
+    futureSym *ast.Symbol;
     globals []*ast.Symbol;
     funcs []*ast.Symbol;       // all function and method symbols
     literals []*ast.Node;      // all function literals
@@ -76,6 +86,8 @@ struct Checker {
     methodCache map[string][]*ast.Method;
     inGenericBody bool;
     osSetArgs *ast.Symbol;
+    runtimePkg *ast.Package;
+    runtimeBlockOn *ast.Symbol;
     editor bool;
     lastErrorLine int;
     usesThreads bool;
@@ -107,6 +119,8 @@ struct Checker {
     lookupOnly bool;
     noStrByteConcat bool;
     inConstraint bool;
+    probeDepth int;
+    movedLog []*ast.Node;
     inDeprecated bool;
     depWarned map[string]bool;
     inFixedVariantPayload bool;
@@ -160,7 +174,7 @@ func typeShapeExceeded(t *ast.Type, nodes *int, depth int, maxDepth int, maxNode
     *nodes += 1;
     if (depth > maxDepth || *nodes > maxNodes) return true;
     switch (t.kind) {
-    case ast.TK.Ptr, ast.TK.Array, ast.TK.Dyn, ast.TK.Buffer:
+    case ast.TK.Ptr, ast.TK.Array, ast.TK.Dyn, ast.TK.Buffer, ast.TK.Future:
         return typeShapeExceeded(t.elem, nodes, depth + 1, maxDepth, maxNodes);
     case ast.TK.Map:
         return typeShapeExceeded(t.key, nodes, depth + 1, maxDepth, maxNodes) ||
@@ -432,7 +446,15 @@ func BuiltinSource() string {
         "func (r Result<V, E>) unwrapOrZero() V { match (r) { Result<V, E>.value(v) => return v; Result => {} } return zero(V); }\n" +
         "enum Optional<T> { none, value(T) }\n" +
         "func (o Optional<T>) hasValue() bool { return o != Optional<T>.none; }\n" +
-        "func (o Optional<T>) unwrap() T { match (o) { Optional<T>.value(v) => return v; Optional => {} } return panic \"Optional.unwrap() called on none\"; }\n";
+        "func (o Optional<T>) unwrap() T { match (o) { Optional<T>.value(v) => return v; Optional => {} } return panic \"Optional.unwrap() called on none\"; }\n" +
+        "enum Poll<T> { pending, ready(T) }\n" +
+        "func (p Poll<T>) isPending() bool { return p == Poll<T>.pending; }\n" +
+        "func (p Poll<T>) isReady() bool { return p != Poll<T>.pending; }\n" +
+        "struct Waker { data *void; wakeFn Optional<func(*void)>; }\n" +
+        "func (w Waker) wake() { match (w.wakeFn) { Optional<func(*void)>.value(f) => f(w.data); Optional => {} } }\n" +
+        "struct Context { waker Waker; }\n" +
+        "func (cx *Context) Waker() Waker { return cx.waker; }\n" +
+        "interface Future<T> { poll(cx *Context) Poll<T>; }\n";
 }
 
 // ---- package declarations ----
@@ -528,6 +550,7 @@ func collectPackage(c *Checker, p *ast.Package) {
             if (p == c.builtinPkg) { s.builtin = true; s.exported = true; }
             if (d.kind == ast.NK.Func) {
                 s.cexport = d.flag2;
+                s.isAsync = d.isAsync;
                 applyFuncAttrs(c, s, d.attrs, p == c.builtinPkg || (!d.flag2 && scanner.IsExported(s.name)));
                 c.funcs.append(s);
             } else {
@@ -766,13 +789,23 @@ func (c *Checker) Check(order []*ast.Package, stdRoot string) int {
         c.universe.Insert(cx);
         c.universe.Insert(c.builtinPkg.scope.LookupLocal("complex64"));
         c.universe.Insert(c.builtinPkg.scope.LookupLocal("complex128"));
+        pl := c.builtinPkg.scope.LookupLocal("Poll");
+        wk := c.builtinPkg.scope.LookupLocal("Waker");
+        ctx := c.builtinPkg.scope.LookupLocal("Context");
+        ft := c.builtinPkg.scope.LookupLocal("Future");
+        c.pollSym = pl; c.wakerSym = wk; c.contextSym = ctx; c.futureSym = ft;
+        c.universe.Insert(pl); c.universe.Insert(wk); c.universe.Insert(ctx); c.universe.Insert(ft);
     }
     for (_, p := range all) collectMethods(c, p);
     for (_, p := range all) markIntrinsics(c, p);
     for (_, p := range all) resolveDecls(c, p);
+    for (_, p := range all) {
+        if (p.isRuntime) { c.runtimePkg = p; checkRuntimeContract(c, p); }
+    }
     checkExternFuncs(c, all);
     for (_, p := range all) checkBodies(c, p);
     checkDeferredGenericInsts(c);
+    checkRuntimeInitCycles(c);
     activeChecker = zero(*Checker);
     return c.errors;
 }
@@ -803,6 +836,555 @@ func markIntrinsics(c *Checker, p *ast.Package) {
 
 func (c *Checker) UsesThreads() bool { return c.usesThreads; }
 func (c *Checker) OsSetArgs() *ast.Symbol { return c.osSetArgs; }
+func (c *Checker) RuntimePackage() *ast.Package { return c.runtimePkg; }
+func (c *Checker) RuntimeBlockOn() *ast.Symbol { return c.runtimeBlockOn; }
+func (c *Checker) ContextType() *ast.Type { return !nilS(c.contextSym) ? c.contextSym.self : zero(*ast.Type); }
+
+func runtimeContractErr(c *Checker, p *ast.Package, sym *ast.Symbol, fallback *ast.Node, msg string) {
+    if (!nilS(sym) && !nilN(sym.node)) {
+        err(c, sym.node, msg);
+    } else if (!nilN(fallback)) {
+        err(c, fallback, msg);
+    } else {
+        c.diags.Error(p.dir, 1, 1, "semantic", msg);
+        c.errors++;
+    }
+}
+
+func isUnconstrainedParam(tp *ast.Symbol) bool {
+    return nilT(tp.constraint) || IsAny(tp.constraint);
+}
+
+func checkRuntimeContract(c *Checker, p *ast.Package) {
+    savedPkg := c.pkg;
+    savedSrc := c.src;
+    c.pkg = p;
+    pkgNode := zero(*ast.Node);
+    if (len(p.files) > 0 && !nilN(p.files[0].file)) {
+        c.src = p.files[0];
+        pkgNode = p.files[0].file;
+    }
+
+    // 1. BlockOn<T>(f Future<T>) T
+    blockOn := p.scope.LookupLocal("BlockOn");
+    if (nilS(blockOn) || !blockOn.exported || blockOn.kind != ast.SK.Func) {
+        runtimeContractErr(c, p, blockOn, pkgNode, "runtime package must export func BlockOn<T>(f Future<T>) T");
+    } else {
+        ft := blockOn.ty;
+        ok := !nilT(ft) && len(blockOn.typeParams) == 1 && isUnconstrainedParam(blockOn.typeParams[0]) &&
+            !ft.variadic && len(ft.params) == 1 && len(ft.results) == 1;
+        if (ok) {
+            tp := blockOn.typeParams[0].ty;
+            ok = ft.params[0].kind == ast.TK.Future && Identical(ft.params[0].elem, tp) && Identical(ft.results[0], tp);
+        }
+        if (!ok) runtimeContractErr(c, p, blockOn, pkgNode, "runtime.BlockOn must have signature func BlockOn<T>(f Future<T>) T");
+        else c.runtimeBlockOn = blockOn;
+    }
+
+    // 2. JoinHandle<T> implementing Future<T>
+    jh := p.scope.LookupLocal("JoinHandle");
+    jhTarget := jh;
+    for (!nilS(jhTarget) && jhTarget.kind == ast.SK.Alias && len(jhTarget.typeParams) == 0 && !nilT(jhTarget.ty) && jhTarget.ty.kind == ast.TK.Family && !nilS(jhTarget.ty.sym)) {
+        jhTarget = jhTarget.ty.sym;
+    }
+    jhOk := false;
+    jhType := zero(*ast.Type);
+    if (nilS(jh) || !jh.exported || (jhTarget.kind != ast.SK.Struct && jhTarget.kind != ast.SK.Enum && jhTarget.kind != ast.SK.TypeDef && jhTarget.kind != ast.SK.Alias)) {
+        runtimeContractErr(c, p, jh, pkgNode, "runtime package must export generic type JoinHandle<T> implementing Future<T>");
+    } else if (len(jhTarget.typeParams) != 1 || !isUnconstrainedParam(jhTarget.typeParams[0])) {
+        runtimeContractErr(c, p, jh, pkgNode, "runtime.JoinHandle must take 1 unconstrained type parameter (JoinHandle<T>)");
+    } else {
+        tp := jhTarget.typeParams[0].ty;
+        jhType = jhTarget.kind == ast.SK.Alias ? jhTarget.ty : jhTarget.self;
+        outT, isFut := c.FutureOutputType(jhType);
+        if (!isFut || !Identical(outT, tp)) {
+            runtimeContractErr(c, p, jh, pkgNode, "runtime.JoinHandle<T> must implement Future<T> (method poll(cx *Context) Poll<T>)");
+        } else jhOk = true;
+    }
+
+    // 3. Spawn<T>(f Future<T>) JoinHandle<T>
+    spawn := p.scope.LookupLocal("Spawn");
+    if (nilS(spawn) || !spawn.exported || spawn.kind != ast.SK.Func) {
+        runtimeContractErr(c, p, spawn, pkgNode, "runtime package must export func Spawn<T>(f Future<T>) JoinHandle<T>");
+    } else {
+        ft := spawn.ty;
+        ok := !nilT(ft) && len(spawn.typeParams) == 1 && isUnconstrainedParam(spawn.typeParams[0]) &&
+            !ft.variadic && len(ft.params) == 1 && len(ft.results) == 1;
+        if (ok) {
+            tp := spawn.typeParams[0].ty;
+            ok = ft.params[0].kind == ast.TK.Future && Identical(ft.params[0].elem, tp);
+            if (ok && jhOk) {
+                expected := Subst(jhType, makeEnv(jhTarget.typeParams, []*ast.Type{tp}));
+                ok = Identical(ft.results[0], expected);
+            }
+        }
+        if (!ok) runtimeContractErr(c, p, spawn, pkgNode, "runtime.Spawn must have signature func Spawn<T>(f Future<T>) JoinHandle<T>");
+    }
+
+    // 4. YieldNow() Future<void>
+    yn := p.scope.LookupLocal("YieldNow");
+    if (nilS(yn) || !yn.exported || yn.kind != ast.SK.Func) {
+        runtimeContractErr(c, p, yn, pkgNode, "runtime package must export func YieldNow() Future<void>");
+    } else {
+        ft := yn.ty;
+        ok := !nilT(ft) && len(yn.typeParams) == 0 && !ft.variadic && len(ft.params) == 0 && len(ft.results) == 1 &&
+            ft.results[0].kind == ast.TK.Future && !nilT(ft.results[0].elem) && ft.results[0].elem.kind == ast.TK.Void;
+        if (!ok) runtimeContractErr(c, p, yn, pkgNode, "runtime.YieldNow must have signature func YieldNow() Future<void>");
+    }
+
+    // 5. interface IoDriver { Park(); Poll(); Unpark(); }
+    ioDrv := p.scope.LookupLocal("IoDriver");
+    ioDrvOk := false;
+    if (nilS(ioDrv) || !ioDrv.exported || ioDrv.kind != ast.SK.Interface || len(ioDrv.typeParams) != 0 || !isMethodOnlyInterface(c, ioDrv.self)) {
+        runtimeContractErr(c, p, ioDrv, pkgNode, "runtime package must export interface IoDriver { Park(); Poll(); Unpark(); }");
+    } else {
+        need := []string{"Park", "Poll", "Unpark"};
+        ms := methodsOf(c, ioDrv.self);
+        allOk := len(ms) == len(need);
+        if (allOk) {
+            for (_, mname := range need) {
+                found := false;
+                for (_, m := range ms) {
+                    if (m.name == mname && !nilT(m.ty) && len(m.typeParams) == 0 && !m.ty.variadic && len(m.ty.params) == 0 && len(m.ty.results) == 0) {
+                        found = true; break;
+                    }
+                }
+                if (!found) { allOk = false; break; }
+            }
+        }
+        if (!allOk) runtimeContractErr(c, p, ioDrv, pkgNode, "runtime.IoDriver must declare methods Park(), Poll(), and Unpark()");
+        else ioDrvOk = true;
+    }
+
+    // 6. SetIoDriver(driver IoDriver) bool
+    setIo := p.scope.LookupLocal("SetIoDriver");
+    if (nilS(setIo) || !setIo.exported || setIo.kind != ast.SK.Func) {
+        runtimeContractErr(c, p, setIo, pkgNode, "runtime package must export func SetIoDriver(driver IoDriver) bool");
+    } else {
+        ft := setIo.ty;
+        ok := !nilT(ft) && len(setIo.typeParams) == 0 && !ft.variadic && len(ft.params) == 1 && len(ft.results) == 1 &&
+            Identical(ft.results[0], tBool);
+        if (ok && ioDrvOk) {
+            ok = Identical(ft.params[0], ioDrv.self);
+        }
+        if (!ok) runtimeContractErr(c, p, setIo, pkgNode, "runtime.SetIoDriver must have signature func SetIoDriver(driver IoDriver) bool");
+    }
+
+    c.pkg = savedPkg;
+    c.src = savedSrc;
+}
+
+func collectRuntimeDeps(p *ast.Package, seen *map[int]bool) {
+    if (nilPkg(p)) return;
+    if (v, ok := (*seen)[p.id]; ok && v) return;
+    (*seen)[p.id] = true;
+    for (_, imp := range p.imports) collectRuntimeDeps(imp, seen);
+}
+
+func cloneSymBoolMap(m *map[int]bool) map[int]bool {
+    out: map[int]bool;
+    for (k, v := range *m) out[k] = v;
+    return out;
+}
+
+func initRefSym(e *ast.Node) *ast.Symbol {
+    if (nilN(e)) return zero(*ast.Symbol);
+    if (e.kind == ast.NK.Ident) return e.sym;
+    if (e.kind == ast.NK.Member && e.sem == ast.Sem.PkgMember) return e.sym;
+    if (e.kind == ast.NK.Inst && !nilS(e.sym)) return e.sym;
+    return zero(*ast.Symbol);
+}
+
+func cloneClosureMap(src *map[int]*ast.Node) map[int]*ast.Node {
+    out: map[int]*ast.Node;
+    for (k, v := range *src) out[k] = v;
+    return out;
+}
+
+func exprClosureBody(e *ast.Node, closureBodies *map[int]*ast.Node) *ast.Node {
+    if (nilN(e)) return zero(*ast.Node);
+    if (e.kind == ast.NK.FuncLit) return e;
+    if (s := initRefSym(e); !nilS(s)) {
+        if (s.kind == ast.SK.Var) {
+            if (b, ok := (*closureBodies)[s.id]; ok) return b;
+        }
+        if (s.kind == ast.SK.Func && !s.isAsync && !nilN(s.node)) return s.node;
+    }
+    return zero(*ast.Node);
+}
+
+func appendClosureBindingKey(b *ast.Node, closureBodies *map[int]*ast.Node, seen *map[int]bool, out *string) {
+    if (nilN(b)) return;
+    ptr := b -> int;
+    *out += itoa(ptr);
+    if (s, ok := (*seen)[ptr]; ok && s) return;
+    (*seen)[ptr] = true;
+    if (b.kind == ast.NK.FuncLit && len(b.syms) > 0) {
+        *out += "[";
+        for (_, capSym := range b.syms) {
+            if (nilS(capSym)) continue;
+            if (cb, ok := (*closureBodies)[capSym.id]; ok && !nilN(cb)) {
+                *out += itoa(capSym.id) + "=";
+                appendClosureBindingKey(cb, closureBodies, seen, out);
+                *out += ",";
+            }
+        }
+        *out += "]";
+    }
+}
+
+func funcDoneKey(s *ast.Symbol, closureBodies *map[int]*ast.Node) string {
+    key := itoa(s.id);
+    if (!nilN(s.node)) {
+        seen: map[int]bool;
+        for (_, pn := range s.node.list) {
+            if (nilN(pn) || nilS(pn.sym)) continue;
+            if (b, ok := (*closureBodies)[pn.sym.id]; ok && !nilN(b)) {
+                key += ":" + itoa(pn.sym.id) + "=";
+                appendClosureBindingKey(b, closureBodies, &seen, &key);
+            }
+        }
+    }
+    return key;
+}
+
+func bindCallbackParams(capturedArgs []*ast.Node, paramNodes []*ast.Node, closureBodies *map[int]*ast.Node, boundIds *[]int, savedHad *[]bool, savedBodies *[]*ast.Node) {
+    for (pi, argNode := range capturedArgs) {
+        if (pi >= len(paramNodes)) break;
+        pn := paramNodes[pi];
+        if (nilN(pn) || nilS(pn.sym)) continue;
+        if (nilN(argNode)) continue;
+        pid := pn.sym.id;
+        prevB, hadB := (*closureBodies)[pid];
+        (*boundIds).append(pid);
+        (*savedHad).append(hadB);
+        (*savedBodies).append(prevB);
+        (*closureBodies)[pid] = argNode;
+    }
+}
+
+func unbindCallbackParams(closureBodies *map[int]*ast.Node, boundIds []int, savedHad []bool, savedBodies []*ast.Node) {
+    for (bi := len(boundIds) - 1; bi >= 0; bi--) {
+        pid := boundIds[bi];
+        if (savedHad[bi]) (*closureBodies)[pid] = savedBodies[bi];
+        else delete(*closureBodies, pid);
+    }
+}
+
+func funcSymExecutesAwait(c *Checker, rtDeps *map[int]bool, s *ast.Symbol, awaitSyms *map[int]bool, closureBodies *map[int]*ast.Node, activeFuncs *map[int]bool, doneFuncs **map[string]bool, hitCycle *bool) bool {
+    if (nilS(s) || s.kind != ast.SK.Func || s.isAsync || nilN(s.node)) return false;
+    dkey := funcDoneKey(s, closureBodies);
+    if (done, ok := (**doneFuncs)[dkey]; ok && done) return false;
+    if (act, ok := (*activeFuncs)[s.id]; ok && act) { *hitCycle = true; return false; }
+    (*activeFuncs)[s.id] = true;
+    origDone := *doneFuncs;
+    hit := nodeExecutesAwait(c, rtDeps, s.node.b, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle);
+    delete(*activeFuncs, s.id);
+    if (!hit && *doneFuncs == origDone) (**doneFuncs)[dkey] = true;
+    return hit;
+}
+
+func ifaceCallExecutesAwait(c *Checker, rtDeps *map[int]bool, n *ast.Node, capturedArgs []*ast.Node, awaitSyms *map[int]bool, closureBodies *map[int]*ast.Node, activeFuncs *map[int]bool, doneFuncs **map[string]bool, hitCycle *bool) bool {
+    if (nilN(n) || nilN(n.a)) return false;
+    mem := n.a.kind == ast.NK.Inst ? n.a.a : n.a;
+    if (nilN(mem) || mem.kind != ast.NK.Member || nilN(mem.a) || nilT(mem.a.ty)) return false;
+    iface := mem.a.ty;
+    for (!nilT(iface) && Underlying(iface).kind == ast.TK.Ptr) iface = Underlying(iface).elem;
+    if (!nilT(iface) && iface.kind == ast.TK.Param) {
+        iface = unwrapParamConstraint(iface);
+        for (!nilT(iface) && Underlying(iface).kind == ast.TK.Ptr) iface = Underlying(iface).elem;
+    }
+    if (nilT(iface)) return false;
+    methName := mem.text;
+    reqMethods := methodsOf(c, iface);
+    ifaceHasParams := hasFreeParams(iface, make([]*ast.Symbol));
+    for (_, pkg := range c.packages) {
+        if (isDep, ok := (*rtDeps)[pkg.id]; !ok || !isDep) continue;
+        if (pkg.scope == zero(*ast.Scope)) continue;
+        for (_, sym := range pkg.scope.order) {
+            if (nilS(sym)) continue;
+            if (sym.kind != ast.SK.Struct && sym.kind != ast.SK.Enum && sym.kind != ast.SK.TypeDef) continue;
+            m, ok := sym.methods[methName];
+            if (!ok || nilS(m)) continue;
+            matches := false;
+            if (!ifaceHasParams && len(sym.typeParams) == 0 && !nilT(sym.self)) {
+                pt := ast.NewType(ast.TK.Ptr);
+                pt.elem = sym.self;
+                matches = c.ImplementsIn(sym.self, iface, pkg) || c.ImplementsIn(pt, iface, pkg);
+            } else {
+                matches = true;
+                for (_, rm := range reqMethods) {
+                    if (_, hasM := sym.methods[rm.name]; !hasM) { matches = false; break; }
+                }
+            }
+            if (matches) {
+                bIds := make([]int);
+                sHad := make([]bool);
+                sBodies := make([]*ast.Node);
+                if (!nilN(m.node)) bindCallbackParams(capturedArgs, m.node.list, closureBodies, &bIds, &sHad, &sBodies);
+                hit := funcSymExecutesAwait(c, rtDeps, m, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle);
+                unbindCallbackParams(closureBodies, bIds, sHad, sBodies);
+                if (hit) return true;
+            }
+        }
+    }
+    return false;
+}
+
+func exprMayYieldAwaitClosure(c *Checker, rtDeps *map[int]bool, e *ast.Node, awaitSyms *map[int]bool, closureBodies *map[int]*ast.Node, activeFuncs *map[int]bool, doneFuncs **map[string]bool) bool {
+    if (nilN(e)) return false;
+    if (e.kind == ast.NK.FuncLit) {
+        // Probe uncalled closure body on isolated copies so writes and cycle-truncated
+        // traversals inside an uncalled literal never affect the caller.
+        probeSyms := cloneSymBoolMap(awaitSyms);
+        probeClosures := cloneClosureMap(closureBodies);
+        probeActive := cloneSymBoolMap(activeFuncs);
+        probeDone := new(map[string]bool);
+        for (k, v := range **doneFuncs) (*probeDone)[k] = v;
+        origProbeDone := probeDone;
+        probeCycle := false;
+        hit := nodeExecutesAwait(c, rtDeps, e.b, &probeSyms, &probeClosures, &probeActive, &probeDone, &probeCycle);
+        if (!hit && !probeCycle && probeDone == origProbeDone) {
+            for (k, v := range *probeDone) (**doneFuncs)[k] = v;
+        }
+        return hit;
+    }
+    s := initRefSym(e);
+    if (!nilS(s)) {
+        if (s.kind == ast.SK.Var) {
+            if (has, ok := (*awaitSyms)[s.id]; ok && has) return true;
+            if (fnNode, ok := (*closureBodies)[s.id]; ok && !nilN(fnNode) && !nilN(fnNode.b)) {
+                if (act, aok := (*activeFuncs)[s.id]; aok && act) return false;
+                probeSyms := cloneSymBoolMap(awaitSyms);
+                probeClosures := cloneClosureMap(closureBodies);
+                probeActive := cloneSymBoolMap(activeFuncs);
+                probeActive[s.id] = true;
+                probeDone := new(map[string]bool);
+                for (k, v := range **doneFuncs) (*probeDone)[k] = v;
+                origProbeDone := probeDone;
+                probeCycle := false;
+                hit := nodeExecutesAwait(c, rtDeps, fnNode.b, &probeSyms, &probeClosures, &probeActive, &probeDone, &probeCycle);
+                if (!hit && !probeCycle && probeDone == origProbeDone) {
+                    for (k, v := range *probeDone) (**doneFuncs)[k] = v;
+                }
+                return hit;
+            }
+            return false;
+        }
+        if (s.kind == ast.SK.Func) {
+            dkey := funcDoneKey(s, closureBodies);
+            if (done, ok := (**doneFuncs)[dkey]; ok && done) return false;
+            probeSyms := cloneSymBoolMap(awaitSyms);
+            probeClosures := cloneClosureMap(closureBodies);
+            probeActive := cloneSymBoolMap(activeFuncs);
+            probeDone := new(map[string]bool);
+            for (k, v := range **doneFuncs) (*probeDone)[k] = v;
+            origProbeDone := probeDone;
+            probeCycle := false;
+            hit := funcSymExecutesAwait(c, rtDeps, s, &probeSyms, &probeClosures, &probeActive, &probeDone, &probeCycle);
+            if (!hit && !probeCycle && probeDone == origProbeDone) {
+                for (k, v := range *probeDone) (**doneFuncs)[k] = v;
+            }
+            return hit;
+        }
+    }
+    return false;
+}
+
+func markAwaitSym(sym *ast.Symbol, awaitSyms *map[int]bool, doneFuncs **map[string]bool) {
+    if (nilS(sym)) return;
+    if (had, ok := (*awaitSyms)[sym.id]; !ok || !had) {
+        (*awaitSyms)[sym.id] = true;
+        *doneFuncs = new(map[string]bool);
+    }
+}
+
+func recordClosureSym(sym *ast.Symbol, val *ast.Node, closureBodies *map[int]*ast.Node, doneFuncs **map[string]bool) {
+    if (nilS(sym)) return;
+    body := exprClosureBody(val, closureBodies);
+    if (!nilN(body)) {
+        prev, ok := (*closureBodies)[sym.id];
+        if (!ok || prev != body) {
+            (*closureBodies)[sym.id] = body;
+            *doneFuncs = new(map[string]bool);
+        }
+    }
+}
+
+func nodeExecutesAwait(c *Checker, rtDeps *map[int]bool, n *ast.Node, awaitSyms *map[int]bool, closureBodies *map[int]*ast.Node, activeFuncs *map[int]bool, doneFuncs **map[string]bool, hitCycle *bool) bool {
+    if (nilN(n)) return false;
+    if (n.kind == ast.NK.FuncLit || n.kind == ast.NK.Sizeof) return false;
+    if (n.kind == ast.NK.VarDecl) {
+        if (len(n.list2) == 0 && nodeExecutesAwait(c, rtDeps, n.a, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
+        for (i, v := range n.list2) {
+            if (nodeExecutesAwait(c, rtDeps, v, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
+            if (i < len(n.list) && !nilN(n.list[i]) && !nilS(n.list[i].sym)) {
+                recordClosureSym(n.list[i].sym, v, closureBodies, doneFuncs);
+                if (exprMayYieldAwaitClosure(c, rtDeps, v, awaitSyms, closureBodies, activeFuncs, doneFuncs)) markAwaitSym(n.list[i].sym, awaitSyms, doneFuncs);
+            }
+        }
+        return false;
+    }
+    if (n.kind == ast.NK.Assign) {
+        if (nodeExecutesAwait(c, rtDeps, n.a, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle) || nodeExecutesAwait(c, rtDeps, n.b, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
+        if (s := initRefSym(n.a); !nilS(s)) {
+            recordClosureSym(s, n.b, closureBodies, doneFuncs);
+            if (exprMayYieldAwaitClosure(c, rtDeps, n.b, awaitSyms, closureBodies, activeFuncs, doneFuncs)) markAwaitSym(s, awaitSyms, doneFuncs);
+        }
+        return false;
+    }
+    if (n.kind == ast.NK.MultiAssign) {
+        for (i, v := range n.list2) {
+            if (nodeExecutesAwait(c, rtDeps, v, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
+            if (i < len(n.list)) {
+                if (s := initRefSym(n.list[i]); !nilS(s)) {
+                    recordClosureSym(s, v, closureBodies, doneFuncs);
+                    if (exprMayYieldAwaitClosure(c, rtDeps, v, awaitSyms, closureBodies, activeFuncs, doneFuncs)) markAwaitSym(s, awaitSyms, doneFuncs);
+                }
+            }
+        }
+        for (_, t := range n.list) { if (nodeExecutesAwait(c, rtDeps, t, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true; }
+        return false;
+    }
+    if (n.kind == ast.NK.Call) {
+        if (n.sem == ast.Sem.CallAwait) return true;
+        // 1. Evaluate callee expression and retain selected callable before arguments.
+        litBody := zero(*ast.Node);
+        directSym := zero(*ast.Symbol);
+        closureSym := zero(*ast.Symbol);
+        selectedClosureAwait := false;
+        selectedClosureBody := zero(*ast.Node);
+        if (!nilN(n.a) && n.a.kind == ast.NK.FuncLit) {
+            litBody = n.a.b;
+        } else {
+            if (nodeExecutesAwait(c, rtDeps, n.a, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
+            if (!nilS(n.sym) && n.sym.kind == ast.SK.Func) directSym = n.sym;
+            if (cs := initRefSym(n.a); !nilS(cs) && cs.kind == ast.SK.Var) {
+                closureSym = cs;
+                if (has, ok := (*awaitSyms)[cs.id]; ok && has) selectedClosureAwait = true;
+                if (body, ok := (*closureBodies)[cs.id]; ok && !nilN(body)) selectedClosureBody = body;
+            }
+        }
+        // 2. Scan arguments before executing the selected callable body, capturing
+        // each callback argument immediately after scanning it so later arguments
+        // cannot alter which callback is bound.
+        // Known async callees only allocate a future and store arguments without
+        // executing callbacks during init.
+        isKnownAsync := !nilS(n.sym) && n.sym.kind == ast.SK.Func && n.sym.isAsync;
+        capturedArgs := make([]*ast.Node);
+        for (_, x := range n.list) {
+            if (nodeExecutesAwait(c, rtDeps, x, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
+            if (!isKnownAsync && exprMayYieldAwaitClosure(c, rtDeps, x, awaitSyms, closureBodies, activeFuncs, doneFuncs)) return true;
+            capturedArgs.append(exprClosureBody(x, closureBodies));
+        }
+        // 3. Traverse the selected callable body, binding any supplied callback arguments
+        // to the callee's parameters so calls through those parameters replay their effects.
+        boundParamIds := make([]int);
+        savedParamHad := make([]bool);
+        savedParamBodies := make([]*ast.Node);
+        if (!isKnownAsync) {
+            paramNodes := make([]*ast.Node);
+            if (!nilN(litBody)) paramNodes = n.a.list;
+            else if (!nilS(directSym) && !nilN(directSym.node)) paramNodes = directSym.node.list;
+            else if (!nilN(selectedClosureBody)) paramNodes = selectedClosureBody.list;
+            bindCallbackParams(capturedArgs, paramNodes, closureBodies, &boundParamIds, &savedParamHad, &savedParamBodies);
+        }
+        callHit := false;
+        if (!nilN(litBody)) {
+            if (nodeExecutesAwait(c, rtDeps, litBody, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) callHit = true;
+        } else {
+            if (!nilS(directSym)) {
+                if (funcSymExecutesAwait(c, rtDeps, directSym, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) callHit = true;
+            } else if (n.sem == ast.Sem.CallIface || n.sem == ast.Sem.CallParamMethod) {
+                if (ifaceCallExecutesAwait(c, rtDeps, n, capturedArgs, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) callHit = true;
+            }
+            if (!callHit && !nilS(closureSym)) {
+                if (selectedClosureAwait) callHit = true;
+                else if (!nilN(selectedClosureBody) && !nilN(selectedClosureBody.b)) {
+                    if (act, aok := (*activeFuncs)[closureSym.id]; aok && act) {
+                        *hitCycle = true;
+                    } else {
+                        (*activeFuncs)[closureSym.id] = true;
+                        hit := nodeExecutesAwait(c, rtDeps, selectedClosureBody.b, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle);
+                        delete(*activeFuncs, closureSym.id);
+                        if (hit) callHit = true;
+                    }
+                }
+            }
+        }
+        unbindCallbackParams(closureBodies, boundParamIds, savedParamHad, savedParamBodies);
+        return callHit;
+    }
+    if (nodeExecutesAwait(c, rtDeps, n.a, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle) || nodeExecutesAwait(c, rtDeps, n.b, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle) || nodeExecutesAwait(c, rtDeps, n.c, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle) || nodeExecutesAwait(c, rtDeps, n.d, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
+    for (_, x := range n.list) { if (nodeExecutesAwait(c, rtDeps, x, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true; }
+    for (_, x := range n.list2) { if (nodeExecutesAwait(c, rtDeps, x, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true; }
+    for (_, x := range n.list3) { if (nodeExecutesAwait(c, rtDeps, x, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true; }
+    return false;
+}
+
+// checkRuntimeInitCycles rejects synchronous `.await()` calls executed during
+// package initialization of any transitive dependency of the active runtime
+// package (since those packages initialize before the runtime itself).
+func checkRuntimeInitCycles(c *Checker) {
+    if (nilPkg(c.runtimePkg)) return;
+    rtDeps: map[int]bool;
+    collectRuntimeDeps(c.runtimePkg, &rtDeps);
+    // Share package-level closure aliases across rtDeps packages (in dependency order).
+    awaitSyms: map[int]bool;
+    closureBodies: map[int]*ast.Node;
+    for (_, p := range c.packages) {
+        if (p == c.runtimePkg) continue;
+        if (isDep, ok := rtDeps[p.id]; !ok || !isDep) continue;
+        pDeps: map[int]bool;
+        collectRuntimeDeps(p, &pDeps);
+        activeFuncs: map[int]bool;
+        doneFuncs := new(map[string]bool);
+        // Fixed-point pre-population of package-level closure aliases by resolved sym.id.
+        for (changed := true; changed;) {
+            changed = false;
+            for (_, src := range p.files) {
+                if (nilN(src.file)) continue;
+                for (_, d := range src.file.list) {
+                    if (d.kind != ast.NK.VarDecl) continue;
+                    for (i, v := range d.list2) {
+                        if (i < len(d.list) && !nilN(d.list[i]) && !nilS(d.list[i].sym)) {
+                            body := exprClosureBody(v, &closureBodies);
+                            if (!nilN(body)) {
+                                prev, pok := closureBodies[d.list[i].sym.id];
+                                if (!pok || prev != body) {
+                                    closureBodies[d.list[i].sym.id] = body;
+                                    doneFuncs = new(map[string]bool);
+                                    changed = true;
+                                }
+                            }
+                            if (exprMayYieldAwaitClosure(c, &pDeps, v, &awaitSyms, &closureBodies, &activeFuncs, &doneFuncs)) {
+                                if (had, ok := awaitSyms[d.list[i].sym.id]; !ok || !had) {
+                                    awaitSyms[d.list[i].sym.id] = true;
+                                    doneFuncs = new(map[string]bool);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        hasInitAwait := false;
+        for (_, src := range p.files) {
+            if (nilN(src.file)) continue;
+            for (_, d := range src.file.list) {
+                hitCycle := false;
+                if (d.kind == ast.NK.VarDecl && nodeExecutesAwait(c, &pDeps, d, &awaitSyms, &closureBodies, &activeFuncs, &doneFuncs, &hitCycle)) { hasInitAwait = true; break; }
+            }
+            if (hasInitAwait) break;
+        }
+        if (hasInitAwait) {
+            pkgNode := zero(*ast.Node);
+            if (len(p.files) > 0 && !nilN(p.files[0].file)) pkgNode = p.files[0].file;
+            runtimeContractErr(c, p, zero(*ast.Symbol), pkgNode, "import cycle: package " + p.path + " uses .await() during initialization while runtime depends on it");
+        }
+    }
+}
 
 func resolveDecls(c *Checker, p *ast.Package) {
     c.pkg = p;
@@ -851,6 +1433,8 @@ func flushPendingDeclChecks(c *Checker) {
             else if (pc.kind == 5) { checkExternType(c, pc.node, pc.ty, false); checkCParam(c, pc.node, pc.ty); }
             else if (pc.kind == 6) checkExternType(c, pc.node, pc.ty, true);
             else if (pc.kind == 7) checkTransparentAlignNow(c, pc.node, pc.ty);
+            else if (pc.kind == 8) checkMapKeyNotMoveOnlyNow(c, pc.node, pc.ty);
+            else if (pc.kind == 9) checkInstanceMapKeysNow(c, pc.node, pc.ty);
         }
     }
 }
@@ -1044,7 +1628,7 @@ func typeMentionsParamFromSeen(t *ast.Type, params []*ast.Symbol, start int, see
     case ast.TK.Param:
         for (i := start; i < len(params); i++) { if (t.sym == params[i]) return true; }
         return false;
-    case ast.TK.Ptr, ast.TK.Dyn, ast.TK.Array, ast.TK.Buffer:
+    case ast.TK.Ptr, ast.TK.Dyn, ast.TK.Array, ast.TK.Buffer, ast.TK.Future:
         return typeMentionsParamFromSeen(t.elem, params, start, seen);
     case ast.TK.Map:
         return typeMentionsParamFromSeen(t.key, params, start, seen) || typeMentionsParamFromSeen(t.elem, params, start, seen);
@@ -1209,7 +1793,7 @@ func hasIncompleteFamilyInner(t *ast.Type) bool {
     case ast.TK.Family: return true;
     case ast.TK.Array: return hasIncompleteFamilyInner(t.elem);
     case ast.TK.Buffer: return nilT(t.elem) || hasIncompleteFamilyInner(t.elem);
-    case ast.TK.Ptr, ast.TK.Dyn: return hasIncompleteFamilyInner(t.elem);
+    case ast.TK.Ptr, ast.TK.Dyn, ast.TK.Future: return hasIncompleteFamilyInner(t.elem);
     case ast.TK.Map: return hasIncompleteFamilyInner(t.key) || hasIncompleteFamilyInner(t.elem);
     case ast.TK.Func, ast.TK.Tuple:
         for (_, p := range t.params) { if (hasIncompleteFamilyInner(p)) return true; }
