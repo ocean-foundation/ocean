@@ -99,10 +99,11 @@ typedef struct OcThreadState {
     struct OcEnvCopy *env_copying;
     struct OcPanic *panicking;
     int thread_returning;
-    jmp_buf thread_return_jb;
+    jmp_buf *thread_return_jb;
     OcFrame *thread_return_next;
     OcFrame *thread_return_cur;
     OcMapCache map_tls;
+    const void *lib_owner;
 } OcThreadState;
 _Static_assert(offsetof(OcThreadState, top) == 0, "OcThreadState.top offset");
 _Static_assert(offsetof(OcThreadState, in_defer) == 8, "OcThreadState.in_defer offset");
@@ -111,49 +112,31 @@ __attribute__((weak)) void *oc_thread_state(void) {
     static OcThreadState single;
     return &single;
 }
-#ifdef OC_LIBRARY
-typedef struct OcLibTaskNode {
-    void *owner;
-    struct OcLibTaskNode *next;
-    OcThreadState state;
-} OcLibTaskNode;
-static OcLibTaskNode oc_lib_tls_first;
-static OcLibTaskNode *oc_lib_tls_head = &oc_lib_tls_first;
-OcThreadState *oc_lib_thread_state(void) {
-    void *tok = oc_thread_state();
-    if (__builtin_expect(__atomic_load_n(&oc_lib_tls_first.owner, __ATOMIC_ACQUIRE) == tok, 1)) {
-        return &oc_lib_tls_first.state;
+extern int32_t oc_lib_state;
+typedef struct OcVexSaved {
+    int active;
+    OcThreadState prev;
+} OcVexSaved;
+_Static_assert(sizeof(OcVexSaved) <= 128, "OcVexSaved fits in 128-byte stack slot");
+void oc_vex_enter(void *buf) {
+    OcVexSaved *saved = (OcVexSaved *)buf;
+    OcThreadState *tls = (OcThreadState *)oc_thread_state();
+    if (tls->lib_owner == (const void *)&oc_lib_state) {
+        saved->active = 0;
+        return;
     }
-    void *expected = NULL;
-    if (__atomic_compare_exchange_n(&oc_lib_tls_first.owner, &expected, tok, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        return &oc_lib_tls_first.state;
-    }
-    for (OcLibTaskNode *n = __atomic_load_n(&oc_lib_tls_head, __ATOMIC_ACQUIRE); n; n = n->next) {
-        if (__atomic_load_n(&n->owner, __ATOMIC_ACQUIRE) == tok) return &n->state;
-    }
-    size_t alloc_sz = (sizeof(OcLibTaskNode) + 15) / 16 * 16;
-    OcLibTaskNode *node = (OcLibTaskNode *)aligned_alloc(16, alloc_sz);
-    if (!node) __builtin_trap();
-    memset(node, 0, sizeof(*node));
-    node->owner = tok;
-    OcLibTaskNode *old_head = __atomic_load_n(&oc_lib_tls_head, __ATOMIC_ACQUIRE);
-    for (;;) {
-        for (OcLibTaskNode *n = old_head; n; n = n->next) {
-            if (__atomic_load_n(&n->owner, __ATOMIC_ACQUIRE) == tok) {
-                free(node);
-                return &n->state;
-            }
-        }
-        node->next = old_head;
-        if (__atomic_compare_exchange_n(&oc_lib_tls_head, &old_head, node, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            return &node->state;
-        }
-    }
+    saved->active = 1;
+    saved->prev = *tls;
+    memset(tls, 0, sizeof(*tls));
+    tls->lib_owner = (const void *)&oc_lib_state;
 }
-#else
-OcThreadState *oc_lib_thread_state(void) { return (OcThreadState *)oc_thread_state(); }
-#endif
-#define OC_TLS (oc_lib_thread_state())
+void oc_vex_leave(void *buf) {
+    OcVexSaved *saved = (OcVexSaved *)buf;
+    if (!saved->active) return;
+    OcThreadState *tls = (OcThreadState *)oc_thread_state();
+    *tls = saved->prev;
+}
+#define OC_TLS ((OcThreadState *)oc_thread_state())
 #define oc_top (OC_TLS->top)
 #define oc_in_defer (OC_TLS->in_defer)
 #define env_copying (OC_TLS->env_copying)
@@ -2987,7 +2970,11 @@ static void unwind(OcStr msg, int64_t site, OcFrame *start, OcFrame *traceFrom, 
                     oc_in_defer = f->in_defer;
                     oc_top = f;
                     thread_return_next = f->prev;
+#ifdef __OCEAN_VEXV5__
+                    longjmp(*thread_return_jb, 1);
+#else
                     longjmp(thread_return_jb, 1);
+#endif
                 }
                 drop_locals(f, 1);
                 oc_in_defer = f->in_defer;
@@ -3058,7 +3045,13 @@ void ocean_runtime_thread_return(void) {
     thread_returning = 1;
     thread_return_cur = NULL;
     thread_return_next = oc_top;
+#ifdef __OCEAN_VEXV5__
+    jmp_buf local_return_jb;
+    thread_return_jb = &local_return_jb;
+    if (setjmp(*thread_return_jb)) {
+#else
     if (setjmp(thread_return_jb)) {
+#endif
         /* Resumed after a defer panic unwind; continue with thread_return_next. */
     }
     while (thread_return_next) {
