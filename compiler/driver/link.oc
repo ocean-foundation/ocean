@@ -379,22 +379,22 @@ func clangRun(p *Program, args []string) bool {
 // compileProgram produces an executable or relocatable object at output.
 // With a build cache the compiled program object is cached (independent of
 // static linking) and the final link always runs.
-func compileProgram(p *Program, ir string, output string, staticLink bool) bool {
+func compileProgram(p *Program, ir string, output string, staticLink bool, objectOnly bool) bool {
     target := util.BuildTarget();
     clang, _ := util.Getenv("OCEAN_CLANG");
     sysroot, _ := util.Getenv("OCEAN_SYSROOT");
-    if (target.explicit || clang != "" || sysroot != "" || hasLTOFlag() || hasNativeCPUFlag()) return compileUncached(p, ir, output, staticLink);
+    if (target.explicit || clang != "" || sysroot != "" || hasLTOFlag() || hasNativeCPUFlag()) return compileUncached(p, ir, output, staticLink, objectOnly);
     root := cacheRoot();
-    if (p.isLibrary) {
-        key := cacheKey(p, ir, staticLink);
+    if (p.isLibrary || objectOnly) {
+        key := cacheKey(p, ir, staticLink, objectOnly);
         if (cacheLookup(key, output, 420)) return true;
-        ok2, cacheable := compileUncachedChecked(p, ir, output, staticLink);
+        ok2, cacheable := compileUncachedChecked(p, ir, output, staticLink, objectOnly);
         if (!ok2) return false;
         if (cacheable) cacheStore(key, output);
         return true;
     }
-    if (root == "") return compileUncached(p, ir, output, staticLink);
-    key := cacheKey(p, ir, false) + ".o";
+    if (root == "") return compileUncached(p, ir, output, staticLink, false);
+    key := cacheKey(p, ir, false, false) + ".o";
     dir, ok := util.MakeTempDir("ocean-build-");
     if (!ok) { util.Stderr("ocean: cannot create temporary directory\n"); return false; }
     obj := dir + "/program.o";
@@ -590,12 +590,12 @@ func appendDependencyLinkFlags(target util.Target, args *[]string, ffi bool, cur
     return true;
 }
 
-func compileUncached(p *Program, ir string, output string, staticLink bool) bool {
-    ok, _ := compileUncachedChecked(p, ir, output, staticLink);
+func compileUncached(p *Program, ir string, output string, staticLink bool, objectOnly bool) bool {
+    ok, _ := compileUncachedChecked(p, ir, output, staticLink, objectOnly);
     return ok;
 }
 
-func compileUncachedChecked(p *Program, ir string, output string, staticLink bool) (bool, bool) {
+func compileUncachedChecked(p *Program, ir string, output string, staticLink bool, objectOnly bool) (bool, bool) {
     dir, ok := util.MakeTempDir("ocean-build-");
     if (!ok) { util.Stderr("ocean: cannot create temporary directory\n"); return false, false; }
     irPath := dir + "/program.ll";
@@ -614,8 +614,8 @@ func compileUncachedChecked(p *Program, ir string, output string, staticLink boo
     }
     rts, rok := runtimeSources(p, dir);
     if (!rok) { util.RemoveAll(dir); return false, false; }
-    staged, sok := util.CreateStagingPath(output, p.isLibrary || target.Wasm() ? 420 : 493,
-        p.isLibrary ? "" : target.ExeSuffix());
+    staged, sok := util.CreateStagingPath(output, (p.isLibrary || objectOnly || target.Wasm()) ? 420 : 493,
+        (p.isLibrary || objectOnly) ? "" : target.ExeSuffix());
     if (!sok) { util.Stderr("could not create output: " + util.OutputError(output, false) + "\n"); util.RemoveAll(dir); return false, false; }
     opt := optLevel();
     args := clangArgs(opt == "-O0" ? []string{opt, "-w", "-Wno-override-module"} : []string{opt, "-funroll-loops", "-fvectorize", "-fslp-vectorize", "-w", "-Wno-override-module"});
@@ -662,6 +662,39 @@ func compileUncachedChecked(p *Program, ir string, output string, staticLink boo
         if (!localizeELF(p, staged, target)) {
             if (libraryPrivateMode(target) == "objcopy") cacheable = false;
             util.Stderr("note: " + output + " keeps the Ocean runtime's symbols global (llvm-link and opt were not found), so it cannot share a C program with another Ocean library\n");
+        }
+    } else if (objectOnly) {
+        mainIR, restRts, _ := mergeCoreBitcode(dir, irPath, rts, target, false);
+        all := make([]string);
+        all.append(mainIR);
+        all.append(restRts...);
+        parts := make([]string);
+        for (i, f := range all) {
+            partOut := len(all) == 1 ? staged : dir + "/part" + strconv.Itoa(i) + ".o";
+            cargs := clangArgs(opt == "-O0" ? []string{opt, "-w", "-Wno-override-module", "-c"} : []string{opt, "-funroll-loops", "-fvectorize", "-fslp-vectorize", "-w", "-Wno-override-module", "-c"});
+            if (targetWasm()) {
+                cargs = clangArgs([]string{"-O1", "-w", "-Wno-override-module", "-c"});
+                cargs.append(wasmCompileFlags(dir)...);
+            } else if (target.BareMetal()) {
+                cargs.append(bareMetalCompileFlags(target)...);
+            }
+            cargs.append(customClangFlags...);
+            if (strings.HasSuffix(f, ".ll") || strings.HasSuffix(f, ".bc")) cargs.append("-x", "ir");
+            else cargs.append("-x", "c");
+            cargs.append(f, "-o", partOut);
+            if (!clangRun(p, cargs)) { util.RemoveAll(dir); util.Remove(staged); return false, false; }
+            parts.append(partOut);
+        }
+        if (len(parts) > 1) {
+            if (archivesLibraries(target) && !util.WriteFileAtomic(staged, "!<arch>\n", 420)) {
+                util.Stderr("could not initialize staged archive: " + util.OutputError(staged, false) + "\n");
+                util.RemoveAll(dir);
+                util.Remove(staged);
+                return false, false;
+            }
+            largs := objectLinkArgs(staged);
+            largs.append(parts...);
+            if (!clangRun(p, largs)) { util.RemoveAll(dir); util.Remove(staged); return false, false; }
         }
     } else {
         mainIR, restRts, _ := mergeCoreBitcode(dir, irPath, rts, target, false);
@@ -767,7 +800,7 @@ func checkBackend(p *Program) bool {
     dir, dok := util.MakeTempDir("ocean-check-");
     if (!dok) return true;
     out := dir + "/check.out";
-    built := compileUncached(p, ir, out, false);
+    built := compileUncached(p, ir, out, false, false);
     util.RemoveAll(dir);
     return !built;
 }
@@ -817,7 +850,7 @@ func emitAndLink(p *Program, o *BuildOptions) int {
         dir, dok := util.MakeTempDir(".ocean-run-");
         if (!dok) { util.Stderr("ocean run: temporary directory\n"); return 1; }
         exe := dir + "/program" + os.ExeSuffix();
-        if (!compileProgram(p, ir, exe, o.staticLink)) { util.RemoveAll(dir); return 1; }
+        if (!compileProgram(p, ir, exe, o.staticLink, false)) { util.RemoveAll(dir); return 1; }
         argv := make([]string);
         argv.append(exe);
         argv.append(o.programArgs...);
@@ -829,11 +862,12 @@ func emitAndLink(p *Program, o *BuildOptions) int {
     out := o.output;
     if (out == "") {
         if (p.isLibrary) out = p.name + ".o";
+        else if (o.objectOnly) { b := filepath.Base(p.dir); out = (b == "" ? "main" : b) + ".o"; }
         else { b := filepath.Base(p.dir); out = (b == "" ? "main" : b) + util.BuildTarget().ExeSuffix(); }
     }
     if (overwritesInput(p, out) || (o.header != "" && overwritesInput(p, o.header))) return 1;
     if (o.header != "" && sameFile(o.header, out)) { util.Stderr("ocean: --header and -o name the same file\n"); return 1; }
-    if (!compileProgram(p, ir, out, o.staticLink)) return 1;
+    if (!compileProgram(p, ir, out, o.staticLink, o.objectOnly)) return 1;
     if (o.header != "" && !util.WriteFileAtomic(o.header, CHeader(p, o.header), 420)) {
         util.Stderr("could not save header: " + util.OutputError(o.header, true) + "\n");
         return 1;
@@ -1012,6 +1046,7 @@ func mergeCoreBitcode(dir string, irPath string, rts []string, target util.Targe
         coreOpt := optLevel() == "-O0" ? "-O0" : "-O2";
         cargs := clangArgs([]string{coreOpt, "-w", "-Wno-override-module", "-c", "-emit-llvm"});
         if (targetWasm()) cargs.append(wasmCompileFlags(dir)...);
+        else if (target.BareMetal()) cargs.append(bareMetalCompileFlags(target)...);
         cargs.append(nonLTOClangFlags()...);
         cargs.append("-x", "c", corePath, "-o", coreBC);
         if (!clangQuiet(cargs)) return irPath, rts, false;
