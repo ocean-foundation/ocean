@@ -883,15 +883,19 @@ func checkRuntimeContract(c *Checker, p *ast.Package) {
 
     // 2. JoinHandle<T> implementing Future<T>
     jh := p.scope.LookupLocal("JoinHandle");
+    jhTarget := jh;
+    for (!nilS(jhTarget) && jhTarget.kind == ast.SK.Alias && len(jhTarget.typeParams) == 0 && !nilT(jhTarget.ty) && jhTarget.ty.kind == ast.TK.Family && !nilS(jhTarget.ty.sym)) {
+        jhTarget = jhTarget.ty.sym;
+    }
     jhOk := false;
     jhType := zero(*ast.Type);
-    if (nilS(jh) || !jh.exported || (jh.kind != ast.SK.Struct && jh.kind != ast.SK.Enum && jh.kind != ast.SK.TypeDef && jh.kind != ast.SK.Alias)) {
+    if (nilS(jh) || !jh.exported || (jhTarget.kind != ast.SK.Struct && jhTarget.kind != ast.SK.Enum && jhTarget.kind != ast.SK.TypeDef && jhTarget.kind != ast.SK.Alias)) {
         runtimeContractErr(c, p, jh, pkgNode, "runtime package must export generic type JoinHandle<T> implementing Future<T>");
-    } else if (len(jh.typeParams) != 1 || !isUnconstrainedParam(jh.typeParams[0])) {
+    } else if (len(jhTarget.typeParams) != 1 || !isUnconstrainedParam(jhTarget.typeParams[0])) {
         runtimeContractErr(c, p, jh, pkgNode, "runtime.JoinHandle must take 1 unconstrained type parameter (JoinHandle<T>)");
     } else {
-        tp := jh.typeParams[0].ty;
-        jhType = jh.kind == ast.SK.Alias ? jh.ty : jh.self;
+        tp := jhTarget.typeParams[0].ty;
+        jhType = jhTarget.kind == ast.SK.Alias ? jhTarget.ty : jhTarget.self;
         outT, isFut := c.FutureOutputType(jhType);
         if (!isFut || !Identical(outT, tp)) {
             runtimeContractErr(c, p, jh, pkgNode, "runtime.JoinHandle<T> must implement Future<T> (method poll(cx *Context) Poll<T>)");
@@ -910,7 +914,7 @@ func checkRuntimeContract(c *Checker, p *ast.Package) {
             tp := spawn.typeParams[0].ty;
             ok = ft.params[0].kind == ast.TK.Future && Identical(ft.params[0].elem, tp);
             if (ok && jhOk) {
-                expected := Subst(jhType, makeEnv(jh.typeParams, []*ast.Type{tp}));
+                expected := Subst(jhType, makeEnv(jhTarget.typeParams, []*ast.Type{tp}));
                 ok = Identical(ft.results[0], expected);
             }
         }
@@ -1006,19 +1010,57 @@ func exprClosureBody(e *ast.Node, closureBodies *map[int]*ast.Node) *ast.Node {
     return zero(*ast.Node);
 }
 
-func funcSymExecutesAwait(s *ast.Symbol, awaitSyms *map[int]bool, closureBodies *map[int]*ast.Node, activeFuncs *map[int]bool, doneFuncs **map[int]bool, hitCycle *bool) bool {
+func funcSymExecutesAwait(c *Checker, rtDeps *map[int]bool, s *ast.Symbol, awaitSyms *map[int]bool, closureBodies *map[int]*ast.Node, activeFuncs *map[int]bool, doneFuncs **map[int]bool, hitCycle *bool) bool {
     if (nilS(s) || s.kind != ast.SK.Func || s.isAsync || nilN(s.node)) return false;
     if (done, ok := (**doneFuncs)[s.id]; ok && done) return false;
     if (act, ok := (*activeFuncs)[s.id]; ok && act) { *hitCycle = true; return false; }
     (*activeFuncs)[s.id] = true;
     origDone := *doneFuncs;
-    hit := nodeExecutesAwait(s.node.b, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle);
+    hit := nodeExecutesAwait(c, rtDeps, s.node.b, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle);
     delete(*activeFuncs, s.id);
     if (!hit && *doneFuncs == origDone) (**doneFuncs)[s.id] = true;
     return hit;
 }
 
-func exprMayYieldAwaitClosure(e *ast.Node, awaitSyms *map[int]bool, closureBodies *map[int]*ast.Node, activeFuncs *map[int]bool, doneFuncs **map[int]bool) bool {
+func ifaceCallExecutesAwait(c *Checker, rtDeps *map[int]bool, n *ast.Node, awaitSyms *map[int]bool, closureBodies *map[int]*ast.Node, activeFuncs *map[int]bool, doneFuncs **map[int]bool, hitCycle *bool) bool {
+    if (nilN(n) || nilN(n.a)) return false;
+    mem := n.a.kind == ast.NK.Inst ? n.a.a : n.a;
+    if (nilN(mem) || mem.kind != ast.NK.Member || nilN(mem.a) || nilT(mem.a.ty)) return false;
+    iface := mem.a.ty;
+    for (!nilT(iface) && Underlying(iface).kind == ast.TK.Ptr) iface = Underlying(iface).elem;
+    if (!nilT(iface) && iface.kind == ast.TK.Param) {
+        iface = unwrapParamConstraint(iface);
+        for (!nilT(iface) && Underlying(iface).kind == ast.TK.Ptr) iface = Underlying(iface).elem;
+    }
+    if (nilT(iface)) return false;
+    methName := mem.text;
+    reqMethods := methodsOf(c, iface);
+    for (_, pkg := range c.packages) {
+        if (isDep, ok := (*rtDeps)[pkg.id]; !ok || !isDep) continue;
+        if (pkg.scope == zero(*ast.Scope)) continue;
+        for (_, sym := range pkg.scope.order) {
+            if (nilS(sym)) continue;
+            if (sym.kind != ast.SK.Struct && sym.kind != ast.SK.Enum && sym.kind != ast.SK.TypeDef) continue;
+            m, ok := sym.methods[methName];
+            if (!ok || nilS(m)) continue;
+            matches := false;
+            if (len(sym.typeParams) == 0 && !nilT(sym.self)) {
+                pt := ast.NewType(ast.TK.Ptr);
+                pt.elem = sym.self;
+                matches = c.ImplementsIn(sym.self, iface, pkg) || c.ImplementsIn(pt, iface, pkg);
+            } else {
+                matches = true;
+                for (_, rm := range reqMethods) {
+                    if (_, hasM := sym.methods[rm.name]; !hasM) { matches = false; break; }
+                }
+            }
+            if (matches && funcSymExecutesAwait(c, rtDeps, m, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
+        }
+    }
+    return false;
+}
+
+func exprMayYieldAwaitClosure(c *Checker, rtDeps *map[int]bool, e *ast.Node, awaitSyms *map[int]bool, closureBodies *map[int]*ast.Node, activeFuncs *map[int]bool, doneFuncs **map[int]bool) bool {
     if (nilN(e)) return false;
     if (e.kind == ast.NK.FuncLit) {
         // Probe uncalled closure body on isolated copies so writes and cycle-truncated
@@ -1030,7 +1072,7 @@ func exprMayYieldAwaitClosure(e *ast.Node, awaitSyms *map[int]bool, closureBodie
         for (k, v := range **doneFuncs) (*probeDone)[k] = v;
         origProbeDone := probeDone;
         probeCycle := false;
-        hit := nodeExecutesAwait(e.b, &probeSyms, &probeClosures, &probeActive, &probeDone, &probeCycle);
+        hit := nodeExecutesAwait(c, rtDeps, e.b, &probeSyms, &probeClosures, &probeActive, &probeDone, &probeCycle);
         if (!hit && !probeCycle && probeDone == origProbeDone) {
             for (k, v := range *probeDone) (**doneFuncs)[k] = v;
         }
@@ -1051,7 +1093,7 @@ func exprMayYieldAwaitClosure(e *ast.Node, awaitSyms *map[int]bool, closureBodie
             for (k, v := range **doneFuncs) (*probeDone)[k] = v;
             origProbeDone := probeDone;
             probeCycle := false;
-            hit := funcSymExecutesAwait(s, &probeSyms, &probeClosures, &probeActive, &probeDone, &probeCycle);
+            hit := funcSymExecutesAwait(c, rtDeps, s, &probeSyms, &probeClosures, &probeActive, &probeDone, &probeCycle);
             if (!hit && !probeCycle && probeDone == origProbeDone) {
                 for (k, v := range *probeDone) (**doneFuncs)[k] = v;
             }
@@ -1081,77 +1123,97 @@ func recordClosureSym(sym *ast.Symbol, val *ast.Node, closureBodies *map[int]*as
     }
 }
 
-func nodeExecutesAwait(n *ast.Node, awaitSyms *map[int]bool, closureBodies *map[int]*ast.Node, activeFuncs *map[int]bool, doneFuncs **map[int]bool, hitCycle *bool) bool {
+func nodeExecutesAwait(c *Checker, rtDeps *map[int]bool, n *ast.Node, awaitSyms *map[int]bool, closureBodies *map[int]*ast.Node, activeFuncs *map[int]bool, doneFuncs **map[int]bool, hitCycle *bool) bool {
     if (nilN(n)) return false;
     if (n.kind == ast.NK.FuncLit || n.kind == ast.NK.Sizeof) return false;
     if (n.kind == ast.NK.VarDecl) {
-        if (len(n.list2) == 0 && nodeExecutesAwait(n.a, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
+        if (len(n.list2) == 0 && nodeExecutesAwait(c, rtDeps, n.a, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
         for (i, v := range n.list2) {
-            if (nodeExecutesAwait(v, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
+            if (nodeExecutesAwait(c, rtDeps, v, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
             if (i < len(n.list) && !nilN(n.list[i]) && !nilS(n.list[i].sym)) {
                 recordClosureSym(n.list[i].sym, v, closureBodies, doneFuncs);
-                if (exprMayYieldAwaitClosure(v, awaitSyms, closureBodies, activeFuncs, doneFuncs)) markAwaitSym(n.list[i].sym, awaitSyms, doneFuncs);
+                if (exprMayYieldAwaitClosure(c, rtDeps, v, awaitSyms, closureBodies, activeFuncs, doneFuncs)) markAwaitSym(n.list[i].sym, awaitSyms, doneFuncs);
             }
         }
         return false;
     }
     if (n.kind == ast.NK.Assign) {
-        if (nodeExecutesAwait(n.a, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle) || nodeExecutesAwait(n.b, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
+        if (nodeExecutesAwait(c, rtDeps, n.a, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle) || nodeExecutesAwait(c, rtDeps, n.b, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
         if (s := initRefSym(n.a); !nilS(s)) {
             recordClosureSym(s, n.b, closureBodies, doneFuncs);
-            if (exprMayYieldAwaitClosure(n.b, awaitSyms, closureBodies, activeFuncs, doneFuncs)) markAwaitSym(s, awaitSyms, doneFuncs);
+            if (exprMayYieldAwaitClosure(c, rtDeps, n.b, awaitSyms, closureBodies, activeFuncs, doneFuncs)) markAwaitSym(s, awaitSyms, doneFuncs);
         }
         return false;
     }
     if (n.kind == ast.NK.MultiAssign) {
         for (i, v := range n.list2) {
-            if (nodeExecutesAwait(v, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
+            if (nodeExecutesAwait(c, rtDeps, v, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
             if (i < len(n.list)) {
                 if (s := initRefSym(n.list[i]); !nilS(s)) {
                     recordClosureSym(s, v, closureBodies, doneFuncs);
-                    if (exprMayYieldAwaitClosure(v, awaitSyms, closureBodies, activeFuncs, doneFuncs)) markAwaitSym(s, awaitSyms, doneFuncs);
+                    if (exprMayYieldAwaitClosure(c, rtDeps, v, awaitSyms, closureBodies, activeFuncs, doneFuncs)) markAwaitSym(s, awaitSyms, doneFuncs);
                 }
             }
         }
-        for (_, t := range n.list) { if (nodeExecutesAwait(t, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true; }
+        for (_, t := range n.list) { if (nodeExecutesAwait(c, rtDeps, t, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true; }
         return false;
     }
     if (n.kind == ast.NK.Call) {
         if (n.sem == ast.Sem.CallAwait) return true;
+        // 1. Evaluate callee expression and retain selected callable before arguments.
+        litBody := zero(*ast.Node);
+        directSym := zero(*ast.Symbol);
+        closureSym := zero(*ast.Symbol);
+        selectedClosureAwait := false;
+        selectedClosureBody := zero(*ast.Node);
         if (!nilN(n.a) && n.a.kind == ast.NK.FuncLit) {
-            if (nodeExecutesAwait(n.a.b, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
+            litBody = n.a.b;
         } else {
-            if (nodeExecutesAwait(n.a, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
-            if (!nilS(n.sym) && n.sym.kind == ast.SK.Func) {
-                if (funcSymExecutesAwait(n.sym, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
-            }
+            if (nodeExecutesAwait(c, rtDeps, n.a, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
+            if (!nilS(n.sym) && n.sym.kind == ast.SK.Func) directSym = n.sym;
             if (cs := initRefSym(n.a); !nilS(cs) && cs.kind == ast.SK.Var) {
-                if (has, ok := (*awaitSyms)[cs.id]; ok && has) return true;
-                if (body, ok := (*closureBodies)[cs.id]; ok && !nilN(body)) {
-                    if (act, aok := (*activeFuncs)[cs.id]; aok && act) {
+                closureSym = cs;
+                if (has, ok := (*awaitSyms)[cs.id]; ok && has) selectedClosureAwait = true;
+                if (body, ok := (*closureBodies)[cs.id]; ok && !nilN(body)) selectedClosureBody = body;
+            }
+        }
+        // 2. Scan arguments before executing the selected callable body.
+        // Known async callees only allocate a future and store arguments without
+        // executing callbacks during init.
+        isKnownAsync := !nilS(n.sym) && n.sym.kind == ast.SK.Func && n.sym.isAsync;
+        for (_, x := range n.list) {
+            if (nodeExecutesAwait(c, rtDeps, x, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
+            if (!isKnownAsync && exprMayYieldAwaitClosure(c, rtDeps, x, awaitSyms, closureBodies, activeFuncs, doneFuncs)) return true;
+        }
+        // 3. Traverse the selected callable body.
+        if (!nilN(litBody)) {
+            if (nodeExecutesAwait(c, rtDeps, litBody, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
+        } else {
+            if (!nilS(directSym)) {
+                if (funcSymExecutesAwait(c, rtDeps, directSym, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
+            } else if (n.sem == ast.Sem.CallIface || n.sem == ast.Sem.CallParamMethod) {
+                if (ifaceCallExecutesAwait(c, rtDeps, n, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
+            }
+            if (!nilS(closureSym)) {
+                if (selectedClosureAwait) return true;
+                if (!nilN(selectedClosureBody)) {
+                    if (act, aok := (*activeFuncs)[closureSym.id]; aok && act) {
                         *hitCycle = true;
                     } else {
-                        (*activeFuncs)[cs.id] = true;
-                        hit := nodeExecutesAwait(body, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle);
-                        delete(*activeFuncs, cs.id);
+                        (*activeFuncs)[closureSym.id] = true;
+                        hit := nodeExecutesAwait(c, rtDeps, selectedClosureBody, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle);
+                        delete(*activeFuncs, closureSym.id);
                         if (hit) return true;
                     }
                 }
             }
         }
-        // Known async callees only allocate a future and store arguments without
-        // executing callbacks during init.
-        isKnownAsync := !nilS(n.sym) && n.sym.kind == ast.SK.Func && n.sym.isAsync;
-        for (_, x := range n.list) {
-            if (nodeExecutesAwait(x, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
-            if (!isKnownAsync && exprMayYieldAwaitClosure(x, awaitSyms, closureBodies, activeFuncs, doneFuncs)) return true;
-        }
         return false;
     }
-    if (nodeExecutesAwait(n.a, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle) || nodeExecutesAwait(n.b, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle) || nodeExecutesAwait(n.c, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle) || nodeExecutesAwait(n.d, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
-    for (_, x := range n.list) { if (nodeExecutesAwait(x, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true; }
-    for (_, x := range n.list2) { if (nodeExecutesAwait(x, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true; }
-    for (_, x := range n.list3) { if (nodeExecutesAwait(x, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true; }
+    if (nodeExecutesAwait(c, rtDeps, n.a, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle) || nodeExecutesAwait(c, rtDeps, n.b, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle) || nodeExecutesAwait(c, rtDeps, n.c, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle) || nodeExecutesAwait(c, rtDeps, n.d, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true;
+    for (_, x := range n.list) { if (nodeExecutesAwait(c, rtDeps, x, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true; }
+    for (_, x := range n.list2) { if (nodeExecutesAwait(c, rtDeps, x, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true; }
+    for (_, x := range n.list3) { if (nodeExecutesAwait(c, rtDeps, x, awaitSyms, closureBodies, activeFuncs, doneFuncs, hitCycle)) return true; }
     return false;
 }
 
@@ -1188,7 +1250,7 @@ func checkRuntimeInitCycles(c *Checker) {
                                     changed = true;
                                 }
                             }
-                            if (exprMayYieldAwaitClosure(v, &awaitSyms, &closureBodies, &activeFuncs, &doneFuncs)) {
+                            if (exprMayYieldAwaitClosure(c, &rtDeps, v, &awaitSyms, &closureBodies, &activeFuncs, &doneFuncs)) {
                                 if (had, ok := awaitSyms[d.list[i].sym.id]; !ok || !had) {
                                     awaitSyms[d.list[i].sym.id] = true;
                                     doneFuncs = new(map[int]bool);
@@ -1205,7 +1267,7 @@ func checkRuntimeInitCycles(c *Checker) {
             if (nilN(src.file)) continue;
             for (_, d := range src.file.list) {
                 hitCycle := false;
-                if (d.kind == ast.NK.VarDecl && nodeExecutesAwait(d, &awaitSyms, &closureBodies, &activeFuncs, &doneFuncs, &hitCycle)) { hasInitAwait = true; break; }
+                if (d.kind == ast.NK.VarDecl && nodeExecutesAwait(c, &rtDeps, d, &awaitSyms, &closureBodies, &activeFuncs, &doneFuncs, &hitCycle)) { hasInitAwait = true; break; }
             }
             if (hasInitAwait) break;
         }
