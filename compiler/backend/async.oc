@@ -1788,6 +1788,7 @@ func emitAsyncInit(g *Gen, info *AsyncInfo) {
         hdr.Add(", ").Add(paramLL(g, info.recvType)).Add(" %recv");
     }
     for (i, pt := range info.paramTypes) {
+        if (isVoidT(pt)) continue;
         hdr.Add(", ").Add(paramLL(g, pt)).Add(" %p").AddInt(i);
     }
     hdr.Add(") {\n");
@@ -1815,6 +1816,7 @@ func emitAsyncInit(g *Gen, info *AsyncInfo) {
     }
     for (i, ps := range info.params) {
         pt := info.paramTypes[i];
+        if (isVoidT(pt)) continue;
         if (nilS(ps) || ps.name == "_") {
             emitDropParamVal(g, pt, "%p" + itoa(i), true);
             continue;
@@ -2032,6 +2034,7 @@ func emitAsyncEntry(g *Gen, inst *Inst, info *AsyncInfo) {
         hdr.Add(", ").Add(paramLL(g, info.recvType)).Add(" %recv");
     }
     for (i, pt := range info.paramTypes) {
+        if (isVoidT(pt)) continue;
         hdr.Add(", ").Add(paramLL(g, pt)).Add(" %p").AddInt(i);
     }
     hdr.Add(") {\n");
@@ -2049,6 +2052,7 @@ func emitAsyncEntry(g *Gen, inst *Inst, info *AsyncInfo) {
         callArgs += ", " + paramLL(g, info.recvType) + " %recv";
     }
     for (i, pt := range info.paramTypes) {
+        if (isVoidT(pt)) continue;
         callArgs += ", " + paramLL(g, pt) + " %p" + itoa(i);
     }
     emit(g, "call void " + info.initName + "(" + callArgs + ")");
@@ -2083,6 +2087,7 @@ func genAsyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
         callArgs := "ptr " + cslot;
         for (i, a := range args) {
             pt := childInfo.paramTypes[i];
+            if (isVoidT(pt)) continue;
             if (oceanPassLL(g, pt) != "") {
                 v := tmp(g);
                 emit(g, v + " = load " + oceanPassLL(g, pt) + ", ptr " + a.r + lowAlign(g, a.r));
@@ -2272,12 +2277,63 @@ func asyncNeedsRelease(g *Gen, info *AsyncInfo) bool {
 }
 
 // genSyncAwait drives a future to completion from a synchronous caller.
-// In Phase 3 this uses a zero-init Context poll loop (upgraded to runtime.BlockOn in Phase 4).
+// When a `runtime` package is linked, lowers to `runtime.BlockOn<T>(f)` (except
+// inside the `runtime` package itself); otherwise uses a built-in fallback poll loop.
 func genSyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
     resT := sub(g, t);
     if (nilT(resT)) resT = check.TVoid();
     recv := n.a.a;
     recvT := sub(g, typeOf(g, recv));
+
+    blockOn := g.c.RuntimeBlockOn();
+    if (!nilS(blockOn) && curPkg(g) != blockOn.pkg) {
+        futT := check.FutureOf(resT);
+        fv := genAs(g, recv, futT);
+        if (!g.c.IsMoveOnly(resT)) {
+            targs := []*ast.Type{resT};
+            ft := check.Subst(blockOn.ty, check.MakeEnv(blockOn.typeParams, targs));
+            name := funcRef(g, blockOn, targs);
+            return emitCall(g, n, name, ft, "null", "", []V{fv}, resT);
+        }
+        // Move-only output: wrap `fv` in a type-erased Future<void> that writes
+        // directly into caller-owned `outSlot`, and drive it through `runtime.BlockOn<void>`.
+        emitNullFutureCheck(g, n, fv.r);
+        pSz := g.c.PtrSize();
+        outSlot := alloca(g, resT);
+        zeroInto(g, resT, outSlot);
+        outTemp := trackTemp(g, outSlot, resT);
+        g.hasFutureDrop = true;
+        g.hasFutureMoveOut = true;
+        wrap := tmp(g);
+        emit(g, wrap + " = call ptr @oc_alloc(i64 " + itoa(5 * pSz) + ")");
+        emit(g, "store ptr @oc_future_moveout_poll, ptr " + wrap);
+        emit(g, "store ptr @oc_future_moveout_release, ptr " + gep(g, wrap, pSz));
+        framePtr := gep(g, wrap, 3 * pSz);
+        emit(g, "store ptr " + framePtr + ", ptr " + gep(g, wrap, 2 * pSz));
+        emit(g, "store ptr " + fv.r + ", ptr " + framePtr);
+        emit(g, "store ptr " + outSlot + ", ptr " + gep(g, wrap, 4 * pSz));
+        consume(g, fv);
+        wv := freshV(g, wrap, check.FutureOf(check.TVoid()));
+        targs := []*ast.Type{check.TVoid()};
+        ft := check.Subst(blockOn.ty, check.MakeEnv(blockOn.typeParams, targs));
+        name := funcRef(g, blockOn, targs);
+        _ = emitCall(g, n, name, ft, "null", "", []V{wv}, check.TVoid());
+        if (isAgg(resT)) {
+            res: V;
+            res.r = outSlot; res.t = resT; res.fresh = true; res.tmp = outTemp;
+            return res;
+        }
+        rv := tmp(g);
+        emit(g, rv + " = load " + ll(resT) + ", ptr " + outSlot);
+        if (outTemp > 0) {
+            tp := g.fn.temps[outTemp - 1];
+            zeroInto(g, resT, outSlot);
+            clearTempEntry(g, tp);
+            tp.dead = true;
+        }
+        return freshV(g, rv, resT);
+    }
+
     cxT := g.c.ContextType();
     cxSlot := alloca(g, cxT);
     zeroInto(g, cxT, cxSlot);
@@ -2296,6 +2352,7 @@ func genSyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
         callArgs := "ptr " + frameSlot;
         for (i, a := range args) {
             pt := childInfo.paramTypes[i];
+            if (isVoidT(pt)) continue;
             if (oceanPassLL(g, pt) != "") {
                 v := tmp(g);
                 emit(g, v + " = load " + oceanPassLL(g, pt) + ", ptr " + a.r + lowAlign(g, a.r));
@@ -2669,6 +2726,26 @@ func emitAsyncHelpers(g *Gen) {
         g.mod.Add("  call void @oc_free(ptr %h)\n");
         g.mod.Add("  br label %done\n");
         g.mod.Add("done:\n");
+        g.mod.Add("  ret void\n");
+        g.mod.Add("}\n\n");
+    }
+    if (g.hasFutureMoveOut && !g.futureMoveOutEmitted) {
+        g.futureMoveOutEmitted = true;
+        pSz := g.c.PtrSize();
+        g.mod.Add("define internal i1 @oc_future_moveout_poll(ptr %frame, ptr %cx, ptr %ignored) {\n");
+        g.mod.Add("entry:\n");
+        g.mod.Add("  %child = load ptr, ptr %frame\n");
+        g.mod.Add("  %out_ptr_addr = getelementptr i8, ptr %frame, i64 ").AddInt(pSz).Add("\n");
+        g.mod.Add("  %out_ptr = load ptr, ptr %out_ptr_addr\n");
+        g.mod.Add("  %pfn = load ptr, ptr %child\n");
+        g.mod.Add("  %cf_addr = getelementptr i8, ptr %child, i64 ").AddInt(2 * pSz).Add("\n");
+        g.mod.Add("  %cf = load ptr, ptr %cf_addr\n");
+        g.mod.Add("  %rdy = call i1 %pfn(ptr %cf, ptr %cx, ptr %out_ptr)\n");
+        g.mod.Add("  ret i1 %rdy\n");
+        g.mod.Add("}\n\n");
+        g.mod.Add("define internal void @oc_future_moveout_release(ptr %frame) {\n");
+        g.mod.Add("entry:\n");
+        g.mod.Add("  call void @oc_future_drop(ptr %frame)\n");
         g.mod.Add("  ret void\n");
         g.mod.Add("}\n\n");
     }
