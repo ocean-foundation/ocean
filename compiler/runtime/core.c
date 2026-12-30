@@ -2,6 +2,7 @@
  * Embedded in the compiler and compiled with each program by Clang.
  * The type descriptor layout must match the compiler's backend exactly. */
 #define _GNU_SOURCE
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
