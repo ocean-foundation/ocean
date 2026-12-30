@@ -146,7 +146,8 @@ func (g *Gen) stripComment(line string) string {
         if (quote) { if (c == '\\') { i++; continue; } if (c == '"') quote = false; continue; }
         if (c == '"') { quote = true; continue; }
         if (c == '/' && i + 1 < len(line) && line[i + 1] == '/') return line[0:i];
-        if (c == '#' && g.target.arch != "aarch64") return line[0:i];
+        if (c == '#' && g.target.arch != "aarch64" && g.target.arch != "armv7a") return line[0:i];
+        if (c == '@' && g.target.arch == "armv7a") return line[0:i];
         if (c == ';' && g.macho() && g.target.arch == "aarch64") return line[0:i];
     }
     return line;
@@ -154,10 +155,11 @@ func (g *Gen) stripComment(line string) string {
 
 // inlineAsmMarker reports Clang's comment opening (1) or closing (-1) the
 // text of an inline asm statement in its assembly output: #APP and #NO_APP
-// (//APP on AArch64) on ELF and COFF, InlineAsm Start and End on Mach-O.
+// (//APP on AArch64, @APP on ARMv7-A) on ELF and COFF, InlineAsm Start and
+// End on Mach-O.
 func inlineAsmMarker(raw string) int {
     s := strings.TrimSpace(raw);
-    for (len(s) > 0 && (s[0] == '#' || s[0] == '/' || s[0] == ';')) s = s[1:];
+    for (len(s) > 0 && (s[0] == '#' || s[0] == '/' || s[0] == ';' || s[0] == '@')) s = s[1:];
     s = strings.TrimSpace(s);
     if (s == "APP" || s == "InlineAsm Start") return 1;
     if (s == "NO_APP" || s == "InlineAsm End") return -1;
@@ -217,7 +219,11 @@ func extractWrapper(g *Gen, text string, name string) (string, string, []string)
             s := g.sectionOf(line);
             if (s != "") { section = s; align = sectionAlign(s); cur = zero(*AsmData); if (inFn && s != "text") inFn = false; continue; }
             if (word == ".globl" || word == ".def" || word == ".cfi_endproc") { inFn = false; cur = zero(*AsmData); continue; }
-            if (word == ".p2align" || word == ".align" || word == ".balign") { align = line; continue; }
+            if (word == ".p2align" || word == ".align" || word == ".balign") {
+                if (inFn && g.target.arch == "armv7a") body.append(line);
+                else align = line;
+                continue;
+            }
             if (word == ".local") { locals[strings.TrimSpace(line[sp:])] = true; continue; }
             if (word == ".comm" || word == ".lcomm" || word == ".zerofill") {
                 d := new(AsmData);
@@ -227,20 +233,23 @@ func extractWrapper(g *Gen, text string, name string) (string, string, []string)
                 datas.append(d);
                 continue;
             }
-            if (inFn) continue;   // .cfi_*, .loh, .seh_*, .p2align inside code
+            if (inFn) {
+                if (g.target.arch == "armv7a" && (dataDirective(word) || armInstDirective(word))) body.append(line);
+                continue;   // .cfi_*, .loh, .seh_*, .fnstart, .fnend
+            }
             if (!nilAD(cur) && dataDirective(word)) cur.lines.append(line);
             continue;
         }
         if (l != "") {
-            if (l == sym) { inFn = true; found = true; continue; }
-            if (!inAsm && strings.HasPrefix(l, ".Lfunc_end")) { inFn = false; continue; }
+            if (l == sym) { inFn = true; found = true; cur = zero(*AsmData); continue; }
+            if (!inAsm && strings.HasPrefix(l, ".Lfunc_end")) { inFn = false; cur = zero(*AsmData); continue; }
             if (inFn) {
                 // a label written in inline asm (name%=:) is the function's own
                 if (!temporaryLabel(g, l) && !inAsm) { inFn = false; code[l] = true; continue; }
                 body.append(line); locals[l] = true; continue;
             }
-            if (section == "text" && !temporaryLabel(g, l)) code[l] = true;
-            if (section != "text") {
+            if (section == "text" && !temporaryLabel(g, l)) { code[l] = true; cur = zero(*AsmData); }
+            if (section != "text" || (g.target.arch == "armv7a" && temporaryLabel(g, l))) {
                 cur = new(AsmData);
                 cur.name = l; cur.section = section; cur.align = align;
                 datas.append(cur);
@@ -292,10 +301,16 @@ func extractWrapper(g *Gen, text string, name string) (string, string, []string)
     for (_, line := range g.trampoline(bodyL, endL)) out.Add(line).Add("\n");
     out.Add(bodyL).Add(":\n");
     for (_, line := range body) out.Add(renameSyms(line, names)).Add("\n");
+    for (_, d := range datas) {
+        if (!isSet(need, d.name) || d.section != "text" || len(d.lines) == 0) continue;
+        if (d.align != "") out.Add(d.align).Add("\n");
+        out.Add(names[d.name]).Add(":\n");
+        for (_, line := range d.lines) out.Add(renameSyms(line, names)).Add("\n");
+    }
     out.Add(endL).Add(":\n");
     usedData := false;
     for (_, d := range datas) {
-        if (!isSet(need, d.name)) continue;
+        if (!isSet(need, d.name) || d.section == "text") continue;
         if (d.fill != "") {
             if (d.fill == ".zerofill") {
                 out.Add(".zerofill ").Add(renameSyms(d.lines[0], names)).Add("\n");
@@ -373,6 +388,12 @@ func writableSection(s string) bool {
 
 func nilAD(d *AsmData) bool { return (d -> int) == 0; }
 
+// armInstDirective reports an ARM raw-instruction encoding directive that must
+// be preserved inside extracted inline-function bodies.
+func armInstDirective(word string) bool {
+    return word == ".inst" || word == ".inst.n" || word == ".inst.w";
+}
+
 // dataDirective reports a directive that emits data into a data object.
 func dataDirective(word string) bool {
     for (_, w := range []string{".byte", ".short", ".hword", ".2byte", ".word", ".long", ".4byte", ".int", ".quad", ".8byte", ".xword",
@@ -435,6 +456,9 @@ func (g *Gen) trampoline(bodyL string, endL string) []string {
         // x9-x15 are not clobbered by a block with operands
         return []string{"ldr x0, ${p}", "stp x9, x10, [sp, #-64]!", "stp x11, x12, [sp, #16]", "stp x13, x14, [sp, #32]", "stp x15, x30, [sp, #48]",
             "bl " + bodyL, "ldp x15, x30, [sp, #48]", "ldp x13, x14, [sp, #32]", "ldp x11, x12, [sp, #16]", "ldp x9, x10, [sp], #64", "b " + endL};
+    case "armv7a":
+        // push {r4, lr} keeps 8-byte stack alignment and saves lr across bl
+        return []string{"ldr r0, ${p}", "push {r4, lr}", "bl " + bodyL, "pop {r4, lr}", "b " + endL};
     case "riscv64":
         // t3-t6 are not clobbered by a block with operands
         return []string{"ld a0, ${p}", "addi sp, sp, -48", "sd t3, 0(sp)", "sd t4, 8(sp)", "sd t5, 16(sp)", "sd t6, 24(sp)", "sd ra, 32(sp)",
