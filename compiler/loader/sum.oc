@@ -120,10 +120,32 @@ func VerifyCachedModule(modRoot string, modPath string, version string, cacheDir
     return r, "";
 }
 
+func makeTreeWritable(path string) {
+    if (util.IsSymlink(path)) return;
+    if (!util.IsDir(path)) {
+        util.Chmod(path, 420); // 0644 (clears FILE_ATTRIBUTE_READONLY on Windows)
+        return;
+    }
+    util.Chmod(path, 448); // 0700
+    names, ok := util.ListDir(path);
+    if (!ok) return;
+    for (_, name := range names) {
+        makeTreeWritable(path + "/" + name);
+    }
+}
+
+func removeClonedTree(path string) {
+    if (util.RemoveAll(path)) return;
+    if (util.Exists(path)) {
+        makeTreeWritable(path);
+        util.RemoveAll(path);
+    }
+}
+
 func replaceCachedDir(base string, dest string, stage string) bool {
     backupDir, ok := util.MakeTempDirIn(base, ".replace-");
     if (!ok) return false;
-    defer util.RemoveAll(backupDir);
+    defer removeClonedTree(backupDir);
     oldDest := backupDir + "/old";
     movedOld := util.Rename(dest, oldDest);
     if (!movedOld && util.IsDir(dest)) return false;
@@ -154,16 +176,20 @@ func FetchModule(modRoot string, modPath string, version string, replaced bool) 
         tmp, tok := util.MakeTempDirIn(base, ".fetch-");
         if (!tok) return "", "", "cannot create staging directory in " + base;
         stage = tmp;
-        defer util.RemoveAll(tmp);
+        defer removeClonedTree(tmp);
         util.Stderr("ocean: fetching " + modPath + "@" + ver + "\n");
         prevPrompt, hadPrompt := util.Getenv("GIT_TERMINAL_PROMPT");
         util.Setenv("GIT_TERMINAL_PROMPT", "0");
         args := []string{"git", "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "-c", "advice.detachedHead=false", "clone", "--quiet", "--depth", "1"};
         if (ver != "latest") { args.append("--branch", ver); }
         args.append("--", "https://" + modPath, tmp);
-        st, _ := util.RunCapture(args.array());
+        st, out := util.RunCapture(args.array());
         if (hadPrompt) util.Setenv("GIT_TERMINAL_PROMPT", prevPrompt); else util.Unsetenv("GIT_TERMINAL_PROMPT");
-        if (st.Code != 0 || st.Failed) return "", "", "module download failed for " + modPath + "@" + ver;
+        if (st.Code != 0 || st.Failed) {
+            detail := strings.TrimSpace(out);
+            if (detail != "") return "", "", "module download failed for " + modPath + "@" + ver + ": " + detail;
+            return "", "", "module download failed for " + modPath + "@" + ver;
+        }
         if (!util.IsRegular(tmp + "/ocean.mod") || util.IsSymlink(tmp + "/ocean.mod")) return "", "", "downloaded module has no ocean.mod: " + modPath;
         verr := ValidateModuleManifest(tmp, modPath, replaced);
         if (verr != "") return "", "", verr;
@@ -181,6 +207,11 @@ func FetchModule(modRoot string, modPath string, version string, replaced bool) 
         entries, read = ReadSum(modRoot);
         if (!read && util.Exists(SumPath(modRoot))) return "", "", "cannot read ocean.sum in " + modRoot;
     }
+    // Always acquire cache lock after manifest lock to maintain a consistent lock order.
+    cacheFd := util.LockFile(dest + ".lock");
+    if (cacheFd < 0) return "", "", "cannot lock module cache for " + modPath;
+    defer util.Close(cacheFd);
+
     expected, pinned := findSumHash(entries, modPath, ver);
     mismatch := "checksum mismatch with ocean.sum for " + modPath + "@" + ver;
     installed := false;
@@ -200,7 +231,7 @@ func FetchModule(modRoot string, modPath string, version string, replaced bool) 
         ok := false;
         digest, ok = util.HashDir(dest);
         if (!ok) return "", "", "cannot compute checksum for " + modPath;
-        if (pinned && expected != digest) return "", "", mismatch;
+        if (!isLatest && pinned && expected != digest) return "", "", mismatch;
     }
     if (modRoot != "" && (!pinned || (isLatest && expected != digest))) {
         setSumEntry(&entries, modPath, ver, digest);
