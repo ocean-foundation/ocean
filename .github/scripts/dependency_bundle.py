@@ -223,3 +223,75 @@ def build_bundle(destination, version, arch, system, *, compress=True):
         with tarfile.open(archive,'w:xz' if compress else 'w') as tar:
             for file in sorted(root.iterdir()):tar.add(file,arcname=file.name)
         return archive
+
+
+def build_baremetal_bundle(destination, version, arch, system, *, compress=True):
+    specs = {
+        ('armv7a', 'none'): (
+            'armv7a-none-eabihf',
+            ['-mfpu=neon-vfpv3', '-mfloat-abi=hard'],
+            ['-march=armv7-a', '-mfpu=neon-vfpv3', '-mfloat-abi=hard'],
+        ),
+        ('armv7a', 'vexv5'): (
+            'armv7a-none-eabi',
+            ['-mcpu=cortex-a9', '-mfpu=neon-fp16', '-mfloat-abi=softfp'],
+            ['-mcpu=cortex-a9', '-mfpu=neon-fp16', '-mfloat-abi=softfp'],
+        ),
+    }
+    if (arch, system) not in specs:
+        raise ValueError(f'Unsupported bare-metal bundle target: {arch}-{system}')
+    triple, clang_flags, gcc_flags = specs[(arch, system)]
+    arm_gcc = shutil.which('arm-none-eabi-gcc')
+    if not arm_gcc:
+        raise RuntimeError('arm-none-eabi-gcc is required to package bare-metal ARMv7-A sysroots')
+    clang = Path(shutil.which('clang')).resolve()
+    with tempfile.TemporaryDirectory(prefix=f'ocean-baremetal-{arch}-{system}-') as temporary:
+        root = Path(temporary) / 'bundle'
+        inc = root / 'include'
+        lib = root / 'lib'
+        lib.mkdir(parents=True)
+        sysroot_inc = Path('/usr/arm-none-eabi/include')
+        if not (sysroot_inc / 'stdlib.h').exists():
+            sysroot_inc = Path('/usr/include/newlib')
+        if not (sysroot_inc / 'stdlib.h').exists():
+            raise RuntimeError(f'Cannot locate arm-none-eabi newlib headers (checked /usr/arm-none-eabi/include and /usr/include/newlib)')
+        copy(sysroot_inc, inc)
+        libgcc = Path(output(arm_gcc, *gcc_flags, '-print-libgcc-file-name')).resolve()
+        libc = Path(output(arm_gcc, *gcc_flags, '-print-file-name=libc.a')).resolve()
+        if not libgcc.is_file() or not libc.is_file():
+            raise RuntimeError(f'Missing arm-none-eabi multilib libraries for {arch}-{system}: libc={libc}, libgcc={libgcc}')
+        for src_dir in (libc.parent, libgcc.parent):
+            for entry in sorted(src_dir.iterdir()):
+                if entry.is_file() and entry.suffix in ('.a', '.o'):
+                    dst = lib / entry.name
+                    if not dst.exists():
+                        copy(entry, dst)
+        licenses = root / 'licenses'
+        licenses.mkdir(exist_ok=True)
+        for package in ('gcc-arm-none-eabi', 'libnewlib-arm-none-eabi', 'libnewlib-dev'):
+            notice = Path('/usr/share/doc') / package / 'copyright'
+            if notice.exists():
+                copy(notice, licenses / (package + '-copyright'))
+        (licenses / 'build.json').write_text(json.dumps(dict(version=version, arch=arch, os=system), indent=2) + '\n')
+        probe = Path(temporary) / 'probe.c'
+        probe.write_text(
+            '#include <stdlib.h>\n#include <stdint.h>\n#include <string.h>\n#include <setjmp.h>\n'
+            'int main(void) { void *p = calloc(1, 1); free(p); p = aligned_alloc(16, 16); free(p); return 0; }\n'
+        )
+        out = Path(temporary) / 'probe.elf'
+        print(f'Verifying bare-metal sysroot bundle for {arch}-{system}', flush=True)
+        subprocess.run([
+            str(clang), f'--target={triple}', *clang_flags, '--no-default-config',
+            '-fuse-ld=lld', f'--sysroot={root}', f'-isystem{inc}', f'-L{lib}',
+            '-nostdlib', '-Wl,-e,main', str(probe), '-o', str(out),
+            '-Wl,--start-group', '-lc', '-lm', '-lnosys', '-lgcc', '-Wl,--end-group',
+        ], check=True)
+        destination = Path(destination)
+        destination.mkdir(parents=True, exist_ok=True)
+        extension = '.tar.xz' if compress else '.tar'
+        archive = destination / f'ocean-deps_{version}_{arch}-{system}{extension}'
+        print(f'Archiving bare-metal sysroot bundle: {archive}', flush=True)
+        with tarfile.open(archive, 'w:xz' if compress else 'w') as tar:
+            for file in sorted(root.iterdir()):
+                tar.add(file, arcname=file.name)
+        return archive

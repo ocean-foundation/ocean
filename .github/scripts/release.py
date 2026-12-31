@@ -12,7 +12,7 @@ import subprocess
 import tarfile
 import zipfile
 
-from dependency_bundle import build_bundle
+from dependency_bundle import build_baremetal_bundle, build_bundle
 
 
 LEGACY_REPO = "ocean-foundation/ocean-c"
@@ -206,15 +206,25 @@ def compress(args):
                                          bundle.with_suffix(".tar.xz")])
 
 
+def baremetal(args):
+    output = Path("dist")
+    output.mkdir(exist_ok=True)
+    for arch, system in (("armv7a", "none"), ("armv7a", "vexv5")):
+        target = f"{arch}-{system}"
+        bundle = build_baremetal_bundle(output, args.tag, arch, system, compress=True)
+        write_checksums(output, target, [bundle])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
     for name, handler in (("prepare", prepare), ("matrix", write_matrix), ("bootstrap", bootstrap),
-                          ("package", package), ("compress", compress), ("selfhost", selfhost)):
+                          ("package", package), ("compress", compress), ("baremetal", baremetal),
+                          ("selfhost", selfhost)):
         command = commands.add_parser(name)
         if name not in ("matrix", "selfhost"):
             command.add_argument("--tag", required=True)
-        if name not in ("prepare", "matrix"):
+        if name not in ("prepare", "matrix", "baremetal"):
             command.add_argument("--target", required=True)
         if name == "matrix":
             command.add_argument("--use-selfhost-runner", action="store_true")
