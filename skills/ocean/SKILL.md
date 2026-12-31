@@ -2043,10 +2043,12 @@ func f() {
 }
 ```
 
-Selectors: `x86_64`, `aarch64`, `riscv64`, `wasm`, `linux`, `macos`,
-`windows`, `js`, `native` (every non-Wasm target), or `arch/platform` such as
-`aarch64/linux`. A comma list matches any positive selector and no `!`
-selector (`@target(linux, macos, !aarch64)`). Non-matching code must parse (and
+Selectors: `x86_64`, `aarch64`, `armv7a`, `riscv64`, `wasm`, `linux`, `macos`,
+`windows`, `none`, `vexv5`, `js`, `native` (every non-Wasm target), `static`
+(when building or running with `--static` / `-s`), or `arch/platform` such as
+`aarch64/linux` or `armv7a/vexv5`. A comma list matches any positive selector
+and no `!` selector (`@target(linux, macos, !aarch64)`, `@target(!static)`).
+Non-matching code must parse (and
 have valid attribute/selector syntax) and is dropped before import loading and
 semantic checking, so run `ocean check --all-targets` (checker and IR
 generation for every supported target, skipping targets where all files of the
