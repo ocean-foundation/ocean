@@ -94,22 +94,71 @@ func ModuleCachePath(cacheDir string, modPath string, version string) string {
     return cacheDir + "/" + modPath + "@" + strings.ReplaceAll(ver, "/", "%2F");
 }
 
+func snapshotHashKey(hash string) (string, bool) {
+    if (!strings.HasPrefix(hash, "sha256:")) return "", false;
+    hex := hash[7:];
+    if (len(hex) != 64) return "", false;
+    for (i := 0; i < len(hex); i++) {
+        c := hex[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return "", false;
+    }
+    return "sha256-" + hex, true;
+}
+
+// ModuleSnapshotPath returns the immutable content-addressed cache directory
+// for a specific digest of a module version (used for @latest snapshots).
+func ModuleSnapshotPath(cacheDir string, modPath string, version string, hash string) (string, bool) {
+    key, ok := snapshotHashKey(hash);
+    if (!ok) return "", false;
+    return ModuleCachePath(cacheDir, modPath, version) + "@" + key, true;
+}
+
+// CachedModulePath returns the cached directory for a module version, resolving
+// @latest to the immutable snapshot recorded in modRoot's ocean.sum when present.
+func CachedModulePath(modRoot string, cacheDir string, modPath string, version string) string {
+    ver := version == "" ? "latest" : version;
+    legacy := ModuleCachePath(cacheDir, modPath, ver);
+    if (ver == "latest" && modRoot != "") {
+        entries, ok := ReadSum(modRoot);
+        if (ok) {
+            expected, found := findSumHash(entries, modPath, ver);
+            if (found) {
+                snap, sok := ModuleSnapshotPath(cacheDir, modPath, ver, expected);
+                if (sok && util.IsDir(snap)) return snap;
+            }
+        }
+    }
+    return legacy;
+}
+
 // VerifyCachedModule ensures a dependency exists in the cache and matches ocean.sum.
 func VerifyCachedModule(modRoot string, modPath string, version string, cacheDir string) (string, string) {
     if (!ValidModulePath(modPath) || (version != "" && (!ValidModulePath(version) || version[0] == '-'))) {
         return "", "invalid module path or version";
     }
     ver := version == "" ? "latest" : version;
-    dest := ModuleCachePath(cacheDir, modPath, ver);
+    legacyDest := ModuleCachePath(cacheDir, modPath, ver);
+    if (modRoot == "") {
+        if (!util.IsDir(legacyDest)) {
+            spec := modPath + (version != "" ? "@" + version : "");
+            return "", "module " + modPath + "@" + ver + " is not in cache; run `ocean fetch " + spec + "`";
+        }
+        return "", "external dependency " + modPath + " requires ocean.mod and ocean.sum";
+    }
+    entries, sumOk := ReadSum(modRoot);
+    expected := "";
+    found := false;
+    if (sumOk) expected, found = findSumHash(entries, modPath, ver);
+    dest := legacyDest;
+    if (ver == "latest" && found) {
+        snap, sok := ModuleSnapshotPath(cacheDir, modPath, ver, expected);
+        if (sok && util.IsDir(snap)) dest = snap;
+    }
     if (!util.IsDir(dest)) {
         spec := modPath + (version != "" ? "@" + version : "");
         return "", "module " + modPath + "@" + ver + " is not in cache; run `ocean fetch " + spec + "`";
     }
-    if (modRoot == "") return "", "external dependency " + modPath + " requires ocean.mod and ocean.sum";
-    entries, sumOk := ReadSum(modRoot);
-    if (!sumOk) return "", "missing ocean.sum entry for " + modPath + "@" + ver + "; run `ocean fetch`";
-    expected, found := findSumHash(entries, modPath, ver);
-    if (!found) return "", "missing ocean.sum entry for " + modPath + "@" + ver + "; run `ocean fetch`";
+    if (!sumOk || !found) return "", "missing ocean.sum entry for " + modPath + "@" + ver + "; run `ocean fetch`";
     actual, hok := util.HashDir(dest);
     if (!hok) return "", "cannot hash cached module: " + modPath;
     if (actual != expected) {
@@ -140,20 +189,6 @@ func removeClonedTree(path string) {
         makeTreeWritable(path);
         util.RemoveAll(path);
     }
-}
-
-func replaceCachedDir(base string, dest string, stage string) bool {
-    backupDir, ok := util.MakeTempDirIn(base, ".replace-");
-    if (!ok) return false;
-    defer removeClonedTree(backupDir);
-    oldDest := backupDir + "/old";
-    movedOld := util.Rename(dest, oldDest);
-    if (!movedOld && util.IsDir(dest)) return false;
-    if (!util.Rename(stage, dest)) {
-        if (movedOld) util.Rename(oldDest, dest);
-        return false;
-    }
-    return true;
 }
 
 // FetchModule clones a dependency with git hooks disabled, verifies or records its
@@ -196,6 +231,13 @@ func FetchModule(modRoot string, modPath string, version string, replaced bool) 
         ok := false;
         digest, ok = util.HashDir(tmp);
         if (!ok) return "", "", "cannot compute checksum for " + modPath;
+        // Store @latest as an immutable content-addressed snapshot so refreshing one
+        // project never breaks other projects or concurrent builds pinned to an older digest.
+        if (isLatest) {
+            snap, sok := ModuleSnapshotPath(cacheDir, modPath, ver, digest);
+            if (!sok) return "", "", "invalid checksum for " + modPath;
+            dest = snap;
+        }
     }
 
     entries := make([]SumEntry);
@@ -215,22 +257,18 @@ func FetchModule(modRoot string, modPath string, version string, replaced bool) 
     expected, pinned := findSumHash(entries, modPath, ver);
     mismatch := "checksum mismatch with ocean.sum for " + modPath + "@" + ver;
     installed := false;
-    if (stage != "") {
+    if (stage != "" && !util.IsDir(dest)) {
         if (!isLatest && pinned && expected != digest) return "", "", mismatch;
-        if (isLatest && util.IsDir(dest)) {
-            installed = replaceCachedDir(base, dest, stage);
-            if (!installed) return "", "", "cannot install downloaded module: " + dest;
-        } else if (!util.IsDir(dest)) {
-            installed = util.Rename(stage, dest);
-            if (!installed && !util.IsDir(dest)) return "", "", "cannot install downloaded module: " + dest;
-        }
+        installed = util.Rename(stage, dest);
+        if (!installed && !util.IsDir(dest)) return "", "", "cannot install downloaded module: " + dest;
     }
     if (!installed) {
         verr := ValidateModuleManifest(dest, modPath, replaced);
         if (verr != "") return "", "", verr;
-        ok := false;
-        digest, ok = util.HashDir(dest);
+        actual, ok := util.HashDir(dest);
         if (!ok) return "", "", "cannot compute checksum for " + modPath;
+        if (isLatest && actual != digest) return "", "", "checksum mismatch for cached snapshot " + dest;
+        digest = actual;
         if (!isLatest && pinned && expected != digest) return "", "", mismatch;
     }
     if (modRoot != "" && (!pinned || (isLatest && expected != digest))) {
