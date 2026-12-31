@@ -914,3 +914,84 @@ func TestSwappableRuntimeDirectiveAndOverride(t *testing.T) {
         if (p.isRuntime && p.dir == root + "/localrt/runtime") t.Error("plain local runtime/ package should not be marked isRuntime");
     }
 }
+
+func runGitTest(t *testing.T, args []string) {
+    st, out := util.RunCapture(args.array());
+    if (st.Failed || st.Code != 0) t.Fatal("git failed: ", out);
+}
+
+func saveEnvTest(key string) (string, bool) {
+    return util.Getenv(key);
+}
+
+func restoreEnvTest(key string, val string, had bool) {
+    if (had) util.Setenv(key, val); else util.Unsetenv(key);
+}
+
+@test
+func TestFetchModuleLatestRefreshes(t *testing.T) {
+    root := writeTree(t, []string{
+        "app/ocean.mod", "module example.com/app\n",
+        "remote/dep/ocean.mod", "module example.com/dep\n",
+        "remote/dep/dep.oc", "package dep; func V() int { return 1; }\n",
+    });
+    defer util.RemoveAll(root);
+
+    repo := root + "/remote/dep";
+    runGitTest(t, []string{"git", "-C", repo, "init"});
+    runGitTest(t, []string{"git", "-C", repo, "config", "user.email", "test@example.com"});
+    runGitTest(t, []string{"git", "-C", repo, "config", "user.name", "Test"});
+    runGitTest(t, []string{"git", "-C", repo, "add", "."});
+    runGitTest(t, []string{"git", "-C", repo, "commit", "-m", "v1"});
+    runGitTest(t, []string{"git", "-C", repo, "tag", "v1.0.0"});
+
+    prevCache, hadCache := saveEnvTest("OCEAN_MOD_CACHE");
+    prevCount, hadCount := saveEnvTest("GIT_CONFIG_COUNT");
+    prevKey0, hadKey0 := saveEnvTest("GIT_CONFIG_KEY_0");
+    prevVal0, hadVal0 := saveEnvTest("GIT_CONFIG_VALUE_0");
+    defer restoreEnvTest("OCEAN_MOD_CACHE", prevCache, hadCache);
+    defer restoreEnvTest("GIT_CONFIG_COUNT", prevCount, hadCount);
+    defer restoreEnvTest("GIT_CONFIG_KEY_0", prevKey0, hadKey0);
+    defer restoreEnvTest("GIT_CONFIG_VALUE_0", prevVal0, hadVal0);
+
+    cache := root + "/cache";
+    util.Setenv("OCEAN_MOD_CACHE", cache);
+    remoteBase := util.NormalizePath(root + "/remote");
+    filePrefix := strings.HasPrefix(remoteBase, "/") ? "file://" : "file:///";
+    util.Setenv("GIT_CONFIG_COUNT", "1");
+    util.Setenv("GIT_CONFIG_KEY_0", "url." + filePrefix + remoteBase + "/.insteadOf");
+    util.Setenv("GIT_CONFIG_VALUE_0", "https://example.com/");
+
+    appRoot := root + "/app";
+    cached1, hash1, err1 := FetchModule(appRoot, "example.com/dep", "latest", false);
+    if (err1 != "") t.Fatal("initial latest fetch failed: ", err1);
+    src1, ok1 := util.ReadFile(cached1 + "/dep.oc");
+    if (!ok1 || !strings.Contains(src1, "return 1;")) t.Fatal("expected v1 source in cache");
+    if (_, verr := VerifyCachedModule(appRoot, "example.com/dep", "latest", cache); verr != "") {
+        t.Fatal("verify after initial latest fetch failed: ", verr);
+    }
+
+    // Advance the remote repo and fetch @latest again without clearing the cache or ocean.sum.
+    if (!util.WriteFile(repo + "/dep.oc", "package dep; func V() int { return 2; }\n")) t.Fatal("write v2");
+    runGitTest(t, []string{"git", "-C", repo, "add", "dep.oc"});
+    runGitTest(t, []string{"git", "-C", repo, "commit", "-m", "v2"});
+
+    cached2, hash2, err2 := FetchModule(appRoot, "example.com/dep", "latest", false);
+    if (err2 != "") t.Fatal("refresh latest fetch failed: ", err2);
+    if (hash2 == hash1) t.Error("expected latest fetch to update digest");
+    src2, ok2 := util.ReadFile(cached2 + "/dep.oc");
+    if (!ok2 || !strings.Contains(src2, "return 2;")) t.Error("expected v2 source after latest refresh");
+    if (_, verr := VerifyCachedModule(appRoot, "example.com/dep", "latest", cache); verr != "") {
+        t.Error("verify after latest refresh failed: ", verr);
+    }
+
+    // Fetching an explicit tag still pins to that tag.
+    cachedTag, hashTag, errTag := FetchModule(appRoot, "example.com/dep", "v1.0.0", false);
+    if (errTag != "") t.Fatal("tag fetch failed: ", errTag);
+    if (hashTag != hash1) t.Error("expected v1.0.0 digest to match initial commit");
+    srcTag, okTag := util.ReadFile(cachedTag + "/dep.oc");
+    if (!okTag || !strings.Contains(srcTag, "return 1;")) t.Error("expected v1 source for tag");
+    if (_, verr := VerifyCachedModule(appRoot, "example.com/dep", "v1.0.0", cache); verr != "") {
+        t.Error("verify after tag fetch failed: ", verr);
+    }
+}
