@@ -154,14 +154,18 @@ ocean check .
 ocean test .
 ocean run . arg1 --verbose
 ocean build . -o application
+ocean build -c . -o application.o
+ocean build --target=aarch64-linux . -o application
+ocean build --runtime ./myrt . -o application
 ocean build --emit-llvm . -o application.ll
 ocean build --check .
 ocean target --list
-ocean target x86_64-windows riscv64-linux wasm-js
+ocean target x86_64-windows riscv64-linux armv7a-vexv5 wasm-js
 ocean target --sets
 ocean target --linux --arm
 ocean target --force --native
 ocean target --remove x86_64-windows
+ocean check --target=armv7a-vexv5 .
 ocean check --all-targets .
 ocean check --lsp
 ocean clean --cache
@@ -186,8 +190,11 @@ selected package, without running tests; imported packages’ test files remain 
 `build --check` does the same. Normal `build` and `run` ignore test files.
 Fix errors and inspect warnings before using `run` for behavior checks.
 `build` produces a native executable for a root `main` package; other packages
-produce object files and cannot be run. Default output is the directory name for
-executables, `<package>.o` for libraries, and `a.ll` for emitted LLVM. `-o` overrides it.
+produce object files and cannot be run. Pass `-c` to compile to an object file
+(`.o`) without running the final link (including relocatable linking metadata
+for WebAssembly `-c`; incompatible with `run`, `--check`, `--emit-llvm`, and
+`--static`/`-s`). Default output is the directory name for
+executables, `<package>.o` for libraries (or `<dir>.o` for `main -c`), and `a.ll` for emitted LLVM. `-o` overrides it.
 Unix and Wasm library objects use relocatable linking (`-r -nostdlib`).
 Native Windows library artifacts and cached objects bundled with C runtimes are
 indexed COFF archives, even when named `.o`; `llvm-ar` must be on PATH with Clang.
@@ -316,7 +323,9 @@ replace codeberg.org/example/collections => ../collections
 
 Module subdirectories are separate packages. `require` selects Git tags or
 branches. `replace` accepts a local module directory with its own `ocean.mod`, or
-another module and version. Single-line and parenthesized directives, quoted
+another module and version. `runtime <import-path>` selects a custom async
+runtime package for the module (overridable per invocation with `--runtime <pkg>`
+on `build`, `run`, `check`, and `test`). Single-line and parenthesized directives, quoted
 paths, and `//` comments work. A `go <version>` directive is an error.
 
 `link` adds C libraries and prebuilt files to the final link of any executable
@@ -483,7 +492,7 @@ It is idiomatic to define a custom type with `type nibble varint(4);` rather
 than repeat `varint(4)` at every use. Named types are distinct: initialize with
 `x := 3->nibble;` and convert back with `x->int`. Use `varint(4)` directly when
 an anonymous width is appropriate, for example `x: varint(4) = 3;`.
-`varint`, `varuint`, and `async` (reserved for future use) are keywords: they
+`varint`, `varuint`, and `async` are keywords: they
 cannot name variables, fields, parameters, functions, or types.
 
 `varuint(n)` is the unsigned counterpart of `varint(n)`, with an integer
@@ -516,10 +525,11 @@ count := 340282366920938463463374607431768211456->Counter;
 Signed widening sign-extends and unsigned widening zero-extends. Integer arithmetic on identical types keeps that type. With one signedness the
 wider operand's type wins (`i32 + i16` is `i32`, `u16 + u8` is `u16`); distinct
 types of one width give the standard type (`varint(32) + i32` is `i32`). Mixed
-signedness gives a signed type of the wider width (`i64 + u64` is `i64`,
-`i8 + u32` is `i32`); only when both operands are `varint`/`varuint` does it grow
-to hold both ranges (`varint(64) + varuint(64)` is `varint(65)`,
-`varint(64) + varuint(63)` is `varint(64)`). Results wrap at their width.
+signedness is rejected in arithmetic, bitwise (other than shifts), and ternary
+expressions—cast one operand explicitly first. Shift counts accept any integer
+width and signedness, and the result keeps the left operand's type. Mixed-signedness
+comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) remain supported via signed
+comparison at the wider width. Results wrap at their width.
 Fitting literals use the other operand's type. `x op= y` is valid only when
 `x op y` is and its result is assignable to `x` (`i32 += i16` works,
 `u8 += u16` does not).
@@ -944,7 +954,7 @@ Choose the collection explicitly; these types have different storage and APIs:
 | `[]T` | Heap-backed dynamic array with length, capacity, and data; grows with mutation methods. |
 | `buffer<T, n>` | Raw unchecked storage with lexical length metadata; runtime `buffer<T, n>` and function-body `buffer<T>{…}` literals are block-scoped stack views (global-initializer `buffer<T>{…}` literals have process-lifetime storage; both are rejected directly in enum fixed-variant payloads). |
 | `buffer<T>` | Non-nullable raw pointer view, without stored length or ownership (`zero(buffer<T>)` is `0x0`; use `Optional<buffer<T>>` if nullable). |
-| `string` | Immutable heap-backed bytes; capacity equals length. |
+| `string` | Immutable 16-byte (8-byte aligned, including `wasm32`) byte string storing up to 15 bytes inline (SSO-16); longer strings reference exact-length storage; capacity equals length; `.data` is always `buffer<const i8>` borrowing `len(s)` bytes with no NUL terminator or copy. |
 | `map[K]V` | Hash map with independently typed keys and values; interface sides always allow mixed concrete types. |
 
 ```ocean
@@ -1415,7 +1425,10 @@ other packages use it as `pkg.abs(...)` (and `@export extern i32 opterr;` as
 `"thiscall"` normalize to `"c"`; unsupported names are errors; variadic
 externs must use `"c"`). Match the host C ABI: use `i32` for typical C `int`, raw buffers for C
 strings, and explicit NUL terminators when required. Ocean collection headers
-are not C pointers; pass `.data`. Use `*void` for C void pointers; conversion
+are not C pointers; pass `.data`. A string's `.data` is always `buffer<const i8>`
+and borrows `len(s)` bytes directly without copying or adding a NUL terminator
+even when passed to an `extern` call—append `"\0"` explicitly (`(s + "\0").data`)
+for C APIs expecting NUL-terminated strings. Use `*void` for C void pointers; conversion
 back to a typed pointer requires a cast. C variadic forwarding uses libffi;
 manually linking saved IR/objects using it requires `-lffi`.
 
@@ -1602,8 +1615,8 @@ with a minimal package and the target compiler before building on them.
 ## Inline assembly
 
 Inside a function, write `asm architecture[/platform] { assembly }`. The
-architecture is required: `x86_64`, `aarch64`, `riscv64`, or `wasm`. An optional `/linux`,
-`/macos`, or `/windows` restricts the block to that target platform.
+architecture is required: `x86_64`, `aarch64`, `armv7a`, `riscv64`, or `wasm`. An optional `/linux`,
+`/macos`, `/windows`, `/none`, or `/vexv5` restricts the block to that target platform.
 `js` is not a valid assembly platform selector: use `asm wasm { ... }`
 without `/js`, since the JavaScript target always uses Wasm. Wasm blocks
 currently accept raw instructions only, without `${variable}` operands. Braces are
@@ -1621,14 +1634,15 @@ func main() {
 }
 ```
 
-Ocean builds for the host through Clang by default; `OCOS=js OCARCH=wasm`
+Ocean builds for the host through Clang by default; `--target=wasm32-unknown-unknown`
+(or `--target=wasm-js`; `OCOS=js OCARCH=wasm` is deprecated and removed in v0.11)
 selects WebAssembly. Nonmatching blocks are omitted without assembling their
 bodies; assembly selectors do not change the build target.
 Every matching block executes in source order. x86-64 uses Intel syntax;
-AArch64 and RISC-V use their standard LLVM assembler syntax. Bodies are raw
+AArch64, ARMv7-A, and RISC-V use their standard LLVM assembler syntax. Bodies are raw
 assembly, including newlines, directives, and literal `$` characters, with balanced
 braces outside quoted strings and comments. Use `#` line comments on x86-64 and
-RISC-V, and `//` on AArch64; `/* ... */` comments are also recognized.
+RISC-V, `@` on ARMv7-A, and `//` on AArch64 and ARMv7-A; `/* ... */` comments are also recognized.
 Put assembly instructions on separate lines for portability. Darwin AArch64
 treats `;` as a comment marker: later instructions on the same line are ignored.
 The installer uses separate ARM64 instruction lines so target detection works
@@ -1953,18 +1967,24 @@ including 18446744073709551615 for `uint`/`u64`.
 
 ### Cross-compilation and WebAssembly
 
-By default, compilation targets the host platform. Set both `OCOS` and `OCARCH`
-for `ocean build` or `ocean check`: Linux supports `x86_64`, `aarch64`, and
-`riscv64`; macOS and Windows support `x86_64` and `aarch64`; and
-`OCOS=js OCARCH=wasm` targets `wasm32-unknown-unknown`. `ocean run` and
+By default, compilation targets the host platform. Pass `--target=<triple>`
+(or `--target <triple>`) to `ocean build` or `ocean check` (accepting LLVM
+triples and Ocean shorthands such as `aarch64-linux`, `x86_64-windows`,
+`armv7a-none`, `armv7a-vexv5`, or `wasm-js`): Linux supports `x86_64`, `aarch64`, and
+`riscv64`; macOS and Windows support `x86_64` and `aarch64`; bare-metal ARMv7-A
+supports `armv7a-none` (`armv7a-none-eabihf`, hard-float VFPv3/NEON) and
+`armv7a-vexv5` (`armv7a-none-eabi`, Cortex-A9 `softfp` NEON/FP16, with weak
+`oc_thread_state()` per-task RTOS hook); and `wasm-js` targets `wasm32-unknown-unknown`.
+`OCOS`/`OCARCH` remain as a deprecated fallback (warning; removed in v0.11). `ocean run` and
 `ocean test` require the host target. `ocean target --list` lists available
-targets with their `OCOS`/`OCARCH` pairs and toolchain readiness;
+targets and toolchain readiness;
 `ocean target <target>...` installs managed toolchain components (stored in
 `~/.ocean/targets` or `%LOCALAPPDATA%/Ocean/targets`, overridable via
-`OCEAN_TARGET_DIR`), and `ocean target --remove <target>...` removes them.
+`OCEAN_TARGET_DIR`), including bundled `arm-none-eabi` newlib/`libgcc` sysroots
+for `armv7a-none` and `armv7a-vexv5`, and `ocean target --remove <target>...` removes them.
 Set flags select groups of targets: `--all`, `--native` (all but `wasm-js`),
-`--x86_64`/`--x86`, `--aarch64`/`--arm`/`--arm64`, `--riscv64`/`--riscv`,
-`--linux`, `--macos`/`--darwin`, and `--windows` (`ocean target --sets` lists
+`--x86_64`/`--x86`, `--aarch64`/`--arm`/`--arm64`, `--armv7a`, `--riscv64`/`--riscv`,
+`--linux`, `--macos`/`--darwin`, `--windows`, and `--vexv5` (`ocean target --sets` lists
 them). Targets the system toolchain already builds are not installed, except
 macOS targets: on a Mac with the Command Line Tools and no `OCEAN_MACOS_SDK`,
 installing one records the Apple SDK for the Apple toolchain; elsewhere, or
@@ -1977,10 +1997,9 @@ available.
 `ocean build --emit-llvm` for a non-host target emits program IR without
 needing the target runtime or toolchain.
 
-Use `OCOS=js OCARCH=wasm ocean build -o main.wasm` to emit a
-`wasm32-unknown-unknown` WebAssembly module for a JavaScript host. Set both
-environment variables together; leaving both unset uses the native host.
-The same target selection applies to `ocean check`, `--emit-llvm`, library
+Use `ocean build --target=wasm-js -o main.wasm` (or `--target=wasm32-unknown-unknown`) to emit a
+`wasm32-unknown-unknown` WebAssembly module for a JavaScript host.
+The same target selection applies to `ocean check`, `-c` (relocatable Wasm objects), `--emit-llvm`, library
 objects, and cached package builds. Clang with WebAssembly support and
 `wasm-ld` must be installed (or installed via `ocean target wasm-js`). LLVM output includes the Wasm target triple.
 
@@ -2107,6 +2126,28 @@ use only differences within one process. Windows uses millisecond GetTickCount64
 precision; Linux/macOS use CLOCK_MONOTONIC. Wasm imports the host clock described
 below. This clock supports HTTP's overall deadlines.
 
+## Stackless coroutines and async I/O (`runtime`, `asyncio`, `net`)
+
+Top-level `async func` declarations compile to explicit LLVM state machines
+(stackless coroutines), returning a move-only `Future<T>` (or `Future<void>`).
+Recursive and mutually recursive async cycles are boxed automatically.
+Built-in async types:
+- `Poll<T>`: enum with `.pending` and `.ready(T)` (`.ready` for `Poll<void>`), plus `.isPending()` and `.isReady()`.
+- `Waker`: wake handle with `.wake()`. Leaf futures returning `.pending` must arrange for `cx.Waker().wake()` to be called when progress can be made (or call it immediately before returning `.pending` for a cooperative yield); otherwise the runtime parks the task.
+- `Context`: passed to `poll(cx *Context) Poll<T>`, with `.Waker()`, `.IoCalls()`, and `ioCalls` (reset to 0 per poll; leaf futures check `runtime.IoBudget()`).
+- `Future<T>`: built-in interface with `poll(cx *Context) Poll<T>`. Move-only; dropping an un-awaited or partially polled future runs cleanup for captured locals and inner futures.
+
+`.await()` suspends inside `async func` and lowers to `runtime.BlockOn` in sync
+functions. Swap the async runtime via `runtime <pkg>` in `ocean.mod` or
+`--runtime <pkg>` on `build`/`run`/`check`/`test`; the compiler validates the
+runtime contract (`BlockOn`, `Spawn`, `JoinHandle`, `YieldNow`, `IoDriver`,
+`SetIoDriver`, `IoBudget`).
+
+Standard async packages:
+- **`runtime`**: default native multi-threaded worker-pool executor and Wasm runtime (`BlockOn<T>`, `Spawn<T>`, `SpawnDetached<T>`, `JoinHandle<T>`, `YieldNow()`, `IoDriver`, `SetIoDriver`, waker cleanup hooks, `IoBudget()` = 128).
+- **`asyncio`**: `Yield()`, `JoinAll<T>`, `Sleep(ns)` and `Timeout<T>(ns, f)` (shared min-heap timer scheduler), `SpawnBlocking<T>`, async file I/O (`ReadFile`, `WriteFile`, `Open`, `Stdin`, `File.Readchunk`/`Readall`/`Write`/`Close`), and async process `Wait(cmd)`.
+- **`net`**: async TCP (`Listen`, `Dial`, `TcpListener` with `Addr`/`Accept`/`Close`, `TcpStream` with `Read`/`ReadString`/`Write`/`WriteString`/`Close`) backed by a native OS I/O reactor integrated with `runtime.SetIoDriver` and `IoBudget`.
+
 ## HTTP, JSON, and child processes
 
 Use the matching standard-library tree with the compiler fixes for mutable
@@ -2151,13 +2192,15 @@ text (including spellings for NaN/infinity); JSON rejects non-finite text.
 
 ### net/http
 
-Go-inspired HTTP/1.1 and HTTPS clients and servers with TLS 1.2/1.3, mTLS,
-deadlines, cancellation, cookies, redirects, IPv6 URL literals, routing, and
-handle-confined static file serving across Linux x86-64/AArch64/RISC-V64, macOS
-x86-64/AArch64, and Windows x86-64/AArch64. Native clients use libcurl 7.68+
+HTTP/1.1 and HTTPS clients and a coroutine-native async server (`async func`,
+`.await()`, `runtime`, `asyncio`, and `net`) with TLS 1.2/1.3, mTLS, deadlines,
+cancellation, cookies, redirects, IPv6 URL literals, Axum-inspired routing and
+middleware, and confined static file serving across Linux x86-64/AArch64/RISC-V64,
+macOS x86-64/AArch64, and Windows x86-64/AArch64. Native clients use libcurl 7.68+
 (TLS + asynchronous DNS; `-lcurl` linked automatically, including cache hits;
-static links query `pkg-config --static --libs libcurl`), and native TLS servers
-dynamically load OpenSSL (`libssl`) at runtime with no extra link flags.
+static links query `pkg-config --static --libs libcurl`). Dynamic builds load
+OpenSSL (`libssl`) at runtime with no extra link flags; `--static` builds bind
+OpenSSL 3.0+ directly at link time via `pkg-config --static --libs openssl`.
 
 - **Client API:** `Get(url)`, `Head(url)`, `Post(url, contentType, body)`, and
   `PostForm(url, data)` return `Result<Response>`. `NewRequest(method, url, body)`
@@ -2172,12 +2215,14 @@ dynamically load OpenSSL (`libssl`) at runtime with no extra link flags.
   case-insensitive.
 - **Request/Response & helpers:** `Request` has `Method`, `URL`, `Header`,
   `Body`, `Cancel`, `Deadline`, `ResponseLimit`, `Proto`, `Host`, `RemoteAddr`,
-  `Path`, `RawQuery`, `TLS Optional<ConnectionState>`, and helpers `(*Request).PathValue`
-  (pointer receiver; handlers receive `*Request` and addressable locals auto-borrow),
-  `Query`, `QueryValue`, `FormValue`, `Cookies`, `Cookie`, `SetBasicAuth`,
+  `Path`, `RawQuery`, `TLS Optional<ConnectionState>`, and helpers `(*Request).PathValue` /
+  `PathParam`, `Query`, `QueryValue`, `FormValue`, `Cookies`, `Cookie`, `SetBasicAuth`,
   `BasicAuth`. `Response` has `Status`, `StatusCode`, `Header`, `Trailer`,
-  `Body`, `TLS`, `Cookies()`, `Cookie(name)`. URL/encoding/cookie helpers:
-  `PercentEncode`/`PercentDecode`, `QueryParse`/`QueryEncode`,
+  `Body`, `TLS`, `Cookies()`, `Cookie(name)`, plus chainable builders (`NewResponse`,
+  `Ok`, `Text`, `Html`, `Json`, `Bytes`, `Status`, `NoContent`, `RedirectResponse`,
+  `ErrorResponse`, `NotFoundResponse`, `StreamResponse`, `SSEResponse`,
+  `WithStatus`, `WithHeader`, `AddHeader`, `WithCookie`, `WithBody`, `WithStream`).
+  URL/encoding/cookie helpers: `PercentEncode`/`PercentDecode`, `QueryParse`/`QueryEncode`,
   `Base64Encode`/`Base64Decode`, `Cookie`, `SameSite`, `ParseSetCookie`,
   `ParseCookies`, `SetCookie`, `CookieJar`/`MemoryCookieJar`.
 - **Cancellation:** `Cancellation` zero value works (`Cancel()`, `Canceled()`,
@@ -2185,23 +2230,25 @@ dynamically load OpenSSL (`libssl`) at runtime with no extra link flags.
   `NewRequestWithCancel`, `request.WithCancel`, or `Request.Cancel`; keep native
   tokens at stable addresses until all requests/cancelers finish. Errors say
   `"http: request canceled"`.
-- **Server API:** `ResponseWriter` (`Header`, `Write`, `WriteHeader`; live
-  writers also implement `Flusher` for chunked/SSE streaming), `Handler`
-  (`ServeHTTP`), `HandlerFunc`, `ServeMux` (`NewServeMux()`, `DefaultServeMux`,
-  `Handle`/`HandleFunc`) with method/host prefixes and named wildcards
-  (`"GET /users/{id}"`, `"/files/{path...}"`), `Server` (`Addr`, `Handler`,
+- **Async Server API:** `Handler` (`Serve(req *Request) Future<Response>`),
+  `HandlerFunc`, `BodyWriter` (`Write`, `WriteBytes`, `WriteEvent` for chunked/SSE
+  streaming), `Middleware` (`func(*Request, Next) Future<Response>`), `Next`,
+  `Wrap`, `MaxBodyBytes`, `TimeoutMiddleware`, `Router` (`NewRouter()`, fluent
+  `Get`/`Post`/`Put`/`Patch`/`Delete`/`Head`/`Options`/`Any`/`Route`/`Handle`/`HandleFunc`/`Nest`/`Use`/`Fallback`,
+  host prefixes, named wildcards `"/users/{id}"` and `"/files/{path...}"`, automatic
+  `HEAD` fallback and `405` with `Allow`), `Server` (`NewServer`, `Addr`, `Handler`,
   `TLSConfig`, `ReadTimeout`, `WriteTimeout`, `IdleTimeout`, `MaxHeaderBytes`,
-  `MaxBodyBytes`, `MaxConnections`, `ErrorLog`, `Listen`, `Serve`, `ServeTLS`,
-  `ListenAndServe`, `ListenAndServeTLS`, `Close`, `Shutdown`, `ErrServerClosed`),
-  and static/middleware helpers (`DetectContentType`, `ServeContent`,
-  `ServeFile`, `FileServer`, `StripPrefix`, `MaxBytesHandler`, `StatusText`,
-  `Error`, `NotFound`, `Redirect`).
-- **TLS (`TLSConfig`):** Shared by client and server: `RootCAFile`,
-  `ClientCAFile`/`ClientCAPEM`, `CertFile`/`KeyFile`, `CertPEM`/`KeyPEM`,
-  `ServerName`, `InsecureSkipVerify` (default `false`), `MinVersion`/`MaxVersion`
-  (`TLSVersion.Default`/`TLS12`/`TLS13`, default TLS 1.2+), and `ClientAuth`
-  (`None`/`VerifyIfGiven`/`RequireAndVerify` for mTLS). HTTP/2, HTTP/3,
-  compression, and client connection pooling are not implemented.
+  `MaxBodyBytes`, `MaxConnections`, `ErrorLog`, `Listen`, async `Serve`, `ServeTLS`,
+  `ListenAndServe`, `ListenAndServeTLS`, `Close`, async `Shutdown(timeout)`,
+  `ErrServerClosed`), and static helpers (`DetectContentType`, `ServeContent`,
+  async `ServeFile`, `FileServer`, `StripPrefix`, `NotFoundHandler`, `RedirectHandler`,
+  `StatusText`).
+- **TLS (`TLSConfig`):** Shared by client and server (async OpenSSL memory-BIO
+  on the server): `RootCAFile`, `ClientCAFile`/`ClientCAPEM`, `CertFile`/`KeyFile`,
+  `CertPEM`/`KeyPEM`, `ServerName`, `InsecureSkipVerify` (default `false`),
+  `MinVersion`/`MaxVersion` (`TLSVersion.Default`/`TLS12`/`TLS13`, default TLS 1.2+),
+  and `ClientAuth` (`None`/`VerifyIfGiven`/`RequireAndVerify` for mTLS). HTTP/2,
+  HTTP/3, compression, and client connection pooling are not implemented.
 
 ```ocean
 import "net/http";
@@ -2210,12 +2257,13 @@ client: http.Client;
 client.Timeout = 5 * time.Second;
 response := client.Get("https://example.com").unwrap();
 
-mux := http.NewServeMux();
-mux.HandleFunc("GET /hello/{name}", func(w http.ResponseWriter, r *http.Request) {
-    w.Header().Set("Content-Type", "text/plain");
-    if (name := r.PathValue("name")) w.Write("hello " + name);
-});
-http.ListenAndServe(":8080", mux);
+async func hello(req *http.Request) http.Response {
+    nameOpt := req.PathValue("name");
+    name := nameOpt.hasValue() ? nameOpt.unwrap() : "world";
+    return http.Text("hello " + name);
+}
+router := http.NewRouter().Get("/hello/{name}", hello);
+http.ListenAndServe(":8080", router).await();
 ```
 
 For Wasm, `@target(wasm)` excludes native libcurl/OpenSSL/sync imports. Supply
