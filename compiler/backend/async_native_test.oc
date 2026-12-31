@@ -1,0 +1,2656 @@
+@target(native)
+package backend;
+
+import "testing";
+
+// ---- Custom leaf futures ----
+
+struct AsyncTestYieldInt {
+    yields int;
+    val int;
+    polled *int;
+}
+
+func (y *AsyncTestYieldInt) poll(cx *Context) Poll<int> {
+    if ((y.polled -> int) != 0) *y.polled += 1;
+    if (y.yields > 0) {
+        y.yields -= 1;
+        cx.Waker().wake();
+        return Poll<int>.pending;
+    }
+    return Poll<int>.ready(y.val);
+}
+
+struct AsyncTestYieldVoid {
+    yielded bool;
+}
+
+func (y *AsyncTestYieldVoid) poll(cx *Context) Poll<void> {
+    if (!y.yielded) {
+        y.yielded = true;
+        cx.Waker().wake();
+        return Poll<void>.pending;
+    }
+    return Poll<void>.ready;
+}
+
+struct AsyncTestReadyVal {
+    v int;
+}
+
+func (r AsyncTestReadyVal) poll(cx *Context) Poll<int> {
+    return Poll<int>.ready(r.v);
+}
+
+// ---- Async helper functions ----
+
+async func asyncImmediate(x int) int {
+    return x * 2;
+}
+
+async func asyncVoidTask(out *int, delta int) {
+    AsyncTestYieldVoid{}.await();
+    *out += delta;
+}
+
+async func asyncAdd(a int, b int) int {
+    x := AsyncTestYieldInt{yields: 1, val: a}.await();
+    y := AsyncTestYieldInt{yields: 1, val: b}.await();
+    return x + y;
+}
+
+async func asyncNestedExprs(n int) int {
+    return asyncAdd(n, 10).await() + asyncAdd(n * 2, 5).await();
+}
+
+async func asyncShortCircuit(flag bool, rhsPolled *int) bool {
+    a := AsyncTestYieldInt{yields: 1, val: flag ? 1 : 0}.await() != 0;
+    return a && (AsyncTestYieldInt{yields: 1, val: 1, polled: rhsPolled}.await() != 0);
+}
+
+async func asyncShortCircuitOr(flag bool, rhsPolled *int) bool {
+    a := AsyncTestYieldInt{yields: 1, val: flag ? 1 : 0}.await() != 0;
+    return a || (AsyncTestYieldInt{yields: 1, val: 0, polled: rhsPolled}.await() != 0);
+}
+
+async func asyncTernary(cond bool, aPolled *int, bPolled *int) int {
+    return cond ? AsyncTestYieldInt{yields: 1, val: 100, polled: aPolled}.await() : AsyncTestYieldInt{yields: 1, val: 200, polled: bPolled}.await();
+}
+
+async func asyncDoDownloads(urls []string) []string {
+    out := make([]string);
+    for (_, u := range urls) {
+        n := AsyncTestYieldInt{yields: 1, val: len(u)}.await();
+        if (n > 0) out.append("ok:" + u);
+    }
+    return out;
+}
+
+async func asyncMapSum(m map[string]int) int {
+    total := 0;
+    for (k, v := range m) {
+        w := AsyncTestYieldInt{yields: 1, val: len(k) + v}.await();
+        total += w;
+    }
+    return total;
+}
+
+async func asyncControlFlow(n int) int {
+    acc := 0;
+    outer:
+    for (i := 0; i < n; i++) {
+        v := AsyncTestYieldInt{yields: 1, val: i}.await();
+        switch (v) {
+        case 0:
+            acc += 1;
+        case 1:
+            acc += 10;
+            continue outer;
+        case 3:
+            break outer;
+        default:
+            acc += AsyncTestYieldInt{yields: 1, val: 100}.await();
+        }
+    }
+    return acc;
+}
+
+async func asyncForCondAwait(limit int) int {
+    i := 0;
+    sum := 0;
+    for (AsyncTestYieldInt{yields: 1, val: i}.await() < limit) {
+        sum += i;
+        i++;
+    }
+    return sum;
+}
+
+async func asyncFib(n int) int {
+    if (n <= 1) return n;
+    a := asyncFib(n - 1).await();
+    b := asyncFib(n - 2).await();
+    return a + b;
+}
+
+async func asyncEven(n int) bool {
+    if (n == 0) return true;
+    return asyncOdd(n - 1).await();
+}
+
+async func asyncOdd(n int) bool {
+    if (n == 0) return false;
+    return asyncEven(n - 1).await();
+}
+
+async func asyncDriveParam(f Future<int>) int {
+    return f.await() + 1;
+}
+
+async func asyncOptReturn(v int) Optional<int> {
+    return AsyncTestYieldInt{yields: 1, val: v}.await();
+}
+
+async func asyncNamedResult(x int) (res int) {
+    res = x;
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    res += 7;
+    return;
+}
+
+async func asyncMultiAssign(a int, b int) int {
+    x := 0;
+    y := 0;
+    x, y = AsyncTestYieldInt{yields: 1, val: a}.await(), AsyncTestYieldInt{yields: 1, val: b}.await();
+    return x * 10 + y;
+}
+
+async func asyncMatchAndOwned(opt Optional<string>) string {
+    match (opt) {
+        Optional<string>.value(s) => {
+            n := AsyncTestYieldInt{yields: 1, val: len(s)}.await();
+            return n > 0 ? "val:" + s : "empty";
+        }
+        Optional<string>.none => {
+            AsyncTestYieldVoid{}.await();
+            return "none";
+        }
+    }
+}
+
+func asyncWakeBump(data *void) {
+    p := data -> (*int);
+    *p += 1;
+}
+
+// ---- Native Runtime Tests ----
+
+@test func TestAsyncBasicAndLeafFutures(t *testing.T) {
+    if (asyncImmediate(21).await() != 42) t.Error("asyncImmediate");
+    if (asyncAdd(3, 4).await() != 7) t.Error("asyncAdd");
+    if (asyncNestedExprs(5).await() != 30) t.Error("asyncNestedExprs");
+    if (AsyncTestReadyVal{v: 77}.await() != 77) t.Error("value-receiver leaf future");
+
+    out := 10;
+    asyncVoidTask(&out, 5).await();
+    if (out != 15) t.Error("asyncVoidTask: got ", out);
+
+    // Concrete leaf future boxed into Future<int>
+    bf: Future<int> = AsyncTestYieldInt{yields: 2, val: 99};
+    if (bf.await() != 99) t.Error("boxed leaf future");
+
+    // Async func via function value
+    fn := asyncAdd;
+    f := fn(11, 22);
+    if (f.await() != 33) t.Error("async func value");
+
+    // Passing Future<T> as parameter
+    if (asyncDriveParam(asyncAdd(4, 5)).await() != 10) t.Error("asyncDriveParam");
+
+    // Optional wrapping and named result across await
+    opt := asyncOptReturn(55).await();
+    match (opt) {
+        Optional<int>.value(v) => { if (v != 55) t.Error("asyncOptReturn val"); }
+        Optional<int>.none => { t.Error("asyncOptReturn none"); }
+    }
+    if (asyncNamedResult(35).await() != 42) t.Error("asyncNamedResult");
+    if (asyncMultiAssign(4, 7).await() != 47) t.Error("asyncMultiAssign");
+}
+
+@test func TestAsyncShortCircuitAndTernary(t *testing.T) {
+    p1 := 0;
+    if (asyncShortCircuit(false, &p1).await()) t.Error("&& false");
+    if (p1 != 0) t.Error("&& short-circuit should not poll RHS, polled=", p1);
+
+    p2 := 0;
+    if (!asyncShortCircuit(true, &p2).await()) t.Error("&& true");
+    if (p2 != 2) t.Error("&& true should poll RHS twice, polled=", p2);
+
+    p3 := 0;
+    if (!asyncShortCircuitOr(true, &p3).await()) t.Error("|| true");
+    if (p3 != 0) t.Error("|| short-circuit should not poll RHS, polled=", p3);
+
+    aPolled := 0;
+    bPolled := 0;
+    if (asyncTernary(true, &aPolled, &bPolled).await() != 100) t.Error("ternary true");
+    if (aPolled != 2 || bPolled != 0) t.Error("ternary true poll counts: ", aPolled, bPolled);
+}
+
+@test func TestAsyncControlFlowAndRanges(t *testing.T) {
+    urls := []string{"a", "bb", "ccc"};
+    res := asyncDoDownloads(urls).await();
+    if (len(res) != 3 || res[0] != "ok:a" || res[1] != "ok:bb" || res[2] != "ok:ccc") {
+        t.Error("asyncDoDownloads mismatch");
+    }
+
+    m := make(map[string]int);
+    m["hi"] = 10;
+    m["abc"] = 20;
+    if (asyncMapSum(m).await() != 35) t.Error("asyncMapSum");
+
+    if (asyncControlFlow(10).await() != 111) t.Error("asyncControlFlow");
+    if (asyncForCondAwait(5).await() != 10) t.Error("asyncForCondAwait");
+
+    if (asyncMatchAndOwned("ocean").await() != "val:ocean") t.Error("asyncMatchAndOwned value");
+    if (asyncMatchAndOwned(Optional<string>.none).await() != "none") t.Error("asyncMatchAndOwned none");
+}
+
+@test func TestAsyncRecursion(t *testing.T) {
+    if (asyncFib(7).await() != 13) t.Error("asyncFib(7)");
+    if (!asyncEven(6).await()) t.Error("asyncEven(6)");
+    if (asyncEven(5).await()) t.Error("asyncEven(5)");
+    if (!asyncOdd(5).await()) t.Error("asyncOdd(5)");
+}
+
+@test func TestAsyncManualPollWakerAndCancellation(t *testing.T) {
+    wakes := 0;
+    cx := Context{waker: Waker{data: (&wakes) -> (*void), wakeFn: asyncWakeBump}};
+
+    // Manual stepping through boxed Future<int> verifies cx/Waker forwarding
+    f := asyncAdd(10, 20);
+    polls := 0;
+    got := 0;
+    done := false;
+    for (!done) {
+        polls++;
+        match (f.poll(&cx)) {
+            Poll<int>.pending => {}
+            Poll<int>.ready(v) => { got = v; done = true; }
+        }
+    }
+    if (polls != 3 || got != 30 || wakes != 2) {
+        t.Error("manual poll mismatch: polls=", polls, " got=", got, " wakes=", wakes);
+    }
+
+    // Manual stepping through Future<void>
+    out := 0;
+    fv := asyncVoidTask(&out, 9);
+    vpolls := 0;
+    vdone := false;
+    for (!vdone) {
+        vpolls++;
+        match (fv.poll(&cx)) {
+            Poll<void>.pending => {}
+            Poll<void>.ready => { vdone = true; }
+        }
+    }
+    if (vpolls != 2 || out != 9) t.Error("manual void poll mismatch");
+
+    // Cancellation: drop un-polled and partially-polled futures holding owned strings/slices
+    {
+        unpolled := asyncDoDownloads([]string{"u1", "u2"});
+        _ = unpolled;
+    }
+    {
+        partial := asyncDoDownloads([]string{"p1", "p2", "p3"});
+        _ = partial.poll(&cx);
+    }
+}
+
+// ---- Round 1 Regression Helpers & Tests ----
+
+struct AsyncOwnedLeaf { s string; }
+func (l *AsyncOwnedLeaf) poll(cx *Context) Poll<int> { return Poll<int>.ready(len(l.s)); }
+
+struct AsyncFutHolder { f Future<[]string>; }
+
+async func asyncBorrowedRow(m [][]int) int {
+    row := m[0];
+    x := AsyncTestYieldInt{yields: 1, val: 5}.await();
+    return row[0] + x;
+}
+
+async func asyncLoopArrAwait(xs []int) int {
+    acc := 0;
+    for (i := 0; i < len(xs); i++) {
+        _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+        acc += xs[i];
+    }
+    return acc;
+}
+
+async func asyncIfInitAndPattern(v int) int {
+    out := 0;
+    if (x := v + 1; AsyncTestYieldInt{yields: 1, val: x}.await() == v + 1) {
+        out += 10;
+    }
+    if (y := asyncOptReturn(v).await().value()) {
+        out += y;
+    }
+    return out;
+}
+
+async func asyncForPostAndSwitchCase(target int) int {
+    sum := 0;
+    for (i := 0; i < 6; i += AsyncTestYieldInt{yields: 1, val: 2}.await()) {
+        sum += i;
+    }
+    switch (target) {
+    case AsyncTestYieldInt{yields: 1, val: 1}.await():
+        sum += 100;
+    case AsyncTestYieldInt{yields: 1, val: 2}.await():
+        sum += 200;
+    default:
+        sum += 300;
+    }
+    return sum;
+}
+
+async func asyncTryCatchAwait(r Result<string, string>) string {
+    v := try r else (e) {
+        _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+        return "err:" + e;
+    };
+    return "ok:" + v;
+}
+
+async func asyncConsumeBuf(b buffer<string, 1>) int {
+    return len(b[0]);
+}
+
+@test func TestAsyncRound1Regressions(t *testing.T) {
+    // 1. Borrowed local across await (no double-free)
+    mat := [][]int{[]int{10, 20}};
+    if (asyncBorrowedRow(mat).await() != 15) t.Error("asyncBorrowedRow");
+
+    // 2. Loop over slice with await inside body (no SSA dominance violation)
+    if (asyncLoopArrAwait([]int{1, 2, 3, 4}).await() != 10) t.Error("asyncLoopArrAwait");
+
+    // 3. Boxed concrete leaf future with owned string field
+    lf: Future<int> = AsyncOwnedLeaf{s: "hello" + "world"};
+    if (lf.await() != 10) t.Error("AsyncOwnedLeaf");
+
+    // 4. Pointer-to-Future (*Future<T>) manual poll
+    cx := Context{};
+    f := asyncImmediate(21);
+    pf := &f;
+    match (pf.poll(&cx)) {
+        Poll<int>.ready(v) => { if (v != 42) t.Error("ptr poll value"); }
+        Poll<int>.pending => { t.Error("ptr poll unexpected pending"); }
+    }
+
+    // 6. if (init; cond.await()), if (x := opt.await().value()), for post await, switch case await
+    if (asyncIfInitAndPattern(7).await() != 17) t.Error("asyncIfInitAndPattern");
+    if (asyncForPostAndSwitchCase(2).await() != 206) t.Error("asyncForPostAndSwitchCase");
+
+    // 7. try ... else (e) { await } on ok and error paths
+    if (asyncTryCatchAwait(Result<string, string>.value("hi")).await() != "ok:hi") t.Error("try ok");
+    if (asyncTryCatchAwait(Result<string, string>.error("boom")).await() != "err:boom") t.Error("try err");
+
+    // 8. Future inside composite struct dropped via K_FUTURE in core.c
+    {
+        h := AsyncFutHolder{f: asyncDoDownloads([]string{"drop_in_struct"})};
+        _ = h;
+    }
+
+    // 9. Sized-buffer owned parameter deep-copied into async frame (no double-free)
+    sb: buffer<string, 1>;
+    sb[0] = "hello" + "world";
+    if (asyncConsumeBuf(sb).await() != 10) t.Error("asyncConsumeBuf");
+    if (sb[0] != "helloworld") t.Error("caller buffer corrupted");
+}
+
+// ---- Round 2 Regression Helpers & Tests ----
+
+async func asyncIfPatternGuardElse(opt Optional<int>) int {
+    if (x := opt.value(); AsyncTestYieldInt{yields: 1, val: x}.await() > 0) {
+        return x * 2;
+    } else {
+        return AsyncTestYieldInt{yields: 1, val: 99}.await();
+    }
+}
+
+async func asyncNamedClosure() (cb func() int) {
+    x := 42;
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    cb = func() int { return x; };
+    return;
+}
+
+async func asyncPostIncIndex(xs []int) int {
+    xs[AsyncTestYieldInt{yields: 1, val: 1}.await()]++;
+    return xs[1];
+}
+
+async func asyncSwitchDefaultFirstAndBreak(x int) int {
+    acc := 0;
+    for (i := 0; i < 2; i++) {
+        switch (x) {
+        default:
+            acc += 99;
+            break;
+        case AsyncTestYieldInt{yields: 1, val: 1}.await():
+            acc += 10;
+            break;
+        }
+        acc += 1;
+    }
+    return acc;
+}
+
+async func asyncMatchFutureOpt(opt Optional<Future<int>>) int {
+    match (opt) {
+        Optional<Future<int>>.value(f) => { return f.await(); }
+        Optional<Future<int>>.none => { return -1; }
+    }
+}
+
+@test func TestAsyncRound2Regressions(t *testing.T) {
+    // 1. Move-only Future extracted from Optional via match, try, and .value() (no double-free / UAF)
+    opt1: Optional<Future<int>> = asyncAdd(3, 4);
+    match (opt1) {
+        Optional<Future<int>>.value(f) => { if (f.await() != 7) t.Error("match Future<int>"); }
+        Optional<Future<int>>.none => { t.Error("unexpected none"); }
+    }
+    opt2: Optional<Future<int>> = asyncAdd(5, 6);
+    f2 := try opt2 else { t.Error("try opt2"); return; };
+    if (f2.await() != 11) t.Error("try Future<int>");
+    opt3: Optional<Future<int>> = asyncAdd(8, 9);
+    if (asyncMatchFutureOpt(opt3).await() != 17) t.Error("asyncMatchFutureOpt");
+
+    // 2. Pattern-binding if with awaiting guard AND awaiting else (no duplicate AST node)
+    if (asyncIfPatternGuardElse(10).await() != 20) t.Error("guard true");
+    if (asyncIfPatternGuardElse(-1).await() != 99) t.Error("guard false -> else");
+    if (asyncIfPatternGuardElse(Optional<int>.none).await() != 99) t.Error("none -> else");
+
+    // 3. Named function-typed result escaped via @oc_func_escape before frame drop
+    cb := asyncNamedClosure().await();
+    if (cb() != 42) t.Error("asyncNamedClosure");
+
+    // 4. NK.PostInc with awaiting index
+    xs := []int{10, 20, 30};
+    if (asyncPostIncIndex(xs).await() != 21) t.Error("asyncPostIncIndex");
+
+    // 5. switch with default before awaiting case AND break inside enclosing for loop
+    if (asyncSwitchDefaultFirstAndBreak(2).await() != 200) t.Error("switch default first");
+    if (asyncSwitchDefaultFirstAndBreak(1).await() != 22) t.Error("switch case match + break");
+}
+
+// ---- Round 3 Regression Helpers & Tests ----
+
+struct AsyncMutBox { xs []int; n int; }
+func (b *AsyncMutBox) add(v int) { b.n += v; }
+struct AsyncMutOuter { sub AsyncMutBox; }
+
+enum AsyncFutPair { pair(int, Future<int>), none }
+
+func makeAsyncPair() (int, Future<int>) { return 7, asyncAdd(20, 22); }
+
+async func asyncMutFieldIndex() int {
+    b := AsyncMutBox{xs: []int{10, 20}};
+    b.xs[0] = AsyncTestYieldInt{yields: 1, val: 99}.await();
+    b.xs[AsyncTestYieldInt{yields: 1, val: 1}.await()] = 77;
+    b.xs[AsyncTestYieldInt{yields: 1, val: 1}.await()]++;
+    return b.xs[0] + b.xs[1];
+}
+
+async func asyncMutMethodRecv(o *AsyncMutOuter) int {
+    o.sub.add(AsyncTestYieldInt{yields: 1, val: 10}.await());
+    return o.sub.n;
+}
+
+async func asyncSwitchFallthrough(x int) int {
+    acc := 0;
+    switch (x) {
+    case AsyncTestYieldInt{yields: 1, val: 1}.await():
+        acc += 1;
+        fallthrough;
+    case 2:
+        acc += 10;
+    }
+    return acc;
+}
+
+async func asyncRtBufReturn(n int) int {
+    b: buffer<i8, n>;
+    b[0] = 7;
+    return b[0] -> int;
+}
+
+@test func TestAsyncRound3Regressions(t *testing.T) {
+    // 1. Tuple / multi-return / multi-field enum unpacking of move-only Future<T> (no UAF/double-free)
+    a, f := makeAsyncPair();
+    if (a != 7 || f.await() != 42) t.Error("makeAsyncPair");
+    p := AsyncFutPair.pair(3, asyncAdd(4, 5));
+    if (k, pf := p.pair()) {
+        if (k != 3 || pf.await() != 9) t.Error("AsyncFutPair.pair");
+    } else {
+        t.Error("expected pair");
+    }
+
+    // 2. Addressable lvalue bases not value-copied when hoisting awaits
+    if (asyncMutFieldIndex().await() != 177) t.Error("asyncMutFieldIndex");
+    o := AsyncMutOuter{sub: AsyncMutBox{n: 5}};
+    if (asyncMutMethodRecv(&o).await() != 15 || o.sub.n != 15) t.Error("asyncMutMethodRecv");
+
+    // 3. switch with awaiting case expressions preserves fallthrough
+    if (asyncSwitchFallthrough(1).await() != 11) t.Error("asyncSwitchFallthrough");
+
+    // 4. runtime-sized buffer dropped on return inside async func
+    if (asyncRtBufReturn(4).await() != 7) t.Error("asyncRtBufReturn");
+}
+
+// ---- Round 4 Regression Helpers & Tests ----
+
+async func asyncVoidTryAwaitElse(r Result<int, string>, out *int) {
+    _ = try r else (e) {
+        _ = AsyncTestYieldInt{yields: 1, val: len(e)}.await();
+        *out = 99;
+        return;
+    };
+    *out = 42;
+}
+
+async func asyncOptWrapTernary(cond bool, a Optional<int>) Optional<Optional<int>> {
+    return cond ? a : Optional<int>.value(AsyncTestYieldInt{yields: 1, val: 5}.await());
+}
+
+@test func TestAsyncRound4Regressions(t *testing.T) {
+    // 1. Non-moving reads of move-only values do NOT prematurely zero/destroy them
+    futs := []Future<int>{asyncAdd(1, 2)};
+    if (len(futs) != 1 || len(futs) != 1) t.Error("len([]Future<int>) destroyed slice");
+    cx := Context{};
+    polls := 0;
+    got := 0;
+    done := false;
+    for (!done) {
+        polls++;
+        match (futs[0].poll(&cx)) {
+            Poll<int>.pending => {}
+            Poll<int>.ready(v) => { got = v; done = true; }
+        }
+    }
+    if (polls != 3 || got != 3) t.Error("futs[0].poll(&cx) failed: ", polls, got);
+
+    opt: Optional<Future<int>> = asyncAdd(10, 20);
+    if (opt == Optional<Future<int>>.none) t.Error("opt != none check destroyed opt");
+    match (opt) {
+        Optional<Future<int>>.value(f) => { if (f.await() != 30) t.Error("opt value after != none"); }
+        Optional<Future<int>>.none => { t.Error("opt unexpectedly none"); }
+    }
+
+    // 2. Try with awaiting else + void ternary with awaiting arms (no duplicate emit / undeclared temp)
+    out := 0;
+    asyncVoidTryAwaitElse(Result<int, string>.value(1), &out).await();
+    if (out != 42) t.Error("voidTry ok: ", out);
+    asyncVoidTryAwaitElse(Result<int, string>.error("err"), &out).await();
+    if (out != 99) t.Error("voidTry err: ", out);
+
+
+    // 3. optWrap preserved on lowered Ternary
+    oo := asyncOptWrapTernary(false, Optional<int>.none).await();
+    match (oo) {
+        Optional<Optional<int>>.value(inner) => {
+            match (inner) {
+                Optional<int>.value(v) => { if (v != 5) t.Error("optWrapTernary inner"); }
+                Optional<int>.none => { t.Error("optWrapTernary inner none"); }
+            }
+        }
+        Optional<Optional<int>>.none => { t.Error("optWrapTernary outer none"); }
+    }
+}
+
+// ---- Round 5 Regression Helpers & Tests ----
+
+@abi("transparent") struct AsyncTransWrap { xs []int; }
+type AsyncNamedFut Future<int>;
+
+async func asyncDropBlankTrans(_ AsyncTransWrap) int { return 1; }
+
+async func asyncForPostVoidAwait() int {
+    n := 0;
+    for (i := 0; i < 2; AsyncTestYieldVoid{}.await()) {
+        i++;
+        n += 10;
+    }
+    return n;
+}
+
+async func asyncRtArrLenAwait(x int) int {
+    a: [x + AsyncTestYieldInt{yields: 1, val: 4}.await()]int;
+    a[0] = 7;
+    return len(a) + a[0];
+}
+
+func asyncBoxNamedFut() Future<int> {
+    f: Future<int> = AsyncTestYieldInt{yields: 1, val: 55};
+    nf: AsyncNamedFut = f -> AsyncNamedFut;
+    return nf -> (Future<int>);
+}
+
+@test func TestAsyncRound5Regressions(t *testing.T) {
+    // 1. Non-moving match, switch, and key-only range over move-only containers (no UAF/double-free)
+    opt: Optional<Future<int>> = asyncAdd(10, 20);
+    match (opt) { Optional<Future<int>>.none => { t.Error("unexpected none"); } _ => {} }
+    match (opt) {
+        Optional<Future<int>>.value(f) => { if (f.await() != 30) t.Error("match after non-moving match"); }
+        Optional<Future<int>>.none => { t.Error("lost opt"); }
+    }
+    opt2: Optional<Future<int>> = asyncAdd(11, 22);
+    switch (opt2) { case Optional<Future<int>>.none: t.Error("switch none"); }
+    match (opt2) {
+        Optional<Future<int>>.value(f) => { if (f.await() != 33) t.Error("match after switch"); }
+        Optional<Future<int>>.none => { t.Error("lost opt2"); }
+    }
+    futs := []Future<int>{asyncAdd(4, 5)};
+    cnt := 0;
+    for (i := range futs) { cnt += i + 1; }
+    if (cnt != 1 || len(futs) != 1) t.Error("key-only range over []Future<int>");
+
+    // 2. for post-clause with void .await()
+    if (asyncForPostVoidAwait().await() != 20) t.Error("asyncForPostVoidAwait");
+
+    // 3. @abi("transparent") owned blank param
+    if (asyncDropBlankTrans(AsyncTransWrap{xs: []int{1, 2}}).await() != 1) t.Error("asyncDropBlankTrans");
+
+    // 4. Runtime-sized array with awaiting length expression
+    if (asyncRtArrLenAwait(2).await() != 13) t.Error("asyncRtArrLenAwait");
+
+    // 5. Named Future type conversion
+    nf := asyncBoxNamedFut();
+    if (nf.await() != 55) t.Error("asyncBoxNamedFut");
+}
+
+// ---- Round 6 Regression Helpers & Tests ----
+
+func asyncPollGeneric<F Future<int>>(f *F, cx *Context) Poll<int> {
+    return f.poll(cx);
+}
+
+async func asyncSwitchOptCase(opt Optional<int>) int {
+    switch (opt) {
+    case asyncAdd(1, 2).await():
+        return 10;
+    default:
+        return 20;
+    }
+}
+
+async func asyncMapKeyEvalOrder() int {
+    k := 1;
+    m := map[int]int{ k: AsyncTestYieldInt{yields: 1, val: 42}.await() };
+    return m[1];
+}
+
+@test func TestAsyncRound6Regressions(t *testing.T) {
+    // 1. Generic F Future<int> polling on concrete leaf future (*Leaf)
+    leaf := AsyncTestYieldInt{yields: 1, val: 88};
+    cx := Context{};
+    p1 := asyncPollGeneric<AsyncTestYieldInt>(&leaf, &cx);
+    if (!p1.isPending()) t.Error("expected pending on first generic poll");
+    p2 := asyncPollGeneric<AsyncTestYieldInt>(&leaf, &cx);
+    match (p2) {
+        Poll<int>.ready(v) => { if (v != 88) t.Error("generic poll val: ", v); }
+        Poll<int>.pending => { t.Error("expected ready on second generic poll"); }
+    }
+
+    // 2. Pointer-to-leaf-future (*Leaf) direct .await() and boxing to Future<int>
+    leaf2 := AsyncTestYieldInt{yields: 1, val: 66};
+    pl2 := &leaf2;
+    if (pl2.await() != 66) t.Error("ptr leaf .await()");
+    leaf3 := AsyncTestYieldInt{yields: 1, val: 77};
+    bf: Future<int> = &leaf3;
+    if (bf.await() != 77) t.Error("boxed ptr leaf .await()");
+
+    // 3. switch on Optional<int> with awaiting int case (optWrap preserved)
+    if (asyncSwitchOptCase(3).await() != 10) t.Error("asyncSwitchOptCase match");
+    if (asyncSwitchOptCase(Optional<int>.none).await() != 20) t.Error("asyncSwitchOptCase none");
+
+    // 4. map literal key hoisted before awaiting value
+    if (asyncMapKeyEvalOrder().await() != 42) t.Error("asyncMapKeyEvalOrder");
+}
+
+// ---- Round 7 Regression Helpers & Tests ----
+
+struct AsyncOrderBox { x int; }
+func (b AsyncOrderBox) add(y int) int { return b.x + y; }
+struct AsyncCell { x int; }
+
+g_async_order := "";
+g_async_idx := 0;
+
+async func asyncStepTag(tag string, v int) int {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    g_async_order += tag;
+    return v;
+}
+func asyncMakeOrderBox(v int) AsyncOrderBox { g_async_order += "M"; return AsyncOrderBox{x: v}; }
+async func asyncBothRecvAndArgAwait() int {
+    return asyncMakeOrderBox(asyncStepTag("A", 1).await()).add(asyncStepTag("B", 2).await());
+}
+
+async func asyncBumpIdx() int {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    g_async_idx = 1;
+    return 99;
+}
+async func asyncNestedLvalueAssign() int {
+    arr := []AsyncCell{AsyncCell{x: 1}, AsyncCell{x: 2}};
+    arr[g_async_idx].x = asyncBumpIdx().await();
+    return arr[0].x * 100 + arr[1].x;
+}
+
+@test func TestAsyncRound7Regressions(t *testing.T) {
+    // 1. []Future<T> append with impure args + pop().await() (no snapshotSlot UAF/double-free)
+    futs := make([]Future<int>);
+    futs.append(asyncAdd(1, 9));
+    futs.append(asyncAdd(2, 18));
+    a := futs.pop().await();
+    b := futs.pop().await();
+    if (a != 20 || b != 10) t.Error("[]Future<int> append+pop: ", a, b);
+
+    // 2. map[int]Future<int> literal & index store (no @oc_map_set UAF/double-free)
+    {
+        m := map[int]Future<int>{ 1: asyncAdd(3, 7) };
+        m[2] = asyncAdd(4, 16);
+        if (len(m) != 2) t.Error("map[int]Future<int> len");
+    }
+
+    // 3. interface { Future<int> | int } boxing, type assertion, and type switch
+    u1: interface { Future<int> | int } = asyncAdd(20, 22);
+    f1 := u1.(Future<int>);
+    if (f1.await() != 42) t.Error("union Future<int> assert");
+    u2: interface { Future<int> | int } = asyncAdd(10, 15);
+    got2 := 0;
+    switch (v := u2.(type)) {
+    case Future<int>:
+        got2 = v.await();
+    case int:
+        got2 = v;
+    }
+    if (got2 != 25) t.Error("union Future<int> type switch");
+
+    // 4. Evaluation order when both receiver and arg contain .await()
+    g_async_order = "";
+    r := asyncBothRecvAndArgAwait().await();
+    if (r != 3 || g_async_order != "AMB") t.Error("recv+arg eval order: ", r, g_async_order);
+
+    // 5. Evaluation order for nested lvalue arr[idx].x = bump().await()
+    g_async_idx = 0;
+    if (asyncNestedLvalueAssign().await() != 9902) t.Error("asyncNestedLvalueAssign");
+}
+
+// ---- Round 8 regressions ----
+
+interface AsyncMoveUnion { Future<int> | int; }
+interface AsyncMoveSub { Future<int> | string; }
+
+struct AsyncStrFutureHolder {
+    label string;
+    f Future<int>;
+}
+
+async func asyncTypeSwitchMoveUnion(flag bool) int {
+    u: AsyncMoveUnion = flag ? asyncAdd(11, 22) : 7;
+    switch (v := u.(type)) {
+    case AsyncMoveSub:
+        f := v.(Future<int>);
+        return f.await();
+    case int:
+        return v;
+    }
+    return -1;
+}
+
+interface AsyncHolderUnion { AsyncStrFutureHolder | int; }
+
+async func asyncCastNewAwaitLen(p *int) int {
+    arr := new([AsyncTestYieldInt{yields: 1, val: 2}.await()]int);
+    (*arr)[0] = 10;
+    (*arr)[1] = 20;
+    b := p -> (buffer<int, AsyncTestYieldInt{yields: 1, val: 3}.await()>);
+    return b[0] + b[1] + b[2] + (*arr)[0] + (*arr)[1];
+}
+
+enum AsyncOptItem {
+    item(int),
+    done,
+}
+
+g_async_opt_n := 0;
+async func asyncNextOptVal() AsyncOptItem {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    g_async_opt_n = g_async_opt_n + 1;
+    if (g_async_opt_n > 3) return .done;
+    return .item(g_async_opt_n);
+}
+
+async func asyncPatternForLabeledBreak() int {
+    sum := 0;
+    outer:
+    for (x := asyncNextOptVal().await().item()) {
+        v := AsyncTestYieldInt{yields: 1, val: x}.await();
+        sum = sum + v;
+        if (x == 2) break outer;
+    }
+    return sum;
+}
+
+struct AsyncGenRecv {
+    base int;
+}
+func (r AsyncGenRecv) add<T>(x T) int {
+    return r.base;
+}
+func makeAsyncGenRecv(b int) AsyncGenRecv {
+    g_async_order = g_async_order + "R";
+    return AsyncGenRecv{base: b};
+}
+async func asyncGenTag(tag string, v int) int {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    g_async_order = g_async_order + tag;
+    return v;
+}
+async func asyncGenRecvOrder() int {
+    return makeAsyncGenRecv(10).add<int>(asyncGenTag("A", 5).await());
+}
+
+@test func TestAsyncRound8Regressions(t *testing.T) {
+    // 1. Type-switch on move-only interface in async and sync (consuming & non-consuming clauses)
+    if (asyncTypeSwitchMoveUnion(true).await() != 33) t.Error("asyncTypeSwitchMoveUnion true");
+    if (asyncTypeSwitchMoveUnion(false).await() != 7) t.Error("asyncTypeSwitchMoveUnion false");
+    {
+        u: AsyncMoveUnion = asyncAdd(10, 5);
+        got := 0;
+        switch (v := u.(type)) {
+        case AsyncMoveSub:
+            f := v.(Future<int>);
+            got = f.await();
+        case int:
+            got = v;
+        }
+        if (got != 15) t.Error("sync type switch move union");
+    }
+
+    // 2. Boxing and map insertion of move-only struct with sibling owned string field
+    {
+        a: AsyncHolderUnion = AsyncStrFutureHolder{label: "hello", f: asyncAdd(1, 2)};
+        h := a.(AsyncStrFutureHolder);
+        if (h.label != "hello") t.Error("box move-only struct with string");
+    }
+    {
+        m := map[int]AsyncStrFutureHolder{ 1: AsyncStrFutureHolder{label: "one", f: asyncAdd(4, 5)} };
+        m[2] = AsyncStrFutureHolder{label: "two", f: asyncAdd(6, 7)};
+        m[1] = AsyncStrFutureHolder{label: "replaced", f: asyncAdd(8, 9)};
+        if (len(m) != 2) t.Error("map[int]AsyncStrFutureHolder len");
+    }
+
+    // 3. Cast and new with awaiting runtime length
+    buf: buffer<int, 4>;
+    buf[0] = 3; buf[1] = 4; buf[2] = 5; buf[3] = 6;
+    if (asyncCastNewAwaitLen(&buf[0]).await() != 42) t.Error("asyncCastNewAwaitLen");
+
+    // 4. Pattern-binding for-loop with awaiting header and labeled break inside awaiting body
+    g_async_opt_n = 0;
+    if (asyncPatternForLabeledBreak().await() != 3) t.Error("asyncPatternForLabeledBreak");
+
+    // 5. Generic method call on non-lvalue receiver with awaiting arg preserves L->R order
+    g_async_order = "";
+    if (asyncGenRecvOrder().await() != 10 || g_async_order != "RA") t.Error("asyncGenRecvOrder: ", g_async_order);
+}
+
+// ---- Round 9 regressions ----
+
+async func asyncNestedRtArrays() int {
+    a: [AsyncTestYieldInt{yields: 1, val: 2}.await()][AsyncTestYieldInt{yields: 1, val: 3}.await()]int;
+    a[1][2] = 11;
+    p := new([2][AsyncTestYieldInt{yields: 1, val: 2}.await()]int);
+    (*p)[1][1] = 22;
+    b := [2][AsyncTestYieldInt{yields: 1, val: 2}.await()]int{};
+    b[0][1] = 9;
+    return a[1][2] + (*p)[1][1] + b[0][1];
+}
+
+async func asyncRangeCastRtBuf(p *int, n int) int {
+    total := 0;
+    for (_, v := range (p -> (buffer<int, n>))) {
+        total = total + v;
+    }
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    return total;
+}
+
+async func asyncOptVal42() Optional<int> {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    return 42;
+}
+
+async func asyncEnumSelectorEqAwait() bool {
+    return Optional<int>.value == asyncOptVal42().await();
+}
+
+@test func TestAsyncRound9Regressions(t *testing.T) {
+    // 1. Nested runtime-sized array lenNodes with .await() in var decl, new, and composite
+    if (asyncNestedRtArrays().await() != 42) t.Error("asyncNestedRtArrays");
+
+    // 2. Type-switch on non-boxed move-only value without binding (no UAF/double-free)
+    f := asyncAdd(19, 23);
+    matched := false;
+    switch (f.(type)) {
+    case Future<int>:
+        matched = true;
+    }
+    if (!matched || f.await() != 42) t.Error("non-binding type switch on Future");
+
+    // 3. Async for-range over cast runtime-sized buffer preserves bufLen
+    buf: buffer<int, 4>;
+    buf[0] = 5; buf[1] = 10; buf[2] = 15; buf[3] = 20;
+    if (asyncRangeCastRtBuf(&buf[0], 3).await() != 30) t.Error("asyncRangeCastRtBuf");
+
+    // 4. Enum selector on LHS of == with awaiting RHS preserves tag-only comparison
+    if (!asyncEnumSelectorEqAwait().await()) t.Error("asyncEnumSelectorEqAwait");
+}
+
+// ---- Round 10 regressions ----
+
+g_async_r10_len_calls := 0;
+async func asyncCountedLen(n int) int {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    g_async_r10_len_calls = g_async_r10_len_calls + 1;
+    return n;
+}
+async func asyncNoDoubleEvalInferredArr() int {
+    f := asyncCountedLen(2);
+    b := [2][f.await()]int{};
+    b[1][1] = 42;
+    return b[1][1];
+}
+
+struct AsyncInnerBoxLeaf { val int; }
+func (l *AsyncInnerBoxLeaf) poll(cx *Context) Poll<int> { return .ready(l.val); }
+struct AsyncOuterBoxLeaf { val int; }
+func (l *AsyncOuterBoxLeaf) poll(cx *Context) Poll<int> {
+    inner: Future<int> = AsyncInnerBoxLeaf{val: l.val};
+    return inner.poll(cx);
+}
+
+interface AsyncRtArrUnion { [2]Future<int> | []Future<int> | int; }
+
+g_async_r10_v := 0;
+async func asyncMutateVAndIdx() int {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    g_async_r10_v = 99;
+    return 0;
+}
+async func asyncSliceAndMultiAssignOrder() int {
+    arr := []int{0, 0};
+    g_async_r10_v = 10;
+    arr[asyncMutateVAndIdx().await()], arr[1] = g_async_r10_v, 7;
+    return arr[0] * 100 + arr[1];
+}
+
+async func asyncPanicWithOwned() int {
+    s := "owned-before-panic";
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    panic("boom:" + s);
+    return 0;
+}
+
+func syncAwaitRecover(out *bool) {
+    defer func() {
+        if (recover() != null) *out = true;
+    }();
+    _ = asyncPanicWithOwned().await();
+}
+
+@test func TestAsyncRound10Regressions(t *testing.T) {
+    // 1. VarDecl with inferred runtime-sized array evaluates lenNode await only ONCE
+    g_async_r10_len_calls = 0;
+    if (asyncNoDoubleEvalInferredArr().await() != 42 || g_async_r10_len_calls != 1) {
+        t.Error("asyncNoDoubleEvalInferredArr: calls=", g_async_r10_len_calls);
+    }
+
+    // 2. Boxed concrete leaf whose .poll boxes another concrete leaf emits both adapters
+    outer: Future<int> = AsyncOuterBoxLeaf{val: 77};
+    if (outer.await() != 77) t.Error("AsyncOuterBoxLeaf");
+
+    // 3. Boxing & unboxing move-only array types
+    {
+        arr := [2]Future<int>{asyncAdd(10, 11), asyncAdd(20, 1)};
+        u: AsyncRtArrUnion = arr;
+        out := u.([2]Future<int>);
+        if (len(out) != 2) t.Error("boxed [2]Future<int> len");
+    }
+
+    // 4. MultiAssign evaluates RHS before awaiting LHS index
+    if (asyncSliceAndMultiAssignOrder().await() != 1007) t.Error("asyncSliceAndMultiAssignOrder");
+
+    // 5. sync .await() inside function with defer/recover unwinds cleanly
+    recovered := false;
+    syncAwaitRecover(&recovered);
+    if (!recovered) t.Error("syncAwaitRecover");
+}
+
+// ---- Round 11 regressions ----
+
+interface AsyncDynMoveUnion { []AsyncMoveUnion | int; }
+
+struct AsyncPtrCell { val int; }
+func (c *AsyncPtrCell) add(x int) int { c.val = c.val + x; return c.val; }
+
+g_async_r11_i := 0;
+async func asyncMutateR11Idx(ret int) int {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    g_async_r11_i = 1;
+    return ret;
+}
+
+async func asyncNestedIdxAndMethodOrder() int {
+    mat := [][]int{[]int{10, 20}, []int{30, 40}};
+    g_async_r11_i = 0;
+    v := mat[g_async_r11_i][asyncMutateR11Idx(1).await()];
+    cells := []AsyncPtrCell{AsyncPtrCell{val: 100}, AsyncPtrCell{val: 200}};
+    g_async_r11_i = 0;
+    m := cells[g_async_r11_i].add(asyncMutateR11Idx(5).await());
+    return v * 1000 + m;
+}
+
+async func asyncOuterDimOrder() int {
+    g_async_r11_i = 2;
+    a: [g_async_r11_i][asyncMutateR11Idx(3).await()]int;
+    return len(a) * 10 + len(a[0]);
+}
+
+func syncAwaitHelperNoDefer() {
+    _ = asyncPanicWithOwned().await();
+}
+
+func syncAwaitTransitiveRecover(out *bool) {
+    defer func() {
+        if (recover() != null) *out = true;
+    }();
+    syncAwaitHelperNoDefer();
+}
+
+@test func TestAsyncRound11Regressions(t *testing.T) {
+    // 1. Unboxing []U where U is a boxed move-only union (no @oc_box_elements double-free)
+    {
+        xs := make([]AsyncMoveUnion);
+        xs.append(asyncAdd(20, 22));
+        u: AsyncDynMoveUnion = xs;
+        ys := u.([]AsyncMoveUnion);
+        if (len(ys) != 1) t.Error("unbox []AsyncMoveUnion len");
+    }
+
+    // 2. Evaluation order for mat[i][await], cells[i].method(await), and [m][await]int
+    if (asyncNestedIdxAndMethodOrder().await() != 20105) t.Error("asyncNestedIdxAndMethodOrder");
+    if (asyncOuterDimOrder().await() != 23) t.Error("asyncOuterDimOrder");
+
+    // 3. Transitive caller defer/recover unwinds sync .await() without leaking
+    rec := false;
+    syncAwaitTransitiveRecover(&rec);
+    if (!rec) t.Error("syncAwaitTransitiveRecover");
+}
+
+// ---- Round 12 regressions ----
+
+enum AsyncRecEvent {
+    Point { x int; y int; },
+    Empty,
+}
+
+async func asyncMakeRecEvent() AsyncRecEvent {
+    return AsyncRecEvent.Point{ x: 10, y: AsyncTestYieldInt{yields: 1, val: 32}.await() };
+}
+
+struct AsyncMoveWrapPtr { inner Future<int>; }
+func (w *AsyncMoveWrapPtr) poll(cx *Context) Poll<int> { return w.inner.poll(cx); }
+
+@test func TestAsyncRound12Regressions(t *testing.T) {
+    // 1. Enum record composite literal with .await() in field value
+    ev := asyncMakeRecEvent().await();
+    got := 0;
+    if (p := ev.Point()) {
+        got = p.x + p.y;
+    }
+    if (got != 42) t.Error("asyncMakeRecEvent: ", got);
+
+    // 2. Pointer-receiver move-only concrete leaf future wrapping a Future<int>
+    w := AsyncMoveWrapPtr{ inner: asyncAdd(20, 22) };
+    if (w.await() != 42) t.Error("AsyncMoveWrapPtr");
+}
+
+// ---- Round 13 regressions ----
+
+struct AsyncValBox { x int; }
+func (b AsyncValBox) add(y int) int { return b.x + y; }
+g_async_r13_box := AsyncValBox{ x: 1 };
+async func asyncMutBox() int {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    g_async_r13_box.x = 100;
+    return 5;
+}
+async func asyncValRecvOrder() int {
+    g_async_r13_box = AsyncValBox{ x: 1 };
+    return g_async_r13_box.add(asyncMutBox().await());
+}
+
+g_async_r13_x := 0;
+async func asyncMutX() int {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    g_async_r13_x = 10;
+    return 5;
+}
+async func asyncCompoundOrder() int {
+    g_async_r13_x = 1;
+    g_async_r13_x += asyncMutX().await();
+    return g_async_r13_x;
+}
+
+struct AsyncBufHolder { buf buffer<int, 2>; }
+g_async_r13_log := "";
+func pickR13Idx() int { g_async_r13_log = g_async_r13_log + "I"; return 0; }
+async func stepR13A() int {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    g_async_r13_log = g_async_r13_log + "A";
+    return 1;
+}
+async func asyncBufSliceOrder() int {
+    hs := []AsyncBufHolder{ AsyncBufHolder{ buf: buffer<int, 2>{10, 20} } };
+    g_async_r13_log = "";
+    sl := hs[pickR13Idx()].buf[0 : stepR13A().await()];
+    return sl[0];
+}
+
+g_async_r13_p := zero(*int);
+g_async_r13_arr := []int{ 10, 20 };
+async func stepR13CastLen() int {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    g_async_r13_p = &g_async_r13_arr[1];
+    return 1;
+}
+async func asyncCastPtrOrder() int {
+    g_async_r13_p = &g_async_r13_arr[0];
+    b := g_async_r13_p -> (buffer<int, stepR13CastLen().await()>);
+    return b[0];
+}
+
+async func asyncVarDeclTypeAndInit() int {
+    n := 2;
+    other: [n]int;
+    other[0] = 42;
+    x: [AsyncTestYieldInt{yields: 1, val: 2}.await()]int = other;
+    return x[0];
+}
+
+@test func TestAsyncRound13Regressions(t *testing.T) {
+    // 1. Move-only assignment expression transfers ownership cleanly (no double-free)
+    {
+        f: Future<int>;
+        v := (f = asyncAdd(20, 22)).await();
+        if (v != 42) t.Error("move-only assign expr await");
+    }
+
+    // 2. VarDecl with both awaiting type annotation and initializer
+    if (asyncVarDeclTypeAndInit().await() != 42) t.Error("asyncVarDeclTypeAndInit");
+
+    // 3. Value-receiver method call with awaiting arg preserves L->R order
+    if (asyncValRecvOrder().await() != 6) t.Error("asyncValRecvOrder");
+
+    // 4. Compound assignment with awaiting RHS evaluates LHS before RHS
+    if (asyncCompoundOrder().await() != 6) t.Error("asyncCompoundOrder");
+
+    // 5. Sized-buffer lvalue slice base evaluates subexpressions before awaiting bound
+    if (asyncBufSliceOrder().await() != 10 || g_async_r13_log != "IA") t.Error("asyncBufSliceOrder: ", g_async_r13_log);
+
+    // 6. Cast with awaiting length evaluates pointer LHS before awaiting length
+    if (asyncCastPtrOrder().await() != 10) t.Error("asyncCastPtrOrder");
+}
+
+// ---- Round 14 regressions ----
+
+struct AsyncFutArrHolder { arr []Future<int>; }
+
+func sumVariadicFuts(xs ...Future<int>) int {
+    return len(xs);
+}
+
+g_async_r14_arr := []int{};
+async func asyncMutDynAndVal() int {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    g_async_r14_arr.append(99);
+    return 42;
+}
+async func asyncDynPlusEqOrder() int {
+    g_async_r14_arr = []int{1, 2};
+    g_async_r14_arr += asyncMutDynAndVal().await();
+    return len(g_async_r14_arr) * 100 + g_async_r14_arr[2];
+}
+
+@test func TestAsyncRound14Regressions(t *testing.T) {
+    // 1. []Future<int> += on struct field (no @oc_arr_copy UAF/double-free)
+    {
+        h := AsyncFutArrHolder{ arr: []Future<int>{ asyncAdd(1, 9) } };
+        h.arr += asyncAdd(2, 18);
+        if (len(h.arr) != 2) t.Error("struct []Future<int> += len");
+    }
+
+    // 2. Move-only array concatenation (+), append(b...), and variadic spread take(b...)
+    {
+        a := []Future<int>{ asyncAdd(1, 2) };
+        b := []Future<int>{ asyncAdd(3, 4) };
+        c := a + b;
+        if (len(c) != 2) t.Error("[]Future<int> concat len");
+    }
+    {
+        a := []Future<int>{ asyncAdd(1, 2) };
+        b := []Future<int>{ asyncAdd(3, 4) };
+        a.append(b...);
+        if (len(a) != 2) t.Error("[]Future<int> append spread len");
+    }
+    {
+        b := []Future<int>{ asyncAdd(1, 2), asyncAdd(3, 4) };
+        if (sumVariadicFuts(b...) != 2) t.Error("variadic spread Future<int>");
+    }
+
+    // 3. Non-binding type-switch on runtime-sized move-only array [n]U matches []U
+    {
+        n := 2;
+        a: [n]AsyncMoveUnion;
+        a[0] = asyncAdd(5, 5);
+        a[1] = asyncAdd(10, 10);
+        matched := false;
+        switch (a.(type)) {
+        case []AsyncMoveUnion:
+            matched = true;
+        }
+        if (!matched) t.Error("type switch [n]AsyncMoveUnion -> []AsyncMoveUnion");
+    }
+
+    // 4. []int += rhs.await() snapshots LHS before awaiting RHS
+    if (asyncDynPlusEqOrder().await() != 342) t.Error("asyncDynPlusEqOrder");
+}
+
+// ---- Round 15 regressions ----
+
+async func asyncKeyOne() int {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    return 1;
+}
+
+async func asyncDeleteMapAwaitKey() int {
+    m := map[int]int{ 1: 10, 2: 20 };
+    delete(m, asyncKeyOne().await());
+    return len(m);
+}
+
+g_async_r15_runs := 0;
+async func asyncPanicBeforeAwait() int {
+    g_async_r15_runs = g_async_r15_runs + 1;
+    panic("early-boom");
+    return 0;
+}
+
+func pollAndRecover(f *Future<int>, cx *Context, out *bool) {
+    defer func() {
+        if (recover() != null) *out = true;
+    }();
+    _ = f.poll(cx);
+}
+
+func growOuterAndMakeFut(outer *[][]Future<int>) Future<int> {
+    for (i := 0; i < 64; i++) {
+        (*outer).append([]Future<int>{});
+    }
+    return asyncAdd(20, 22);
+}
+
+@test func TestAsyncRound15Regressions(t *testing.T) {
+    // 1. delete(m, key.await()) mutates the original map (not a temp copy)
+    if (asyncDeleteMapAwaitKey().await() != 1) t.Error("asyncDeleteMapAwaitKey");
+
+    // 2. Re-polling a future after a panic panics with "polled completed future" instead of re-running body
+    {
+        g_async_r15_runs = 0;
+        f := asyncPanicBeforeAwait();
+        cx := zero(Context);
+        rec1 := false;
+        rec2 := false;
+        pollAndRecover(&f, &cx, &rec1);
+        pollAndRecover(&f, &cx, &rec2);
+        if (!rec1 || !rec2 || g_async_r15_runs != 1) {
+            t.Error("re-poll after panic: ", rec1, rec2, g_async_r15_runs);
+        }
+    }
+
+    // 3. Reallocating enclosing [][]Future<int> during += / .append() re-resolves receiver slot safely
+    {
+        outer := [][]Future<int>{ []Future<int>{ asyncAdd(1, 2) } };
+        outer[0] += growOuterAndMakeFut(&outer);
+        outer[0].append(growOuterAndMakeFut(&outer));
+        if (len(outer[0]) != 3) t.Error("reallocated outer[0] len: ", len(outer[0]));
+        if (outer[0].pop().await() != 42) t.Error("reallocated outer[0] pop");
+    }
+}
+
+// ---- Round 16 regressions ----
+
+interface AsyncBoxedF { Future<int> | int; }
+interface AsyncBoxedA { []AsyncBoxedF | []Future<int> | [2]Future<int>; }
+
+g_async_r16_arr := []int{};
+async func asyncMutContains() int {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    g_async_r16_arr.append(99);
+    return 99;
+}
+async func asyncContainsOrder() bool {
+    g_async_r16_arr = []int{1, 2};
+    return g_async_r16_arr.contains(asyncMutContains().await());
+}
+
+async func asyncMutIdx0() int {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    g_async_r16_arr[0] = 999;
+    return 0;
+}
+async func asyncRvalueIdxOrder() int {
+    g_async_r16_arr = []int{42};
+    return g_async_r16_arr[asyncMutIdx0().await()];
+}
+
+@test func TestAsyncRound16Regressions(t *testing.T) {
+    // 1. Fixed-to-runtime move-only array conversion [2]Future<int> -> [n]Future<int>
+    {
+        n := 2;
+        a := [2]Future<int>{ asyncAdd(10, 20), asyncAdd(1, 2) };
+        b: [n]Future<int> = a;
+        if (len(b) != 2) t.Error("fixed->rt move-only array len");
+    }
+
+    // 2. Unboxing []Future<int> and [2]Future<int> into []AsyncBoxedF via @oc_box_elements_move
+    {
+        a: AsyncBoxedA = []Future<int>{ asyncAdd(20, 22) };
+        xs := a.([]AsyncBoxedF);
+        if (len(xs) != 1) t.Error("unbox []Future<int> -> []AsyncBoxedF");
+        f := xs.pop().(Future<int>);
+        if (f.await() != 42) t.Error("unbox []Future<int> -> []AsyncBoxedF val");
+    }
+    {
+        a: AsyncBoxedA = [2]Future<int>{ asyncAdd(10, 11), asyncAdd(20, 22) };
+        got := 0;
+        switch (xs := a.(type)) {
+        case []AsyncBoxedF:
+            f := xs.pop().(Future<int>);
+            got = f.await();
+        }
+        if (got != 42) t.Error("unbox [2]Future<int> -> []AsyncBoxedF val: ", got);
+    }
+
+    // 3. arr.contains(expr.await()) evaluates arr before expr.await()
+    if (asyncContainsOrder().await()) t.Error("asyncContainsOrder saw post-await mutation");
+
+    // 4. Rvalue arr[idx.await()] evaluates arr before idx.await()
+    if (asyncRvalueIdxOrder().await() != 42) t.Error("asyncRvalueIdxOrder saw post-await mutation");
+}
+
+// ---- Round 17 regressions ----
+
+interface AsyncNestedArrU { [2][2]Future<int> | int; }
+
+@test func TestAsyncRound17Regressions(t *testing.T) {
+    // 1. Consuming a move-only []Future<int> += expression as a value transfers ownership cleanly
+    {
+        f1 := make([]Future<int>);
+        f2 := (f1 += asyncAdd(20, 22));
+        if (f2.pop().await() != 42) t.Error("move-only dyn += expr value");
+    }
+
+    // 2. Unboxing nested fixed-size move-only array [2][2]Future<int> into array<array<Future<int>>>
+    {
+        a := [2][2]Future<int>{
+            [2]Future<int>{ asyncAdd(1, 2), asyncAdd(3, 4) },
+            [2]Future<int>{ asyncAdd(5, 6), asyncAdd(7, 8) },
+        };
+        u: AsyncNestedArrU = a;
+        ok := false;
+        switch (v := u.(type)) {
+        case array<array<Future<int>>>:
+            if (len(v) == 2 && len(v[0]) == 2 && len(v[1]) == 2) ok = true;
+        }
+        if (!ok) t.Error("unbox [2][2]Future<int> -> array<array<Future<int>>>");
+    }
+}
+
+// ---- Round 18 regressions ----
+
+struct AsyncMatcherLeaf { val int; }
+interface AsyncLeafOnlyU { int | string; }
+func (l *AsyncMatcherLeaf) poll(cx *Context) Poll<int> {
+    x: any = l.val;
+    _, ok := x.(AsyncLeafOnlyU);
+    return .ready(ok ? l.val : -1);
+}
+
+async func asyncStep256() int {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    return 256;
+}
+async func asyncStepI8() i8 {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    return 3;
+}
+async func asyncCompoundWideRhs() int {
+    y := 10;
+    y *= asyncStepI8().await();
+    z: f64 = 2.0;
+    z *= asyncStep256().await();
+    return y + (z -> int);
+}
+
+@test func TestAsyncRound18Regressions(t *testing.T) {
+    // 1. Fixed-size move-only array concatenation ([1]Future<int> + [1]Future<int>)
+    {
+        a := [1]Future<int>{ asyncAdd(10, 11) };
+        b := [1]Future<int>{ asyncAdd(20, 1) };
+        c := a + b;
+        if (len(c) != 2) t.Error("fixed move-only array concat len");
+    }
+
+    // 2. Type-switch on [2]Future<int> into array<AsyncBoxedF> (boxed move-only element runtime array)
+    {
+        a: AsyncBoxedA = [2]Future<int>{ asyncAdd(1, 2), asyncAdd(3, 4) };
+        ok := false;
+        switch (v := a.(type)) {
+        case array<AsyncBoxedF>:
+            if (len(v) == 2) ok = true;
+        }
+        if (!ok) t.Error("type switch [2]Future<int> -> array<AsyncBoxedF>");
+    }
+
+    // 3. Failed comma-ok assertion on move-only union drops iv cleanly without leaking
+    {
+        u: AsyncMoveUnion = asyncAdd(1, 2);
+        _, ok := u.(AsyncMoveSub);
+        if (!ok) t.Error("expected ok for AsyncMoveSub");
+    }
+
+    // 4. Boxed concrete leaf whose .poll registers a new matcher emits cleanly
+    {
+        f: Future<int> = AsyncMatcherLeaf{ val: 42 };
+        if (f.await() != 42) t.Error("AsyncMatcherLeaf matcher emit");
+    }
+
+    // 5. Compound assignment with mixed-width awaiting RHS uses binaryResult
+    if (asyncCompoundWideRhs().await() != 542) t.Error("asyncCompoundWideRhs");
+}
+
+// ---- Round 19 regressions ----
+
+async func asyncSizeofAwait() int {
+    return sizeof(asyncAdd(1, 2).await());
+}
+
+async func asyncNamedRetFixedArr() (res [2]string) {
+    res[0] = "a" + "b";
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    res[1] = "c" + "d";
+    return;
+}
+
+@test func TestAsyncRound19Regressions(t *testing.T) {
+    // 1. Fixed-size move-only array concat initializes byte-length header (boxing/converting sees len 2)
+    {
+        a := [1]Future<int>{ asyncAdd(10, 11) };
+        b := [1]Future<int>{ asyncAdd(20, 1) };
+        c := a + b;
+        n := 2;
+        d: [n]Future<int> = c;
+        if (len(d) != 2) t.Error("fixed move-only concat header len: ", len(d));
+    }
+
+    // 2. sizeof(expr.await()) inside async func skips await lowering cleanly
+    if (asyncSizeofAwait().await() <= 0) t.Error("asyncSizeofAwait");
+
+    // 3. Named return of [2]string initializes fixed-array byte-length header
+    {
+        arr := asyncNamedRetFixedArr().await();
+        b: any = arr;
+        xs := b.(array<string>);
+        if (len(xs) != 2 || xs[0] != "ab" || xs[1] != "cd") t.Error("asyncNamedRetFixedArr: ", len(xs));
+    }
+}
+
+// ---- Round 20 regressions ----
+
+func getImpureZero() int { return 0; }
+func getImpureKey() string { return "a"; }
+
+async func asyncNoneOpt() Optional<int> {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    return .none;
+}
+
+async func asyncMatchExprTryBreak() int {
+    iters := 0;
+    for (i := 0; i < 3; i++) {
+        iters = iters + 1;
+        e := AsyncOptItem.item(1);
+        x := match (e) {
+            .item(v) => v + asyncKeyOne().await(),
+            .done => 10,
+        };
+        if (x == 2) break;
+    }
+    return iters;
+}
+
+@test func TestAsyncRound20Regressions(t *testing.T) {
+    // 1. Indexing move-only array/map with impure index/key does not copy/double-free
+    {
+        cx := zero(Context);
+        arr := []Future<int>{ asyncAdd(20, 22) };
+        gotVal := -1;
+        for (i := 0; i < 8; i++) {
+            p := arr[getImpureZero()].poll(&cx);
+            if (v := p.ready()) { gotVal = v; break; }
+        }
+        if (gotVal != 42) t.Error("impure index poll on []Future<int>: ", gotVal);
+        m := map[string]AsyncStrFutureHolder{ "a": AsyncStrFutureHolder{ label: "ok", f: asyncAdd(10, 11) } };
+        if (m[getImpureKey()].label != "ok") t.Error("impure key lookup on map[string]AsyncStrFutureHolder");
+    }
+
+    // 2. Lowered NK.MatchExpr does not hijack unlabeled break from enclosing loop
+    if (asyncMatchExprTryBreak().await() != 1) t.Error("asyncMatchExprTryBreak");
+}
+
+// ---- Round 21 regressions ----
+
+async func asyncAliasBufWrite(p *int) int {
+    (p -> (buffer<int, 2>))[0] = AsyncTestYieldInt{yields: 1, val: 42}.await();
+    return 1;
+}
+
+g_async_r21_log := "";
+func r21SideEffect() int { g_async_r21_log = g_async_r21_log + "L"; return 0; }
+async func r21Rhs() int {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    g_async_r21_log = g_async_r21_log + "R";
+    return 77;
+}
+async func asyncCommaLvalOrder() int {
+    arr := []int{0};
+    g_async_r21_log = "";
+    arr[(r21SideEffect(), 0)] = r21Rhs().await();
+    return arr[0];
+}
+
+@test func TestAsyncRound21Regressions(t *testing.T) {
+    // 1. Aliasing fixed-buffer cast lvalue writes through to *p across .await()
+    {
+        buf: buffer<int, 2>;
+        buf[0] = 0; buf[1] = 1;
+        _ = asyncAliasBufWrite(&buf[0]).await();
+        if (buf[0] != 42) t.Error("asyncAliasBufWrite: ", buf[0]);
+    }
+
+    // 2. Comma lvalue evaluates LHS side effect before awaiting RHS
+    if (asyncCommaLvalOrder().await() != 77 || g_async_r21_log != "LR") {
+        t.Error("asyncCommaLvalOrder: ", g_async_r21_log);
+    }
+}
+
+// ---- Round 22 regressions ----
+
+enum AsyncFamE<T> {
+    A(T),
+    B,
+}
+
+async func asyncGetFamB() AsyncFamE {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    return AsyncFamE<int>.B;
+}
+
+async func asyncSwitchFamSelector(v AsyncFamE) int {
+    switch (v) {
+    case AsyncFamE<int>.A:
+        return 1;
+    case asyncGetFamB().await():
+        return 2;
+    }
+    return 0;
+}
+
+struct AsyncMutLeaf { n int; }
+func (l *AsyncMutLeaf) poll(cx *Context) Poll<int> {
+    l.n = l.n + 1;
+    return Poll<int>.ready(l.n);
+}
+
+func pollGenericRealloc<F Future<int>>(arr *[]F, getCx func(*[]F) *Context) Poll<int> {
+    return (*arr)[0].poll(getCx(arr));
+}
+
+g_async_r22_cx := zero(Context);
+func reallocAndGetCx(arr *[]AsyncMutLeaf) *Context {
+    for (i := 0; i < 64; i++) (*arr).append(AsyncMutLeaf{ n: 0 });
+    return &g_async_r22_cx;
+}
+
+@test func TestAsyncRound22Regressions(t *testing.T) {
+    // 1. Concrete enum variant selector case in awaiting switch on generic enum family
+    if (asyncSwitchFamSelector(AsyncFamE<int>.A(42)).await() != 1) {
+        t.Error("asyncSwitchFamSelector A");
+    }
+    if (asyncSwitchFamSelector(AsyncFamE<int>.B).await() != 2) {
+        t.Error("asyncSwitchFamSelector B");
+    }
+
+    // 2. Generic concrete leaf .poll() re-resolves receiver LPath after cx arg reallocates container
+    {
+        arr := []AsyncMutLeaf{ AsyncMutLeaf{ n: 10 } };
+        p := pollGenericRealloc<AsyncMutLeaf>(&arr, reallocAndGetCx);
+        got := 0;
+        if (v := p.ready()) got = v;
+        if (got != 11 || arr[0].n != 11) t.Error("pollGenericRealloc: ", got, arr[0].n);
+    }
+}
+
+// ---- Round 23 regressions ----
+
+func mutateR23Buf(b buffer<int, 2>) { b[0] = 99; }
+
+async func asyncMutLvalAtLastAw() int {
+    m := map[int]map[int]int{ 0: map[int]int{ 10: 1, 20: 2 } };
+    delete(m[AsyncTestYieldInt{yields: 1, val: 0}.await()], 10);
+    bufs := []buffer<int, 2>{ buffer<int, 2>{ 1, 2 } };
+    mutateR23Buf(bufs[AsyncTestYieldInt{yields: 1, val: 0}.await()]);
+    return len(m[0]) * 100 + bufs[0][0];
+}
+
+func applyR23Fn(fn func() int, _ int) int { return fn(); }
+async func asyncEscapingClosureSnapshot() int {
+    x := 1;
+    return applyR23Fn(func() int { return x; }, (AsyncTestYieldInt{yields: 1, val: 0}.await(), (x = 2, 0)));
+}
+
+@test func TestAsyncRound23Regressions(t *testing.T) {
+    // 1. Mutating lvalue call args (delete, sized-buffer param) at i == lastAw mutate original container
+    if (asyncMutLvalAtLastAw().await() != 199) t.Error("asyncMutLvalAtLastAw");
+
+    // 2. Hoisted escaping closure snapshots captured variable before .await()
+    if (asyncEscapingClosureSnapshot().await() != 1) t.Error("asyncEscapingClosureSnapshot");
+}
+
+// ---- Round 24 regressions ----
+
+async func asyncOptBinCompare() bool {
+    opt: Optional<Future<int>> = asyncAdd(1, 2);
+    return opt == (AsyncTestYieldInt{yields: 1, val: 0}.await(), null);
+}
+
+async func asyncOptSwitchBorrow() int {
+    opt: Optional<Future<int>> = asyncAdd(1, 2);
+    switch (opt) {
+    case (AsyncTestYieldInt{yields: 1, val: 0}.await(), null):
+        return 1;
+    default:
+        return 2;
+    }
+}
+
+g_async_r24_cx := zero(Context);
+func swapFutAndGetCx(p *Future<int>) *Context {
+    *p = asyncAdd(20, 22);
+    return &g_async_r24_cx;
+}
+
+g_async_r24_calls := 0;
+async func asyncCountedN() int {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    g_async_r24_calls = g_async_r24_calls + 1;
+    return 2;
+}
+async func asyncInitDeclNoExtraEval() int {
+    a: [asyncCountedN().await()]int = {10, 20};
+    return a[0] + a[1];
+}
+
+@test func TestAsyncRound24Regressions(t *testing.T) {
+    // 1. Borrowing == on unmoved move-only Optional with awaiting RHS does not double-free
+    if (asyncOptBinCompare().await()) t.Error("asyncOptBinCompare");
+
+    // 2. Switch on unmoved move-only Optional with awaiting case does not double-free
+    if (asyncOptSwitchBorrow().await() != 2) t.Error("asyncOptSwitchBorrow");
+
+    // 3. Boxed Future<T>.poll(cx) re-resolves receiver if cx arg overwrites it
+    {
+        f := asyncAdd(1, 1);
+        _ = f.poll(swapFutAndGetCx(&f));
+        if (f.await() != 42) t.Error("swapFutAndGetCx");
+    }
+
+    // 4. Initialized VarDecl with runtime array length does not spuriously evaluate lenNode await
+    g_async_r24_calls = 0;
+    if (asyncInitDeclNoExtraEval().await() != 30 || g_async_r24_calls != 0) {
+        t.Error("asyncInitDeclNoExtraEval: calls=", g_async_r24_calls);
+    }
+}
+
+// ---- Round 25 regressions ----
+
+g_async_r25_buf := zero(buffer<int>);
+g_async_r25_b2 := buffer<int, 2>{ 0, 0 };
+async func asyncSwapBufAndVal() int {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    g_async_r25_buf = (&g_async_r25_b2[0]) -> buffer<int>;
+    return 99;
+}
+async func asyncUnsizedBufIndexOrder(b1 *int) int {
+    g_async_r25_b2[0] = 0;
+    g_async_r25_buf = b1 -> buffer<int>;
+    g_async_r25_buf[0] = asyncSwapBufAndVal().await();
+    return (*b1) * 1000 + g_async_r25_b2[0];
+}
+
+@test func TestAsyncRound25Regressions(t *testing.T) {
+    // 1. oc_equal handles K_FUTURE inside Optional<Future<int>> (reflexive equality is true)
+    {
+        opt: Optional<Future<int>> = asyncAdd(1, 2);
+        if (!(opt == opt)) t.Error("Optional<Future<int>> self-equality failed");
+    }
+
+    // 2. Unsized buffer lvalue base is snapshotted before RHS .await()
+    {
+        b1 := buffer<int, 2>{ 0, 0 };
+        if (asyncUnsizedBufIndexOrder(&b1[0]).await() != 99000) t.Error("asyncUnsizedBufIndexOrder");
+    }
+}
+
+// ---- CodeRabbit Round 1 regressions ----
+
+async func asyncLoopScopedRtBuf(iters int, sz int) int {
+    sum := 0;
+    for (i := 0; i < iters; i++) {
+        {
+            b: buffer<i8, sz>;
+            b[0] = (i & 127) -> i8;
+            sum = sum + (b[0] -> int);
+        }
+        if (i == 2) _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    }
+    return sum;
+}
+
+async func asyncDeepLabeledBreak() int {
+    res := 0;
+    outer:
+    for (i := 0; i < 3; i++) {
+        { { { { { { { {
+            v := AsyncTestYieldInt{yields: 1, val: 42}.await();
+            res = v;
+            break outer;
+        } } } } } } } }
+    }
+    return res;
+}
+
+@test func TestAsyncCodeRabbitR1Regressions(t *testing.T) {
+    // 1. Runtime-sized buffer in async loop releases per iteration and on cancellation
+    if (asyncLoopScopedRtBuf(5, 64).await() != 10) t.Error("asyncLoopScopedRtBuf");
+    {
+        // Suspend inside loop with live runtime-sized buffer, then drop/cancel without resuming
+        f := asyncLoopScopedRtBuf(5, 64);
+        cx := zero(Context);
+        _ = f.poll(&cx);
+    }
+
+    // 2. Deeply nested labeled break inside async loop remaps linearly (no 2^d blowup)
+    if (asyncDeepLabeledBreak().await() != 42) t.Error("asyncDeepLabeledBreak");
+
+    // 3. Repeated overwrite on map[int]Future<int> releases previous elements cleanly
+    {
+        m := make(map[int]Future<int>);
+        m[1] = asyncAdd(1, 2);
+        m[1] = asyncAdd(3, 4);
+        m[1] = asyncAdd(20, 22);
+        if (len(m) != 1) t.Error("map overwrite len");
+    }
+
+    // 4. Uncloned inner labeled loop with both break outer and break inner
+    if (asyncInnerOuterLabeledBreak(false, true).await() != 3) t.Error("asyncInnerOuterLabeledBreak inner");
+    if (asyncInnerOuterLabeledBreak(true, false).await() != 0) t.Error("asyncInnerOuterLabeledBreak outer");
+}
+
+async func asyncInnerOuterLabeledBreak(breakOuter bool, breakInner bool) int {
+    count := 0;
+    outer:
+    for (i := 0; i < 3; i++) {
+        inner:
+        for (j := 0; j < 3; j++) {
+            if (breakOuter) break outer;
+            if (breakInner) break inner;
+        }
+        count = count + 1;
+        _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    }
+    return count;
+}
+
+// ---- Round 28 regressions ----
+
+type AsyncFlag bool;
+async func asyncGetFlag() AsyncFlag {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    return true -> AsyncFlag;
+}
+async func asyncDefinedBoolAnd() any {
+    a := true -> AsyncFlag;
+    return a && asyncGetFlag().await();
+}
+
+async func asyncRtArrTernary(cond bool) int {
+    a: [AsyncTestYieldInt{yields: 1, val: 2}.await()]int;
+    a[0] = 42;
+    c := cond ? a : (AsyncTestYieldInt{yields: 1, val: 0}.await(), a);
+    return c[0];
+}
+
+@test func TestAsyncRound28Regressions(t *testing.T) {
+    // 1. Placeholder temp VarDecl in ternary with awaiting runtime-sized array skips lenNode re-eval
+    if (asyncRtArrTernary(true).await() != 42 || asyncRtArrTernary(false).await() != 42) {
+        t.Error("asyncRtArrTernary");
+    }
+
+    // 2. Short-circuit && preserves defined bool type (AsyncFlag)
+    {
+        v := asyncDefinedBoolAnd().await();
+        f, ok := v.(AsyncFlag);
+        if (!ok || !(f -> bool)) t.Error("asyncDefinedBoolAnd");
+    }
+}
+
+// ---- Round 29 regressions ----
+
+async func asyncBufInExprStmt() int {
+    b := zero(buffer<int>);
+    b = buffer<int>{ AsyncTestYieldInt{yields: 1, val: 12}.await(), 30 };
+    return b[0] + b[1];
+}
+
+async func asyncBufInTernary(cond bool) int {
+    b := cond ? (AsyncTestYieldInt{yields: 1, val: 0}.await(), buffer<int>{ 10, 32 }) : buffer<int>{ 20, 22 };
+    return b[0] + b[1];
+}
+
+async func asyncClosureTernarySnapshot() int {
+    x := 10;
+    fn := true ? (AsyncTestYieldInt{yields: 1, val: 0}.await(), func() int { return x; }) : func() int { return 0; };
+    x = 99;
+    return fn();
+}
+
+async func asyncClosureCommaSnapshot() int {
+    x := 10;
+    fn := (AsyncTestYieldInt{yields: 1, val: 0}.await(), func() int { return x; });
+    x = 99;
+    return fn();
+}
+
+@test func TestAsyncRound29Regressions(t *testing.T) {
+    // 1. Block-scoped unsized buffers in hoisted ExprStmt & Ternary stay alive in enclosing block
+    if (asyncBufInExprStmt().await() != 42) t.Error("asyncBufInExprStmt");
+    if (asyncBufInTernary(true).await() != 42 || asyncBufInTernary(false).await() != 42) t.Error("asyncBufInTernary");
+
+    // 2. Closures in hoisted Ternary and Comma snapshot captured variables at evaluation time
+    if (asyncClosureTernarySnapshot().await() != 10) t.Error("asyncClosureTernarySnapshot");
+    if (asyncClosureCommaSnapshot().await() != 10) t.Error("asyncClosureCommaSnapshot");
+}
+
+// ---- Round 30 regressions ----
+
+async func asyncWorldStr() string {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    return "world";
+}
+
+async func asyncIfInitOwnedHoist() string {
+    if (s := "hello " + asyncWorldStr().await(); len(s) > 0) {
+        return s;
+    }
+    return "EMPTY";
+}
+
+async func asyncForInitOwnedHoist() string {
+    out := "";
+    for (s := "hello " + asyncWorldStr().await(); len(s) > 0; s = "") {
+        out = s;
+    }
+    return out;
+}
+
+async func asyncForwardVarDeclHoist() string {
+    forward panic s := "hello " + asyncWorldStr().await();
+    return s;
+}
+
+async func asyncAssertAndTypeSwitchRtLen(x any) int {
+    _, ok := x.([AsyncTestYieldInt{yields: 1, val: 2}.await()]int);
+    r := ok ? 10 : 0;
+    switch (x.(type)) {
+    case [AsyncTestYieldInt{yields: 1, val: 2}.await()]int:
+        r = r + 1;
+    default:
+        r = r + 2;
+    }
+    return r;
+}
+
+@test func TestAsyncRound30Regressions(t *testing.T) {
+    // 1. Owned locals in if/for init and forward panic survive expression hoisting
+    if (asyncIfInitOwnedHoist().await() != "hello world") t.Error("asyncIfInitOwnedHoist");
+    if (asyncForInitOwnedHoist().await() != "hello world") t.Error("asyncForInitOwnedHoist");
+    if (asyncForwardVarDeclHoist().await() != "hello world") t.Error("asyncForwardVarDeclHoist");
+
+    // 2. Unevaluated type AST nodes in Assert and TypeSwitch do not register phantom awaits
+    {
+        x: any = 123;
+        if (asyncAssertAndTypeSwitchRtLen(x).await() != 2) t.Error("asyncAssertAndTypeSwitchRtLen");
+    }
+}
+
+// ---- Round 31 regressions ----
+
+interface AsyncI64OrStr { i64 | string; }
+
+async func asyncCommaWidenTarget() AsyncI64OrStr {
+    x: i8 = 42;
+    return (AsyncTestYieldInt{yields: 1, val: 0}.await(), x);
+}
+
+async func asyncMultiVarDeclBorrowClosure() int {
+    x := 10;
+    fnVar, y := func() int { x = 99; return x; }, AsyncTestYieldInt{yields: 1, val: 1}.await();
+    _ = fnVar();
+    return x + y;
+}
+
+@test func TestAsyncRound31Regressions(t *testing.T) {
+    // 1. Hoisted NK.Comma propagates optWrap / widenTarget onto its result
+    {
+        v := asyncCommaWidenTarget().await();
+        n, ok := v.(i64);
+        if (!ok || n != 42) t.Error("asyncCommaWidenTarget: ", ok, n);
+    }
+
+    // 2. Multi-variable VarDecl preserves §11.8 local closure borrowing across hoisted await
+    if (asyncMultiVarDeclBorrowClosure().await() != 100) t.Error("asyncMultiVarDeclBorrowClosure");
+}
+
+// ---- CodeRabbit Round 2 regressions ----
+
+async func asyncIfCondBufferNoInit() int {
+    b := zero(buffer<int>);
+    if ((b = buffer<int>{AsyncTestYieldInt{yields: 1, val: 12}.await(), 30}, true)) {}
+    return b[0] + b[1];
+}
+
+async func asyncSwitchTagBufferNoInit() int {
+    b := zero(buffer<int>);
+    switch ((b = buffer<int>{AsyncTestYieldInt{yields: 1, val: 15}.await(), 27}, 1)) {
+    case 1:
+    }
+    return b[0] + b[1];
+}
+
+async func asyncCR2Fut() int { return 1; }
+
+struct AsyncCR2Entry {
+    label string;
+    f Future<int>;
+}
+
+@test func TestAsyncCR2Regressions(t *testing.T) {
+    // 1. Buffer allocated in awaiting if/switch without source initializer survives into enclosing scope
+    if (asyncIfCondBufferNoInit().await() != 42) t.Error("asyncIfCondBufferNoInit");
+    if (asyncSwitchTagBufferNoInit().await() != 42) t.Error("asyncSwitchTagBufferNoInit");
+
+    // 2. Pre-key snapshot for move-only map lookup preserves original value without duplicating Future ownership
+    {
+        m := make(map[int]AsyncCR2Entry);
+        m[1] = AsyncCR2Entry{label: "orig", f: asyncCR2Fut()};
+        repl := make(map[int]AsyncCR2Entry);
+        repl[1] = AsyncCR2Entry{label: "repl", f: asyncCR2Fut()};
+        got := m[(m = repl, 1)].label;
+        if (got != "orig") t.Error("move-only map pre-key snapshot: ", got);
+        if (m[1].label != "repl") t.Error("move-only map post-assign: ", m[1].label);
+    }
+
+    // 3. Pre-index snapshot for move-only dynamic array lookup preserves original value even when replaced with empty array
+    {
+        xs := []AsyncCR2Entry{AsyncCR2Entry{label: "orig", f: asyncCR2Fut()}};
+        repl := []AsyncCR2Entry{};
+        got := xs[(xs = repl, 0)].label;
+        if (got != "orig") t.Error("move-only array pre-index snapshot: ", got);
+        if (len(xs) != 0) t.Error("move-only array post-assign len: ", len(xs));
+    }
+}
+
+// ---- Round 33 regressions ----
+
+func asyncR33Idx() int { return 0; }
+func asyncR33Key() int { return 1; }
+
+async func asyncForSingleStmtBuffer() int {
+    sum := 0;
+    for (i := 0; AsyncTestYieldInt{yields: 1, val: i}.await() < 3; i++)
+        if (AsyncTestYieldInt{yields: 1, val: i}.await() >= 0)
+            sum += buffer<int>{i, i + 1}[0];
+    return sum;
+}
+
+@test func TestAsyncRound33Regressions(t *testing.T) {
+    // 1. Read-only container snapshot preserves live Future<T> handles (not zeroed) without double-release
+    {
+        xs := []AsyncCR2Entry{AsyncCR2Entry{label: "orig", f: asyncCR2Fut()}};
+        if (xs[asyncR33Idx()].f == zero(Future<int>)) t.Error("xs[call].f was zeroed");
+
+        m := make(map[int]AsyncCR2Entry);
+        m[1] = AsyncCR2Entry{label: "orig", f: asyncCR2Fut()};
+        if (m[asyncR33Key()].f == zero(Future<int>)) t.Error("m[call].f was zeroed");
+        if (m[asyncR33Key()] != m[1]) t.Error("m[call] != m[1]");
+
+        fs := []Future<int>{asyncCR2Fut()};
+        if (fs[asyncR33Idx()] == zero(Future<int>)) t.Error("fs[call] was zeroed");
+
+        arr: [1]Future<int>;
+        arr[0] = asyncCR2Fut();
+        _ = &arr;
+        if (arr[asyncR33Idx()] == zero(Future<int>)) t.Error("arr[call] was zeroed");
+    }
+
+    // 2. Single-statement for body hoisted to ExprBlockNode still gets per-iteration buffer cleanup
+    if (asyncForSingleStmtBuffer().await() != 3) t.Error("asyncForSingleStmtBuffer");
+}
+
+// ---- Round 34 regressions ----
+
+func asyncR34DeferReadOnlyBuiltins() {
+    xs := []Future<int>{asyncCR2Fut()};
+    m := make(map[int]Future<int>);
+    m[1] = asyncCR2Fut();
+    defer len(xs);
+    defer m.keys();
+    defer xs.contains(zero(Future<int>));
+}
+
+@test func TestAsyncRound34Regressions(t *testing.T) {
+    // 1. == / != with move-only LHS and impure RHS snapshots via copyReadOnlyV (no double-free)
+    {
+        m := make(map[int]AsyncCR2Entry);
+        m[1] = AsyncCR2Entry{label: "orig", f: asyncCR2Fut()};
+        if (m[1] != m[asyncR33Key()]) t.Error("m[1] != m[call]");
+    }
+
+    // 2. defer len(xs) / m.keys() / xs.contains(...) on move-only containers use K_NOFUTDROP
+    asyncR34DeferReadOnlyBuiltins();
+}
+
+// ---- Round 35 regressions ----
+
+enum AsyncR35Enum { A(Future<int>), B(int) }
+
+func asyncR35DeferEnumTrigger() {
+    e := AsyncR35Enum.A(asyncCR2Fut());
+    defer e.B();
+}
+
+func asyncR35DeferEnumRecover() {
+    defer func() { _ = recover(); }();
+    asyncR35DeferEnumTrigger();
+}
+
+func asyncR35MutateArr(a *[]Future<int>) Future<int> {
+    for (i := 0; i < 64; i++) a.append(asyncCR2Fut());
+    return asyncCR2Fut();
+}
+
+@test func TestAsyncRound35Regressions(t *testing.T) {
+    // 1. defer e.B() on move-only enum uses copyReadOnlyV (no double-free on unwind)
+    for (i := 0; i < 20; i++) asyncR35DeferEnumRecover();
+
+    // 2. a.contains(impureArg) on move-only array snapshots receiver via copyReadOnlyV (no UAF on growth)
+    {
+        a := make([]Future<int>);
+        a.append(asyncCR2Fut());
+        if (a.contains(asyncR35MutateArr(&a))) t.Error("unexpected contains match");
+        if (len(a) != 65) t.Error("expected 65 elements after mutate, got ", len(a));
+    }
+}
+
+// ---- CodeRabbit Round 3 regressions ----
+
+interface AsyncCR3Union { AsyncCR2Entry | int; }
+
+asyncCR3GlobalOpt: Optional<Future<int> >;
+
+async func asyncCR3ClearGlobal() int {
+    asyncCR3GlobalOpt = null;
+    return AsyncTestYieldInt{yields: 1, val: 0}.await();
+}
+
+async func asyncCR3CheckGlobalBeforeAwait() bool {
+    return asyncCR3GlobalOpt == (asyncCR3ClearGlobal().await(), null);
+}
+
+func asyncCR3SideEffect() int { return 0; }
+
+type AsyncCR3DefBuf buffer<Future<int>, 2>;
+
+async func asyncCR3DefinedBufParam(b AsyncCR3DefBuf) int {
+    return len(b) + 40;
+}
+
+@test func TestAsyncCR3Regressions(t *testing.T) {
+    // 1. Comparing move-only struct against boxed union/interface does not create an owning box (no double-free)
+    {
+        h := AsyncCR2Entry{label: "orig", f: asyncCR2Fut()};
+        u: AsyncCR3Union = 7;
+        if (h == u) t.Error("h == u should be false");
+        if (h == (asyncCR3SideEffect(), u)) t.Error("h == (sideEffect, u) should be false");
+        cx := zero(Context);
+        match (h.f.poll(&cx)) {
+        .ready(v) => if (v != 1) t.Error("h.f poll value: ", v);
+        _ => t.Error("h.f should be ready(1)");
+        }
+    }
+
+    // 2. Move-only LHS of == with awaiting RHS is snapshotted before RHS runs
+    {
+        asyncCR3GlobalOpt = asyncCR2Fut();
+        if (asyncCR3CheckGlobalBeforeAwait().await()) t.Error("global should have been non-null before await");
+    }
+
+    // 3. Move-only []T += preserves original elements when RHS reassigns target
+    {
+        a := []Future<int>{asyncAdd(1, 2)};
+        repl := []Future<int>{asyncAdd(100, 200)};
+        a += (a = repl, asyncAdd(3, 4));
+        if (len(a) != 2) t.Error("expected 2 elements after +=, got ", len(a));
+        v2 := a.pop().await();
+        v1 := a.pop().await();
+        if (v1 != 3 || v2 != 7) t.Error("expected 3 and 7, got ", v1, " and ", v2);
+    }
+
+    // 4. Defined buffer type (`type B buffer<Future<int>, 2>`) is passed by-value to async func
+    {
+        b: AsyncCR3DefBuf;
+        b[0] = asyncCR2Fut();
+        b[1] = asyncCR2Fut();
+        if (asyncCR3DefinedBufParam(b).await() != 42) t.Error("asyncCR3DefinedBufParam");
+    }
+}
+
+// ---- Round 40 regressions ----
+
+async func asyncR40RvalueEqAwait() bool {
+    return asyncCR2Fut() == (asyncCR3ClearGlobal().await(), asyncCR2Fut());
+}
+
+func asyncR40PanicFut() Future<int> {
+    panic("r40 boom");
+}
+
+func asyncR40AppendPanicRecover(a *[]Future<int>) {
+    defer func() { _ = recover(); }();
+    *a += asyncR40PanicFut();
+}
+
+@test func TestAsyncRound40Regressions(t *testing.T) {
+    // 1. Move-only []T += keeps target readable in RHS (len(a) sees 1, not 0)
+    {
+        a := []Future<int>{asyncAdd(10, 20)};
+        a += asyncAdd(len(a), 5);
+        if (len(a) != 2) t.Error("expected len 2, got ", len(a));
+        v2 := a.pop().await();
+        v1 := a.pop().await();
+        if (v1 != 30 || v2 != 6) t.Error("expected 30 and 6, got ", v1, " and ", v2);
+    }
+
+    // 2. Move-only []T += preserves original elements if RHS panics and is recovered
+    {
+        a := []Future<int>{asyncAdd(11, 22)};
+        asyncR40AppendPanicRecover(&a);
+        if (len(a) != 1) t.Error("expected len 1 after recovered panic, got ", len(a));
+        if (a.pop().await() != 33) t.Error("expected 33 after recovered panic");
+    }
+
+    // 3. Fresh move-only rvalue LHS of == with awaiting RHS uses normal owning slot (no leak)
+    if (asyncR40RvalueEqAwait().await()) t.Error("two distinct futures should not be equal");
+}
+
+// ---- Round 41 regressions ----
+
+func asyncR41PushAndMake(a *[]Future<int>) Future<int> {
+    (*a).append(asyncAdd(3, 4));
+    return asyncAdd(5, 6);
+}
+
+func asyncR41DetachAndPanic(a *[]Future<int>) Future<int> {
+    *a = []Future<int>{asyncAdd(9, 9)};
+    panic("r41 detached boom");
+}
+
+func asyncR41DetachPanicRecover(a *[]Future<int>) {
+    defer func() { _ = recover(); }();
+    *a += asyncR41DetachAndPanic(a);
+}
+
+async func asyncR41BlankAndCommaAssignEq() bool {
+    x: Future<int>;
+    r1 := (1, x = asyncAdd(1, 2)) == (asyncAdd(3, 4).await(), asyncAdd(5, 6));
+    y := asyncAdd(1, 2);
+    r2 := (false ? y : asyncAdd(3, 4)) == (asyncAdd(5, 6).await(), asyncAdd(7, 8));
+    return r1 || r2;
+}
+
+@test func TestAsyncRound41Regressions(t *testing.T) {
+    // 1. Empty []Future<int> += where RHS reassigns a drops replacement without leaking
+    {
+        a := []Future<int>{};
+        a += (a = []Future<int>{asyncAdd(1, 2)}, asyncAdd(3, 4));
+        if (len(a) != 1) t.Error("expected len 1, got ", len(a));
+        if (a.pop().await() != 7) t.Error("expected 7");
+    }
+
+    // 2. []Future<int> += where RHS reallocates target via append (no UAF/double-free)
+    {
+        a := []Future<int>{asyncAdd(1, 2)};
+        a += asyncR41PushAndMake(&a);
+        if (len(a) != 3) t.Error("expected len 3, got ", len(a));
+        v3 := a.pop().await();
+        v2 := a.pop().await();
+        v1 := a.pop().await();
+        if (v1 != 3 || v2 != 7 || v3 != 11) t.Error("expected 3, 7, 11; got ", v1, v2, v3);
+    }
+
+    // 3. []Future<int> += where RHS reassigns (detaches pin) then panics (clean unwind frees detached array)
+    {
+        a := []Future<int>{asyncAdd(1, 1)};
+        asyncR41DetachPanicRecover(&a);
+        if (len(a) != 1) t.Error("expected len 1 after detach+panic+recover, got ", len(a));
+        if (a.pop().await() != 18) t.Error("expected replacement 18 after detach+panic+recover");
+    }
+
+    // 4. Blank-assign and comma-assign LHS of == with awaiting RHS (no leak, no double-drop)
+    if (asyncR41BlankAndCommaAssignEq().await()) t.Error("expected false");
+}
+
+// ---- CodeRabbit Round 4 regressions ----
+
+asyncCR4GlobalArr: []Future<int>;
+
+async func asyncCR4ResetGlobalArr() int {
+    asyncCR4GlobalArr = []Future<int>{asyncAdd(90, 9)};
+    return AsyncTestYieldInt{yields: 1, val: 0}.await();
+}
+
+async func asyncCR4SuspendPlusEq() int {
+    asyncCR4GlobalArr += (asyncCR4ResetGlobalArr().await(), asyncAdd(4, 5));
+    return len(asyncCR4GlobalArr);
+}
+
+func asyncCR4FailTry() Result<Future<int>, string> {
+    return Result<Future<int>, string>.error("fail");
+}
+
+func asyncCR4TryPlusEq(a *[]Future<int>) Result<int, string> {
+    *a += try asyncCR4FailTry();
+    return Result<int, string>.value(len(*a));
+}
+
+async func asyncCR4MatchSavedTemp(m map[int]Optional<Future<int> >) int {
+    match (m[asyncR33Key()]) {
+    .none => return 0;
+    _ => return AsyncTestYieldInt{yields: 1, val: 42}.await();
+    }
+}
+
+@test func TestAsyncCR4Regressions(t *testing.T) {
+    // 1. Move-only += with suspending RHS that replaces global target retains original elements (manual poll + resume)
+    {
+        asyncCR4GlobalArr = []Future<int>{asyncAdd(1, 2)};
+        fut := asyncCR4SuspendPlusEq();
+        cx := zero(Context);
+        match (fut.poll(&cx)) {
+        .pending => {}
+        _ => t.Error("expected pending on first poll");
+        }
+        gotLen := fut.await();
+        if (gotLen != 2) t.Error("expected len 2 after suspending +=, got ", gotLen);
+        v2 := asyncCR4GlobalArr.pop().await();
+        v1 := asyncCR4GlobalArr.pop().await();
+        if (v1 != 3 || v2 != 9) t.Error("expected 3 and 9, got ", v1, " and ", v2);
+    }
+
+    // 2. Move-only += with failing `try` in RHS releases array pin cleanly on early return
+    {
+        a := []Future<int>{asyncAdd(10, 5)};
+        r := asyncCR4TryPlusEq(&a);
+        if (r != Result<int, string>.error) t.Error("expected error from failing try");
+        if (len(a) != 1 || a.pop().await() != 15) t.Error("original array should remain intact after failed try");
+    }
+
+    // 3. Move-only switch tag is snapshotted via copyReadOnlyV before case mutation
+    {
+        opt := Optional<Future<int> >.none;
+        matched := false;
+        switch (opt) {
+        case (opt = Optional<Future<int> >.value(asyncAdd(1, 2)), Optional<Future<int> >.none):
+            matched = true;
+        }
+        if (!matched) t.Error("switch tag should have matched original none before case reassignment");
+    }
+
+    // 4. Async nonbinding match on map[call()] preserves Temp.noFuture in savedTemps cleanup (no double-free)
+    {
+        m := make(map[int]Optional<Future<int> >);
+        m[1] = Optional<Future<int> >.value(asyncAdd(20, 22));
+        if (asyncCR4MatchSavedTemp(m).await() != 42) t.Error("asyncCR4MatchSavedTemp");
+    }
+
+    // 5. Async move-only += with failing `try` on awaiting RHS releases array pin cleanly
+    match (asyncR46TryPlusEq().await()) {
+    .none => {}
+    _ => t.Error("expected none from asyncR46TryPlusEq");
+    }
+}
+
+async func asyncR46FailOpt() Optional<Future<int> > {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    return Optional<Future<int> >.none;
+}
+
+async func asyncR46TryPlusEq() Optional<int> {
+    a := []Future<int>{asyncAdd(1, 2)};
+    a += try asyncR46FailOpt().await();
+    return Optional<int>.value(len(a));
+}
+
+// ---- CodeRabbit Round 5 regressions ----
+
+asyncCR5GlobalSlice: []Optional<Future<int> >;
+
+async func asyncCR5ClearSlice() int {
+    asyncCR5GlobalSlice = []Optional<Future<int> >{};
+    return AsyncTestYieldInt{yields: 1, val: 0}.await();
+}
+
+async func asyncCR5IndexedBaseBeforeAwait() bool {
+    return asyncCR5GlobalSlice[asyncCR5ClearSlice().await()] == null;
+}
+
+asyncCR5OverlapArr: []Future<int>;
+
+async func asyncCR5YieldOnly(v int) Future<int> {
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    return asyncAdd(v, 0);
+}
+
+async func asyncCR5ReplaceAndYield(v int) Future<int> {
+    asyncCR5OverlapArr = []Future<int>{asyncAdd(99, 0)};
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    return asyncAdd(v, 0);
+}
+
+async func asyncCR5OverlapWorker1(v int) int {
+    asyncCR5OverlapArr += asyncCR5YieldOnly(v).await();
+    return len(asyncCR5OverlapArr);
+}
+
+async func asyncCR5OverlapWorker2(v int) int {
+    asyncCR5OverlapArr += asyncCR5ReplaceAndYield(v).await();
+    return len(asyncCR5OverlapArr);
+}
+
+@test func TestAsyncCR5Regressions(t *testing.T) {
+    // 1. Move-only indexed base is snapshotted before awaiting index mutates global slice
+    {
+        asyncCR5GlobalSlice = []Optional<Future<int> >{Optional<Future<int> >.value(asyncAdd(1, 2))};
+        if (asyncCR5IndexedBaseBeforeAwait().await()) t.Error("expected false from pre-index snapshot");
+    }
+
+    // 2. Overlapping async pins on the same array: both complete (with growth)
+    {
+        asyncCR5OverlapArr = []Future<int>{asyncAdd(1, 0)};
+        f1 := asyncCR5OverlapWorker1(2);
+        f2 := asyncCR5OverlapWorker2(3);
+        cx := zero(Context);
+        _ = f1.poll(&cx); // pins A
+        _ = f2.poll(&cx); // pins A, replaces global with B (detaches both pins!)
+        if (f1.await() != 2) t.Error("f1 should grow A to len 2 and restore it");
+        if (f2.await() != 3) t.Error("f2 should append to grown A to len 3");
+        v3 := asyncCR5OverlapArr.pop().await();
+        v2 := asyncCR5OverlapArr.pop().await();
+        v1 := asyncCR5OverlapArr.pop().await();
+        if (v1 != 1 || v2 != 2 || v3 != 3) t.Error("expected 1, 2, 3; got ", v1, v2, v3);
+    }
+
+    // 3. Overlapping async pins: older completes with growth, newer is cancelled (no UAF/double-free)
+    {
+        asyncCR5OverlapArr = []Future<int>{asyncAdd(10, 0)};
+        f1 := asyncCR5OverlapWorker1(20);
+        f2 := asyncCR5OverlapWorker2(30);
+        cx := zero(Context);
+        _ = f1.poll(&cx);
+        _ = f2.poll(&cx);
+        if (f1.await() != 2) t.Error("f1 should restore grown A");
+        _ = f2; // cancelled on scope exit
+        v2 := asyncCR5OverlapArr.pop().await();
+        v1 := asyncCR5OverlapArr.pop().await();
+        if (v1 != 10 || v2 != 20) t.Error("expected 10, 20; got ", v1, v2);
+    }
+
+    // 4. Move-only += with awaiting RHS used as base of awaiting index preserves asyncPlusEqPin across temp clone
+    if (asyncR48PlusEqAsIndexBase().await() != 2) t.Error("asyncR48PlusEqAsIndexBase");
+}
+
+async func asyncR48ReplaceAndYieldElem() Optional<Future<int> > {
+    asyncCR5GlobalSlice = []Optional<Future<int> >{};
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    return Optional<Future<int> >.value(asyncAdd(2, 0));
+}
+
+async func asyncR48YieldIdx() int {
+    return AsyncTestYieldInt{yields: 1, val: 0}.await();
+}
+
+async func asyncR48PlusEqAsIndexBase() int {
+    asyncCR5GlobalSlice = []Optional<Future<int> >{Optional<Future<int> >.value(asyncAdd(1, 0))};
+    _ = (asyncCR5GlobalSlice += asyncR48ReplaceAndYieldElem().await())[asyncR48YieldIdx().await()] == null;
+    return len(asyncCR5GlobalSlice);
+}
+
+struct AsyncCR6Row {
+    items []Future<int>;
+}
+
+asyncCR6Rows: []AsyncCR6Row;
+asyncCR6Saved: AsyncCR6Row;
+
+async func asyncCR6TakeRow() Future<int> {
+    asyncCR6Saved = asyncCR6Rows.remove(0);
+    _ = AsyncTestYieldInt{yields: 1, val: 0}.await();
+    return asyncAdd(99, 0);
+}
+
+async func asyncCR6AppendMovedRow() {
+    asyncCR6Rows[0].items += asyncCR6TakeRow().await();
+}
+
+func asyncCR6TakeRowSync() Future<int> {
+    asyncCR6Saved = asyncCR6Rows.remove(0);
+    return asyncAdd(88, 0);
+}
+
+@test func TestAsyncCR6PlusEqMovedOwnerPanic(t *testing.T) {
+    // 1. Async path: RHS moves enclosing element out via rows.remove(0); must panic
+    //    rather than creating a double-owner or dropping row 1's futures.
+    {
+        asyncCR6Rows = []AsyncCR6Row{
+            AsyncCR6Row{items: []Future<int>{asyncAdd(11, 0)}},
+            AsyncCR6Row{items: []Future<int>{asyncAdd(22, 0)}},
+        };
+        asyncCR6Saved = zero(AsyncCR6Row);
+        if (!mustPanic(func() { asyncCR6AppendMovedRow().await(); })) {
+            t.Error("expected panic when async += target was moved by rows.remove(0)");
+        }
+        if (len(asyncCR6Saved.items) != 1) t.Error("saved row should still own array A");
+        if (len(asyncCR6Rows) != 1 || len(asyncCR6Rows[0].items) != 1) t.Error("shifted row 1 should still own array B");
+        va := asyncCR6Saved.items.pop().await();
+        vb := asyncCR6Rows[0].items.pop().await();
+        if (va != 11 || vb != 22) t.Error("expected 11 and 22; got ", va, vb);
+        asyncCR6Rows = []AsyncCR6Row{};
+        asyncCR6Saved = zero(AsyncCR6Row);
+    }
+
+    // 2. Sync path: same rule when synchronous RHS calls rows.remove(0).
+    {
+        asyncCR6Rows = []AsyncCR6Row{
+            AsyncCR6Row{items: []Future<int>{asyncAdd(33, 0)}},
+            AsyncCR6Row{items: []Future<int>{asyncAdd(44, 0)}},
+        };
+        asyncCR6Saved = zero(AsyncCR6Row);
+        if (!mustPanic(func() { asyncCR6Rows[0].items += asyncCR6TakeRowSync(); })) {
+            t.Error("expected panic when sync += target was moved by rows.remove(0)");
+        }
+        if (len(asyncCR6Saved.items) != 1) t.Error("sync saved row should still own array A");
+        if (len(asyncCR6Rows) != 1 || len(asyncCR6Rows[0].items) != 1) t.Error("sync shifted row 1 should still own array B");
+        va := asyncCR6Saved.items.pop().await();
+        vb := asyncCR6Rows[0].items.pop().await();
+        if (va != 33 || vb != 44) t.Error("expected 33 and 44; got ", va, vb);
+        asyncCR6Rows = []AsyncCR6Row{};
+        asyncCR6Saved = zero(AsyncCR6Row);
+    }
+}
+
+func asyncMakeCounter() func(int) int {
+    n := 0;
+    return func(step int) int {
+        n += step;
+        return n;
+    };
+}
+
+async func asyncCounterStep() int {
+    return AsyncTestYieldInt{yields: 1, val: 1}.await();
+}
+
+async func asyncRunOwnedCounter() int {
+    next := asyncMakeCounter();
+    a := next(asyncCounterStep().await());
+    b := next(asyncCounterStep().await());
+    return a * 10 + b;
+}
+
+@test func TestAsyncHoistedOwnedClosureCallee(t *testing.T) {
+    res := asyncRunOwnedCounter().await();
+    if (res != 12) t.Error("expected 1 then 2 (12) from hoisted owned counter closure, got ", res);
+}
+
+asyncDeferRan := 0;
+
+async func asyncDeferSideEffect(v int) int {
+    x := AsyncTestYieldInt{yields: 1, val: v}.await();
+    asyncDeferRan += x;
+    return x;
+}
+
+func runSyncDeferAwait() {
+    f := asyncDeferSideEffect(7);
+    defer f.await();
+}
+
+func runSyncDeferPoll() {
+    f := asyncDeferSideEffect(5);
+    cx: Context;
+    defer f.poll(&cx);
+}
+
+@test func TestSyncDeferAwaitAndPoll(t *testing.T) {
+    asyncDeferRan = 0;
+    runSyncDeferAwait();
+    if (asyncDeferRan != 7) t.Error("expected defer f.await() to run, got ", asyncDeferRan);
+    runSyncDeferPoll();
+}
+
+struct AsyncBudgetLeaf {
+    limit int;
+    val int;
+}
+
+func (l *AsyncBudgetLeaf) poll(cx *Context) Poll<int> {
+    if (l.limit > 0 && cx.ioCalls >= l.limit) {
+        cx.Waker().wake();
+        return Poll<int>.pending;
+    }
+    cx.ioCalls++;
+    return Poll<int>.ready(l.val);
+}
+
+async func asyncBudgetLoop(n int, limit int) int {
+    sum := 0;
+    for (i := 0; i < n; i++) {
+        sum += (AsyncBudgetLeaf{limit: limit, val: 1}).await();
+    }
+    return sum;
+}
+
+@test func TestContextIoCallsBudget(t *testing.T) {
+    // Manual poll: stops after limit=3 immediately-ready leaf awaits.
+    wakes := 0;
+    f := asyncBudgetLoop(10, 3);
+    cx := Context{waker: Waker{data: (&wakes) -> (*void), wakeFn: asyncWakeBump}};
+    if (cx.IoCalls() != 0) t.Error("expected initial IoCalls 0, got ", cx.IoCalls());
+    p1 := f.poll(&cx);
+    if (!p1.isPending()) t.Error("expected pending after exhausting budget");
+    if (cx.IoCalls() != 3) t.Error("expected IoCalls == 3, got ", cx.IoCalls());
+    if (wakes != 1) t.Error("expected 1 wake on budget yield, got ", wakes);
+
+    // Resetting cx.ioCalls allows the next chunk of 3 calls to make progress.
+    polls := 1;
+    got := 0;
+    done := false;
+    for (!done) {
+        cx.ioCalls = 0;
+        polls++;
+        match (f.poll(&cx)) {
+            Poll<int>.ready(v) => { got = v; done = true; }
+            Poll<int>.pending => {}
+        }
+        if (polls > 20) t.Fatal("budget loop did not terminate");
+    }
+    if (got != 10) t.Error("expected sum 10, got ", got);
+    if (polls != 4) t.Error("expected 4 total polls for 10 calls at budget 3, got ", polls);
+
+    // Limit 0 (unlimited) completes all 10 calls in a single poll.
+    fUnlim := asyncBudgetLoop(10, 0);
+    cxUnlim := zero(Context);
+    pUnlim := fUnlim.poll(&cxUnlim);
+    if (!pUnlim.isReady()) t.Error("expected unlimited budget to complete in 1 poll");
+    if (cxUnlim.IoCalls() != 10) t.Error("expected IoCalls == 10, got ", cxUnlim.IoCalls());
+
+    // Sync .await() resets cx.ioCalls between polls (via fallback loop or runtime.BlockOn).
+    syncSum := asyncBudgetLoop(10, 3).await();
+    if (syncSum != 10) t.Error("expected sync await sum 10, got ", syncSum);
+}

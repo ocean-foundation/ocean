@@ -16,7 +16,7 @@ struct OcType {
 typedef struct { const OcType *t; void *data; } OcAny;
 typedef struct OcArr { int64_t len, cap; char *data; } OcArr;
 enum { K_INT = 1, K_FLOAT, K_BOOL, K_STRING, K_PTR, K_DYN, K_ARRAY, K_BUFFER, K_MAP, K_STRUCT, K_ENUM, K_IFACE, K_FUNC, K_BUFLIST };
-enum { F_SIGNED = 1, F_NAMED = 16, F_UNION = 32, F_CFUNC = 64, F_BFLOAT = 128, F_ABI = 256 };
+enum { F_SIGNED = 1, F_NAMED = 16, F_UNION = 32, F_CFUNC = 64, F_BFLOAT = 128, F_ABI = 256, F_CONST_BYTES = 512 };
 /* slot kinds: 1 i32, 2 i64, 3 double, 4 float, 5 pointer, 6 i8, 7 i16, 8 u8, 9 u16, 10 u32, 11 struct (by address), 0 void */
 static ffi_type *slot_type(int64_t k) {
     switch (k) {
@@ -33,9 +33,7 @@ static ffi_type *slot_type(int64_t k) {
     }
     return &ffi_type_void;
 }
-extern void *oc_str_cdata(OcArr *a);
-extern OcArr *oc_str_c(const char *s);
-extern void oc_panic(OcArr *msg, int64_t site);
+extern void oc_panic_c(const char *why);
 static void *ffi_calloc(size_t count, size_t sz) {
     size_t tot;
     if (__builtin_mul_overflow(count, sz, &tot)) __builtin_trap();
@@ -66,7 +64,7 @@ static void pool_free(Pool *p) {
 }
 static _Noreturn void bad_struct(Pool *p, const char *why) {
     pool_free(p);
-    oc_panic(oc_str_c(why), 0);
+    oc_panic_c(why);
     __builtin_trap();
 }
 static ffi_type *member_type(const OcType *t, Pool *pool, int depth);
@@ -174,6 +172,8 @@ static void promote(const OcAny *a, int64_t *kind, uint64_t *value, Pool *pool) 
     const OcType *t = a->t;
     *kind = 2; *value = 0;
     if (!t) { *kind = 5; return; }
+    if (t->kind == K_BUFFER && (t->flags & F_CONST_BYTES))
+        bad_struct(pool, "buffer<const i8> requires a const parameter and cannot be a C variadic argument");
     if (t->kind == K_BUFFER && t->bits <= 0) {
         *kind = 5;
         store_slot(5, (uint64_t)(uintptr_t)a->data, value);
@@ -208,11 +208,8 @@ static void promote(const OcAny *a, int64_t *kind, uint64_t *value, Pool *pool) 
         double d = t->bits == 32 ? *(const float *)a->data : *(const double *)a->data;
         memcpy(value, &d, 8); *kind = 3; return;
     }
-    if (t->kind == K_STRING) {
-        *kind = 5;
-        store_slot(5, (uint64_t)(uintptr_t)oc_str_cdata(*(OcArr *const *)a->data), value);
-        return;
-    }
+    if (t->kind == K_STRING)
+        bad_struct(pool, "a string cannot be a C variadic argument; pass explicitly prepared bytes instead");
     /* what the checker accepts statically (§11.6): an Ocean closure, array,
      * map, enum or interface has no C form, and its box is not C data */
     if (t->kind != K_PTR && t->kind != K_BUFFER)

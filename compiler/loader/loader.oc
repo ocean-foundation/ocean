@@ -41,7 +41,18 @@ struct Build {
     packageName string;
     fatal bool;
     allExcluded bool;
+    runtimeOverride string;
+    resolvingRuntime bool;
 }
+
+// CLI --runtime=<path> override (takes precedence over root ocean.mod runtime directive).
+runtimeOverride: string;
+
+// SetRuntimeOverride configures the process-wide --runtime override path.
+func SetRuntimeOverride(path string) { runtimeOverride = path; }
+
+// RuntimeOverride returns the process-wide --runtime override path.
+func RuntimeOverride() string { return runtimeOverride; }
 
 // Linker-flag string injections: -ldflags "-X importpath.name=value".
 struct Injection { path string; name string; value string; }
@@ -129,7 +140,7 @@ func injectStrings(b *Build, p *ast.Package, src *ast.Source, d *ast.Node) {
     }
 }
 
-func NewBuild(diags *diag.List) *Build { b := new(Build); b.diags = diags; return b; }
+func NewBuild(diags *diag.List) *Build { b := new(Build); b.diags = diags; b.runtimeOverride = runtimeOverride; return b; }
 
 func isDriveAbs(path string) bool {
     return len(path) >= 3 && ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) && path[1] == ':' && (path[2] == '/' || path[2] == '\\');
@@ -246,6 +257,8 @@ func checkedImportDirectory(b *Build, from string, path string, resolved string,
 }
 
 func pathPrefix(path string, base string) bool {
+    if (base == "") return false;
+    if (strings.HasSuffix(base, "/")) return strings.HasPrefix(path, base);
     return strings.HasPrefix(path, base) && (len(path) == len(base) || path[len(base)] == '/');
 }
 
@@ -307,6 +320,12 @@ func (b *Build) FindModule(location string) *ast.Module {
                     continue;
                 }
                 if (block == 0 && part[0] == "ocean") continue;
+                if (block == 0 && part[0] == "runtime") {
+                    if (n != 2 || mod.runtimePath != "" || part[1] == "runtime" || (!IsLocalReplace(part[1]) && !ValidModulePath(part[1]))) {
+                        errorAt(b, manifest, ln + 1, "invalid runtime directive");
+                    } else mod.runtimePath = part[1];
+                    continue;
+                }
                 if (block == 3 || (block == 0 && part[0] == "link")) {
                     first := block == 3 ? 0 : 1;
                     if (block != 3 && n == 2 && part[1] == "(") { block = 3; blockLine = ln + 1; continue; }
@@ -364,14 +383,23 @@ func linkInput(root string, w string) (string, string) {
     if (w == "" || w[0] == '-') return "", "linker options are not allowed; give a library name or a file in the module";
     if (strings.IndexByte(w, '/') >= 0 || linkFileName(w)) {
         if (w[0] == '/' || isDriveAbs(w) || strings.IndexByte(w, '\\') >= 0) return "", "files must be relative to the module root";
-        for (_, seg := range strings.Split(w, "/")) { if (seg == "..") return "", "files must be inside the module"; }
+        for (_, seg := range strings.Split(w, "/")) {
+            if (seg == "..") return "", "files must be inside the module";
+            if (gitPathComponent(seg)) return "", "files inside .git are not allowed";
+        }
         if (!linkFileName(filepath.Base(w))) return "", "files must end in .o, .obj, .a, .lib, .so, .dylib, .bc or .ll";
-        abs := root + "/" + w;
-        path, ok := util.Realpath(abs);
+        abs := strings.HasSuffix(root, "/") ? root + w : root + "/" + w;
+        path, ok := util.PhysicalPath(abs);
         if (!ok || !util.IsRegular(path)) return "", "no such file in the module";
-        rootReal, rok := util.Realpath(root);
-        if (rok && !pathPrefix(path, rootReal)) return "", "files must be inside the module";
-        return rok ? rootReal + "/" + w : abs, "";
+        rootReal, rok := util.PhysicalPath(root);
+        if (!rok || !pathPrefix(path, rootReal)) return "", "files must be inside the module";
+        prefix := strings.HasSuffix(rootReal, "/") ? rootReal : rootReal + "/";
+        if (strings.HasPrefix(path, prefix)) {
+            for (_, seg := range strings.Split(path[len(prefix):], "/")) {
+                if (gitPathComponent(seg)) return "", "files inside .git are not allowed";
+            }
+        }
+        return strings.HasSuffix(rootReal, "/") ? rootReal + w : rootReal + "/" + w, "";
     }
     for (i := 0; i < len(w); i++) {
         c := w[i];
@@ -505,11 +533,43 @@ func resolveImport(b *Build, from *ast.Package, path string) *ast.Package {
     }
     location := resolveImportLocation(b, from, path);
     if (location == "") return zero(*ast.Package);
-    return loadDirectory(b, location);
+    p := loadDirectory(b, location);
+    if (path == "runtime" && (p -> int) != 0 && (hasExplicitRuntimeConfig(b) || p.std)) p.isRuntime = true;
+    return p;
+}
+
+func resolveRuntimeTarget(b *Build, from *ast.Package, target string, baseDir string) string {
+    if (b.resolvingRuntime) {
+        error(b, from.dir, "cyclic runtime package resolution");
+        return "";
+    }
+    b.resolvingRuntime = true;
+    res := "";
+    if (IsLocalReplace(target)) {
+        p := ResolveLocalReplace(baseDir, target);
+        r, ok := util.Realpath(p);
+        if (!ok || !util.IsDir(r)) error(b, from.dir, "runtime package directory does not exist: " + target);
+        else res = r;
+    } else {
+        rtFrom := new(ast.Package);
+        rtFrom.dir = baseDir;
+        rtFrom.module = b.rootMod;
+        res = resolveImportLocation(b, rtFrom, target);
+    }
+    b.resolvingRuntime = false;
+    return res;
 }
 
 func resolveImportLocation(b *Build, from *ast.Package, path string) string {
     if (!ValidModulePath(path)) { error(b, from.dir, "invalid import path: " + path); return ""; }
+    if (path == "runtime" && !from.harness) {
+        if (b.runtimeOverride != "") {
+            return resolveRuntimeTarget(b, from, b.runtimeOverride, util.Getcwd());
+        }
+        if (!NilModule(b.rootMod) && b.rootMod.runtimePath != "") {
+            return resolveRuntimeTarget(b, from, b.rootMod.runtimePath, b.rootMod.root);
+        }
+    }
     if (from.harness) {
         std := b.StandardSource();
         if (std == "") { error(b, from.dir, "cannot locate compiler executable for standard library lookup"); return ""; }
@@ -616,10 +676,22 @@ func verifyBuildModule(b *Build, modPath string, version string, cacheDir string
 
 func IsTestFile(name string) bool { return strings.HasSuffix(name, "_test.oc"); }
 
+func isPackageStart(c int) bool {
+    return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_';
+}
+
+func isPackageContinue(c int) bool {
+    return isPackageStart(c) || c >= '0' && c <= '9';
+}
+
 func validPackageName(s string) bool {
     if (s == "") return false;
-    if (!(unicode.IsLetter(s[0]) || s[0] == '_')) return false;
-    for (i := 0; i < len(s); i++) { if (!(unicode.IsLetter(s[i]) || unicode.IsDigit(s[i]) || s[i] == '_')) return false; }
+    c := s[0];
+    if (!isPackageStart(c)) return false;
+    for (i := 1; i < len(s); i++) {
+        c = s[i];
+        if (!isPackageContinue(c)) return false;
+    }
     return true;
 }
 
@@ -741,7 +813,10 @@ func loadDirectory(b *Build, location string) *ast.Package {
     std := b.StandardSource();
     if (std != "") {
         stdReal, ok := util.Realpath(std);
-        if (ok && len(location) > len(stdReal) + 1 && pathPrefix(location, stdReal)) { p.std = true; p.path = location[len(stdReal) + 1:]; }
+        if (ok && pathPrefix(location, stdReal)) {
+            skip := (strings.HasSuffix(stdReal, "/") || strings.HasSuffix(stdReal, "\\")) ? len(stdReal) : len(stdReal) + 1;
+            if (len(location) > skip) { p.std = true; p.path = location[skip:]; }
+        }
     }
     if (p.path == "") {
         if (!NilModule(p.module) && p.module.path != "") {
@@ -903,8 +978,100 @@ func (b *Build) LoadPackage(location string) bool {
     b.root = loadDirectory(b, path);
     if (b.errors > 0 && !b.recover) return false;
     if (b.root.name == "") return false;
+    ensureRuntimeLoaded(b);
+    if (b.errors > 0 && !b.recover) return false;
     finish(b);
     return b.errors == 0;
+}
+
+func hasRootRuntimeReplace(b *Build) bool {
+    if (NilModule(b.rootMod)) return false;
+    _, ok := b.rootMod.replaces["runtime"];
+    return ok;
+}
+
+func nodeHasAwaitCall(n *ast.Node) bool {
+    if (ast.Nil(n)) return false;
+    if (n.kind == ast.NK.Call && !ast.Nil(n.a) && n.a.kind == ast.NK.Member && n.a.name == "await" && len(n.list) == 0) return true;
+    if (nodeHasAwaitCall(n.a) || nodeHasAwaitCall(n.b) || nodeHasAwaitCall(n.c) || nodeHasAwaitCall(n.d)) return true;
+    for (_, x := range n.list) { if (nodeHasAwaitCall(x)) return true; }
+    for (_, x := range n.list2) { if (nodeHasAwaitCall(x)) return true; }
+    for (_, x := range n.list3) { if (nodeHasAwaitCall(x)) return true; }
+    return false;
+}
+
+func pkgHasAwaitCall(p *ast.Package) bool {
+    for (_, src := range p.files) {
+        if (!ast.Nil(src.file) && nodeHasAwaitCall(src.file)) return true;
+    }
+    return false;
+}
+
+func hasExplicitRuntimeConfig(b *Build) bool {
+    return b.runtimeOverride != "" || (!NilModule(b.rootMod) && (b.rootMod.runtimePath != "" || hasRootRuntimeReplace(b)));
+}
+
+func collectTransitiveImports(p *ast.Package, seen *map[int]bool) {
+    if ((p -> int) == 0) return;
+    if (v, ok := (*seen)[p.id]; ok && v) return;
+    (*seen)[p.id] = true;
+    for (_, imp := range p.imports) collectTransitiveImports(imp, seen);
+}
+
+func ensureRuntimeLoaded(b *Build) {
+    rt := zero(*ast.Package);
+    for (_, p := range b.order) {
+        if (p.std && p.path == "runtime") p.isRuntime = true;
+        if (p.isRuntime) { rt = p; break; }
+    }
+    if ((rt -> int) == 0) {
+        explicit := hasExplicitRuntimeConfig(b);
+        if (!explicit) {
+            anyAwait := false;
+            for (_, p := range b.order) {
+                if (!p.harness && pkgHasAwaitCall(p)) { anyAwait = true; break; }
+            }
+            if (!anyAwait) return;
+            std := b.StandardSource();
+            if (std == "") return;
+            cand := joinRootSubpath(std, "runtime");
+            resolved, ok := util.Realpath(cand);
+            if (!ok || !util.IsDir(resolved)) return;
+            rt = loadDirectory(b, resolved);
+            if ((rt -> int) == 0) return;
+            rt.isRuntime = true;
+        } else {
+            from := b.root;
+            if (from.harness) {
+                from = new(ast.Package);
+                from.dir = !NilModule(b.rootMod) ? b.rootMod.root : b.testDirectory;
+                from.module = b.rootMod;
+            }
+            rt = resolveImport(b, from, "runtime");
+            if ((rt -> int) == 0) return;
+            rt.isRuntime = true;
+        }
+    }
+    rtIdx := -1;
+    for (i, p := range b.order) { if (p == rt) { rtIdx = i; break; } }
+    if (rtIdx <= 0) return;
+    // Ensure `rt` (and its transitive dependencies) initialize before any package
+    // whose globals/init() call BlockOn via `.await()` (and before `b.root`).
+    // Init-time await cycles in `rt`'s own dependencies are checked semantically in check.
+    rtDeps: map[int]bool;
+    collectTransitiveImports(rt, &rtDeps);
+    inRt := make([]*ast.Package);
+    other := make([]*ast.Package);
+    for (i := 0; i <= rtIdx; i++) {
+        p := b.order[i];
+        if (isDep, ok := rtDeps[p.id]; ok && isDep) inRt.append(p);
+        else other.append(p);
+    }
+    reordered := make([]*ast.Package);
+    for (_, p := range inRt) reordered.append(p);
+    for (_, p := range other) reordered.append(p);
+    for (i := rtIdx + 1; i < len(b.order); i++) reordered.append(b.order[i]);
+    b.order = reordered;
 }
 
 func setSumRoot(b *Build, path string) {
@@ -1086,6 +1253,8 @@ func (b *Build) LoadTestPackageFrom(location string, harnessDirectory string, pr
     b.root = loadDirectory(b, harnessDirectory);
     b.overlays.pop();
     if (b.errors > 0 && !b.recover) return false;
+    ensureRuntimeLoaded(b);
+    if (b.errors > 0 && !b.recover) return false;
     finish(b);
     return b.errors == 0;
 }
@@ -1099,7 +1268,8 @@ func useTestProjectSum(b *Build, projectDir string) bool {
         path, ok := util.Realpath(cacheDir);
         if (ok && targetRoot != path && pathPrefix(targetRoot, path)) {
             cache = path;
-            spec = targetRoot[len(cache) + 1:];
+            skip := (strings.HasSuffix(cache, "/") || strings.HasSuffix(cache, "\\")) ? len(cache) : len(cache) + 1;
+            spec = targetRoot[skip:];
         }
     }
     at := strings.LastIndexByte(spec, '@');
@@ -1174,6 +1344,7 @@ func (b *Build) PackageTestLocation(location string) string {
 }
 
 func (b *Build) SetRootModule(m *ast.Module) { b.rootMod = m; }
+func (b *Build) SetRuntimeOverride(path string) { b.runtimeOverride = path; }
 func (b *Build) RootModule() *ast.Module { return b.rootMod; }
 func (b *Build) AddOverlay(path string, text string) { o := new(Overlay); o.path = path; o.text = text; b.overlays.append(o); }
 func (b *Build) SetRecover(r bool) { b.recover = r; }

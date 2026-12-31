@@ -164,9 +164,7 @@ source character) or the escape's value. `''` and an unterminated literal are er
   newlines; no escapes and no UTF-8 validation.
 
 The literal's value is the sequence of decoded bytes. **No terminating NUL is
-added**; write `"\0"` explicitly when a C API needs one without using the
-isolated NUL-terminated copy provided for `string.data` passed directly to an
-`extern` call (§11.6). Both forms have type `string`.
+added**. Write `"\0"` explicitly when a C API needs one (§11.6). Both forms have type `string`.
 
 ### 2.9 Escape sequences (strings and character literals)
 
@@ -190,7 +188,8 @@ isolated NUL-terminated copy provided for `string.data` passed directly to an
 After the tokens `asm IDENT` or `asm IDENT / IDENT`, a `{` begins a raw assembly
 body that extends to the matching `}`. Inside the body the Ocean lexer does not
 run; brace matching ignores braces inside `"`/`'` quotes, `//` and `/* */`
-comments, and (except when the architecture is `aarch64`) `#` line comments.
+comments, `#` line comments (except when the architecture is `aarch64` or
+`armv7a`), and `@` line comments when the architecture is `armv7a`.
 See §10.13.
 
 ---
@@ -877,8 +876,8 @@ declaration does not acquire these rules.
 ```
 TargetSelectors = TargetSelector { ',' TargetSelector } [ ',' ] .
 TargetSelector  = [ '!' ] ( Arch [ '/' Platform ] | Platform | 'native' ) .
-Arch            = 'x86_64' | 'aarch64' | 'riscv64' | 'wasm' .
-Platform        = 'linux' | 'macos' | 'windows' | 'js' .
+Arch            = 'x86_64' | 'aarch64' | 'armv7a' | 'riscv64' | 'wasm' .
+Platform        = 'linux' | 'macos' | 'windows' | 'none' | 'vexv5' | 'js' .
 ```
 
 ```ocean
@@ -1087,7 +1086,8 @@ mask := 0xff->varuint(12);
   `sizeof(varuint(256))` is 32.
 - **Arithmetic** wraps at the type's width: a `varint(4)` holding 7 becomes −8
   after `++`, and a `varuint(4)` holding 15 becomes 0. `varuint` division,
-  remainder, comparison, and `>>` are unsigned. Result types are given in §9.2.
+  remainder, and `>>` are unsigned, as are comparisons between two unsigned
+  integer operands. For mixed-signedness comparisons and result types, see §9.2.
 - **Conversions.** Widening sign-extends `varint` and zero-extends `varuint`.
   Narrowing requires `->` and truncates to the low `n` bits
   (`300->varint(8)` is 44). Signed to unsigned always requires a cast.
@@ -1139,21 +1139,19 @@ w := b -> complex128;            // part by part; also from a real number
 
 ### 6.3 Strings
 
-`string` is an immutable sequence of bytes. It is a heap-backed dynamic array
-of `i8` (§6.6) whose capacity always equals its length.
+`string` is an immutable sequence of bytes. A string value occupies 16 bytes
+with 8-byte alignment, including on wasm32. It stores up to 15 bytes inline.
+Longer strings refer to separately stored bytes. The compiler may borrow
+storage when it can prove that the bytes remain valid and unchanged throughout
+the string's lifetime. The capacity always equals the length.
 
 - `len(s)`, `s.length`, `s.capacity`, `s.size` all give the byte count.
 - `s[i]` reads the byte at `i` as an `i8` (signed), with bounds checking.
 - Strings cannot be mutated: element assignment, `&s[i]`, `s.data = …`,
   `&s.data`, `append`, `prepend`, `add`, `remove`, `pop`, and compound
-  assignments other than `=` and `+=` are errors. `s.data` has raw type
-  `buffer<i8>`, or `buffer<const i8>` when the string is immutable storage or
-  reached through a read-only path (`*const T`, `buffer<const T>`,
-  value-parameter field, enum payload; §6.4, §6.7, §6.10, §6.16), except that
-  `.data` passed directly as an `extern` argument is `buffer<i8>` (an isolated
-  copy, §11.6). Writing through `s.data` into the string's own storage is
-  undefined behavior (§13.4); a C callee may write into the isolated copy it
-  receives when `.data` is passed directly as an `extern` argument (§11.6).
+  assignments other than `=` and `+=` are errors. `s.data` always has type
+  `buffer<const i8>`. It borrows exactly `len(s)` bytes, even when `s` is
+  writable. Writing through this view is undefined behavior (§13.4).
 - Reassignment and `+=` produce a new independent string.
 - The built-in value method `String() string` returns the receiver unchanged,
   including embedded NULs. It participates in ordinary method lookup,
@@ -1222,9 +1220,7 @@ other paths may still change it, and reads see the current value.
   `pp.x` is read-only, and given `pp *const *S` it is not (only `*pp` is).
   Likewise, `.data` of an array, dynamic array, or string accessed through a
   `*const T` or `buffer<const T>` (such as `p.data`, `p.arr.data`, `p.xs.data`,
-  or `b[i].arr.data`) has read-only type `buffer<const E>` (except that a
-  string's `.data` passed directly as an argument of an `extern` call is
-  `buffer<i8>`, since the call receives an isolated copy, §11.6).
+  or `b[i].arr.data`) has read-only type `buffer<const E>` (§11.6).
   An addressable sized buffer accessed through a `*const T` or `buffer<const T>`
   (such as `p.buf` for `p: *const Holder`; non-addressable map entries such as
   `p.m["k"]` cannot decay or form address casts per §6.8/§7.5 and follow §6.8's
@@ -1244,9 +1240,10 @@ other paths may still change it, and reads see the current value.
   §7.5), and cannot be passed directly to any Ocean or C parameter of
   sized `buffer<U, N>` type or as a C variadic argument (§11.6), since either
   passes a mutable pointer to the caller's storage (§6.8); copy it to a mutable
-  local first (or pass `b -> buffer<const U>` to a C variadic; `&b` is allowed
+  local first. For C variadics, `b -> buffer<const U>` also works when `U`
+  differs from `i8`. For `i8`, use the mutable copy. The address `&b` is allowed
   only for `const` and `*const` storage, not value-parameter or enum-payload
-  fields, §11.6).
+  fields (§11.6).
 - `*T` converts implicitly to `*const T`, `buffer<T>` (or an addressable sized
   buffer, including a fixed buffer in an addressable struct's value-parameter
   field or enum payload, §6.7, §6.10, an aliasing `p->buffer<T, N>` cast view,
@@ -1272,8 +1269,8 @@ other paths may still change it, and reads see the current value.
   `extern const` variables see §6.16 and §11.6).
 - The address of immutable storage (§6.16) is read-only: `&Limit` is a
   `*const T`, and `Limit.data` of a const array, dynamic array, or string is a
-  `buffer<const T>` (except that a string's `.data` passed directly as an
-  `extern` argument is `buffer<i8>`, §11.6).
+  `buffer<const T>`. A string’s `.data` remains `buffer<const i8>` when passed
+  directly to an `extern` parameter and borrows the bytes without copying (§11.6).
 
 ### 6.5 Fixed arrays: `[N]T`, `[n]T`, `array<T>`
 
@@ -1303,7 +1300,7 @@ an immutable `int` header holding the **payload size in bytes**.
   expressions see §3.4.
   Static type layout sizes must not overflow signed pointer width (`isize::MAX`:
   `INT64_MAX` / `2^63 - 1` on 64-bit targets, `INT32_MAX` / `2^31 - 1` (2 GiB)
-  on 32-bit/`wasm32`); larger static types are compile errors.
+  on 32-bit targets such as `armv7a` and `wasm32`); larger static types are compile errors.
 - Empty structs occupy one byte (or their explicit record `@align(n)` when
   over-aligned, §6.7.4) so array lengths remain recoverable and elements remain
   aligned.
@@ -1431,7 +1428,7 @@ FieldName   = identifier | '_' .
   array/dynamic-array/fixed-buffer elements, `.data = ...`, mutation methods,
   `delete`, `free`, or pointer-receiver methods) may be modified; `.data` of an
   array, dynamic array, or string held in such a field has read-only type
-  `buffer<const T>` (with §11.6's extern-string copy exception); and when a
+  `buffer<const T>`; and when a
   fixed `buffer<T, N>` expression in such a field is itself addressable (not an
   rvalue, map entry such as `c.m["k"]`, or unaddressable packed field), it
   obeys §6.16's read-only sized-buffer rules (converting implicitly only to
@@ -2047,7 +2044,7 @@ Field      = identifier { ',' identifier } Type .
   (`&r.f`, `&r.f.nested`, `&r.buf[0]`) is a compile-time error (§9.9): neither
   the field nor any part held inline by value (nested fields,
   array/dynamic-array/fixed-buffer elements, `.data` which yields
-  `buffer<const T>`, with §11.6's extern-string copy exception, §6.3) may be
+  `buffer<const T>`, §6.3) may be
   modified; when a fixed `buffer<T, N>` expression in
   such a field is itself addressable (for example `r.buf` on a local
   `r := e.V()`, as opposed to an inline rvalue `e.V().buf`, a map entry
@@ -2558,10 +2555,8 @@ Value-receiver methods and reading are allowed.
 
 Pointers to immutable storage are read-only (§6.4): its address (`&Limit`,
 `&s.arr[1]`, `&extern.name` of a const extern variable) is a `*const T`, and
-`xs.data` of a const array, string, or dynamic array is a `buffer<const T>`,
-except that a const string's `.data` passed directly as an argument of an
-extern call is a `buffer<i8>`, since the call receives an isolated copy
-(§11.6). A const sized buffer converts implicitly only to `buffer<const T>`, and cannot
+`xs.data` of a const array, string, or dynamic array is a `buffer<const T>`.
+A const sized buffer converts implicitly only to `buffer<const T>`, and cannot
 be cast directly with `->` to a mutable pointer, buffer view, or `extern func`
 type (unsized `buffer<U>`, fixed `buffer<U, N>`, runtime-sized `buffer<U, n>`,
 `*U`, `*void`, or `extern func(...) ...`; read-only casts such as
@@ -2575,8 +2570,8 @@ unchecked integer address round trips remain permitted under §7.5); nor may an
 addressable const sized buffer be passed to any Ocean or C parameter of sized
 `buffer<T, N>` type or as a C variadic argument (§11.6) (which borrows the
 caller's storage and may write through it, §6.8; copy it to a mutable local
-first, or pass a read-only pointer/buffer such as `b -> buffer<const T>` or
-`&b` to a C variadic—non-addressable `const` map entries such as `CM["k"]`
+first. For C variadics, use a mutable copy for `i8`. Other element types
+also allow `b -> buffer<const T>`. Non-addressable `const` map entries such as `CM["k"]`
 follow §6.8's call-scoped temporary copy rule).
 Const does not reach through pointers: given `s: const S` with a field
 `q *int`, `*s.q = 1` is allowed.
@@ -2880,15 +2875,19 @@ A constraint is a union of terms `T1 | T2 | ~T3`.
   a type parameter (§9.2), except that `+` and `+=` where either operand's
   static type is a fixed or dynamic array (including parameterized array
   types such as `[]T` or `[N]T`) or `string` always follow §9.3.3 without
-  falling through to runtime type-list dispatch. Comparisons have type `bool`. The static type
-  of any other operation is the §9.2 result when that result is identical for
-  every admitted pair of members (so
+  falling through to runtime type-list dispatch. Comparisons have type `bool`
+  (see §9.3 for boxed equality). Every admitted pair of members must support
+  an operation that dispatches on runtime types. For example,
+  `varuint(4) | varint(8)` plus `varuint(16)` is invalid because the
+  `varint(8)` and `varuint(16)` pair has mixed signedness (§9.2).
+  The static type of a non-comparison operation is the §9.2 result when that
+  result is identical for every admitted pair (so
   for `a varuint(4) | varuint(8)` and `b varuint(16)`, `a + b` is `varuint(16)`);
   when the pairs disagree, the result is a boxed type list of the distinct
   pair results, so every runtime value is one of its terms
-  (`varuint(4) | varint(8)` plus `varuint(16)` has type `varuint(16)|varint(17)`:
-  a `varuint(4)` operand gives a `varuint(16)`, a `varint(8)` operand a
-  `varint(17)`). When the distinct pair results are unbounded (for example from
+  (`varuint(4) | varuint(32)` plus `varuint(16)` has type `varuint(16)|varuint(32)`:
+  a `varuint(4)` operand gives a `varuint(16)`, a `varuint(32)` operand a
+  `varuint(32)`). When the distinct pair results are unbounded (for example from
   a `~T` or family term) or include a type that cannot appear as a type-list
   term (such as a runtime-sized array `[n]T` or a parameter-dependent dynamic
   array, §6.6), the result is `any`. When at least one operand is a
@@ -3563,7 +3562,8 @@ as a constant length.
 | `-` | pointers of identical type | `int` (§6.4) |
 | `+` | arrays / dynamic arrays | §9.3.3 |
 
-**Result type of numeric binary operators** (non-assigning):
+**Result type of numeric binary operators** (non-assigning, excluding
+shifts and comparisons):
 
 - With one floating operand, convert the integer operand to the floating
   type and use that result type. With two floating operands, use their
@@ -3576,33 +3576,39 @@ as a constant length.
 - Same signedness and width but distinct types (only a parameterized integer
   and the fixed type of that width): the fixed type (`varint(32) + i32` is
   `i32`, `varuint(8) + u8` is `u8`).
-- Mixed signedness: a signed result of the wider operand's width
-  (`i64 + u64` is `i64`, `i8 + u32` is `i32`, `i32 + u16` is `i32`). Only when
-  **both** operands are parameterized integers does the result grow to hold
-  both ranges, with `max(signed width, unsigned width + 1)` bits
-  (`varint(64) + varuint(64)` is `varint(65)`, `varint(64) + varuint(63)` is
-  `varint(64)`, `varint(100) + varuint(128)` is `varint(129)`); it is an error
-  if that exceeds 8,388,608 bits. The signed operand keeps its own type when it
-  already has the result width; otherwise the result is the fixed type of that
-  width when it is 8, 16, 32, or 64 bits, and `varint(w)` otherwise
-  (`i8 + varuint(12)` is `varint(12)`, `varint(4) + varuint(7)` is `i8`).
-- Results wrap at their width: `u16` 65535 + `u8` 1 is 0, and an `i64 + u64`
-  result reinterprets the unsigned operand's bits as signed.
-- These rules also apply to `==`/`!=` and ordering comparisons, which compare
-  in the result type: an `i64` holding −1 equals a `u64` holding
-  18446744073709551615, and is not less than it.
+- Integer operands of mixed signedness are invalid for `+`, `-`, `*`, `/`,
+  `%`, `&`, `|`, and `^`, after applying literal typing (§7.4).
+  For example, with `a: i8` and `b: u8`, `a + b` is invalid and
+  `a + (b -> i8)` has type `i8` (§7.5).
 - Defined numeric types: both operands must be the identical defined type; the
   result has that type.
+
+**Shifts** `<<` and `>>` on built-in integers permit any combination of
+widths and signedness. The result has the left operand's type, even if the
+count has a wider type. If either operand has a defined integer type, both
+operands must have that identical defined type.
+
+**Numeric comparison conversions.** For concrete numeric operands of
+`==`, `!=`, `<`, `<=`, `>`, and `>=`, use the numeric conversions above
+except when comparing built-in integers of mixed signedness. In that case,
+use a signed comparison at the larger operand width, sign-extending the
+signed operand or zero-extending the unsigned operand if it is narrower.
+An unsigned operand already at the comparison width is interpreted as
+signed at that width (§7.5). For example, comparing `i8` with `u32`
+sign-extends the `i8` and interprets the `u32` bits as `i32`. An `i64`
+holding −1 compares equal to a `u64` holding 18446744073709551615.
+Comparisons produce `bool`. Boxed equality follows §9.3.
 
 Semantics:
 
 - Integer `+ - *` (and `++`/`--`) **wrap** at their width (e.g.,
-  `i64(2^63 - 1)++` wraps to `INT64_MIN`). `/` truncates toward zero; `%` has
+  `i64(2^63 - 1)++` wraps to `INT64_MIN`, and adding a `u16` holding 65535
+  to a `u8` holding 1 gives a `u16` holding 0). `/` truncates toward zero; `%` has
   the sign of the dividend; unsigned types use unsigned division/remainder.
 - Integer division or remainder by `0` raises a **recoverable panic** (§13.4).
   Signed `INT_MIN / -1` wraps to `INT_MIN`, and `INT_MIN % -1` yields `0`.
 - Shifts (`<<`, `>>`) by a **negative** count raise a **recoverable panic**
-  (§13.4); shifts by a count `≥` the operand width yield `0`.
+  (§13.4); shifts by a count `≥` the left operand's width yield `0`.
 - `>>` is arithmetic for signed types and logical for unsigned types.
 - Float operations follow IEEE-754 (`%`, bit operators, and `~` are not
   defined on floats).
@@ -3617,7 +3623,7 @@ Subject to the collection and pointer rules below, it is valid exactly when
 result is stored in `x`. So `x: i32` accepts `x += y` for `y: i16` (`i32 + i16`
 is `i32`), and `x: u16` accepts `x += y` for `y: u8`, but `x: u8` rejects
 `x += y` for `y: u16` (`u8 + u16` is `u16`), as does `x: varint(64)` with
-`y: varuint(64)` (the result is `varint(65)`) and `x: f32` with `y: float`.
+`y: varuint(64)` (mixed signedness) and `x: f32` with `y: float`.
 String, array, and pointer compound assignments follow §6.3, §9.3.3, and §6.4.
 
 **Increment/decrement** `x++`, `x--`, `++x`, `--x` require a writable numeric
@@ -3633,7 +3639,11 @@ identical admitted type (including any admitted interface type); distinct
 type parameters and interface/type-list
 parameters may differ, so the operation must be valid for all admitted
 substitutions (and distinct operands involving a `~T` constraint cannot mix,
-because distinct defined types are incompatible).
+because distinct defined types are incompatible). For example, with
+`T i8 | u8`, two operands of the same parameter type `T` can be added.
+With independent parameters `T i8 | u8` and `U i8 | u8`, addition is
+invalid because mixed pairs are possible. A shift with left operand `T`
+and count `U` is valid and produces `T`.
 
 For a **non-comparison binary operation involving a type parameter** (where
 at least one operand's static type is or contains a type parameter, other
@@ -3657,12 +3667,12 @@ Otherwise the operation is a compile-time error. For example, with
 `T i16 | i32` and `y: i8`, `x + y` produces `T` (rule 3); likewise
 `z * s` and `s * z` for `z: complex<V>`, `s: V` (`V f32 | f128`) produce
 `complex<V>`, and `p + n` for `p: *T`, `n: I` (`I i32 | int`) produces `*T`.
-With `T u8 | f32`, `x + -1` is an error because `u8 + int` yields `int`
-while `f32 + int` yields `f32`; with `T i8 | varint(128)`, `x + 128` is an
-error because `i8 + int` yields `int` while `varint(128) + int` yields
-`varint(128)`. Outside §9.3.3 array/string `+` where an operand's static
-type is a fixed or dynamic array or `string`, if either operand is a boxed
-type-list value—even when the other is or contains a type parameter—§7.3
+With `T u8 | f32`, `x + -1` is an error because `u8 + int` is an error.
+With `T i8 | varint(128)`, `x + 128` is an error because `i8 + int` yields
+`int` while `varint(128) + int` yields `varint(128)`. Outside §9.3.3
+array/string `+` where an operand's static type is a fixed or dynamic
+array or `string`, if either operand is a boxed type-list value—even
+when the other is or contains a type parameter—§7.3
 applies instead.
 
 ### 9.3 Comparison operators
@@ -4050,11 +4060,12 @@ inference does not evaluate either branch.
 4. If both `a` and `b` are direct untyped numeric or character literals
    (preserving parentheses and unary `-` on numbers, §7.4), type both as
    `float` if either is a floating literal; otherwise default each per §2.5
-   and use their identical type or §9.2 numeric result type (rejecting if
-   the result exceeds 8,388,608 bits), converting each defaulted branch to
-   that result type using §9.2's integer widening and mixed-signedness
-   bit-reinterpretation rules rather than §7.2 assignability. Thus
-   `false ? 1 : 18446744073709551615` has type `int` and value `-1`.
+   and use their identical type or the §9.2 arithmetic result type, widening
+   the narrower branch as needed. Mixed signedness is invalid in this rule.
+   Thus `x := false ? 1 : 18446744073709551615;` is invalid because the
+   literals default to `int` and `uint`. A `uint` assignment destination
+   accepts both literals, and explicitly casting the first branch
+   (`false ? (1 -> uint) : 18446744073709551615`) also gives type `uint`.
 5. If only `a` is a direct untyped numeric or character literal and `b`
    independently has a built-in integer, floating or `complex<U>` type (or
    a type parameter admitting only such types), use `b`'s type as the
@@ -4706,8 +4717,8 @@ See §11.3–§11.5.
 
 ```
 AsmStmt = 'asm' Arch [ '/' Platform ] '{' raw-body '}' [ ';' ] .
-Arch     = 'x86_64' | 'aarch64' | 'riscv64' | 'wasm' .
-Platform = 'linux' | 'macos' | 'windows' .
+Arch     = 'x86_64' | 'aarch64' | 'armv7a' | 'riscv64' | 'wasm' .
+Platform = 'linux' | 'macos' | 'windows' | 'none' | 'vexv5' .
 ```
 
 - Only inside function bodies. Unknown selectors are errors (`wasm/js` is invalid).
@@ -4716,14 +4727,15 @@ Platform = 'linux' | 'macos' | 'windows' .
 - `${name}` (outside asm strings/comments) refers to a mutable local or global
   scalar variable (integer, float, `bool`), pointer, or unsized `buffer<T>` as a
   **memory operand** of its storage width. Repeated uses share one operand. At most 4 distinct operands
-  for `aarch64` and `riscv64`; none for `wasm`; unlimited for `x86_64`.
+  for `aarch64`, `armv7a`, and `riscv64`; none for `wasm`; unlimited for `x86_64`.
 - On x86-64, interpolated operands are staged in stack slots. If the block
   changes an operand variable's original storage through an alias, that change
   takes precedence over writes to its interpolated slot.
 - x86-64 uses Intel syntax. The block is treated as clobbering general and
   vector registers, flags, and memory. It must not return, branch out, or unwind,
   and must restore the stack pointer. Reserved registers: x86-64 `rbp`; AArch64
-  `x18`, `x29`, and `x9`–`x15` when operands are used; RISC-V `gp`, `tp`, `s0`,
+  `x18`, `x29`, and `x9`–`x15` when operands are used; ARMv7-A `r7`, `r11`, `sp`,
+  `pc`, and `r4`–`r10` when operands are used; RISC-V `gp`, `tp`, `s0`,
   and `t3`–`t6` when operands are used.
 
 ---
@@ -4986,7 +4998,8 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   non-transparent struct, cast `(&m) -> buffer<T>` or `(&m) -> buffer<const T>`,
   or copy it to a `buffer<T, N>`).
 - An extern parameter or result may be `varint(n)` or `varuint(n)` (directly or
-  through a defined type or alias) only when `n` is 8, 16, 32, 64, or 128; the
+  through a defined type or alias) only when `n` is 8, 16, 32, 64, or 128
+  (128-bit integers are excluded on `armv7a`, where C has no `__int128`); the
   first four are passed exactly like `i8`…`int` and `u8`…`uint`, including in
   calls whose arguments are expanded at run time, and `varint(128)` and
   `varuint(128)` exactly like C's `__int128` and `unsigned __int128` (on
@@ -5005,7 +5018,7 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   and unions holding either (or `complex<f80>`/`complex<f128>`) pass by value
   as Clang passes the same C aggregates of `long double` or `__float128` on
   the target, on every target that has the C type (`f80` on x86-64; `f128`
-  everywhere but macOS and Windows on ARM64, where they are errors). Where
+  everywhere but macOS, `armv7a`, and Windows on ARM64, where they are errors). Where
   GCC differs, Ocean matches Clang: an x86-64 SysV union of an `f128` and
   members that make both eightbytes SSE (`union { q f128; d buffer<f64, 2>; }`)
   has its low eightbyte in an integer register, as Clang passes it, where GCC
@@ -5018,8 +5031,8 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   run time (a compile error for a parameter or result, a panic for an
   expanded element). C has neither type on WebAssembly, so there they cannot
   appear in an extern declaration, an `extern func`, an extern func type or
-  an extern variable (an error), nor can `f128` (or `complex<f128>`) on macOS
-  and Windows on ARM64, where C has no binary128 type.
+  an extern variable (an error), nor can `f128` (or `complex<f128>`) on macOS,
+  `armv7a`, and Windows on ARM64, where C has no binary128 type.
 - libffi lays a struct out naturally from its members, so in a call whose
   arguments are expanded at run time a fixed parameter or result that is a
   union, or a struct holding one or laid out otherwise (`@pack`, `@align(n)`,
@@ -5068,19 +5081,29 @@ Attributes may prefix `ExternDecl` (§3.2, §3.6): `@export`, `@private`,
   one there (on RISC-V variadic structs use integer registers; on Windows on
   ARM64 plain structs of a variadic function use integer registers, and
   `@abi("vector")` structs are rejected as C variadic arguments on Windows on
-  ARM64; `@abi("transparent")` structs unwrap to their inner field's type
+  ARM64; on `armv7a-none` every struct of a variadic function uses integer
+  registers; `@abi("transparent")` structs unwrap to their inner field's type
   before C default argument promotions).
-- `string.data` / `array.data` may be passed as a buffer argument. For strings,
-  the callee receives an isolated NUL-terminated temporary copy, valid only
-  during the call (a deferred call snapshots the string at registration and
-  passes the isolated copy when the `defer` runs), so a const or read-only
-  string's `.data` may be passed too.
+- `string.data` borrows the original bytes without copying or appending a NUL.
+  Pass it to a fixed read-only parameter such as `buffer<const i8>` or
+  `*const void`. For a counted API pass the byte count separately. For a C
+  string use an explicit terminator, for example `extern.puts("hello\0".data)`.
+  For writable storage use a mutable byte array. Keep the source alive and
+  unchanged until C finishes reading it, including while evaluating later
+  arguments. A deferred call borrows existing storage until invocation and
+  retains a directly supplied temporary string in its defer record. Bind a
+  string from a temporary field or element to a local before deferring its view.
+- C variadic slots have no declared const parameter. A `string` or
+  `buffer<const i8>` (including a saved `.data` view) is rejected as an extra
+  argument or typed spread element. A dynamically boxed value of either type
+  panics at the call. Prepare an explicit mutable byte array for a C variadic
+  string argument and include its trailing NUL.
 - **C variadics** (`, ...`): require at least one fixed parameter. Extra
   arguments must be scalars, pointers, `extern func` types (§6.13, passed as
   raw code pointers), buffers (excluding defined types over
   fixed buffers, which are compile errors when passed statically—directly or as
   a typed array spread—and panic at the call if encountered at run time inside
-  an `any`, type-list union, or boxed spread), strings, C-compatible structs,
+  an `any`, type-list union, or boxed spread), C-compatible structs,
   interfaces (`any`), or type-list unions, and follow C's default argument
   promotions: `bool` and integers narrower than 32 bits become `i32`, with
   `varint(n)` sign-extended and `varuint(n)` zero-extended; other parameterized
@@ -5296,11 +5319,20 @@ through a foreign ABI.
   `pthread_create` start routine); it converts implicitly to `*void` and
   `*const void`. For a C variadic extern it has type `*void`. It names the same symbol
   `extern.name(...)` calls: an extern func of this package, or the package's
-  `extern` declaration (§11.6), so it also gives the address of a C function. C
-  may call it from any thread, including threads C created: such a call runs
-  ordinary Ocean code (allocation, `defer`, `recover`), but that thread is not
-  an Ocean thread, so the `threads` APIs that need the calling thread's ID
-  panic there.
+  `extern` declaration (§11.6), so it also gives the address of a C function. On
+  hosted targets, C may call it from any thread, including threads C created:
+  such a call runs ordinary Ocean code (allocation, `defer`, `recover`), but
+  that thread is not an Ocean thread, so the `threads` APIs that need the
+  calling thread's ID panic there. On `armv7a-none` and WebAssembly, the runtime
+  uses single-threaded state (no thread-local storage), so `extern func`s must
+  not be entered concurrently from multiple tasks or interrupt handlers without
+  external synchronization. On `armv7a-vexv5`, the runtime obtains per-task
+  state through a weak C hook `void *oc_thread_state(void)` (defaulting to a
+  single static buffer of `size_t oc_thread_state_size(void)` bytes); an RTOS
+  host such as PROS/FreeRTOS may define a strong `oc_thread_state(void)`
+  returning a zero-initialized, 8-byte-aligned buffer of at least
+  `oc_thread_state_size()` bytes per task to allow concurrent `extern func` calls
+  across tasks.
 - It is a package-level declaration (§4.1) and shares the package namespace.
   It is **not exported to other packages** (§4.5), even when capitalized,
   unless declared `@export extern func`. Other packages may then use
@@ -5488,9 +5520,10 @@ refuses to write `-o` over a named header (as a path or found in an `-I` or
   function becomes an exported Ocean function that makes the call, its
   parameters taking the types of the parameters they are passed to:
   `#define deflateInit(strm, level) deflateInit_((strm), (level), ZLIB_VERSION, (int)sizeof(z_stream))`
-  becomes `func DeflateInit(strm Z_streamp, level i32) i32 { return extern.deflateInit_(strm, level, ZLIB_VERSION.data, sizeof(Z_stream) -> i32); }`.
+  becomes `func DeflateInit(strm Z_streamp, level i32) i32 { return extern.deflateInit_(strm, level, (ZLIB_VERSION + "\0").data, sizeof(Z_stream) -> i32); }`.
   The call's arguments may be macro parameters (each used where its type is
-  known), numbers, string literals and string constants (passed as `.data`),
+  known), numbers, string literals and string constants (with an explicit
+  trailing NUL added before taking `.data`),
   `NULL` (`zero(T)`), other translated constants, and casts or `sizeof` of C
   types. Such a macro that cannot be translated (it calls a variadic
   function, passes an expression, or leaves a parameter without a type) is
@@ -5711,7 +5744,7 @@ package-level global initialization allocates process-lifetime storage (§6.8,
 | Integer division or remainder by zero | `Panic: ...`; recoverable |
 | Negative shift count | `Panic: ...`; recoverable |
 | Failed single-value type assertion; narrowing interface cast failure; `.data` copy from an undersized non-literal sized buffer (§10.3); positive-length buffer-to-array cast (§7.5) or `.data` copy (§10.3) from address `0x0` | **trap** (abnormal termination) |
-| Unchecked buffer access out of bounds, invalid pointer dereference, writing into a string's storage through `string.data` (not the isolated `extern`-argument copy, §11.6), C FFI misuse | undefined behavior |
+| Unchecked buffer access out of bounds, invalid pointer dereference, writing into a string's storage through `string.data`, C FFI misuse | undefined behavior |
 | Runtime violation of homogeneous-array or interface conformance | trap/abort |
 
 Diagnostic format (stderr): a header line, `  --> file:line:col`, the source line
@@ -5743,9 +5776,9 @@ executable. File paths are relative to the compiler's working directory.
 
 ## 15. Compilation targets and tools (informative)
 
-- `ocean build [--check|--emit-llvm|--static|-s] [-ldflags flags] [-clangflags flags] [-o out] [--header|-h out.h] [location]`,
+- `ocean build [--check|--emit-llvm|-c|--static|-s] [--target=triple] [-ldflags flags] [-clangflags flags] [-o out] [--header|-h out.h] [location]`,
   `ocean run [--static|-s] [-ldflags flags] [-clangflags flags] [location] [args…] [-- literal args]`,
-  `ocean check [--all-targets] [location]`, `ocean check --lsp`,
+  `ocean check [--target=triple|--all-targets] [location]`, `ocean check --lsp`,
   `ocean test [locations…] [--json] [--outfile|-o path] [--jsonfile path] [--include-passed|-v] [--timeout dur] [-t n] [--single-threaded] [--notty]`,
   `ocean cgen [options] header...` (§11.10),
   `ocean mod init [name]`, `ocean fetch [<url>[@version]]`,
@@ -5764,6 +5797,9 @@ executable. File paths are relative to the compiler's working directory.
   `-flto[=thin|full]`, `-ffp-contract=`, `-ffast-math`, `-f[no-]vectorize`,
   `-f[no-]slp-vectorize`, `-f[no-]unroll-loops`, `-f[no-]omit-frame-pointer`,
   `-f[no-]strict-aliasing`, `-f[no-]PIC`/`-f[no-]PIE`, and `-g[0-3]`).
+  `-c` compiles to an object file without running the final link (defaulting to
+  `<dir>.o` for a `main` package and `<package>.o` for a library; incompatible
+  with `run`, `--check`, `--emit-llvm`, and `--static`/`-s`).
 - `ocean build --header out.h` (also `-h out.h`, `--header=out.h`) also writes
   a C header declaring the `extern func`s (§11.9) of the program's
   non-standard packages, with `<stdint.h>` and `<stdbool.h>` types (and
@@ -5850,21 +5886,32 @@ executable. File paths are relative to the compiler's working directory.
 - `ocean migrate <version> [locations…]` migrates source files in place for
   breaking language changes introduced in `<version>` (when migrations are
   registered for that version).
-- By default, compilation targets the host platform. Setting both `OCOS` and
-  `OCARCH` selects an explicit target for `build` and `check`: Linux supports
-  `x86_64`, `aarch64`, and `riscv64`; macOS and Windows support `x86_64` and
-  `aarch64`; and `OCOS=js OCARCH=wasm` targets `wasm32-unknown-unknown`.
-  Executing code via `run` or `test` is restricted to the host target.
+- By default, compilation targets the host platform. `--target=<triple>` (also
+  `--target <triple>`; single-dash `-target` is not accepted) selects an
+  explicit target for `build` and `check` (incompatible with `--all-targets`):
+  `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+  `riscv64-unknown-linux-gnu`, `x86_64-apple-macosx11.0.0`,
+  `arm64-apple-macosx11.0.0`, `x86_64-w64-windows-gnu`,
+  `aarch64-w64-windows-gnu`, `armv7a-none-eabihf` (hard-float ABI and
+  VFPv3/NEON), `armv7a-none-eabi` (`armv7a-vexv5`, Cortex-A9 `softfp` ABI and
+  NEON/FP16), and `wasm32-unknown-unknown` (common LLVM/Clang spellings and
+  Ocean target names such as `aarch64-linux` or `armv7a-vexv5` are also
+  accepted). Setting `OCOS` and `OCARCH` remains supported as a fallback with a
+  deprecation warning and will be removed in v0.11; `--target=` takes
+  precedence when both are provided. Executing code via `run` or `test` is
+  restricted to the host target.
 - `ocean target` manages cross-compilation toolchains (`--list`, `--sets`,
   `--force`, `--remove`, and target-set flags such as `--all`, `--native`,
-  `--linux`, `--macos`, `--windows`, `--x86_64`, `--aarch64`, `--riscv64`).
+  `--linux`, `--macos`, `--windows`, `--none`, `--vexv5`, `--x86_64`,
+  `--aarch64`, `--armv7a`, `--riscv64`).
   `OCEAN_TARGET_DIR` overrides the default per-user storage location, and
   `OCEAN_MACOS_SDK` selects an external macOS SDK.
-- Running `build --emit-llvm` with an explicit target (`OCOS` and `OCARCH` set)
-  emits only the program's LLVM IR, without needing a target runtime. Producing
-  or checking a full binary requires Clang, a compatible linker, and the target's
-  headers and libraries. `OCEAN_CLANG` overrides the Clang executable, and
-  `OCEAN_SYSROOT` specifies an optional native target sysroot.
+- Running `build --emit-llvm` with an explicit target (`--target=` or
+  `OCOS`/`OCARCH`) emits only the program's LLVM IR, without needing a target
+  runtime. Producing or checking a full binary requires Clang, a compatible
+  linker, and the target's headers and libraries. `OCEAN_CLANG` overrides the
+  Clang executable, and `OCEAN_SYSROOT` specifies an optional native target
+  sysroot.
 - Additional environment variables: `OCEAN_SRC` (standard library root),
   `OCEAN_MOD_CACHE`, `OCEAN_BUILD_CACHE` (path or `off`), `OCEAN_OPT` (Clang
   optimization level, default `1`), `PKG_CONFIG_LIBDIR` (for cross-target
@@ -5876,8 +5923,10 @@ executable. File paths are relative to the compiler's working directory.
 
 - Struct layout follows the target C ABI (natural alignment and padding); value
   parameters are the first fields. `sizeof([]int)` (dynamic array) is the size
-  of its header reference (8 on 64-bit targets, 4 on `wasm32`).
-- `int` is 64-bit on every target, including Wasm (where pointers are 32-bit).
+  of its header reference (8 on 64-bit targets, 4 on 32-bit targets such as
+  `armv7a` and `wasm32`).
+- `int` is 64-bit on every target, including 32-bit targets (`armv7a` and Wasm,
+  where pointers are 32-bit).
 - Parameterized integers lower to LLVM `iN`. Very large widths can take
   substantial compile time and memory, and native code generation for them
   depends on the installed LLVM target.

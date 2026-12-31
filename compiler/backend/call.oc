@@ -16,8 +16,12 @@ func argValues(g *Gen, n *ast.Node, ft *ast.Type) []V {
         tv := genExpr(g, n.list[0]);
         rts := under(tv.t).results;
         vals := make([]V);
-        for (i, rt := range rts) vals.append(load(g, rt, gep(g, tv.r, tupleOffset(g, rts, i))));
+        for (i, rt := range rts) {
+            if (isVoidT(rt)) vals.append(mkV("", check.TVoid()));
+            else vals.append(extractSlotV(g, rt, gep(g, tv.r, tupleOffset(g, rts, i))));
+        }
         for (i := 0; i < fixed; i++) {
+            if (isVoidT(params[i])) { out.append(mkV("", check.TVoid())); continue; }
             wrap := i < len(n.optWraps) && n.optWraps[i];
             wt := i < len(n.widenTargets) ? n.widenTargets[i] : zero(*ast.Type);
             if (isSizedBuffer(params[i])) {
@@ -39,6 +43,11 @@ func argValues(g *Gen, n *ast.Node, ft *ast.Type) []V {
         return out;
     }
     for (i := 0; i < fixed && i < len(n.list); i++) {
+        if (isVoidT(params[i])) {
+            _ = genExpr(g, n.list[i]);
+            out.append(mkV("", check.TVoid()));
+            continue;
+        }
         out.append(argValue(g, n.list[i], params[i]));
     }
     if (ft.variadic) {
@@ -198,7 +207,7 @@ func packVariadic(g *Gen, vt *ast.Type, items []V, spread *ast.Node) V {
     sn := collectionLen(g, sv);
     se := su.elem;
     spWiden := !nilT(spread.widenTarget) ? sub(g, spread.widenTarget) : zero(*ast.Type);
-    if (check.Identical(se, elem) && nilT(spWiden)) {
+    if (check.Identical(se, elem) && nilT(spWiden) && !g.c.IsMoveOnly(se)) {
         emit(g, "call void @oc_arr_insert_from(ptr " + slot + ", i64 " + itoa(len(items)) + ", ptr " + sd + ", i64 " + sn + ", ptr " + desc(g, elem) + ", i64 0)");
     } else {
         packVariadicConverted(g, slot, sd, sn, se, elem, spWiden);
@@ -220,7 +229,7 @@ func packVariadicConverted(g *Gen, slot string, data string, count string, sourc
     condBr(g, c, body, done);
     label(g, body);
     ep := gepDyn(g, data, i, sizeOf(g, source));
-    rawEv := load(g, source, ep);
+    rawEv := g.c.IsMoveOnly(source) ? extractSlotV(g, source, ep) : load(g, source, ep);
     if (!nilT(elemWiden)) rawEv = conv(g, rawEv, elemWiden);
     ev := copyV(g, conv(g, rawEv, elem));
     dst := tmp(g);
@@ -251,6 +260,7 @@ func emitCall(g *Gen, n *ast.Node, callee string, ft *ast.Type, lead string, rec
     // Arguments remain owned here until evaluation and dispatch have succeeded.
     // Borrowed sized buffers are not consumed so caller-created rvalue temps are still dropped.
     for (_, v := range args) {
+        if (isVoidT(v.t)) continue;
         call += ", " + argText(g, v);
         if (!v.borrowed) consume(g, v);
     }
@@ -343,6 +353,8 @@ func genCall(g *Gen, n *ast.Node, t *ast.Type) V {
     case ast.Sem.CallCFunc: return genCFuncCall(g, n, t);
     case ast.Sem.CallBuiltin: return genBuiltin(g, n, t);
     case ast.Sem.CallEnum: return genEnumCall(g, n, t);
+    case ast.Sem.CallAwait: return genAwait(g, n, t);
+    case ast.Sem.CallFuturePoll: return genFuturePoll(g, n, t);
     case ast.Sem.CallEnumExtract: return genEnumExtractCall(g, n, t);
     }
     fail(g, n, "unsupported call");
@@ -448,8 +460,31 @@ func genMethodCall(g *Gen, n *ast.Node, t *ast.Type) V {
 }
 
 func derefType(t *ast.Type) *ast.Type {
-    for (!nilT(t) && t.kind == ast.TK.Ptr) t = t.elem;
+    seen := make(map[int]bool);
+    for (!nilT(t) && under(t).kind == ast.TK.Ptr) {
+        k := t -> int;
+        if (_, dup := seen[k]; dup) break;
+        seen[k] = true;
+        t = under(t).elem;
+    }
     return t;
+}
+
+func resolveParamMethod(g *Gen, rt *ast.Type, name string) (check.MethodRef, *ast.Type, bool) {
+    base := rt;
+    if (nilT(base)) return zero(check.MethodRef), base, false;
+    mr := g.c.FindMethod(base, name);
+    seen := make(map[int]bool);
+    for (!mr.ok && !nilT(base) && under(base).kind == ast.TK.Ptr) {
+        k := base -> int;
+        if (_, dup := seen[k]; dup) break;
+        seen[k] = true;
+        base = under(base).elem;
+        if (!nilT(base) && base.kind == ast.TK.Interface) return mr, base, true;
+        mr = g.c.FindMethod(base, name);
+    }
+    if (!nilT(base) && base.kind == ast.TK.Interface) return mr, base, true;
+    return mr, base, false;
 }
 
 func recordGenericIfaceCall(g *Gen, iface *ast.Type, method string, n *ast.Node, ft *ast.Type) string {
@@ -471,20 +506,17 @@ func recordGenericIfaceCall(g *Gen, iface *ast.Type, method string, n *ast.Node,
 func genParamMethodCall(g *Gen, n *ast.Node, t *ast.Type) V {
     mem := memberOf(n);
     rt := typeOf(g, mem.a);
-    base := derefType(rt);
-    if (base.kind == ast.TK.Interface) return genIfaceCall(g, n, t);
-    mr := g.c.FindMethod(base, mem.text);
+    mr, base, isIface := resolveParamMethod(g, rt, mem.text);
+    if (isIface) return genIfaceCall(g, n, t);
     if (!mr.ok) {
-        // pointer type argument: methods of the pointee
-        if (base.kind == ast.TK.Ptr) mr = g.c.FindMethod(base.elem, mem.text);
-        if (!mr.ok) { fail(g, n, "no method " + mem.text + " for " + check.TypeString(base)); return mkV("undef", t); }
-        base = base.elem;
+        fail(g, n, "no method " + mem.text + " for " + check.TypeString(base));
+        return mkV("undef", t);
     }
     m := mr.sym;
     name := methodRef(g, m, base, n.targs);
     env := check.MakeEnv(m.recvParams, base.args).Extend(m.typeParams, n.targs);
     ft := check.Subst(m.ty, env);
-    if (m.recvPtr && rt.kind != ast.TK.Ptr) {
+    if (m.recvPtr && !isRecvPtrTo(rt, m)) {
         // §9.7: implicit receiver address captures location and checks bounds before args, then re-resolves after args.
         lp := captureLPath(g, mem.a);
         _ = resolveLPath(g, lp);
@@ -504,8 +536,8 @@ func genParamMethodCall(g *Gen, n *ast.Node, t *ast.Type) V {
 func genIfaceCall(g *Gen, n *ast.Node, t *ast.Type) V {
     mem := memberOf(n);
     iv := genExpr(g, mem.a);
-    for (iv.t.kind == ast.TK.Ptr) iv = load(g, iv.t.elem, iv.r);
-    if (!iv.fresh) iv = copyV(g, iv);
+    for (under(iv.t).kind == ast.TK.Ptr) iv = load(g, under(iv.t).elem, iv.r);
+    if (!iv.fresh && !g.c.IsMoveOnly(iv.t)) iv = copyV(g, iv);
     ft := sub(g, mem.ty);
     if (n.a.kind == ast.NK.Inst && !nilT(n.a.ty)) ft = sub(g, n.a.ty);
     d := extract(g, iv.r, 0);
@@ -533,10 +565,9 @@ func genExternCall(g *Gen, n *ast.Node, t *ast.Type) V {
     declareExtern(g, s);
     if (ft.variadic && needsFFI(g, n, ft)) return genFFICall(g, n, t);
     sig := cSigOf(g, ft);
-    args, dups := cCallArgs(g, n, ft, sig);
+    args := cCallArgs(g, n, ft, sig);
     setSite(g, n);
     res := cEmitCall(g, s, sig, args, t);
-    cdupRelease(g, dups);
     return res;
 }
 
@@ -554,72 +585,32 @@ func genCFuncCall(g *Gen, n *ast.Node, t *ast.Type) V {
     term(g, "unreachable");
     label(g, ok);
     sig := cSigOf(g, ft);
-    args, dups := cCallArgs(g, n, ft, sig);
+    args := cCallArgs(g, n, ft, sig);
     setSite(g, n);
     res := cEmitCallTo(g, fv.r, sig, args, t);
-    cdupRelease(g, dups);
     return res;
 }
 
-// CDups is the cell list holding the scratch copies of string data a C call
-// receives (C may write through them), registered for unwind cleanup so a
-// panic during the call releases them too; cdupRelease frees them after.
-struct CDups { slot string; unwind string; }
-
-// cdupPush copies string sv's data for C and records the copy in d.
-func cdupPush(g *Gen, d *CDups, sv V) string {
-    for (sv.t.kind == ast.TK.Ptr) sv = load(g, sv.t.elem, sv.r);
-    r := tmp(g); emit(g, r + " = call ptr @oc_str_cdup(ptr " + sv.r + ")");
-    if (d.slot == "") {
-        d.slot = allocaBytes(g, g.c.PtrSize(), 8);
-        g.fn.allocas.Add("  store ptr null, ptr ").Add(d.slot).Add("\n");
-        if (g.fn.frame != "") {
-            d.unwind = "%loctab." + itoa(len(g.fn.allLocals));
-            l := new(Local); l.slot = "null"; l.isCellList = true;
-            g.fn.allLocals.append(l);
-            emit(g, "store ptr " + d.slot + ", ptr " + d.unwind);
-        }
-    }
-    emit(g, "call void @oc_cell_push(ptr " + d.slot + ", ptr " + r + ", ptr null)");
-    return r;
-}
-
-func cdupRelease(g *Gen, d *CDups) {
-    if (d.slot == "") return;
-    emit(g, "call void @oc_cell_drop(ptr " + d.slot + ")");
-    clearUnwindSlot(g, d.unwind);
-}
-
-// cCallArgs lowers the arguments of a C-convention call; the string copies
-// in the cell list it returns are released after the call (cdupRelease).
-func cCallArgs(g *Gen, n *ast.Node, ft *ast.Type, sig *CSig) (string, *CDups) {
+// C buffer arguments borrow their storage, including read-only string bytes.
+func cCallArgs(g *Gen, n *ast.Node, ft *ast.Type, sig *CSig) string {
     args := "";
-    dups := new(CDups);
     gpr := sig.gpr; fpr := sig.fpr;
     for (i, a := range n.list) {
         if (n.flag && i == len(n.list) - 1 && ft.variadic) { fail(g, a, "expanding arrays into C variadic calls is not supported"); break; }
         v: V;
         if (i < len(ft.params)) {
-            if (stringData(g, a)) {
-                // C may write through string data: pass a scratch copy
-                r := cdupPush(g, dups, genExpr(g, a.a));
-                if (args != "") args += ", ";
-                args += cArgText(g, sig.params[i], mkV(r, ft.params[i]));
-                continue;
-            }
             if (isSizedBuffer(ft.params[i])) v = argValue(g, a, ft.params[i]);
             else v = conv(g, genForConv(g, a, ft.params[i]), ft.params[i]);
             if (args != "") args += ", ";
             args += cArgText(g, sig.params[i], v);
             continue;
         }
-        if (stringData(g, a)) v = mkV(cdupPush(g, dups, genExpr(g, a.a)), typeOf(g, a));   // a scratch copy, as for fixed arguments
-        else if (isSizedBuffer(typeOf(g, a))) v = argValue(g, a, typeOf(g, a));
+        if (isSizedBuffer(typeOf(g, a))) v = argValue(g, a, typeOf(g, a));
         else v = genExpr(g, a);
         if (args != "") args += ", ";
         args += cExtraArg(g, v, &gpr, &fpr);
     }
-    return args, dups;
+    return args;
 }
 
 func needsFFI(g *Gen, n *ast.Node, ft *ast.Type) bool {
@@ -663,32 +654,29 @@ func slotBits(g *Gen, v V) string {
     return r;
 }
 
-// stringData reports whether a is `s.data` of a string, which a C call
-// receives as an isolated copy (§11.6).
+// Keep fresh string temporaries alive in the defer record by moving their
+// ownership into it. Existing strings and literals only lend their pointer.
+func deferredStringData(g *Gen, a *ast.Node, pt *ast.Type) V {
+    s := genExpr(g, a.a);
+    for (under(s.t).kind == ast.TK.Ptr) s = load(g, under(s.t).elem, s.r);
+    if (s.fresh) return s;
+    return mkV(arrayDataPtr(g, s), pt);
+}
+
 func stringData(g *Gen, a *ast.Node) bool {
     return a.kind == ast.NK.Member && a.sem == ast.Sem.ArrayData && under(derefType(typeOf(g, a.a))).kind == ast.TK.String;
 }
 
-// ffiCapture evaluates the fixed arguments and boxes every extra one. A
-// string's .data is passed as a scratch copy, returned to be freed after the
-// call; a deferred call captures a copy of the string itself instead, which
-// the thunk converts (ffiStringData).
-func ffiCapture(g *Gen, n *ast.Node, deferred bool) ([]V, *CDups) {
+// ffiCapture evaluates fixed arguments and boxes variadic extras.
+func ffiCapture(g *Gen, n *ast.Node, deferred bool) []V {
     s := n.sym;
     ft := s.ty;
     nfixed := len(ft.params);
     out := make([]V);
-    dups := new(CDups);
     for (i := 0; i < nfixed; i++) {
         a := n.list[i];
-        if (stringData(g, a)) {
-            sv := genExpr(g, a.a);
-            if (deferred) {
-                for (sv.t.kind == ast.TK.Ptr) sv = load(g, sv.t.elem, sv.r);
-                out.append(copyV(g, sv));
-                continue;
-            }
-            out.append(mkV(cdupPush(g, dups, sv), ft.params[i]));
+        if (deferred && stringData(g, a)) {
+            out.append(deferredStringData(g, a, ft.params[i]));
             continue;
         }
         if (isSizedBuffer(ft.params[i])) {
@@ -733,12 +721,7 @@ func ffiCapture(g *Gen, n *ast.Node, deferred bool) ([]V, *CDups) {
             continue;
         }
         ev: V;
-        if (stringData(g, a)) {
-            sv := genExpr(g, a.a);
-            for (sv.t.kind == ast.TK.Ptr) sv = load(g, sv.t.elem, sv.r);
-            if (deferred) ev = sv;   // copy the string when the defer runs
-            else ev = mkV(cdupPush(g, dups, sv), typeOf(g, a));   // a scratch copy
-        } else if (isSizedBuffer(typeOf(g, a))) {
+        if (isSizedBuffer(typeOf(g, a))) {
             at := typeOf(g, a);
             bvArg := deferred ? deferredSizedArg(g, a, at) : argValue(g, a, at);
             if (!deferred || (bvArg.borrowed && !bvArg.fresh)) ev = mkV(bvArg.r, check.TVoidPtr());
@@ -754,41 +737,9 @@ func ffiCapture(g *Gen, n *ast.Node, deferred bool) ([]V, *CDups) {
     res := freshNoTemp(ex, check.DynOf(anyT));
     res.tmp = temp;
     out.append(res);
-    return out, dups;
-}
-
-// ffiStringData converts the strings a deferred call captured for .data
-// arguments to scratch copies for C, in d, released after the call.
-func ffiStringData(g *Gen, n *ast.Node, vals []V, d *CDups) []V {
-    ft := n.sym.ty;
-    nfixed := len(ft.params);
-    out := make([]V);
-    for (i, v := range vals) {
-        if (i < nfixed && stringData(g, n.list[i])) {
-            out.append(mkV(cdupPush(g, d, v), ft.params[i]));
-            continue;
-        }
-        out.append(v);
-    }
-    if (nfixed < len(vals)) {
-        anyT := check.TAny();
-        extras := vals[nfixed];
-        for (i := nfixed; i < len(n.list); i++) {
-            if (n.flag && i == len(n.list) - 1) break;
-            if (!stringData(g, n.list[i])) continue;
-            slot := gep(g, arrayDataPtr(g, extras), (i - nfixed) * 16);
-            boxData := tmp(g); emit(g, boxData + " = load ptr, ptr " + gep(g, slot, 8));
-            sv := load(g, check.TString(), boxData);
-            dup := cdupPush(g, d, sv);
-            emit(g, "call void @oc_drop(ptr " + slot + ", ptr " + desc(g, anyT) + ")");
-            bv := copyV(g, conv(g, mkV(dup, typeOf(g, n.list[i])), anyT));
-            store(g, anyT, slot, bv);
-        }
-    }
     return out;
 }
 
-// ffiCall calls extern s through libffi with captured values (fixed..., extras).
 // ffiFieldProblem names a field of struct t, at any depth (nested structs,
 // sized buffers), that libffi has no type for, or returns "".
 func ffiFieldProblem(g *Gen, t *ast.Type, depth int) string {
@@ -903,10 +854,9 @@ func ffiCall(g *Gen, s *ast.Symbol, vals []V, t *ast.Type) V {
 
 // genFFICall performs a C variadic call through libffi.
 func genFFICall(g *Gen, n *ast.Node, t *ast.Type) V {
-    vals, dups := ffiCapture(g, n, false);
+    vals := ffiCapture(g, n, false);
     setSite(g, n);
     result := ffiCall(g, n.sym, vals, t);
-    cdupRelease(g, dups);
     nfixed := len(vals) - 1;
     if (g.trackTemps) {
         exSlot := alloca(g, vals[nfixed].t);
@@ -966,7 +916,6 @@ func promoteVariadic(g *Gen, v V) V {
         return mkV(intConv(g, v.r, u, nt), nt);
     }
     if (u.kind == ast.TK.Float && u.bits == 32) { r := tmp(g); emit(g, r + " = fpext float " + v.r + " to double"); return mkV(r, check.TFloat()); }
-    if (u.kind == ast.TK.String) { r := tmp(g); emit(g, r + " = call ptr @oc_str_cdata(ptr " + v.r + ")"); return mkV(r, check.TVoidPtr()); }
     return v;
 }
 func uintT(bits int) *ast.Type { t := ast.NewType(ast.TK.Int); t.bits = bits; return t; }
@@ -976,7 +925,7 @@ func uintT(bits int) *ast.Type { t := ast.NewType(ast.TK.Int); t.bits = bits; re
 // arraySlot returns the address of the dynamic array a method mutates.
 func arraySlot(g *Gen, recv *ast.Node) string {
     rt := typeOf(g, recv);
-    if (rt.kind == ast.TK.Ptr) return derefChain(g, genExpr(g, recv)).r;
+    if (under(rt).kind == ast.TK.Ptr) return derefChain(g, genExpr(g, recv)).r;
     return rtSlot(g, lvalueAddr(g, recv), rt);
 }
 
@@ -1037,7 +986,7 @@ func genBuiltin0(g *Gen, n *ast.Node, t *ast.Type) V {
             done := newLabel(g, "rec.done");
             condBr(g, ok, clr, done);
             label(g, clr);
-            top := tmp(g); emit(g, top + " = load ptr, ptr @oc_top");
+            top := tmp(g); emit(g, top + " = load ptr, ptr " + ocTopPtr(g));
             par := tmp(g); emit(g, par + " = load ptr, ptr " + top);
             parnn := tmp(g); emit(g, parnn + " = icmp ne ptr " + par + ", null");
             condBr(g, parnn, walk, done);
@@ -1084,7 +1033,7 @@ func genBuiltin0(g *Gen, n *ast.Node, t *ast.Type) V {
     rt := under(derefType(typeOf(g, recv)));
     if (rt.kind == ast.TK.Map) {
         v := genExpr(g, recv);
-        for (v.t.kind == ast.TK.Ptr) v = load(g, v.t.elem, v.r);
+        for (under(v.t).kind == ast.TK.Ptr) v = load(g, under(v.t).elem, v.r);
         et := name == "keys" ? rt.key : rt.elem;
         r := tmp(g);
         emit(g, r + " = call ptr @oc_map_" + name + "(ptr " + v.r + ", ptr " + desc(g, et) + ")");
@@ -1094,19 +1043,19 @@ func genBuiltin0(g *Gen, n *ast.Node, t *ast.Type) V {
     es := sizeOf(g, elem);
     if (name == "array") {
         v := genExpr(g, recv);
-        for (v.t.kind == ast.TK.Ptr) v = load(g, v.t.elem, v.r);
+        for (under(v.t).kind == ast.TK.Ptr) v = load(g, under(v.t).elem, v.r);
         r := tmp(g);
-        emit(g, r + " = call ptr @oc_arr_to_block(ptr " + v.r + ", ptr " + desc(g, elem) + ")");
+        emit(g, r + " = call ptr " + (rt.kind == ast.TK.String ? "@oc_str_to_block" : "@oc_arr_to_block") + "(ptr " + v.r + ", ptr " + desc(g, elem) + ")");
         return freshV(g, r, t);
     }
     if (name == "contains") {
         v := genExpr(g, recv);
-        for (v.t.kind == ast.TK.Ptr) v = load(g, v.t.elem, v.r);
+        for (under(v.t).kind == ast.TK.Ptr) v = load(g, under(v.t).elem, v.r);
         // An argument that could mutate the receiver (directly, through a pointer
         // alias, or via a call) must not affect the search or free the header
         // being read, so snapshot unless the argument is side-effect free.
-        if (!v.fresh && !pureExpr(n.list[0])) v = copyV(g, v);
-        x := genAs(g, n.list[0], elem);
+        if (!v.fresh && !pureExpr(n.list[0])) v = copyReadOnlyV(g, v);
+        x := g.c.IsMoveOnly(elem) ? genAsBorrow(g, n.list[0], elem) : genAs(g, n.list[0], elem);
         r := tmp(g);
         emit(g, r + " = call i64 @oc_arr_contains(ptr " + v.r + ", ptr " + spill(g, x) + ", ptr " + desc(g, elem) + ")");
         c := tmp(g); emit(g, c + " = icmp ne i64 " + r + ", 0");
@@ -1116,7 +1065,7 @@ func genBuiltin0(g *Gen, n *ast.Node, t *ast.Type) V {
     snapUnwind := "";
     snapPtr := "";
     snapLP := zero(*LPath);
-    if (rt.kind == ast.TK.Dyn && impureArgs(g, n, recv)) { snap, snapUnwind, snapPtr, snapLP = snapshotSlot(g, recv, elem); }
+    if (rt.kind == ast.TK.Dyn && !g.c.IsMoveOnly(elem) && impureArgs(g, n, recv)) { snap, snapUnwind, snapPtr, snapLP = snapshotSlot(g, recv, elem); }
     if (name == "pop" || name == "remove") {
         out := alloca(g, elem);
         if (name == "pop") {
@@ -1136,13 +1085,18 @@ func genBuiltin0(g *Gen, n *ast.Node, t *ast.Type) V {
             popFn := owned(g, elem) ? "@oc_arr_pop" : "@oc_arr_pop_plain";
             emit(g, "call void " + popFn + "(ptr " + slot + ", i64 " + itoa(es) + ", ptr " + out + ", i64 " + itoa(site(g, n)) + ")");
         } else {
+            isPtrRecv := under(typeOf(g, recv)).kind == ast.TK.Ptr;
             rawSlot := "";
+            recvLP := zero(*LPath);
             if (snap == "") {
-                rawSlot = rt.kind == ast.TK.Ptr ? derefChain(g, genExpr(g, recv)).r : lvalueAddr(g, recv);
+                if (!isPtrRecv && g.c.IsMoveOnly(elem) && impureArgs(g, n, recv)) recvLP = captureLPath(g, recv);
+                else rawSlot = isPtrRecv ? derefChain(g, genExpr(g, recv)).r : lvalueAddr(g, recv);
             }
             idx := genI64Index(g, n.list[0]);
-            slot := snap != "" ? snap : (rt.kind == ast.TK.Ptr ? rawSlot : rtSlot(g, rawSlot, rt));
+            if (!nilLPath(recvLP)) rawSlot = recvLP.isMap ? mapGetOrPanic(g, recvLP, recv) : resolveLPath(g, recvLP);
+            slot := snap != "" ? snap : (isPtrRecv ? rawSlot : rtSlot(g, rawSlot, rt));
             emit(g, "call void @oc_arr_remove(ptr " + slot + ", i64 " + idx.r + ", i64 " + itoa(es) + ", ptr " + out + ", i64 " + itoa(site(g, n)) + ")");
+            if (!nilLPath(recvLP)) { rtFlush(g); dropLPath(g, recvLP); }
         }
         outUnwind := snap != "" ? registerUnwindSlot(g, out, elem) : "";
         if (snap != "") writeBack(g, recv, snap, snapUnwind, snapPtr, snapLP, rt);
@@ -1150,7 +1104,15 @@ func genBuiltin0(g *Gen, n *ast.Node, t *ast.Type) V {
         if (outUnwind != "") clearUnwindSlot(g, outUnwind);
         return freshV(g, v.r, elem);
     }
-    // append / prepend / add: evaluate every argument first
+    // append / prepend / add: evaluate receiver before arguments (§9.1);
+    // defer rtSlot until after arguments so argument evaluation cannot rtFlush the temporary slot early.
+    isPtrRecv := under(typeOf(g, recv)).kind == ast.TK.Ptr;
+    rawSlot := "";
+    recvLP := zero(*LPath);
+    if (snap == "") {
+        if (!isPtrRecv && g.c.IsMoveOnly(elem) && impureArgs(g, n, recv)) recvLP = captureLPath(g, recv);
+        else rawSlot = isPtrRecv ? derefChain(g, genExpr(g, recv)).r : lvalueAddr(g, recv);
+    }
     start := 0;
     index := "";
     if (name == "add") { start = 1; index = genI64Index(g, n.list[0]).r; }
@@ -1160,13 +1122,14 @@ func genBuiltin0(g *Gen, n *ast.Node, t *ast.Type) V {
     for (i := start; i < len(n.list); i++) {
         if (n.flag && i == len(n.list) - 1) {
             spread = genExpr(g, n.list[i]);
-            if (!spread.fresh) spread = copyV(g, spread);
+            if (!spread.fresh && !g.c.IsMoveOnly(spread.t)) spread = copyV(g, spread);
             hasSpread = true;
             break;
         }
         vals.append(genAs(g, n.list[i], elem));
     }
-    slot := snap != "" ? snap : arraySlot(g, recv);
+    if (!nilLPath(recvLP)) rawSlot = recvLP.isMap ? mapGetOrPanic(g, recvLP, recv) : resolveLPath(g, recvLP);
+    slot := snap != "" ? snap : (isPtrRecv ? rawSlot : rtSlot(g, rawSlot, rt));
     if (name == "append" && len(vals) == 1 && !hasSpread) {
         p := tmp(g);
         emitArrPush(g, p, slot, elem);
@@ -1178,6 +1141,7 @@ func genBuiltin0(g *Gen, n *ast.Node, t *ast.Type) V {
             homCheckSlot(g, rt, slot, idx, "1");
         }
         if (snap != "") writeBack(g, recv, snap, snapUnwind, snapPtr, snapLP, rt);
+        if (!nilLPath(recvLP)) { rtFlush(g); dropLPath(g, recvLP); }
         return mkV("", t);
     }
     if (name == "append") { l := tmp(g); cur := tmp(g); emit(g, cur + " = load ptr, ptr " + slot); emit(g, l + " = call i64 @oc_arr_len(ptr " + cur + ")"); index = l; }
@@ -1195,6 +1159,7 @@ func genBuiltin0(g *Gen, n *ast.Node, t *ast.Type) V {
         insertArraySpread(g, rt, slot, index, spread, itoa(site(g, n)), spW);
     }
     if (snap != "") writeBack(g, recv, snap, snapUnwind, snapPtr, snapLP, rt);
+    if (!nilLPath(recvLP)) { rtFlush(g); dropLPath(g, recvLP); }
     return mkV("", t);
 }
 
@@ -1202,8 +1167,8 @@ func insertArraySpread(g *Gen, rt *ast.Type, slot string, index string, spread V
     elem := rt.elem;
     source := under(spread.t);
     sourceElem := source.kind == ast.TK.String ? check.TI8() : source.elem;
-    same := check.Identical(sourceElem, elem) && nilT(elemWiden);
-    if (!same && !spread.fresh) spread = copyV(g, spread);
+    same := check.Identical(sourceElem, elem) && nilT(elemWiden) && !g.c.IsMoveOnly(sourceElem);
+    if (!same && !spread.fresh && !g.c.IsMoveOnly(spread.t)) spread = copyV(g, spread);
     data := arrayDataPtr(g, spread);
     count := collectionLen(g, spread);
     if (same) {
@@ -1222,7 +1187,7 @@ func insertArraySpread(g *Gen, rt *ast.Type, slot string, index string, spread V
         condBr(g, more, body, done);
         label(g, body);
         src := gepDyn(g, data, iv, sizeOf(g, sourceElem));
-        rawVal := load(g, sourceElem, src);
+        rawVal := g.c.IsMoveOnly(sourceElem) ? extractSlotV(g, sourceElem, src) : load(g, sourceElem, src);
         if (!nilT(elemWiden)) rawVal = conv(g, rawVal, elemWiden);
         value := copyV(g, conv(g, rawVal, elem));
         store(g, elem, gepDyn(g, dest, iv, elemSize), value);
@@ -1274,11 +1239,11 @@ func genIntrinsic(g *Gen, n *ast.Node, t *ast.Type) V {
         return freshV(g, r, t);
     }
     if (name == "compilerReflectVarInteger") {
-        r := tmp(g); emit(g, r + " = call ptr @oc_reflect_var_integer(ptr " + d + ", ptr " + data + ")");
+        r := alloca(g, t); emit(g, "call void @oc_reflect_var_integer(ptr " + r + ", ptr " + d + ", ptr " + data + ")");
         return freshV(g, r, t);
     }
     if (name == "compilerReflectEnumVariant") {
-        r := tmp(g); emit(g, r + " = call ptr @oc_reflect_enum_variant(ptr " + d + ", ptr " + data + ")");
+        r := alloca(g, t); emit(g, "call void @oc_reflect_enum_variant(ptr " + r + ", ptr " + d + ", ptr " + data + ")");
         return freshV(g, r, t);
     }
     fnName := name == "compilerReflectIsStruct" ? "@oc_reflect_is_struct" : "@oc_reflect_is_enum";
@@ -1298,7 +1263,7 @@ func snapshotSlot(g *Gen, recv *ast.Node, elem *ast.Type) (string, string, strin
     snapPtr := "";
     snapLP := zero(*LPath);
     s0 := "";
-    if (rawT.kind == ast.TK.Ptr) {
+    if (under(rawT).kind == ast.TK.Ptr) {
         snapPtr = derefChain(g, genExpr(g, recv)).r;
         s0 = snapPtr;
     } else {

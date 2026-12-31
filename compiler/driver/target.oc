@@ -27,10 +27,13 @@ func targetSets() []TargetSet {
         TargetSet{name: "native", native: true},
         TargetSet{name: "x86_64", aliases: "x86", arch: "x86_64"},
         TargetSet{name: "aarch64", aliases: "arm arm64", arch: "aarch64"},
+        TargetSet{name: "armv7a", arch: "armv7a"},
         TargetSet{name: "riscv64", aliases: "riscv", arch: "riscv64"},
         TargetSet{name: "linux", system: "linux"},
         TargetSet{name: "macos", aliases: "darwin", system: "macos"},
         TargetSet{name: "windows", system: "windows"},
+        TargetSet{name: "none", system: "none"},
+        TargetSet{name: "vexv5", system: "vexv5"},
     };
 }
 
@@ -152,13 +155,15 @@ func listTargets() int {
     _, noColor := util.Getenv("NO_COLOR");
     force, _ := util.Getenv("CLICOLOR_FORCE");
     color := !noColor && (util.IsTerminal(1) || (force != "" && force != "0"));
-    util.Stdout("TARGET           OCOS     OCARCH    READY\n");
+    util.Stdout("TARGET           TRIPLE                      OCOS     OCARCH    READY\n");
     for (_, target := range util.KnownTargets()) {
         name := target.Name();
+        triple := target.Triple();
         ready := targetReady(target, dir);
         mark := ready ? "✓" : "✗";
         if (color) mark = (ready ? "\x1b[32m" : "\x1b[31m") + mark + "\x1b[0m";
         util.Stdout(name + strings.Repeat(" ", 17 - len(name)) +
+            triple + strings.Repeat(" ", 28 - len(triple)) +
             target.system + strings.Repeat(" ", 9 - len(target.system)) +
             target.arch + strings.Repeat(" ", 10 - len(target.arch)) + mark + "\n");
     }
@@ -166,7 +171,9 @@ func listTargets() int {
 }
 
 func targetReady(target util.Target, dir string) bool {
-    return toolchainReady(target, dir, clangTargetArgs(target), targetTool(managedTargetRoot(target), "llvm-ar"));
+    ar := llvmTool(target, "llvm-ar");
+    if (ar == "") ar = targetTool(managedTargetRoot(target), "llvm-ar");
+    return toolchainReady(target, dir, clangTargetArgs(target), ar);
 }
 
 // systemTargetReady reports whether the system toolchain, without managed
@@ -175,7 +182,10 @@ func systemTargetReady(target util.Target) bool {
     dir, ok := util.MakeTempDir("ocean-target-probe-");
     if (!ok) return false;
     defer util.RemoveAll(dir);
-    return toolchainReady(target, dir, systemClangArgs(target), "llvm-ar");
+    cargs := systemClangArgs(target);
+    ar := clangSiblingTool(cargs[0], "llvm-ar");
+    if (ar == "") ar = "llvm-ar";
+    return toolchainReady(target, dir, cargs, ar);
 }
 
 // cgenHeaders reports why ocean cgen cannot use target's C headers, or "".
@@ -203,6 +213,8 @@ func cgenHeaders(target util.Target) string {
         cross := "/usr/" + target.arch + "-linux-gnu";
         if (sysroot == "" && target.system == "linux" && util.IsRegular(cross + "/include/stdlib.h"))
             hint = "set OCEAN_SYSROOT=" + cross + " to use the cross headers there (Clang finds them by itself only beside gcc-" + target.arch + "-linux-gnu)";
+        if (sysroot == "" && target.arch == "armv7a" && util.IsRegular("/usr/arm-none-eabi/include/stdlib.h"))
+            hint = "set OCEAN_SYSROOT=/usr/arm-none-eabi to use the arm-none-eabi headers there";
         return "no C headers for this target; " + hint;
     }
     clang, _ := util.Getenv("OCEAN_CLANG");
@@ -247,9 +259,9 @@ func subset(a []string, b []string) bool {
 }
 
 func toolchainReady(target util.Target, dir string, args []string, archiver string) bool {
-    if (!target.Wasm()) args.append(ffiCompileFlags(target)...);
+    if (!target.Wasm() && !target.BareMetal()) args.append(ffiCompileFlags(target)...);
     if (!appendTargetProbe(target, dir, &args)) return false;
-    if (!target.Wasm() && !appendDependencyLinkFlags(target, &args, true, true, false, false, false)) return false;
+    if (!target.Wasm() && !target.BareMetal() && !appendDependencyLinkFlags(target, &args, true, true, false, false, false)) return false;
     status, _ := util.RunCapture(args.array());
     if (status.Failed || status.Code != 0) return false;
     if (archivesLibraries(target)) {
@@ -367,6 +379,11 @@ func targetArchiveDigest(checksums string, asset string) string {
     return "";
 }
 
+func tarSupportsForceLocal() bool {
+    st, out := util.RunCapture([]string{"tar", "--version"}.array());
+    return !st.Failed && st.Code == 0 && strings.Contains(out, "GNU tar");
+}
+
 func unpackTargetBundle(stage string, destination string, target util.Target) bool {
     if (bundleVersion == "") {
         util.Stderr("ocean target: use a published Ocean release or rebuild with BUNDLE_VERSION set to a published tag\n");
@@ -384,7 +401,10 @@ func unpackTargetBundle(stage string, destination string, target util.Target) bo
     util.Stdout("Verifying download... ");
     if (!verifyTargetArchive(archive, digest) || !util.Mkdir(destination)) return false;
     util.Stdout("Extracting package... ");
-    if (!targetCommand([]string{"tar", "-xf", archive, "-C", destination})) return false;
+    tarArgs := []string{"tar"};
+    if (!util.MacOS() && !util.Windows() && tarSupportsForceLocal()) tarArgs.append("--force-local");
+    tarArgs.append("-xf", archive, "-C", destination);
+    if (!targetCommand(tarArgs)) return false;
     return util.Remove(archive);
 }
 
@@ -602,7 +622,7 @@ func installTarget(root string, target util.Target, force bool) bool {
 func probeTarget(root string, target util.Target, stage string, payload string, sdk string) bool {
     args := managedClangArgs(root, target, payload, sdk);
     if (!appendTargetProbe(target, stage, &args)) return false;
-    if (!target.Wasm()) args.append("-lffi", "-lcurl");
+    if (!target.Wasm() && !target.BareMetal()) args.append("-lffi", "-lcurl");
     if (!targetCommand(args)) return false;
     // Windows and cross-macOS libraries are indexed archives made by llvm-ar.
     if (target.system == "windows" || util.IsRegular(payload + "/cross"))
@@ -614,9 +634,14 @@ func appendTargetProbe(target util.Target, stage string, args *[]string) bool {
     source := stage + "/probe.c";
     program := "#include <stdlib.h>\n#include <ffi.h>\n#include <curl/curl.h>\nint main(void) { return curl_version() == NULL || ffi_type_void.size != 1; }\n";
     if (target.Wasm()) program = "int main(void) { return 0; }\n";
+    else if (target.BareMetal()) program = "#include <stdlib.h>\n#include <stdint.h>\n#include <string.h>\n#include <setjmp.h>\nint main(void) { void *p = calloc(1, 1); free(p); p = aligned_alloc(16, 16); free(p); return 0; }\n";
     if (!util.WriteFile(source, program)) return false;
     (*args).append(source, "-o", stage + "/" + target.Name() + target.ExeSuffix());
     if (target.Wasm()) (*args).append("-nostdlib", "-Wl,--no-entry", "-Wl,--export=main");
+    if (target.BareMetal()) {
+        (*args).append(bareMetalLinkFlags(target)...);
+        (*args).append("-nostdlib", "-Wl,-e,main", "-Wl,--start-group", "-lc", "-lm", "-lnosys", "-lgcc", "-Wl,--end-group");
+    }
     return true;
 }
 
@@ -624,7 +649,7 @@ func managedTargetRoot(target util.Target) string {
     if (!target.explicit || !target.Supported()) return "";
     clang, _ := util.Getenv("OCEAN_CLANG");
     sysroot, _ := util.Getenv("OCEAN_SYSROOT");
-    if (clang != "" || sysroot != "") return "";
+    if (clang != "" || (sysroot != "" && !target.BareMetal())) return "";
     root := targetRoot();
     if (root == "") return "";
     // WebAssembly only needs the shared host tools and the bundled runtime.
@@ -632,6 +657,10 @@ func managedTargetRoot(target util.Target) string {
     // otherwise the system Clang and wasm-ld are used.
     if (target.Wasm()) {
         return targetTool(root, "clang") != "clang" && targetTool(root, "wasm-ld") != "wasm-ld" ? root : "";
+    }
+    if (target.BareMetal()) {
+        return targetInstalled(targetPath(root, target)) &&
+            targetTool(root, "clang") != "clang" && targetTool(root, "ld.lld") != "ld.lld" ? root : "";
     }
     if (targetInstalled(targetPath(root, target))) return root;
     return "";
@@ -660,6 +689,7 @@ func managedClangArgs(root string, target util.Target, payload string, sdk strin
     }
     clang := targetTool(root, "clang");
     args := []string{clang, "--target=" + target.Triple()};
+    args.append(target.ClangTargetFlags()...);
     if (clang != "clang") args.append("--no-default-config");
     if (target.Wasm()) {
         // Debian-built Clang looks for a versioned wasm-ld-<major> by default,
@@ -667,6 +697,13 @@ func managedClangArgs(root string, target util.Target, payload string, sdk strin
         args.append("-B" + bin);
         linker := targetTool(root, "wasm-ld");
         if (linker != "wasm-ld") args.append("-fuse-ld=" + linker);
+    } else if (target.BareMetal()) {
+        args.append("-fuse-ld=lld", "--ld-path=" + targetTool(root, "ld.lld"));
+        if (sysroot, _ := util.Getenv("OCEAN_SYSROOT"); sysroot != "") {
+            args.append("--sysroot=" + sysroot);
+        } else {
+            args.append("--sysroot=" + payload, "-isystem" + payload + "/include", "-L" + payload + "/lib");
+        }
     } else {
         args.append("-I" + payload + "/include", "-L" + payload + "/lib",
             "-fuse-ld=lld", "--ld-path=" + targetTool(root, "ld.lld"));

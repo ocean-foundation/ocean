@@ -187,7 +187,9 @@ func TestSyntaxErrors(t *testing.T) {
     expectError(t, "package p; func main() { switch (x) { case 1: fallthrough; } }", "Fallthrough must end a non-final switch case");
     expectError(t, "package p; enum E[T] { A }", "Enum type parameters require angle brackets <...>");
     expectError(t, "package p; func f(a int, b) {}", "Cannot mix named and unnamed parameters");
-    expectError(t, "package p; func main() { asm wasm/js { nop } }", "Unknown asm platform; expected linux, macos, or windows");
+    expectError(t, "package p; func main() { asm wasm/js { nop } }", "Unknown asm platform; expected linux, macos, windows, none, or vexv5");
+    expectError(t, "package p; func f() { a := 1; b := 2; c := 3; d := 4; e := 5; asm armv7a { add r0, r0, #1 @ ${a} ${b} ${c} ${d} ${e}\n mov r0, ${a}\n mov r1, ${b}\n mov r2, ${c}\n mov r3, ${d}\n mov r4, ${e} } }",
+        "AArch64, ARMv7-A, and RISC-V asm blocks support at most four distinct scalar operands");
 }
 
 @test
@@ -332,6 +334,15 @@ func TestTargetBlocks(t *testing.T) {
     withTarget("js", "wasm");
     f, _, _ = parse(src);
     if (topNames(f) != "a h") t.Error("wasm got ", topNames(f));
+    withTarget("none", "armv7a");
+    f, _, _ = parse("package p; @target(armv7a) { func a() {} } @target(armv7a/none) { func b() {} } @target(armv7a/vexv5) { func c() {} } @target(native) { func d() {} }");
+    if (topNames(f) != "a b d") t.Error("none/armv7a got ", topNames(f));
+    withTarget("vexv5", "armv7a");
+    f, _, _ = parse("package p; @target(armv7a) { func a() {} } @target(armv7a/none) { func b() {} } @target(vexv5) { func c() {} } @target(native) { func d() {} }");
+    if (topNames(f) != "a c d") t.Error("vexv5/armv7a got ", topNames(f));
+    // asm armv7a allows # immediates and @ line comments (including unmatched braces in comments)
+    _, dArm, okArm := parse("package p; func f() { x := 1; asm armv7a/vexv5 { @ comment with {\n ldr r0, ${x}\n add r0, r0, #1\n str r0, ${x}\n } }");
+    if (!okArm) t.Error("asm armv7a failed: ", dArm.items[0].message);
     // positive selectors are any-of, negated ones exclude
     withTarget("macos", "aarch64");
     f, _, _ = parse("package p; @target(linux, macos, !aarch64) { func x() {} } @target(!windows) { func y() {} }");
@@ -348,7 +359,7 @@ func TestTargetBlocks(t *testing.T) {
     f, _, _ = parse("package p; @target(static) { func s() {} } @target(!static) { func d() {} }");
     if (topNames(f) != "s") t.Error("static selector got ", topNames(f));
     util.SetStaticLink(false);
-    expectError(t, "package p; @target(linx) { }", "Unknown target selector linx; expected x86_64, aarch64, riscv64, wasm, linux, macos, windows, js, native, or static");
+    expectError(t, "package p; @target(linx) { }", "Unknown target selector linx; expected x86_64, aarch64, armv7a, riscv64, wasm, linux, macos, windows, none, vexv5, js, native, or static");
     expectError(t, "package p; @target(linux/aarch64) { }", "Target selector linux/aarch64 must be architecture/platform, such as aarch64/linux");
     expectError(t, "package p; @target(riscv64/macos) { }", "Unsupported target riscv64/macos");
     expectError(t, "package p; @target(linux) { func a() {}", "Expected '}' to close target block");
@@ -518,5 +529,92 @@ func TestPackFieldNamedMapWithArrayType(t *testing.T) {
     }) {
         _, d, ok := parse(src);
         if (!ok) t.Error("parse failed for ", src, ": ", d.items[0].message);
+    }
+}
+
+@test
+func TestAuditParserFixes(t *testing.T) {
+    // Indexing a runtime-sized buffer<T, n> allocation expression must parse as Index, not legacy postfix syntax.
+    for (_, src := range []string{
+        "package p; func f() { x := buffer<int, 4>[0]; _ = x; }",
+        "package p; func f() { xs := buffer<int, 4> + []buffer<int>{}; _ = xs; }",
+        "package p; func f() { buffer := 1; a := 2; b := 3; ok1 := (buffer < a, b >= 1); ok2 := (buffer < a, b > 1); ok3 := (buffer < a, b >> 1); _ = ok1; _ = ok2; _ = ok3; }",
+        "package p; func f() { @pack struct { x i32; }{1}.x + 1; @pack struct { x i32; }{1} == @pack struct { x i32; }{1}; }",
+        "package p; string: []i8 = {'a', 'b'}; func f() { c := string[0]; _ = c; }",
+        "package p; @export string: []i8 = {'a', 'b'}; func f() { c := string[0]; _ = c; }",
+        "package p; @target(native) { int: []i8 = {'a', 'b'}; } func f() { c := int[0]; _ = c; }",
+    }) {
+        _, d, ok := parse(src);
+        if (!ok) t.Error("parse failed for ", src, ": ", d.items[0].message);
+    }
+
+    // Inactive @target declarations must not shadow active legacy rewrites in ParseForFix.
+    for (_, inactiveSrc := range []string{
+        "package p;\nfunc f() { _ = int[2]{1, 2}; }\n@target(wasm) { int := [1]int{0}; }\n",
+        "package p;\nfunc f() { _ = int[2]{1, 2}; }\n@target(wasm) int := [1]int{0};\n",
+    }) {
+        df := diag.NewList(); df.live = false;
+        sf := new(ast.Source); sf.path = "fix.oc"; sf.text = inactiveSrc;
+        sf.tokens, _ = scanner.Scan("fix.oc", sf.text, df, true);
+        rw := ParseForFix(sf, df, make(map[string]bool));
+        if (len(rw) != 1 || rw[0].text != "[2]int") {
+            t.Error("expected inactive @target shadow to allow int[2] rewrite, got ", len(rw), " rewrites");
+        }
+    }
+
+    // recoverStmt must track braces opened before the error so inner switch errors do not spill statements to file scope.
+    d := diag.NewList(); d.live = false;
+    src := new(ast.Source); src.path = "sw.oc";
+    src.text = "package p;\nfunc f(x int) {\n    switch (x) {\n    case 1:\n        a := 1 + ;\n        b := 2;\n    }\n    after := 3;\n}\n";
+    src.tokens, _ = scanner.Scan("sw.oc", src.text, d, true);
+    f, ok := ParseFile(src, d, true);
+    if (ok) t.Error("invalid switch statement parsed cleanly");
+    for (_, item := range d.items) {
+        if (item.message == "statement is not allowed at file scope") t.Error("recoverStmt spilled statements to file scope");
+    }
+    if (len(f.list) != 1 || f.list[0].name != "f") t.Error("enclosing function lost after switch recovery");
+}
+
+@test
+func TestAsyncFunc(t *testing.T) {
+    f, d, ok := parse("package p; async func fetch(url string) string { return get(url).await(); } @export async func run() {}");
+    if (!ok) { t.Fatal("parse async func failed: ", d.items[0].message); }
+    if (len(f.list) != 2) t.Fatal("expected 2 decls, got ", len(f.list));
+    if (!f.list[0].isAsync || f.list[0].name != "fetch" || len(f.list[0].list) != 1 || len(f.list[0].list2) != 1) {
+        t.Error("unexpected async func shape");
+    }
+    if (!f.list[1].isAsync || f.list[1].name != "run" || len(f.list[1].attrs) != 1) {
+        t.Error("unexpected attributed async func shape");
+    }
+    expectBody(t, "x := get(url).await();", "(var [(id x)] {(call (. await (call (id get) [(id url)])))})");
+
+    // async func shadows builtin type names at file scope.
+    _, dShadow, okShadow := parse("package p; async func int() {} func f() { int(); }");
+    if (!okShadow) t.Error("async func shadow failed: ", dShadow.items[0].message);
+
+    // Rejected async forms in v1.
+    expectError(t, "package p; async func (s *S) m() {}", "async methods are not supported yet");
+    expectError(t, "package p; async func f<T>(x T) T { return x; }", "generic async functions are not supported yet");
+    expectError(t, "package p; async extern func f() {}", "extern func cannot be async");
+    expectError(t, "package p; extern async func f() {}", "extern func cannot be async");
+    expectError(t, "package p; async struct S {}", "async can only modify func declarations");
+    expectError(t, "package p; func f() { async func g() {} }", "async functions are only allowed at file scope");
+
+    // Recovery after a top-level or target-block syntax error must preserve following async func declarations.
+    for (_, recSrc := range []string{
+        "package p;\nstruct 5 {}\nasync func keep() {}\nfunc after() {}\n",
+        "package p;\n@target(native) {\n    struct 5 {}\n    async func keep() {}\n    func after() {}\n}\n",
+    }) {
+        dr := diag.NewList(); dr.live = false;
+        sr := new(ast.Source); sr.path = "rec.oc"; sr.text = recSrc;
+        sr.tokens, _ = scanner.Scan("rec.oc", sr.text, dr, true);
+        fr, okr := ParseFile(sr, dr, true);
+        if (okr) t.Error("expected syntax error in recovery fixture");
+        sawKeep := false; sawAfter := false;
+        for (_, decl := range fr.list) {
+            if (decl.kind == ast.NK.Func && decl.isAsync && decl.name == "keep") sawKeep = true;
+            if (decl.kind == ast.NK.Func && !decl.isAsync && decl.name == "after") sawAfter = true;
+        }
+        if (!sawKeep || !sawAfter) t.Error("recovery dropped async func keep or func after in:\n", recSrc);
     }
 }

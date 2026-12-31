@@ -57,14 +57,26 @@ func numConv(g *Gen, val string, from *ast.Type, to *ast.Type) string {
     return val;
 }
 
-// box converts a concrete value to an interface pair (deep copy into a box).
+// box converts a concrete value to an interface pair (deep copy into a box, or move for move-only types).
 func box(g *Gen, v V) V {
     t := under(v.t);
     if (isBoxed(t)) return v;
     if (v.t.kind == ast.TK.Null) return mkV("zeroinitializer", check.TAny());
     d := desc(g, v.t);
-    p := spill(g, v);
     data := tmp(g);
+    if (g.c.IsMoveOnly(v.t)) {
+        if (t.kind == ast.TK.Array && t.len < 0) {
+            consume(g, v);
+            return pair(g, d, v.r, check.TAny());
+        }
+        if (t.kind == ast.TK.Buffer && t.len <= 0) {
+            return pair(g, d, v.r, check.TAny());
+        }
+        emitAlloc(g, data, sizeOf(g, v.t), alignOf(g, v.t));
+        store(g, v.t, data, v);
+        return pair(g, d, data, check.TAny());
+    }
+    p := spill(g, v);
     emit(g, data + " = call ptr @oc_box(ptr " + d + ", ptr " + p + ")");
     return pair(g, d, data, check.TAny());
 }
@@ -138,15 +150,15 @@ func convOpt(g *Gen, v V, dest0 *ast.Type, forceWrap bool) V {
     if (ut.kind == ast.TK.Int && ud.kind == ast.TK.Int) return mkV(intConv(g, v.r, ut, ud), dest);
     if (ut.kind == ast.TK.Float && ud.kind == ast.TK.Float) return mkV(numConv(g, v.r, ut, ud), dest);
     if (ut.kind == ast.TK.String && ud.kind == ast.TK.Dyn) {
-        if (v.fresh) { v.t = dest; return v; }
         r := tmp(g);
-        emit(g, r + " = call ptr @oc_arr_copy(ptr " + v.r + ", ptr " + desc(g, check.TI8()) + ")");
+        emit(g, r + " = call ptr @oc_str_array(ptr " + v.r + ")");
         return freshV(g, r, dest);
     }
     if (ut.kind == ast.TK.Dyn && ud.kind == ast.TK.String) {
-        if (v.fresh) { emit(g, "call void @oc_str_terminate(ptr " + v.r + ")"); v.t = dest; return v; }
-        r := tmp(g);
-        emit(g, r + " = call ptr @oc_arr_copy(ptr " + v.r + ", ptr " + desc(g, check.TI8()) + ")");
+        r := alloca(g, dest);
+        data := arrayDataPtr(g, v);
+        length := collectionLen(g, v);
+        emit(g, "call void @oc_str_bytes(ptr " + r + ", ptr " + data + ", i64 " + length + ")");
         return freshV(g, r, dest);
     }
     if (ut.kind == ast.TK.Array && ud.kind == ast.TK.Array) {
@@ -160,7 +172,8 @@ func convOpt(g *Gen, v V, dest0 *ast.Type, forceWrap bool) V {
                 ss := sizeOf(g, ut.elem);
                 ds := sizeOf(g, ud.elem);
                 for (i := 0; i < ud.len; i++) {
-                    ev := load(g, ut.elem, gep(g, srcData, i * ss));
+                    ep := gep(g, srcData, i * ss);
+                    ev := g.c.IsMoveOnly(ut.elem) ? extractSlotV(g, ut.elem, ep) : load(g, ut.elem, ep);
                     cv := copyV(g, conv(g, ev, ud.elem));
                     store(g, ud.elem, gep(g, dstData, i * ds), cv);
                 }
@@ -171,6 +184,18 @@ func convOpt(g *Gen, v V, dest0 *ast.Type, forceWrap bool) V {
             return freshV(g, p, dest);
         }
         if (ut.len >= 0 && ud.len < 0) {
+            if (g.c.IsMoveOnly(ud.elem)) {
+                blk := tmp(g);
+                emit(g, blk + " = call ptr @oc_block_new(i64 " + itoa(ut.len) + ", ptr " + desc(g, ud.elem) + ")");
+                srcData := gep(g, v.r, g.c.ArrayDataOffset(ut.elem));
+                dstData := gep(g, blk, g.c.ArrayDataOffset(ud.elem));
+                es := sizeOf(g, ud.elem);
+                for (i := 0; i < ut.len; i++) {
+                    ev := extractSlotV(g, ut.elem, gep(g, srcData, i * es));
+                    store(g, ud.elem, gep(g, dstData, i * es), ev);
+                }
+                return freshV(g, blk, dest);
+            }
             r := tmp(g);
             emit(g, r + " = call ptr @oc_block_copy(ptr " + rtView(g, v.r, v.t) + ", ptr " + desc(g, ud.elem) + ")");
             return freshV(g, r, dest);
@@ -191,6 +216,16 @@ func convOpt(g *Gen, v V, dest0 *ast.Type, forceWrap bool) V {
             }
             p := alloca(g, dest);
             zeroInto(g, dest, p);
+            if (g.c.IsMoveOnly(ud.elem)) {
+                srcData := gep(g, v.r, g.c.ArrayDataOffset(ut.elem));
+                dstData := gep(g, p, g.c.ArrayDataOffset(ud.elem));
+                es := sizeOf(g, ud.elem);
+                for (i := 0; i < ud.len; i++) {
+                    ev := extractSlotV(g, ut.elem, gep(g, srcData, i * es));
+                    store(g, ud.elem, gep(g, dstData, i * es), ev);
+                }
+                return freshV(g, p, dest);
+            }
             memcpy(g, gep(g, p, g.c.ArrayDataOffset(ud.elem)), gep(g, v.r, g.c.ArrayDataOffset(ut.elem)), req);
             if (owned(g, dest)) {
                 emit(g, "call void @oc_copy(ptr " + p + ", ptr " + p + ", ptr " + desc(g, dest) + ")");
@@ -237,6 +272,9 @@ func convOpt(g *Gen, v V, dest0 *ast.Type, forceWrap bool) V {
             return freshV(g, r, dest);
         }
         v.t = dest; return v;
+    }
+    if (ud.kind == ast.TK.Future && ut.kind != ast.TK.Future) {
+        return boxConcreteFuture(g, v, dest);
     }
     v.t = dest;
     return v;
@@ -618,8 +656,20 @@ func funcValue(g *Gen, s *ast.Symbol, targs []*ast.Type, t *ast.Type) V {
 func genIdent(g *Gen, n *ast.Node, t *ast.Type) V {
     switch (n.sem) {
     case ast.Sem.LocalVar, ast.Sem.GlobalVar:
-        v := load(g, t, storageOf(g, n.sym, n));
+        if (n.sem == ast.Sem.LocalVar && isVoidT(t)) return mkV("", check.TVoid());
+        slot := storageOf(g, n.sym, n);
+        v := load(g, t, slot);
         if (n.sem == ast.Sem.LocalVar) v.bufLen = getBufLen(g, n.sym);
+        if (n.moved && g.c.IsMoveOnly(t)) {
+            if (isAgg(t)) {
+                p := alloca(g, t);
+                memcpyPlain(g, p, slot, sizeOf(g, t));
+                zeroInto(g, t, slot);
+                return freshV(g, p, t);
+            }
+            zeroInto(g, t, slot);
+            return freshV(g, v.r, t);
+        }
         return v;
     case ast.Sem.FuncValue: return funcValue(g, n.sym, n.targs, t);
     case ast.Sem.BuiltinName:
@@ -835,7 +885,8 @@ func arrayDataPtr(g *Gen, v V) string {
         return r;
     }
     r := tmp(g);
-    emit(g, r + " = call ptr @oc_arr_data(ptr " + v.r + ")");
+    if (u.kind == ast.TK.String) emit(g, r + " = call ptr @oc_str_cdata(ptr " + v.r + ")");
+    else emit(g, r + " = call ptr @oc_arr_data(ptr " + v.r + ")");
     return r;
 }
 
@@ -877,9 +928,13 @@ func emitAssumeAddrLen(g *Gen, r string) {
 func collectionLen(g *Gen, v V) string {
     u := under(v.t);
     switch (u.kind) {
-    case ast.TK.Dyn, ast.TK.String:
+    case ast.TK.String:
+        r := tmp(g); emit(g, r + " = call i64 @oc_str_len(ptr " + v.r + ")");
+        emitAssumeAddrLen(g, r);
+        return r;
+    case ast.TK.Dyn:
         r := tmp(g); emit(g, r + " = call i64 @oc_arr_len(ptr " + v.r + ")");
-        if (u.kind == ast.TK.String || sizeOf(g, u.elem) > 0) emitAssumeAddrLen(g, r);
+        if (sizeOf(g, u.elem) > 0) emitAssumeAddrLen(g, r);
         else emitAssumeNonNeg(g, r);
         return r;
     case ast.TK.Map:
@@ -928,16 +983,17 @@ func genMember(g *Gen, n *ast.Node, t *ast.Type) V {
         return readBitfield(g, p, fieldPlace(g, st, n.ival), t);
     case ast.Sem.ArrayLength:
         v := genExpr(g, n.a);
-        for (v.t.kind == ast.TK.Ptr) v = load(g, v.t.elem, v.r);
+        for (under(v.t).kind == ast.TK.Ptr) v = load(g, under(v.t).elem, v.r);
         return mkV(collectionLen(g, v), t);
     case ast.Sem.ArrayCapacity:
         v := genExpr(g, n.a);
-        for (v.t.kind == ast.TK.Ptr) v = load(g, v.t.elem, v.r);
+        for (under(v.t).kind == ast.TK.Ptr) v = load(g, under(v.t).elem, v.r);
+        if (under(v.t).kind == ast.TK.String) return mkV(collectionLen(g, v), t);
         r := tmp(g); emit(g, r + " = call i64 @oc_arr_cap(ptr " + v.r + ")");
         return mkV(r, t);
     case ast.Sem.ArraySize:
         v := genExpr(g, n.a);
-        for (v.t.kind == ast.TK.Ptr) v = load(g, v.t.elem, v.r);
+        for (under(v.t).kind == ast.TK.Ptr) v = load(g, under(v.t).elem, v.r);
         u := under(v.t);
         if (u.kind == ast.TK.Array) {
             if (u.len < 0) return mkV(loadArrayBlockBytes(g, v.r, u.elem, false), t);
@@ -949,9 +1005,9 @@ func genMember(g *Gen, n *ast.Node, t *ast.Type) V {
         return mkV(r, t);
     case ast.Sem.ArrayData:
         bt := typeOf(g, n.a);
-        if (bt.kind == ast.TK.Ptr) {
+        if (under(bt).kind == ast.TK.Ptr) {
             pv := derefChain(g, genExpr(g, n.a));
-            v := load(g, pv.t.elem, pv.r);
+            v := load(g, under(pv.t).elem, pv.r);
             if (under(v.t).kind == ast.TK.String) {
                 r := tmp(g); emit(g, r + " = call ptr @oc_str_cdata(ptr " + v.r + ")"); return mkV(r, t);
             }
@@ -1121,7 +1177,9 @@ func convertBlock(g *Gen, v V, dest *ast.Type) V {
         c := tmp(g); emit(g, c + " = icmp slt i64 " + i + ", " + n);
         condBr(g, c, body, done);
         label(g, body);
-        ev := copyV(g, conv(g, load(g, ut.elem, gepDyn(g, data, i, sizeOf(g, ut.elem))), ud.elem));
+        ep := gepDyn(g, data, i, sizeOf(g, ut.elem));
+        raw := g.c.IsMoveOnly(ut.elem) ? extractSlotV(g, ut.elem, ep) : load(g, ut.elem, ep);
+        ev := copyV(g, conv(g, raw, ud.elem));
         store(g, ud.elem, gepDyn(g, out, i, sizeOf(g, ud.elem)), ev);
         i2 := tmp(g); emit(g, i2 + " = add i64 " + i + ", 1");
         emit(g, "store i64 " + i2 + ", ptr " + idx);
@@ -1280,7 +1338,14 @@ func unionUnary(g *Gen, v V, t *ast.Type, op int) V {
         else if (op == 0) emit(g, r + (isF ? " = fneg " + ll(x) + " " + xv.r : " = sub " + ll(x) + " 0, " + xv.r));
         else if (op == 3) emit(g, r + " = xor " + ll(x) + " " + xv.r + ", -1");
         else emit(g, r + " = " + (isF ? (op == 1 ? "fadd " : "fsub ") : (op == 1 ? "add " : "sub ")) + ll(x) + " " + xv.r + (isF ? ", " + floatLit(x, true) : ", 1"));
-        store(g, t, slot, conv(g, mkV(r, x), t));
+        if (te.tilde) {
+            p := spill(g, mkV(r, x));
+            data := tmp(g);
+            emit(g, data + " = call ptr @oc_box(ptr " + d + ", ptr " + p + ")");
+            store(g, t, slot, pair(g, d, data, t));
+        } else {
+            store(g, t, slot, conv(g, mkV(r, x), t));
+        }
         br(g, done);
         label(g, next);
     }
