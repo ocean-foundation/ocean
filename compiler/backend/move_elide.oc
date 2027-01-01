@@ -24,6 +24,10 @@ struct moveElideCtx {
     f *Fn;
     declLoop map[int]int;
     hasGoto bool;
+    breakTargets []map[int]bool;
+    contTargets []map[int]bool;
+    fallLive map[int]bool;
+    hasFallLive bool;
 }
 
 func moveElideScanDecls(ctx *moveElideCtx, n *ast.Node, loopDepth int) {
@@ -36,20 +40,31 @@ func moveElideScanDecls(ctx *moveElideCtx, n *ast.Node, loopDepth int) {
         for (_, id := range n.list) {
             if (!nilN(id) && !nilS(id.sym)) ctx.declLoop[id.sym.id] = loopDepth;
         }
-    case ast.NK.For, ast.NK.ForRange:
+    case ast.NK.For:
         nextDepth := loopDepth + 1;
-        if (n.kind == ast.NK.ForRange) {
-            for (_, id := range n.list) {
-                if (!nilN(id) && !nilS(id.sym)) ctx.declLoop[id.sym.id] = nextDepth;
-            }
-        }
-        moveElideScanDecls(ctx, n.a, nextDepth);
+        // C-style `for (init; cond; post) body`: init executes once before the loop,
+        // so variables declared in `n.a` are outer to the loop body.
+        moveElideScanDecls(ctx, n.a, loopDepth);
         moveElideScanDecls(ctx, n.b, nextDepth);
         moveElideScanDecls(ctx, n.c, nextDepth);
         moveElideScanDecls(ctx, n.d, nextDepth);
         for (_, x := range n.list) moveElideScanDecls(ctx, x, nextDepth);
         for (_, x := range n.list2) moveElideScanDecls(ctx, x, nextDepth);
         return;
+    case ast.NK.ForRange:
+        nextDepth := loopDepth + 1;
+        for (_, id := range n.list) {
+            if (!nilN(id) && !nilS(id.sym)) ctx.declLoop[id.sym.id] = nextDepth;
+        }
+        moveElideScanDecls(ctx, n.a, loopDepth);
+        moveElideScanDecls(ctx, n.b, loopDepth);
+        moveElideScanDecls(ctx, n.c, nextDepth);
+        moveElideScanDecls(ctx, n.d, nextDepth);
+        for (_, x := range n.list) moveElideScanDecls(ctx, x, nextDepth);
+        for (_, x := range n.list2) moveElideScanDecls(ctx, x, nextDepth);
+        return;
+    case ast.NK.Try:
+        if (n.ival == 5 && !nilS(n.sym)) ctx.declLoop[n.sym.id] = loopDepth;
     case ast.NK.TypeSwitch:
         moveElideScanDecls(ctx, n.a, loopDepth);
         moveElideScanDecls(ctx, n.b, loopDepth);
@@ -120,6 +135,7 @@ func moveElideEligible(ctx *moveElideCtx, n *ast.Node, loopDepth int) (int, bool
     s := n.sym;
     if (s.captured) return 0, false;
     if (s.id == ctx.f.nrvoSym) return 0, false;
+    if (nr, ok := ctx.f.namedResults[s.id]; ok && nr) return 0, false;
     if (addr, ok := ctx.f.addressed[s.id]; ok && addr) return 0, false;
     t := sub(ctx.g, typeOf(ctx.g, n));
     if (nilT(t) || !owned(ctx.g, t) || ctx.g.c.IsMoveOnly(t)) return 0, false;
@@ -208,10 +224,39 @@ func walkExprBack(ctx *moveElideCtx, n *ast.Node, live *map[int]bool, loopDepth 
         for (i := len(n.list) - 1; i >= 0; i--) {
             el := n.list[i];
             if (!nilN(el)) {
-                if (!nilN(el.b)) walkConsumingExpr(ctx, el.b, live, loopDepth);
-                else walkConsumingExpr(ctx, el.a, live, loopDepth);
+                if (!nilN(el.b)) {
+                    walkConsumingExpr(ctx, el.b, live, loopDepth);
+                    walkExprBack(ctx, el.a, live, loopDepth);
+                } else {
+                    walkConsumingExpr(ctx, el.a, live, loopDepth);
+                }
             }
         }
+        walkExprBack(ctx, n.a, live, loopDepth);
+        return;
+    case ast.NK.Assign:
+        if (n.op == scanner.Kind.Assign) {
+            // Simple assignment `lhs = rhs`: if lhs is a bare local, it is killed before rhs.
+            if (!nilN(n.a) && n.a.kind == ast.NK.Ident && n.a.sem == ast.Sem.LocalVar && !nilS(n.a.sym)) {
+                delete(*live, n.a.sym.id);
+                walkConsumingExpr(ctx, n.b, live, loopDepth);
+            } else {
+                walkConsumingExpr(ctx, n.b, live, loopDepth);
+                walkExprBack(ctx, n.a, live, loopDepth);
+            }
+        } else {
+            walkExprBack(ctx, n.b, live, loopDepth);
+            walkExprBack(ctx, n.a, live, loopDepth);
+        }
+        return;
+    case ast.NK.Try:
+        if (!nilN(n.b)) {
+            elseLive := copyLiveMap(live);
+            walkStmtBack(ctx, n.b, &elseLive, loopDepth);
+            if (n.ival == 5 && !nilS(n.sym)) delete(elseLive, n.sym.id);
+            unionLiveMap(live, &elseLive);
+        }
+        walkExprBack(ctx, n.a, live, loopDepth);
         return;
     case ast.NK.Ternary:
         liveThen := copyLiveMap(live);
@@ -255,19 +300,7 @@ func walkStmtBack(ctx *moveElideCtx, n *ast.Node, live *map[int]bool, loopDepth 
             walkConsumingExpr(ctx, n.list2[i], live, loopDepth);
         }
     case ast.NK.Assign:
-        if (n.op == scanner.Kind.Assign) {
-            // Simple assignment `lhs = rhs`: if lhs is a bare local, it is killed before rhs.
-            if (!nilN(n.a) && n.a.kind == ast.NK.Ident && n.a.sem == ast.Sem.LocalVar && !nilS(n.a.sym)) {
-                delete(*live, n.a.sym.id);
-                walkConsumingExpr(ctx, n.b, live, loopDepth);
-            } else {
-                walkConsumingExpr(ctx, n.b, live, loopDepth);
-                walkExprBack(ctx, n.a, live, loopDepth);
-            }
-        } else {
-            walkExprBack(ctx, n.b, live, loopDepth);
-            walkExprBack(ctx, n.a, live, loopDepth);
-        }
+        walkExprBack(ctx, n, live, loopDepth);
     case ast.NK.ExprStmt:
         walkExprBack(ctx, n.a, live, loopDepth);
     case ast.NK.If:
@@ -300,22 +333,40 @@ func walkStmtBack(ctx *moveElideCtx, n *ast.Node, live *map[int]bool, loopDepth 
             dd, ok := ctx.declLoop[k];
             if (!ok || dd <= loopDepth) bodyLive[k] = true;
         }
+        ctx.breakTargets.append(copyLiveMap(live));
+        ctx.contTargets.append(copyLiveMap(&bodyLive));
         walkStmtBack(ctx, n.d, &bodyLive, loopDepth + 1);
+        ctx.breakTargets.pop();
+        ctx.contTargets.pop();
         // Any variable read anywhere in the loop is live before the loop.
         markAllReads(n, live);
     case ast.NK.Switch, ast.NK.TypeSwitch:
         // Ocean AST: n.a = init, n.b = tag expression, n.list = clauses.
+        // Walk clauses in reverse order so `fallthrough` sees the next clause's entry live set.
         outLive := copyLiveMap(live);
-        for (_, cl := range n.list) {
+        prevFall := ctx.fallLive;
+        prevHasFall := ctx.hasFallLive;
+        ctx.breakTargets.append(copyLiveMap(live));
+        nextFall := make(map[int]bool);
+        hasNextFall := false;
+        for (ci := len(n.list) - 1; ci >= 0; ci--) {
+            cl := n.list[ci];
+            ctx.fallLive = nextFall;
+            ctx.hasFallLive = (n.kind == ast.NK.Switch) && hasNextFall;
             clLive := copyLiveMap(live);
             for (i := len(cl.list2) - 1; i >= 0; i--) {
                 walkStmtBack(ctx, cl.list2[i], &clLive, loopDepth);
             }
+            nextFall = copyLiveMap(&clLive);
+            hasNextFall = true;
             for (i := len(cl.list) - 1; i >= 0; i--) {
                 walkExprBack(ctx, cl.list[i], &clLive, loopDepth);
             }
             unionLiveMap(&outLive, &clLive);
         }
+        ctx.breakTargets.pop();
+        ctx.fallLive = prevFall;
+        ctx.hasFallLive = prevHasFall;
         *live = outLive;
         if (!nilN(n.b)) walkExprBack(ctx, n.b, live, loopDepth);
         if (!nilN(n.a)) walkStmtBack(ctx, n.a, live, loopDepth);
@@ -328,8 +379,30 @@ func walkStmtBack(ctx *moveElideCtx, n *ast.Node, live *map[int]bool, loopDepth 
         }
         *live = outLive;
         walkExprBack(ctx, n.a, live, loopDepth);
-    case ast.NK.Break, ast.NK.Continue:
-        // Conservative: keep live set intact (parent loop already marked all loop reads live).
+    case ast.NK.Break:
+        if (n.name != "") {
+            bLive := make(map[int]bool);
+            for (i := 0; i < len(ctx.breakTargets); i++) {
+                unionLiveMap(&bLive, &ctx.breakTargets[i]);
+            }
+            *live = bLive;
+        } else if (len(ctx.breakTargets) > 0) {
+            *live = copyLiveMap(&ctx.breakTargets[len(ctx.breakTargets) - 1]);
+        }
+    case ast.NK.Continue:
+        if (n.name != "") {
+            cLive := make(map[int]bool);
+            for (i := 0; i < len(ctx.contTargets); i++) {
+                unionLiveMap(&cLive, &ctx.contTargets[i]);
+            }
+            *live = cLive;
+        } else if (len(ctx.contTargets) > 0) {
+            *live = copyLiveMap(&ctx.contTargets[len(ctx.contTargets) - 1]);
+        }
+    case ast.NK.Fallthrough:
+        if (ctx.hasFallLive) {
+            *live = copyLiveMap(&ctx.fallLive);
+        }
     default:
         markAllReads(n, live);
     }
