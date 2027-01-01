@@ -1734,7 +1734,7 @@ void oc_free_ptr(void *p, const OcType *pointee) {
     oc_free(p);
 }
 
-#if defined(__wasm__) || defined(__OCEAN_VEXV5__)
+#if defined(__wasm__)
 static uintptr_t oc_fut_seq = 0;
 void *oc_future_inline_tag(void) {
     oc_fut_seq += 2u;
@@ -1748,16 +1748,17 @@ void *oc_future_inline_tag(void) {
     return (void *)(v | (uintptr_t)1);
 }
 #else
-static _Atomic(uint64_t) oc_fut_tid_gen = 0;
-static __thread uint64_t oc_fut_seq = 0;
-static __thread uint64_t oc_fut_tid_hi = 0;
+static _Atomic(uint64_t) oc_fut_batch = 0;
+static __thread uint64_t oc_fut_cur = 0;
+static __thread uint64_t oc_fut_end = 0;
 void *oc_future_inline_tag(void) {
-    if (__builtin_expect(!oc_fut_tid_hi, 0)) {
-        uint64_t tid = atomic_fetch_add_explicit(&oc_fut_tid_gen, 1, memory_order_relaxed) + 1;
-        oc_fut_tid_hi = tid << 44;
+    if (__builtin_expect(oc_fut_cur >= oc_fut_end, 0)) {
+        uint64_t base = atomic_fetch_add_explicit(&oc_fut_batch, (uint64_t)1 << 20, memory_order_relaxed);
+        oc_fut_cur = base;
+        oc_fut_end = base + ((uint64_t)1 << 20);
     }
-    uint64_t seq = ++oc_fut_seq;
-    return (void *)(uintptr_t)(((oc_fut_tid_hi | (seq & (((uint64_t)1 << 44) - 1))) << 1) | (uint64_t)1);
+    uint64_t seq = oc_fut_cur++;
+    return (void *)(uintptr_t)((seq << 1) | (uint64_t)1);
 }
 #endif
 void oc_buf_push(void **head, void *blk, const OcType *elem) {
