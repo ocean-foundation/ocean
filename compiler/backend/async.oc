@@ -2188,6 +2188,42 @@ func emitFutureLoadParts(g *Gen, at *ast.Node, futPtr string) (string, string) {
     return pfn, cf;
 }
 
+// emitFuturePinAndLoadParts checks that the Future<T> at futPtr is non-empty (poll != null),
+// promotes an inline SBO payload to heap storage before polling so its address remains stable
+// if the Future<T> is later moved while pending, and returns (pollFn, framePtr).
+func emitFuturePinAndLoadParts(g *Gen, at *ast.Node, futPtr string) (string, string) {
+    pSz := g.c.PtrSize();
+    pInt := pSz == 8 ? "i64" : "i32";
+    pfn := tmp(g);
+    emit(g, pfn + " = load ptr, ptr " + futPtr);
+    emitNullFutureCheck(g, at, pfn);
+    hpSlot := gep(g, futPtr, 2 * pSz);
+    heap := tmp(g);
+    emit(g, heap + " = load ptr, ptr " + hpSlot);
+    hint := tmp(g);
+    emit(g, hint + " = ptrtoint ptr " + heap + " to " + pInt);
+    bit0 := tmp(g);
+    emit(g, bit0 + " = and " + pInt + " " + hint + ", 1");
+    isInl := tmp(g);
+    emit(g, isInl + " = icmp ne " + pInt + " " + bit0 + ", 0");
+    spillLbl := newLabel(g, "fut.pin");
+    readyLbl := newLabel(g, "fut.pinned");
+    prevLbl := g.fn.cur;
+    condBr(g, isInl, spillLbl, readyLbl);
+    label(g, spillLbl);
+    sboSz := futureSboSize(g);
+    buf := tmp(g);
+    emitAlloc(g, buf, sboSz, 8);
+    inl := gep(g, futPtr, futurePayloadOff(g));
+    memcpyPlain(g, buf, inl, sboSz);
+    emit(g, "store ptr " + buf + ", ptr " + hpSlot);
+    br(g, readyLbl);
+    label(g, readyLbl);
+    cf := tmp(g);
+    emit(g, cf + " = phi ptr [ " + buf + ", %" + spillLbl + " ], [ " + heap + ", %" + prevLbl + " ]");
+    return pfn, cf;
+}
+
 // ---- 4. Await & Poll Codegen ----
 
 func emitFutureDrop(g *Gen, slot string) {
@@ -2606,9 +2642,13 @@ func genSyncAwaitFutureV(g *Gen, n *ast.Node, fv V, resT *ast.Type, deferOwned b
             zeroInto(g, resT, outSlot);
         }
     }
-    hSlot := alloca(g, fv.t);
-    store(g, fv.t, hSlot, fv);
-    hTemp := trackTemp(g, hSlot, fv.t);
+    hSlot := fv.r;
+    hTemp := 0;
+    if (!deferOwned) {
+        hSlot = alloca(g, fv.t);
+        store(g, fv.t, hSlot, fv);
+        hTemp = trackTemp(g, hSlot, fv.t);
+    }
     pfn, cf := emitFutureLoadParts(g, n, hSlot);
     loopLbl := newLabel(g, "sync.poll");
     doneLbl := newLabel(g, "sync.done");
@@ -2684,7 +2724,7 @@ func genFuturePollFromVals(g *Gen, n *ast.Node, recvV V, cxV V, pollT *ast.Type)
     zeroInto(g, pollT, p);
     outPtr := "null";
     if (!isVoidT(elemT)) outPtr = gep(g, p, g.c.EnumPayloadOffset(under(pollT)));
-    pfn, cf := emitFutureLoadParts(g, n, futPtr);
+    pfn, cf := emitFuturePinAndLoadParts(g, n, futPtr);
     rdy := tmp(g);
     emit(g, rdy + " = call i1 " + pfn + "(ptr " + cf + ", ptr " + cxV.r + ", ptr " + outPtr + ")");
     rdyLbl := newLabel(g, "poll.ready");
@@ -2788,7 +2828,7 @@ func genFuturePoll(g *Gen, n *ast.Node, t *ast.Type) V {
     if (!isVoidT(elemT)) {
         outPtr = gep(g, p, g.c.EnumPayloadOffset(under(pollT)));
     }
-    pfn, cf := emitFutureLoadParts(g, n, futPtr);
+    pfn, cf := emitFuturePinAndLoadParts(g, n, futPtr);
     rdy := tmp(g);
     emit(g, rdy + " = call i1 " + pfn + "(ptr " + cf + ", ptr " + cxV.r + ", ptr " + outPtr + ")");
     rdyLbl := newLabel(g, "poll.ready");
