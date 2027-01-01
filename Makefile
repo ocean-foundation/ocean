@@ -16,11 +16,12 @@ BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS := -X $(PKG).version=$(VERSION) -X $(PKG).commit=$(COMMIT) \
 	-X $(PKG).commitDate=$(COMMIT_DATE) \
 	-X $(PKG).buildDate=$(BUILD_DATE) -X $(PKG).bundleVersion=$(BUNDLE_VERSION)
+HOST_RELEASE_FLAG := $(shell "$(OCEAN)" --help 2>&1 | grep -q -- '--release' && echo --release)
 
 .PHONY: all test selfhost clean runtime logo crosscheck release
 all: runtime logo
 	mkdir -p "$(dir $(OUT))"
-	"$(OCEAN)" build -ldflags "$(LDFLAGS)" -o "$(OUT)" .
+	"$(OCEAN)" build $(HOST_RELEASE_FLAG) -ldflags "$(LDFLAGS)" -o "$(OUT)" .
 
 # Regenerate the embedded runtime after editing compiler/runtime/*.c.
 runtime:
@@ -40,7 +41,7 @@ test: all
 # Rebuild the compiler with itself.
 selfhost: all
 	mkdir -p "$(dir $(STAGE2))"
-	"$(OUT)" build -ldflags "$(LDFLAGS)" -o "$(STAGE2)" .
+	"$(OUT)" build --release -ldflags "$(LDFLAGS)" -o "$(STAGE2)" .
 
 # Compile the compiler (and any CROSSCHECK_DIRS) for every native target
 # without that machine: OCOS/OCARCH select the target's IR and asm,
