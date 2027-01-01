@@ -99,26 +99,59 @@ func SplitModuleIR(ir *string, numShards int, windows bool) []string {
     }
 
     nfuncs := len(funcBodies);
-    if (nfuncs < numShards * 4) return []string{*ir};
-    if (numShards > nfuncs) numShards = nfuncs;
+    if (nfuncs < 16) return []string{*ir};
 
-    // Shard 0 hosts only global definitions/constants/sites so edits to globals
-    // (such as -ldflags -X or line numbers) do not invalidate function shards.
-    // Shards 1..numShards host functions assigned deterministically by function
-    // name hash and sorted by name, so editing one function leaves all other
-    // shards byte-for-byte identical for incremental .o cache hits.
-    totalShards := numShards + 1;
-    shardFuncs := make([][]int);
-    for (s := 0; s < totalShards; s++) {
-        shardFuncs.append(make([]int));
-    }
+    // Module 0 hosts only global definitions/constants/sites so edits to globals
+    // do not invalidate package modules.
+    // Remaining modules are grouped by owning Ocean package (extracted from each
+    // function's stable package prefix), so editing one package leaves every
+    // other package's module byte-for-byte identical for incremental .o caching.
+    // Very large packages are automatically sub-sharded by function name hash so
+    // even a single huge package compiles in parallel across CPU cores.
+    pkgGroups := make(map[string]*PkgBucket);
+    pkgOrder := make([]string);
     for (i := 0; i < nfuncs; i++) {
-        bucket := 1 + ((shardNameHash(funcNames[i]) % (numShards -> uint)) -> int);
-        shardFuncs[bucket].append(i);
+        tag := funcPkgTag(funcNames[i]);
+        b, ok := pkgGroups[tag];
+        if (!ok) {
+            b = new(PkgBucket);
+            pkgGroups[tag] = b;
+            pkgOrder.append(tag);
+        }
+        b.idxs.append(i);
+        b.bytes += len(funcBodies[i]);
     }
-    for (s := 1; s < totalShards; s++) {
-        sortShardFuncs(&shardFuncs[s], &funcNames);
+    sortStrings(&pkgOrder);
+
+    maxPerPkg := len(pkgOrder) <= 4 ? numShards : (numShards > 8 ? 8 : numShards);
+    shardFuncs := make([][]int);
+    shardFuncs.append(make([]int)); // module 0: globals only
+    for (_, tag := range pkgOrder) {
+        b := pkgGroups[tag];
+        subCount := 1;
+        if (maxPerPkg > 1 && len(b.idxs) >= 64 && b.bytes >= 1500000) {
+            subCount = b.bytes / 1500000 + 1;
+            if (subCount < 2) subCount = 2;
+            if (subCount > maxPerPkg) subCount = maxPerPkg;
+        }
+        if (subCount == 1) {
+            sortShardFuncs(&b.idxs, &funcNames);
+            shardFuncs.append(b.idxs);
+        } else {
+            subs := make([][]int);
+            for (k := 0; k < subCount; k++) subs.append(make([]int));
+            for (_, fi := range b.idxs) {
+                sb := (shardNameHash(funcNames[fi]) % (subCount -> uint)) -> int;
+                subs[sb].append(fi);
+            }
+            for (k := 0; k < subCount; k++) {
+                if (len(subs[k]) == 0) continue;
+                sortShardFuncs(&subs[k], &funcNames);
+                shardFuncs.append(subs[k]);
+            }
+        }
     }
+    totalShards := len(shardFuncs);
 
     headerStr := header.String();
     globalsStr := globals.String();
@@ -158,6 +191,28 @@ func SplitModuleIR(ir *string, numShards int, windows bool) []string {
         out.append(mod.String());
     }
     return out;
+}
+
+struct PkgBucket { idxs []int; bytes int; }
+
+func funcPkgTag(fname string) string {
+    idx := strings.Index(fname, "__pkg_");
+    if (idx >= 0 && idx + 18 <= len(fname)) return fname[idx + 6:idx + 18];
+    if (strings.Contains(fname, "__builtin_")) return "__builtin";
+    return "__support";
+}
+
+func sortStrings(xs *[]string) {
+    n := len(*xs);
+    for (i := 1; i < n; i++) {
+        v := (*xs)[i];
+        j := i - 1;
+        for (j >= 0 && (*xs)[j] > v) {
+            (*xs)[j + 1] = (*xs)[j];
+            j--;
+        }
+        (*xs)[j + 1] = v;
+    }
 }
 
 func shardNameHash(s string) uint {
