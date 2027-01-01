@@ -914,3 +914,130 @@ func TestSwappableRuntimeDirectiveAndOverride(t *testing.T) {
         if (p.isRuntime && p.dir == root + "/localrt/runtime") t.Error("plain local runtime/ package should not be marked isRuntime");
     }
 }
+
+func runGitTest(t *testing.T, args []string) {
+    st, out := util.RunCapture(args.array());
+    if (st.Failed || st.Code != 0) t.Fatal("git failed: ", out);
+}
+
+func saveEnvTest(key string) (string, bool) {
+    return util.Getenv(key);
+}
+
+func restoreEnvTest(key string, val string, had bool) {
+    if (had) util.Setenv(key, val); else util.Unsetenv(key);
+}
+
+@test
+func TestFetchModuleLatestRefreshes(t *testing.T) {
+    root := writeTree(t, []string{
+        "app/ocean.mod", "module example.com/app\n",
+        "appB/ocean.mod", "module example.com/appB\n",
+        "remote/dep/ocean.mod", "module example.com/dep\n",
+        "remote/dep/dep.oc", "package dep; func V() int { return 1; }\n",
+    });
+    defer removeClonedTree(root);
+
+    repo := root + "/remote/dep";
+    runGitTest(t, []string{"git", "-C", repo, "init"});
+    runGitTest(t, []string{"git", "-C", repo, "config", "user.email", "test@example.com"});
+    runGitTest(t, []string{"git", "-C", repo, "config", "user.name", "Test"});
+    runGitTest(t, []string{"git", "-C", repo, "add", "."});
+    runGitTest(t, []string{"git", "-C", repo, "-c", "commit.gpgsign=false", "commit", "-m", "v1"});
+    runGitTest(t, []string{"git", "-C", repo, "-c", "tag.gpgSign=false", "tag", "v1.0.0"});
+
+    prevCache, hadCache := saveEnvTest("OCEAN_MOD_CACHE");
+    prevCount, hadCount := saveEnvTest("GIT_CONFIG_COUNT");
+    prevKey0, hadKey0 := saveEnvTest("GIT_CONFIG_KEY_0");
+    prevVal0, hadVal0 := saveEnvTest("GIT_CONFIG_VALUE_0");
+    defer restoreEnvTest("OCEAN_MOD_CACHE", prevCache, hadCache);
+    defer restoreEnvTest("GIT_CONFIG_COUNT", prevCount, hadCount);
+    defer restoreEnvTest("GIT_CONFIG_KEY_0", prevKey0, hadKey0);
+    defer restoreEnvTest("GIT_CONFIG_VALUE_0", prevVal0, hadVal0);
+
+    cache := root + "/cache";
+    util.Setenv("OCEAN_MOD_CACHE", cache);
+    remoteBase := util.NormalizePath(root + "/remote");
+    util.Setenv("GIT_CONFIG_COUNT", "1");
+    util.Setenv("GIT_CONFIG_KEY_0", "url." + remoteBase + "/.insteadOf");
+    util.Setenv("GIT_CONFIG_VALUE_0", "https://example.com/");
+
+    appRoot := root + "/app";
+    appBRoot := root + "/appB";
+    cached1, hash1, err1 := FetchModule(appRoot, "example.com/dep", "latest", false);
+    if (err1 != "") t.Fatal("initial latest fetch failed: ", err1);
+    src1, ok1 := util.ReadFile(cached1 + "/dep.oc");
+    if (!ok1 || !strings.Contains(src1, "return 1;")) t.Fatal("expected v1 source in cache");
+    if (_, verr := VerifyCachedModule(appRoot, "example.com/dep", "latest", cache); verr != "") {
+        t.Fatal("verify after initial latest fetch failed: ", verr);
+    }
+    // Second project pins the same v1 @latest snapshot.
+    cachedB1, hashB1, errB1 := FetchModule(appBRoot, "example.com/dep", "latest", false);
+    if (errB1 != "" || hashB1 != hash1 || cachedB1 != cached1) {
+        t.Fatal("second project latest fetch failed: ", errB1);
+    }
+
+    // Advance the remote repo and fetch @latest in app without clearing the cache or ocean.sum.
+    if (!util.WriteFile(repo + "/dep.oc", "package dep; func V() int { return 2; }\n")) t.Fatal("write v2");
+    runGitTest(t, []string{"git", "-C", repo, "add", "dep.oc"});
+    runGitTest(t, []string{"git", "-C", repo, "-c", "commit.gpgsign=false", "commit", "-m", "v2"});
+
+    cached2, hash2, err2 := FetchModule(appRoot, "example.com/dep", "latest", false);
+    if (err2 != "") t.Fatal("refresh latest fetch failed: ", err2);
+    if (hash2 == hash1) t.Error("expected latest fetch to update digest");
+    if (cached2 == cached1) t.Error("expected latest refresh to use a distinct immutable snapshot");
+    src2, ok2 := util.ReadFile(cached2 + "/dep.oc");
+    if (!ok2 || !strings.Contains(src2, "return 2;")) t.Error("expected v2 source after latest refresh");
+    if (resolvedA, verr := VerifyCachedModule(appRoot, "example.com/dep", "latest", cache); verr != "" || resolvedA != cached2) {
+        t.Error("verify after latest refresh failed: ", verr);
+    }
+    // Project B still resolves and verifies its pinned v1 snapshot cleanly.
+    resolvedB, verrB := VerifyCachedModule(appBRoot, "example.com/dep", "latest", cache);
+    if (verrB != "" || resolvedB != cached1) {
+        t.Error("other project's pinned latest snapshot must remain intact: ", verrB);
+    }
+    srcB, okB := util.ReadFile(resolvedB + "/dep.oc");
+    if (!okB || !strings.Contains(srcB, "return 1;")) t.Error("expected v1 source for other project");
+
+    // LoadTestPackageFrom decodes @latest@sha256-<hex> snapshots and validates against the invoking project's ocean.sum.
+    dTestA := quiet();
+    if (!NewBuild(dTestA).LoadTestPackageFrom(cached2, root + "/harness-a", appRoot)) {
+        t.Error("LoadTestPackageFrom on refreshed latest snapshot failed: ", len(dTestA.items) > 0 ? dTestA.items[0].message : "");
+    }
+    dTestB := quiet();
+    if (!NewBuild(dTestB).LoadTestPackageFrom(cached1, root + "/harness-b", appBRoot)) {
+        t.Error("LoadTestPackageFrom on other project's latest snapshot failed: ", len(dTestB.items) > 0 ? dTestB.items[0].message : "");
+    }
+    dTestMismatch := quiet();
+    if (NewBuild(dTestMismatch).LoadTestPackageFrom(cached1, root + "/harness-m", appRoot)) {
+        t.Error("LoadTestPackageFrom must reject a snapshot that does not match the project's ocean.sum");
+    }
+
+    // Fetching an explicit tag pins to that tag and enforces ocean.sum on re-fetch.
+    cachedTag, hashTag, errTag := FetchModule(appRoot, "example.com/dep", "v1.0.0", false);
+    if (errTag != "") t.Fatal("tag fetch failed: ", errTag);
+    if (hashTag != hash1) t.Error("expected v1.0.0 digest to match initial commit");
+    srcTag, okTag := util.ReadFile(cachedTag + "/dep.oc");
+    if (!okTag || !strings.Contains(srcTag, "return 1;")) t.Error("expected v1 source for tag");
+    if (_, verr := VerifyCachedModule(appRoot, "example.com/dep", "v1.0.0", cache); verr != "") {
+        t.Error("verify after tag fetch failed: ", verr);
+    }
+    if (!util.WriteFile(cachedTag + "/dep.oc", "package dep; func V() int { return 999; }\n")) t.Fatal("tamper tag");
+    if (_, _, tamperErr := FetchModule(appRoot, "example.com/dep", "v1.0.0", false); !strings.Contains(tamperErr, "checksum mismatch")) {
+        t.Error("expected checksum mismatch for tampered pinned tag, got: ", tamperErr);
+    }
+
+    // A failed @latest refresh preserves the existing cached copy and ocean.sum, and reports git failure detail.
+    removeClonedTree(repo);
+    _, _, failErr := FetchModule(appRoot, "example.com/dep", "latest", false);
+    if (!strings.Contains(failErr, "module download failed for example.com/dep@latest:")) {
+        t.Error("expected git failure detail in error, got: ", failErr);
+    }
+    srcAfterFail, okAfterFail := util.ReadFile(cached2 + "/dep.oc");
+    if (!okAfterFail || !strings.Contains(srcAfterFail, "return 2;")) {
+        t.Error("failed latest refresh must preserve existing cached module");
+    }
+    if (_, verr := VerifyCachedModule(appRoot, "example.com/dep", "latest", cache); verr != "") {
+        t.Error("verify after failed latest refresh must still succeed: ", verr);
+    }
+}
