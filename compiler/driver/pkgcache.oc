@@ -1,0 +1,437 @@
+package driver;
+
+import "github.com/ocean-foundation/ocean/compiler/ast";
+import "github.com/ocean-foundation/ocean/compiler/backend";
+import "github.com/ocean-foundation/ocean/compiler/check";
+import "github.com/ocean-foundation/ocean/compiler/loader";
+import "github.com/ocean-foundation/ocean/compiler/util";
+import "os";
+import "strconv";
+import "strings";
+
+struct pkgMeta {
+    shards int;
+    usesFFI bool;
+    usesCurl bool;
+    usesOpenSSL bool;
+    usesF128 bool;
+    hasHooks bool;
+}
+
+func encodePkgMeta(m pkgMeta) string {
+    return strconv.Itoa(m.shards) + "\n" +
+        (m.usesFFI ? "1" : "0") + "\n" +
+        (m.usesCurl ? "1" : "0") + "\n" +
+        (m.usesOpenSSL ? "1" : "0") + "\n" +
+        (m.usesF128 ? "1" : "0") + "\n" +
+        (m.hasHooks ? "1" : "0") + "\n";
+}
+
+func decodePkgMeta(text string) (pkgMeta, bool) {
+    m: pkgMeta;
+    lines := strings.Split(text, "\n");
+    if (len(lines) < 6) return m, false;
+    r := strconv.Atoi(lines[0]);
+    if (r.hasError()) return m, false;
+    m.shards = r.unwrap();
+    if (m.shards < 1 || m.shards > 64) return m, false;
+    m.usesFFI = lines[1] == "1";
+    m.usesCurl = lines[2] == "1";
+    m.usesOpenSSL = lines[3] == "1";
+    m.usesF128 = lines[4] == "1";
+    m.hasHooks = lines[5] == "1";
+    return m, true;
+}
+
+func cacheReadText(key string) (string, bool) {
+    root := cacheRoot();
+    if (root == "" || key == "") return "", false;
+    return util.ReadFile(root + "/" + key);
+}
+
+func cacheWriteText(key string, text string) {
+    root := cacheRoot();
+    if (root == "" || key == "") return;
+    util.MkdirAll(root);
+    util.WriteFileAtomic(root + "/" + key, text, 420);
+}
+
+func hashTypeKey(h *util.Sha256, label string, t *ast.Type) {
+    if ((t -> int) == 0) {
+        hashField(h, label, "<nil>");
+        return;
+    }
+    hashField(h, label, check.TypeKey(t));
+}
+
+func hashNode(h *util.Sha256, n *ast.Node) {
+    if ((n -> int) == 0) {
+        h.WriteString("0;");
+        return;
+    }
+    h.WriteString("N:");
+    h.WriteString(strconv.Itoa(n.ival));
+    h.WriteString(":");
+    h.WriteString(n.name);
+    h.WriteString(":");
+    h.WriteString(n.text);
+    h.WriteString(":");
+    h.WriteString(n.flag ? "1" : "0");
+    h.WriteString(n.flag2 ? "1" : "0");
+    h.WriteString(n.flag3 ? "1" : "0");
+    h.WriteString(";");
+    hashNode(h, n.a);
+    hashNode(h, n.b);
+    hashNode(h, n.c);
+    hashNode(h, n.d);
+    h.WriteString("[");
+    for (_, x := range n.list) hashNode(h, x);
+    h.WriteString("|");
+    for (_, x := range n.list2) hashNode(h, x);
+    h.WriteString("]");
+}
+
+func skTag(k ast.SK) string {
+    switch (k) {
+    case ast.SK.Var: return "V";
+    case ast.SK.Func: return "F";
+    case ast.SK.Extern: return "E";
+    case ast.SK.Struct: return "S";
+    case ast.SK.Enum: return "N";
+    case ast.SK.Interface: return "I";
+    case ast.SK.TypeDef: return "T";
+    case ast.SK.Alias: return "A";
+    case ast.SK.BuiltinType: return "BT";
+    case ast.SK.Package: return "P";
+    case ast.SK.TypeParam: return "TP";
+    case ast.SK.Label: return "L";
+    case ast.SK.BuiltinFunc: return "BF";
+    case ast.SK.UseAlias: return "UA";
+    case ast.SK.UseVariant: return "UV";
+    }
+    return "?";
+}
+
+// computePkgABIHash computes a 256-bit SHA-256 fingerprint of everything in pkg
+// that another package's generated LLVM IR can depend on: types, layouts, const
+// values, function/method signatures, generic bodies, and transitive import ABIs.
+func computePkgABIHash(p *Program, pkg *ast.Package, abiHashes *map[int]string) string {
+    h := util.NewSha256();
+    hashField(&h, "kind", "pkg-abi-v1");
+    hashField(&h, "path", pkg.path);
+    hashField(&h, "name", pkg.name);
+    hashField(&h, "id", strconv.Itoa(pkg.id));
+    hashField(&h, "std", pkg.std ? "1" : "0");
+    hashField(&h, "rt", pkg.isRuntime ? "1" : "0");
+
+    // Hash transitive import ABI hashes in deterministic path order.
+    impKeys := make([]string);
+    for (_, dep := range pkg.imports) {
+        dh, ok := (*abiHashes)[dep -> int];
+        if (!ok) dh = dep.path;
+        impKeys.append(dep.path + "=" + dh);
+    }
+    for (i := 1; i < len(impKeys); i++) {
+        v := impKeys[i];
+        j := i - 1;
+        for (j >= 0 && impKeys[j] > v) { impKeys[j + 1] = impKeys[j]; j--; }
+        impKeys[j + 1] = v;
+    }
+    for (_, ik := range impKeys) hashField(&h, "imp", ik);
+
+    for (_, s := range pkg.syms) {
+        if (s.kind == ast.SK.Func && !s.exported && !s.cexport && len(s.typeParams) == 0) continue;
+        hashField(&h, "sym", skTag(s.kind) + "|" + s.name + "|" + s.cname + "|" + s.callconv + "|" + s.inlineMode + "|" + s.abi + "|" +
+            (s.exported ? "1" : "0") + (s.cexport ? "1" : "0") + (s.isAsync ? "1" : "0") + (s.packed ? "1" : "0") + (s.isUnion ? "1" : "0") +
+            (s.constVar ? "1" : "0") + (s.tls ? "1" : "0") + "|" + strconv.Itoa(s.recAlign) + "|" + strconv.Itoa(s.lenState) + "|" + strconv.Itoa(s.lenValue));
+        hashTypeKey(&h, "ty", s.ty);
+
+        if (s.kind == ast.SK.Struct) {
+            for (_, f := range s.fields) {
+                hashField(&h, "fld", f.name + "|" + strconv.Itoa(f.bits) + "|" + strconv.Itoa(f.align) + "|" + (f.pack ? "1" : "0") + (f.private ? "1" : "0") + (f.valueParam ? "1" : "0"));
+                hashTypeKey(&h, "fty", f.ty);
+            }
+            if (len(s.typeParams) == 0 && (s.self -> int) != 0) {
+                hashField(&h, "lay", strconv.Itoa(p.checker.SizeOf(s.self)) + "|" + strconv.Itoa(p.checker.AlignOf(s.self)));
+            }
+        } else if (s.kind == ast.SK.Enum) {
+            for (_, v := range s.variants) {
+                hashField(&h, "var", v.name + "|" + strconv.Itoa(v.vkind) + "|" + strconv.Itoa(v.index) + "|" + (v.exported ? "1" : "0"));
+                hashTypeKey(&h, "vft", v.fixedType);
+                if ((v.fixedValue -> int) != 0) hashNode(&h, v.fixedValue);
+                for (_, pt := range v.types) hashTypeKey(&h, "vt", pt);
+                for (_, pf := range v.fields) {
+                    hashField(&h, "vf", pf.name);
+                    hashTypeKey(&h, "vfty", pf.ty);
+                }
+            }
+        } else if (s.kind == ast.SK.Interface) {
+            for (_, im := range s.ifaceMethods) {
+                hashField(&h, "im", im.name + "|" + (im.exported ? "1" : "0"));
+                hashTypeKey(&h, "imty", im.ty);
+            }
+        }
+
+        if (s.kind == ast.SK.Struct || s.kind == ast.SK.Enum || s.kind == ast.SK.TypeDef) {
+            for (_, m := range s.methodList) {
+                hashField(&h, "meth", m.name + "|" + m.inlineMode + "|" + (m.recvPtr ? "1" : "0") + (m.exported ? "1" : "0") + (m.isAsync ? "1" : "0") +
+                    "|" + strconv.Itoa(len(m.recvParams)) + "|" + strconv.Itoa(len(m.typeParams)));
+                hashTypeKey(&h, "mty", m.ty);
+                if (len(m.recvParams) > 0 || len(m.typeParams) > 0 || len(s.typeParams) > 0) {
+                    hashNode(&h, m.node);
+                }
+            }
+        }
+
+        if (s.kind == ast.SK.Func && len(s.typeParams) > 0) {
+            hashNode(&h, s.node);
+        }
+        if (s.kind == ast.SK.Var && s.constVar) {
+            hashNode(&h, s.decl);
+        }
+    }
+    return h.SumHex();
+}
+
+func computePkgCodegenKey(p *Program, pkg *ast.Package, abiHashes *map[int]string) string {
+    h := util.NewSha256();
+    hashField(&h, "kind", "pkg-obj-v1");
+    hashField(&h, "path", pkg.path);
+    hashField(&h, "name", pkg.name);
+    hashField(&h, "id", strconv.Itoa(pkg.id));
+    hashField(&h, "std", pkg.std ? "1" : "0");
+    hashField(&h, "rt", pkg.isRuntime ? "1" : "0");
+    hashField(&h, "inj", loader.PackageInjectionsKey(pkg.path));
+    hashField(&h, "threads", p.checker.UsesThreads() ? "1" : "0");
+    _, noFree := util.Getenv("OCEAN_NO_FREE");
+    hashField(&h, "noFree", noFree ? "1" : "0");
+    hashField(&h, "opt", optLevel());
+    flags := nonLTOClangFlags();
+    hashField(&h, "flagsCount", strconv.Itoa(len(flags)));
+    for (_, f := range flags) hashField(&h, "flag", f);
+    hashField(&h, "ver", Version());
+    hashField(&h, "commit", Commit());
+    hashField(&h, "os", os.OS());
+    hashField(&h, "arch", os.Arch());
+    target := util.BuildTarget();
+    hashField(&h, "targetOS", target.system);
+    hashField(&h, "targetArch", target.arch);
+    hashField(&h, "targetTriple", target.Triple());
+    hashField(&h, "clang", clangVersion());
+
+    impKeys := make([]string);
+    for (_, dep := range pkg.imports) {
+        dh, ok := (*abiHashes)[dep -> int];
+        if (!ok) dh = dep.path;
+        impKeys.append(dep.path + "=" + dh);
+    }
+    for (i := 1; i < len(impKeys); i++) {
+        v := impKeys[i];
+        j := i - 1;
+        for (j >= 0 && impKeys[j] > v) { impKeys[j + 1] = impKeys[j]; j--; }
+        impKeys[j + 1] = v;
+    }
+    for (_, ik := range impKeys) hashField(&h, "imp", ik);
+
+    for (_, src := range pkg.files) {
+        hashField(&h, "file", src.abs);
+        hashFieldPtr(&h, "src", &src.text);
+    }
+    return h.SumHex();
+}
+
+// tryCompileIncrementalExecutable compiles a native executable using per-package
+// LLVM emission and object caching so unchanged packages skip both codegen and clang.
+// Returns (handled, ok): when handled is false, the caller should fall back to the
+// whole-program GenerateOutput path (e.g. when whole-program matchers/generic methods exist).
+func tryCompileIncrementalExecutable(p *Program, output string, staticLink bool) (bool, bool) {
+    target := util.BuildTarget();
+    if (p.isLibrary || target.Wasm() || target.BareMetal() || hasLTOFlag() || len(p.order) <= 1) {
+        return false, false;
+    }
+    clang, _ := util.Getenv("OCEAN_CLANG");
+    sysroot, _ := util.Getenv("OCEAN_SYSROOT");
+    useCache := !target.explicit && clang == "" && sysroot == "" && !hasNativeCPUFlag() && cacheRoot() != "";
+    jobs := util.DefaultBuildJobs();
+
+    dir, ok := util.MakeTempDir("ocean-build-");
+    if (!ok) { util.Stderr("ocean: cannot create temporary directory\n"); return true, false; }
+
+    opt := optLevel();
+    baseFlags := opt == "-O0" ? []string{opt, "-w", "-Wno-override-module", "-c"} : []string{opt, "-funroll-loops", "-fvectorize", "-fslp-vectorize", "-w", "-Wno-override-module", "-c"};
+    extraFlags := nonLTOClangFlags();
+    windows := target.system == "windows";
+
+    opts: backend.Options;
+    opts.library = false;
+    opts.usesThreads = p.checker.UsesThreads();
+    opts.wasm = false;
+
+    abiHashes := make(map[int]string);
+    pkgKeys := make([]string);
+    for (_, pkg := range p.order) {
+        abiHashes[pkg -> int] = computePkgABIHash(p, pkg, &abiHashes);
+    }
+    for (_, pkg := range p.order) {
+        pkgKeys.append(computePkgCodegenKey(p, pkg, &abiHashes));
+    }
+
+    objs := make([]string);
+    cmds := make([][]string);
+    cmdObjs := make([]string);
+    cmdKeys := make([]string);
+    pendingMetaKeys := make([]string);
+    pendingMetaVals := make([]string);
+
+    p.usesFFI = false;
+    p.usesCurl = false;
+    p.usesOpenSSL = false;
+    p.usesF128 = false;
+
+    for (pi, pkg := range p.order) {
+        pkey := pkgKeys[pi];
+        cached := false;
+        if (useCache) {
+            if (mt, mok := cacheReadText(pkey + ".meta"); mok) {
+                if (meta, dok := decodePkgMeta(mt); dok) {
+                    if (meta.hasHooks) {
+                        util.RemoveAll(dir);
+                        return false, false;
+                    }
+                    allFound := true;
+                    pkgObjs := make([]string);
+                    for (si := 0; si < meta.shards; si++) {
+                        o := dir + "/p" + strconv.Itoa(pi) + "_" + strconv.Itoa(si) + ".o";
+                        if (!cacheLookup(pkey + "." + strconv.Itoa(si) + ".o", o, 420)) {
+                            allFound = false;
+                            break;
+                        }
+                        pkgObjs.append(o);
+                    }
+                    if (allFound) {
+                        objs.append(pkgObjs...);
+                        if (meta.usesFFI) p.usesFFI = true;
+                        if (meta.usesCurl) p.usesCurl = true;
+                        if (meta.usesOpenSSL) p.usesOpenSSL = true;
+                        if (meta.usesF128) p.usesF128 = true;
+                        cached = true;
+                    }
+                }
+            }
+        }
+        if (cached) continue;
+
+        res := backend.GeneratePackage(p.checker, pkg, opts);
+        if (!res.Ok) { util.RemoveAll(dir); return true, false; }
+        if (res.HasWholeProgramHooks) {
+            util.RemoveAll(dir);
+            return false, false;
+        }
+        hasF128 := strings.Contains(res.IR, "fp128");
+        if (res.UsesFFI) p.usesFFI = true;
+        if (res.UsesCurl) p.usesCurl = true;
+        if (res.UsesOpenSSL) p.usesOpenSSL = true;
+        if (hasF128) p.usesF128 = true;
+
+        shards := make([]string);
+        if (jobs > 1 && len(res.IR) >= 1500000) {
+            maxSub := jobs > 8 ? 8 : jobs;
+            shards = backend.SplitModuleIR(&res.IR, maxSub, windows);
+        } else {
+            shards.append(res.IR);
+        }
+        for (si := 0; si < len(shards); si++) {
+            o := dir + "/p" + strconv.Itoa(pi) + "_" + strconv.Itoa(si) + ".o";
+            objs.append(o);
+            ll := dir + "/p" + strconv.Itoa(pi) + "_" + strconv.Itoa(si) + ".ll";
+            if (!util.WriteFile(ll, shards[si])) { util.Stderr("ocean: could not create IR file\n"); util.RemoveAll(dir); return true, false; }
+            cargs := clangArgs(baseFlags);
+            cargs.append(extraFlags...);
+            cargs.append("-x", "ir", ll, "-o", o);
+            cmds.append(cargs);
+            cmdObjs.append(o);
+            cmdKeys.append(useCache ? pkey + "." + strconv.Itoa(si) + ".o" : "");
+        }
+        if (useCache) {
+            m: pkgMeta;
+            m.shards = len(shards);
+            m.usesFFI = res.UsesFFI;
+            m.usesCurl = res.UsesCurl;
+            m.usesOpenSSL = res.UsesOpenSSL;
+            m.usesF128 = hasF128;
+            m.hasHooks = false;
+            pendingMetaKeys.append(pkey + ".meta");
+            pendingMetaVals.append(encodePkgMeta(m));
+        }
+    }
+
+    // Program entry glue module (@main, @oc_init_globals, @oc_type_string, etc.).
+    entryOut := backend.GenerateEntry(p.checker, p.order, p.build.Root(), opts);
+    if (!entryOut.Ok) { util.RemoveAll(dir); return true, false; }
+    entryObj := dir + "/entry.o";
+    objs.append(entryObj);
+    entryKey := useCache ? shardObjCacheKeyPtr(&entryOut.IR) : "";
+    if (!useCache || !cacheLookup(entryKey, entryObj, 420)) {
+        entryLL := dir + "/entry.ll";
+        if (!util.WriteFile(entryLL, entryOut.IR)) { util.Stderr("ocean: could not create IR file\n"); util.RemoveAll(dir); return true, false; }
+        cargs := clangArgs(baseFlags);
+        cargs.append(extraFlags...);
+        cargs.append("-x", "ir", entryLL, "-o", entryObj);
+        cmds.append(cargs);
+        cmdObjs.append(entryObj);
+        cmdKeys.append(entryKey);
+    }
+
+    // Runtime C/IR sources (cached per source hash).
+    rts, rok := runtimeSources(p, dir);
+    if (!rok) { util.RemoveAll(dir); return true, false; }
+    for (i, f := range rts) {
+        o := dir + "/rt" + strconv.Itoa(i) + ".o";
+        objs.append(o);
+        rkey := "";
+        if (useCache) {
+            if (src, rok2 := util.ReadFile(f); rok2) {
+                rkey = runtimeObjCacheKey(util.Base(f), src);
+                if (cacheLookup(rkey, o, 420)) continue;
+            }
+        }
+        cargs := clangArgs(baseFlags);
+        cargs.append(extraFlags...);
+        if (strings.HasSuffix(f, ".ll") || strings.HasSuffix(f, ".bc")) cargs.append("-x", "ir"); else cargs.append("-x", "c");
+        cargs.append(f, "-o", o);
+        if (strings.HasSuffix(f, "/ocean_ffi.c")) cargs.append(ffiCompileFlags(target)...);
+        cmds.append(cargs);
+        cmdObjs.append(o);
+        cmdKeys.append(rkey);
+    }
+
+    if (len(cmds) > 0) {
+        statuses, outputs := util.RunCaptureParallel(cmds, jobs);
+        for (i, st := range statuses) {
+            if (st.Failed || st.Code != 0) {
+                if (outputs[i] != "") util.Stderr(outputs[i]);
+                util.Stderr("backend error: " + cmds[i][0] + " failed for " + target.system + "/" + target.arch + "\n");
+                util.RemoveAll(dir);
+                return true, false;
+            }
+            if (useCache && cmdKeys[i] != "") cacheStore(cmdKeys[i], cmdObjs[i]);
+        }
+    }
+    if (useCache) {
+        for (i := 0; i < len(pendingMetaKeys); i++) {
+            cacheWriteText(pendingMetaKeys[i], pendingMetaVals[i]);
+        }
+    }
+
+    staged, sok := util.CreateStagingPath(output, 493, target.ExeSuffix());
+    if (!sok) { util.Stderr("could not create output: " + util.OutputError(output, false) + "\n"); util.RemoveAll(dir); return true, false; }
+    args := clangArgs(objs);
+    args.append("-o", staged);
+    args.append(customClangFlags...);
+    if (!appendLinkFlags(p, dir, &args, staticLink)) { util.RemoveAll(dir); util.Remove(staged); return true, false; }
+    ok2 := clangRun(p, args);
+    util.RemoveAll(dir);
+    if (!ok2) { util.Remove(staged); return true, false; }
+    if (!util.Rename(staged, output)) { util.Stderr("could not save output: " + util.OutputError(output, true) + "\n"); util.Remove(staged); return true, false; }
+    return true, true;
+}
