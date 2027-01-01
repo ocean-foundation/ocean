@@ -43,8 +43,8 @@ make runtime      # regenerates compiler/runtime/source.oc after editing compile
 
 Override the bootstrap compiler or version with `make OCEAN=/path/to/ocean VERSION=1.2.3`
 (default: `VERSION=dev`). `ocean -v` and `ocean --version` print the ASCII art logo,
-version, full Git commit hash, commit date, UTC build date, and copyright year from
-the commit date; `ocean logo` prints only the logo. Metadata is injected via
+version, full Git commit hash, commit date, and UTC build date;
+`ocean logo` prints only the logo. Metadata is injected via
 `-ldflags "-X importpath.name=value"` (supported by `ocean build` and `ocean run` to
 set package-level `string` variables). `-ldflags "-lname -Ldir"` links C
 libraries for one build (`ocean build -ldflags "-lraylib -L/opt/raylib/lib"`).
@@ -53,8 +53,11 @@ libraries for one build (`ocean build -ldflags "-lraylib -L/opt/raylib/lib"`).
 (`-O0`–`-O3`/`-Os`/`-Oz`/`-Ofast`, `-march=`/`-mcpu=`/`-mtune=`/`-mfpu=`/`-mfloat-abi=`/`-m<feature>`,
 `-flto[=thin|full]`, `-ffp-contract=`, `-ffast-math`, `-f[no-]vectorize`,
 `-f[no-]slp-vectorize`, `-f[no-]unroll-loops`, `-f[no-]omit-frame-pointer`,
-`-f[no-]strict-aliasing`, `-f[no-]PIC`/`-f[no-]PIE`, and `-g[0-3]`). Default
-native `-O1` builds enable `-fvectorize` and `-fslp-vectorize` automatically.
+`-f[no-]strict-aliasing`, `-f[no-]PIC`/`-f[no-]PIE`, and `-g[0-3]`). Native builds
+default to `-O0` for faster edit–compile cycles; pass `--release` (supported by
+`ocean build` and `ocean run`) for `-O1 -funroll-loops -fvectorize -fslp-vectorize`
+(freestanding soft-float routines stay at `-O1`). Linux host links automatically
+use `-fuse-ld=lld` when `ld.lld` is available alongside Clang.
 `SOURCE_DATE_EPOCH` can fix the build timestamp
 for reproducible builds. The top-level `-v` does not change `ocean test -v` (verbose test reporting).
 
@@ -89,7 +92,7 @@ fresh tag/date metadata, and the Ocean installer is rebuilt and verified.
 Tagged compiler releases build all seven native targets: Linux x86_64,
 AArch64, and RISC-V64; macOS x86_64 and AArch64; Windows x86_64 and AArch64.
 Release builds pass the literal tag and commit/date metadata through Make.
-Metadata can also be supplied as `COMMIT`, `COMMIT_DATE`, `COMMIT_YEAR`, and
+Metadata can also be supplied as `COMMIT`, `COMMIT_DATE`, and
 `BUILD_DATE` Make variables.
 Compiler and installer tar assets use `<name>_<version>_<arch>-<os>.tar`;
 Windows additionally gets zip assets. Archives contain one executable only.
@@ -154,6 +157,7 @@ ocean check .
 ocean test .
 ocean run . arg1 --verbose
 ocean build . -o application
+ocean build --release . -o application
 ocean build -c . -o application.o
 ocean build --target=aarch64-linux . -o application
 ocean build --runtime ./myrt . -o application
@@ -249,6 +253,10 @@ index unless loaded. Diagnostics stop after scanning, parsing,
 package resolution, and semantic analysis; the server does not run backend lowering,
 LLVM verification, or native compilation/linking and does not require Clang for
 validation. Use standalone `ocean check` to verify backend support and linking.
+The server coalesces/debounces `textDocument/didChange`, cancels in-flight
+diagnostics and superseded `completion`/`hover` requests (including `$/cancelRequest`),
+deduplicates package diagnostics across parallel workers, skips dependency body
+checks, and caches warm per-package analysis snapshots.
 Protocol positions use UTF-16. Completion includes `@` attributes, visible locals, parameters,
 package functions/types, import qualifiers, struct fields, interface/receiver
 methods, enum variants (on enum types, including specialized generic enums, and
@@ -279,18 +287,19 @@ unresolved standard-library imports prevent completing their exports; unrelated
 local symbols remain available when recoverable.
 
 Native objects are cached under `~/.cache/ocean-build`; override with
-`OCEAN_BUILD_CACHE` or set it to `off`. Package keys hash source contents/paths,
-transitive dependency sources, compiler/toolchain identity, host, working directory,
-and environment; emitted LLVM is not a native cache input. Packages compile all
-ordinary functions and executable linkers prune unused functions/data. Shared
-support (globals, startup, specializations, and type-dependent runtime helpers)
-uses a whole-program source key. Full cache hits skip backend LLVM generation and
-native compilation, then relink. Rebuilding support still lowers the graph to
-rediscover runtime/type requirements even for cached packages. Dependency edits
-conservatively invalidate their importers. Parsing and semantic checking still run.
-`--emit-llvm` keeps its separate source-keyed merged output cache, and `check`
-validates direct package modules in temporary files. Cleaning the build cache does
-not remove downloaded modules.
+`OCEAN_BUILD_CACHE` or set it to `off`. Package keys use 256-bit SHA-256 hashes of
+source contents/paths, package and transitive dependency ABIs, compiler/toolchain
+identity, host, working directory, and environment; emitted LLVM is not a native
+cache input. Packages use content-addressed symbols and parallel intra-package
+sharded LLVM IR compilation, compiling all ordinary functions while executable
+linkers prune unused functions/data. Unchanged packages skip frontend body checking,
+LLVM IR generation, and Clang; a source-manifest cache also avoids redundant
+relinks on unchanged inputs. Shared support (globals, startup, specializations,
+and type-dependent runtime helpers) uses a whole-program key, and ABI/signature
+or layout changes automatically invalidate dependent packages. `--emit-llvm` keeps
+its separate source-keyed merged output cache, and `check` validates direct package
+modules in temporary files. Cleaning the build cache does not remove downloaded
+modules.
 
 When caching is disabled (`OCEAN_BUILD_CACHE=off`) or cannot be initialized,
 native builds instead emit a single LLVM module and invoke Clang once. Executables
@@ -408,10 +417,11 @@ Unknown external modules are **not** automatically fetched during compilation
 dependencies explicitly with `ocean fetch`:
 
 - `ocean fetch <url>[@version]` (`@latest` or a Git tag; defaults to `latest`)
-  clones the dependency with Git hooks and interactive prompts disabled into
-  `$OCEAN_MOD_CACHE` or `$HOME/.cache/ocean/modules/<module>@<version|latest>`
+  clones the dependency with Git hooks and interactive prompts disabled (silencing
+  Git output) into `$OCEAN_MOD_CACHE` or `$HOME/.cache/ocean/modules/`
   (failing if neither is set rather than falling back to `/tmp`; slashes in
-  versions are encoded as `%2F`), adds or updates `ocean.mod`, and records the
+  versions are encoded as `%2F`, and `@latest` fetches refresh to immutable
+  content-addressed snapshots), adds or updates `ocean.mod`, and records the
   dependency's deterministic SHA-256 checksum (computed over sorted relative
   file paths and contents, excluding `.git/`) in the root project's `ocean.sum`.
 - If `<url>` is already declared in `ocean.mod` and no `@version` is passed,
@@ -2221,7 +2231,7 @@ OpenSSL 3.0+ directly at link time via `pkg-config --static --libs openssl`.
   `PathParam`, `Query`, `QueryValue`, `FormValue`, `Cookies`, `Cookie`, `SetBasicAuth`,
   `BasicAuth`. `Response` has `Status`, `StatusCode`, `Header`, `Trailer`,
   `Body`, `TLS`, `Cookies()`, `Cookie(name)`, plus chainable builders (`NewResponse`,
-  `Ok`, `Text`, `Html`, `Json`, `Bytes`, `Status`, `NoContent`, `RedirectResponse`,
+  `Ok`, `Text`, `Html`, `Json`, `Bytes`, `StaticBytes`, `Status`, `NoContent`, `RedirectResponse`,
   `ErrorResponse`, `NotFoundResponse`, `StreamResponse`, `SSEResponse`,
   `WithStatus`, `WithHeader`, `AddHeader`, `WithCookie`, `WithBody`, `WithStream`).
   URL/encoding/cookie helpers: `PercentEncode`/`PercentDecode`, `QueryParse`/`QueryEncode`,
@@ -2245,8 +2255,9 @@ OpenSSL 3.0+ directly at link time via `pkg-config --static --libs openssl`.
   `ErrServerClosed`), and static helpers (`DetectContentType`, `ServeContent`,
   async `ServeFile`, `FileServer`, `StripPrefix`, `NotFoundHandler`, `RedirectHandler`,
   `StatusText`).
-- **TLS (`TLSConfig`):** Shared by client and server (async OpenSSL memory-BIO
-  on the server): `RootCAFile`, `ClientCAFile`/`ClientCAPEM`, `CertFile`/`KeyFile`,
+- **TLS (`TLSConfig`):** Shared by client and server (direct non-blocking socket
+  TLS on POSIX with OpenSSL memory-BIO fallback on Windows): `RootCAFile`,
+  `ClientCAFile`/`ClientCAPEM`, `CertFile`/`KeyFile`,
   `CertPEM`/`KeyPEM`, `ServerName`, `InsecureSkipVerify` (default `false`),
   `MinVersion`/`MaxVersion` (`TLSVersion.Default`/`TLS12`/`TLS13`, default TLS 1.2+),
   and `ClientAuth` (`None`/`VerifyIfGiven`/`RequireAndVerify` for mTLS). HTTP/2,
@@ -2380,9 +2391,9 @@ slot containing `entry`, returning its absolute path or `""` if missing; clean
 up with `RemoveAll(slot)`),
 Rename, Chmod, Getwd, Chdir, Realpath, Executable, TempDir, MkdirTemp,
 CreateTemp, ReadFile, WriteFile, returning Results such as
-`os: mkdir data: File exists`; they error on Wasm. `mem.Copy(src, dest, bytes)`
-copies raw bytes with overlap support (`bytes == 0` permits `zero(*void)`;
-negative panics). `time.Now()` is Unix
+`os: mkdir data: File exists`; they error on Wasm. `mem` provides low-level non-allocating raw byte operations (`Copy` with overlap
+support, `Compare`, `Equal`, `Set`, `Zero`, `IndexByte`, `LastIndexByte`, and
+`Swap`; `bytes == 0` permits `zero(*void)` and negative counts panic). `time.Now()` is Unix
 nanoseconds (Wasm imports `env.ocean_time_now_ns`). `os/signal` (Linux/macOS):
 Block before starting threads, then Pending() or Wait(ns) return SIGINT/SIGTERM/
 SIGHUP numbers (0 if none); Unblock, Name. `math/rand`: Go `math/rand/v2`-style

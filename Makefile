@@ -12,16 +12,16 @@ LOGO := build/embed-logo$(EXE)
 PKG := github.com/ocean-foundation/ocean/compiler/driver
 COMMIT ?= $(shell git rev-parse HEAD 2>/dev/null || echo unknown)
 COMMIT_DATE ?= $(shell git log -1 --format=%cs 2>/dev/null || echo unknown)
-COMMIT_YEAR ?= $(shell git log -1 --format=%cd --date=format:%Y 2>/dev/null || date -u +%Y)
 BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS := -X $(PKG).version=$(VERSION) -X $(PKG).commit=$(COMMIT) \
-	-X $(PKG).commitDate=$(COMMIT_DATE) -X $(PKG).commitYear=$(COMMIT_YEAR) \
+	-X $(PKG).commitDate=$(COMMIT_DATE) \
 	-X $(PKG).buildDate=$(BUILD_DATE) -X $(PKG).bundleVersion=$(BUNDLE_VERSION)
+HOST_RELEASE_FLAG := $(shell "$(OCEAN)" --help 2>&1 | grep -q -- '--release' && echo --release)
 
 .PHONY: all test selfhost clean runtime logo crosscheck release
 all: runtime logo
 	mkdir -p "$(dir $(OUT))"
-	"$(OCEAN)" build -ldflags "$(LDFLAGS)" -o "$(OUT)" .
+	"$(OCEAN)" build $(HOST_RELEASE_FLAG) -ldflags "$(LDFLAGS)" -o "$(OUT)" .
 
 # Regenerate the embedded runtime after editing compiler/runtime/*.c.
 runtime:
@@ -41,7 +41,7 @@ test: all
 # Rebuild the compiler with itself.
 selfhost: all
 	mkdir -p "$(dir $(STAGE2))"
-	"$(OUT)" build -ldflags "$(LDFLAGS)" -o "$(STAGE2)" .
+	"$(OUT)" build --release -ldflags "$(LDFLAGS)" -o "$(STAGE2)" .
 
 # Compile the compiler (and any CROSSCHECK_DIRS) for every native target
 # without that machine: OCOS/OCARCH select the target's IR and asm,
@@ -82,6 +82,6 @@ release:
 		os=$${t#*-}; \
 		ext=$$( [ "$$os" = "windows" ] && echo .exe || true ); \
 		out="build/release/ocean-$(VERSION)-$$os-$$arch$$ext"; \
-		OCOS=$$os OCARCH=$$arch "$(OUT)" build $(RELEASE_FLAGS) -ldflags "$(LDFLAGS)" -o "$$out" .; \
+		OCOS=$$os OCARCH=$$arch "$(OUT)" build --release $(RELEASE_FLAGS) -ldflags "$(LDFLAGS)" -o "$$out" .; \
 		echo "built $$out"; \
 	done

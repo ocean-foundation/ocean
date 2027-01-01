@@ -7,14 +7,17 @@ import "github.com/ocean-foundation/ocean/compiler/util";
 
 // ---- Phase 3: Explicit async state-machine lowering & LLVM IR codegen ----
 //
-// Boxed OcFuture header layout (compatible with Phase 4 runtime):
-//   offset 0:          ptr poll(ptr frame, ptr cx, ptr out) -> i1
-//   offset PtrSize:    ptr release(ptr frame) -> void
-//   offset 2*PtrSize:  ptr frame (points to aligned frame/leaf bytes inside the allocation)
+// Inline SBO OcFuture value layout (move-only aggregate, 128B on 64-bit / 64B on 32-bit, align 8):
+//   offset 0:                  ptr poll(ptr frame, ptr cx, ptr out) -> i1  (null = empty/moved/done)
+//   offset PtrSize:            ptr release(ptr frame) -> void
+//   offset 2*PtrSize:          ptr heap_or_tag (bit 0 == 1 => inline payload at futurePayloadOff with unique odd tag; bit 0 == 0 && non-null => heap frame)
+//   offset futurePayloadOff:   inline SBO payload bytes (104B on 64-bit, 48B on 32-bit, 8-byte aligned)
 //
 // Frame layout for an async func:
 //   offset 0:          i32 state  (0 = initial, 1..N = suspended at await #k, -1 = completed)
 //   aligned slots:     params, locals, hoisted await temps, range-loop state, child await slots
+
+asyncMaxInlineChildSize: const int = 1024;
 
 struct AsyncAwait {
     id int;
@@ -105,6 +108,11 @@ func asyncRoundUp(n int, a int) int {
 }
 
 func asyncHeaderSize(g *Gen) int { return 3 * g.c.PtrSize(); }
+func futureSize(g *Gen) int { return g.c.PtrSize() == 8 ? 128 : 64; }
+func futureAlign() int { return 8; }
+func futurePayloadOff(g *Gen) int { return g.c.PtrSize() == 8 ? 24 : 16; }
+func futureSboSize(g *Gen) int { return futureSize(g) - futurePayloadOff(g); }
+func futureFitsInline(g *Gen, sz int, al int) bool { return sz <= futureSboSize(g) && al <= 8; }
 
 func asyncTypeHasAwait(t *ast.Type) bool {
     if (nilT(t)) return false;
@@ -431,7 +439,7 @@ func genAsyncPreCheck(g *Gen, n *ast.Node) {
         condBr(g, c, bad, ok);
         label(g, bad);
         setSite(g, n);
-        emit(g, "call void @oc_uninit_func(i64 " + itoa(site(g, n)) + ")");
+        emit(g, "call void @oc_uninit_func(i64 " + site(g, n) + ")");
         term(g, "unreachable");
         label(g, ok);
     } else if (n.ival == 2) {
@@ -441,7 +449,7 @@ func genAsyncPreCheck(g *Gen, n *ast.Node) {
         condBr(g, c, bad, ok);
         label(g, bad);
         setSite(g, n);
-        emit(g, "call void @oc_uninit_func(i64 " + itoa(site(g, n)) + ")");
+        emit(g, "call void @oc_uninit_func(i64 " + site(g, n) + ")");
         term(g, "unreachable");
         label(g, ok);
     } else if (n.ival == 3) {
@@ -1519,6 +1527,12 @@ func hoistAsyncStmt(g *Gen, info *AsyncInfo, s *ast.Node) *ast.Node {
 
 // ---- 2. Cycle Detection, Await Numbering & Frame Layout ----
 
+func canInlineDirectAsync(g *Gen, s *ast.Symbol) bool {
+    if (nilS(s)) return false;
+    if (g.pkgMode && len(s.typeParams) == 0 && !nilPkgB(s.pkg) && s.pkg.id >= 0 && (nilPkgB(g.onlyPkg) || s.pkg != g.onlyPkg)) return false;
+    return true;
+}
+
 func directAsyncCallee(n *ast.Node) *ast.Symbol {
     if (nilN(n) || n.kind != ast.NK.Call || n.sem != ast.Sem.CallAwait) return zero(*ast.Symbol);
     if (nilN(n.a) || n.a.kind != ast.NK.Member || nilN(n.a.a)) return zero(*ast.Symbol);
@@ -1671,19 +1685,26 @@ func collectAsyncNode(g *Gen, info *AsyncInfo, n *ast.Node) {
             recv := (!nilN(n.a) && n.a.kind == ast.NK.Member) ? n.a.a : zero(*ast.Node);
             recvT := !nilN(recv) ? sub(g, typeOf(g, recv)) : check.FutureOf(aw.resType);
             callee := directAsyncCallee(n);
-            if (!nilS(callee)) {
+            if (canInlineDirectAsync(g, callee)) {
                 vis: map[int]bool;
                 if (callee.id == info.sym.id || asyncReachesWalk(callee, info.sym, &vis)) {
-                    // Recursive edge: auto-box to keep frame sizes finite.
+                    // Recursive edge: spill via Future<T> to keep frame sizes finite.
                     aw.kind = 2;
-                    aw.slotSize = g.c.PtrSize();
-                    aw.slotAlign = g.c.PtrSize();
+                    aw.slotSize = futureSize(g);
+                    aw.slotAlign = futureAlign();
                 } else {
                     childInfo := getAsyncInfo(g, callee);
-                    aw.kind = 0;
-                    aw.calleeSym = callee;
-                    aw.slotSize = childInfo.frameSize;
-                    aw.slotAlign = childInfo.frameAlign;
+                    if (childInfo.frameSize > asyncMaxInlineChildSize) {
+                        // Large child coroutine: spill via Future<T> (heap-backed if > SBO).
+                        aw.kind = 2;
+                        aw.slotSize = futureSize(g);
+                        aw.slotAlign = futureAlign();
+                    } else {
+                        aw.kind = 0;
+                        aw.calleeSym = callee;
+                        aw.slotSize = childInfo.frameSize;
+                        aw.slotAlign = childInfo.frameAlign;
+                    }
                 }
             } else if (!nilT(recvT) && under(recvT).kind != ast.TK.Future) {
                 // Concrete user-implemented leaf future: embed inline!
@@ -1692,10 +1713,10 @@ func collectAsyncNode(g *Gen, info *AsyncInfo, n *ast.Node) {
                 aw.slotSize = sizeOf(g, recvT);
                 aw.slotAlign = alignOf(g, recvT);
             } else {
-                // Boxed Future<T> handle
+                // Type-erased Future<T> (inline SBO or heap-spilled).
                 aw.kind = 2;
-                aw.slotSize = g.c.PtrSize();
-                aw.slotAlign = g.c.PtrSize();
+                aw.slotSize = futureSize(g);
+                aw.slotAlign = futureAlign();
             }
             if (aw.slotAlign < 1) aw.slotAlign = 1;
             aw.slotOff = asyncRoundUp(info.frameSize, aw.slotAlign);
@@ -1930,6 +1951,8 @@ func emitAsyncPoll(g *Gen, info *AsyncInfo) {
     f.hasGoto = nodeHasGoto(info.body);
     collectLabelDepths(f, info.body, 0);
     collectAddressed(g, f, info.body);
+    if (!nilS(info.namedRetSym)) f.namedResults[info.namedRetSym.id] = true;
+    markLastUseMoves(g, f, info.body);
     collectMutated(f, info.body);
     info.framePtr = "%frame";
     info.cxPtr = "%cx";
@@ -2112,7 +2135,7 @@ func emitAsyncEntry(g *Gen, inst *Inst, info *AsyncInfo) {
     f.cur = "entry";
     g.fn = f;
     hdr: util.Buf;
-    hdr.Add("define ").Add(inst.sym_linkage(g)).Add("ptr ").Add(inst.name).Add("(ptr %env");
+    hdr.Add("define ").Add(inst.sym_linkage(g)).Add("void ").Add(inst.name).Add("(ptr %env, ptr %sret");
     if (!nilT(info.recvType)) {
         hdr.Add(", ").Add(paramLL(g, info.recvType)).Add(" %recv");
     }
@@ -2122,14 +2145,19 @@ func emitAsyncEntry(g *Gen, inst *Inst, info *AsyncInfo) {
     }
     hdr.Add(") {\n");
     pSz := g.c.PtrSize();
-    payloadOff := asyncRoundUp(asyncHeaderSize(g), info.frameAlign);
-    totalSize := payloadOff + info.frameSize;
-    h := tmp(g);
-    emitAlloc(g, h, totalSize, info.frameAlign);
-    emit(g, "store ptr " + info.pollName + ", ptr " + h);
-    emit(g, "store ptr " + info.releaseName + ", ptr " + gep(g, h, pSz));
-    fp := gep(g, h, payloadOff);
-    emit(g, "store ptr " + fp + ", ptr " + gep(g, h, 2 * pSz));
+    emit(g, "store ptr " + info.pollName + ", ptr %sret");
+    emit(g, "store ptr " + info.releaseName + ", ptr " + gep(g, "%sret", pSz));
+    fp := "";
+    if (futureFitsInline(g, info.frameSize, info.frameAlign)) {
+        tag := tmp(g);
+        emit(g, tag + " = call ptr @oc_future_inline_tag()");
+        emit(g, "store ptr " + tag + ", ptr " + gep(g, "%sret", 2 * pSz));
+        fp = gep(g, "%sret", futurePayloadOff(g));
+    } else {
+        fp = tmp(g);
+        emitAlloc(g, fp, info.frameSize, info.frameAlign);
+        emit(g, "store ptr " + fp + ", ptr " + gep(g, "%sret", 2 * pSz));
+    }
     callArgs := "ptr " + fp;
     if (!nilT(info.recvType)) {
         callArgs += ", " + paramLL(g, info.recvType) + " %recv";
@@ -2139,9 +2167,67 @@ func emitAsyncEntry(g *Gen, inst *Inst, info *AsyncInfo) {
         callArgs += ", " + paramLL(g, pt) + " %p" + itoa(i);
     }
     emit(g, "call void " + info.initName + "(" + callArgs + ")");
-    term(g, "ret ptr " + h);
+    term(g, "ret void");
     g.mod.AddBuf(&hdr);
     g.mod.Add("entry:\n").AddBuf(f.allocas).AddBuf(f.body).Add("}\n\n");
+}
+
+// emitFutureLoadParts checks that the Future<T> at futPtr is non-empty (poll != null)
+// and returns (pollFn, framePtr) with branchless SBO inline/heap selection (bit 0 == 1 => inline).
+func emitFutureLoadParts(g *Gen, at *ast.Node, futPtr string) (string, string) {
+    pSz := g.c.PtrSize();
+    pInt := pSz == 8 ? "i64" : "i32";
+    pfn := tmp(g);
+    emit(g, pfn + " = load ptr, ptr " + futPtr);
+    emitNullFutureCheck(g, at, pfn);
+    heap := tmp(g);
+    emit(g, heap + " = load ptr, ptr " + gep(g, futPtr, 2 * pSz));
+    hint := tmp(g);
+    emit(g, hint + " = ptrtoint ptr " + heap + " to " + pInt);
+    bit0 := tmp(g);
+    emit(g, bit0 + " = and " + pInt + " " + hint + ", 1");
+    inl := gep(g, futPtr, futurePayloadOff(g));
+    isInl := tmp(g);
+    emit(g, isInl + " = icmp ne " + pInt + " " + bit0 + ", 0");
+    cf := tmp(g);
+    emit(g, cf + " = select i1 " + isInl + ", ptr " + inl + ", ptr " + heap);
+    return pfn, cf;
+}
+
+// emitFuturePinAndLoadParts checks that the Future<T> at futPtr is non-empty (poll != null),
+// promotes an inline SBO payload to heap storage before polling so its address remains stable
+// if the Future<T> is later moved while pending, and returns (pollFn, framePtr).
+func emitFuturePinAndLoadParts(g *Gen, at *ast.Node, futPtr string) (string, string) {
+    pSz := g.c.PtrSize();
+    pInt := pSz == 8 ? "i64" : "i32";
+    pfn := tmp(g);
+    emit(g, pfn + " = load ptr, ptr " + futPtr);
+    emitNullFutureCheck(g, at, pfn);
+    hpSlot := gep(g, futPtr, 2 * pSz);
+    heap := tmp(g);
+    emit(g, heap + " = load ptr, ptr " + hpSlot);
+    hint := tmp(g);
+    emit(g, hint + " = ptrtoint ptr " + heap + " to " + pInt);
+    bit0 := tmp(g);
+    emit(g, bit0 + " = and " + pInt + " " + hint + ", 1");
+    isInl := tmp(g);
+    emit(g, isInl + " = icmp ne " + pInt + " " + bit0 + ", 0");
+    spillLbl := newLabel(g, "fut.pin");
+    readyLbl := newLabel(g, "fut.pinned");
+    prevLbl := g.fn.cur;
+    condBr(g, isInl, spillLbl, readyLbl);
+    label(g, spillLbl);
+    sboSz := futureSboSize(g);
+    buf := tmp(g);
+    emitAlloc(g, buf, sboSz, 8);
+    inl := gep(g, futPtr, futurePayloadOff(g));
+    memcpyPlain(g, buf, inl, sboSz);
+    emit(g, "store ptr " + buf + ", ptr " + hpSlot);
+    br(g, readyLbl);
+    label(g, readyLbl);
+    cf := tmp(g);
+    emit(g, cf + " = phi ptr [ " + buf + ", %" + spillLbl + " ], [ " + heap + ", %" + prevLbl + " ]");
+    return pfn, cf;
 }
 
 // ---- 4. Await & Poll Codegen ----
@@ -2188,10 +2274,9 @@ func genAsyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
         lv := genAs(g, recv, aw.leafType);
         storeReplace(g, aw.leafType, cslot, lv);
     } else {
-        // Boxed Future<T> handle.
+        // Type-erased Future<T> (inline SBO or heap-spilled).
         fv := genExpr(g, recv);
-        consume(g, fv);
-        emit(g, "store ptr " + fv.r + ", ptr " + cslot);
+        store(g, fv.t, cslot, fv);
     }
 
     // Drop any statement-level temps before entering resume block.
@@ -2221,24 +2306,13 @@ func genAsyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
         rdy := emitPollConcreteLeaf(g, aw.leafType, aw.resType, cslot, info.cxPtr, outSlot);
         condBr(g, rdy, readyLbl, pendLbl);
     } else {
-        pSz := g.c.PtrSize();
-        h := tmp(g);
-        emit(g, h + " = load ptr, ptr " + cslot);
-        emitNullFutureCheck(g, n, h);
-        pfn := tmp(g);
-        emit(g, pfn + " = load ptr, ptr " + h);
-        cf := tmp(g);
-        emit(g, cf + " = load ptr, ptr " + gep(g, h, 2 * pSz));
+        pfn, cf := emitFutureLoadParts(g, n, cslot);
         rdy := tmp(g);
         emit(g, rdy + " = call i1 " + pfn + "(ptr " + cf + ", ptr " + info.cxPtr + ", ptr " + outSlot + ")");
         freeLbl := newLabel(g, "async.free");
         condBr(g, rdy, freeLbl, pendLbl);
         label(g, freeLbl);
-        emit(g, "store ptr null, ptr " + cslot);
-        relFn := tmp(g);
-        emit(g, relFn + " = load ptr, ptr " + gep(g, h, pSz));
-        emit(g, "call void " + relFn + "(ptr " + cf + ")");
-        emit(g, "call void @oc_free(ptr " + h + ")");
+        emitFutureDrop(g, cslot);
         br(g, readyLbl);
     }
 
@@ -2269,7 +2343,7 @@ func emitNullFutureCheck(g *Gen, at *ast.Node, h string) {
     condBr(g, isNull, bad, ok);
     label(g, bad);
     setSite(g, at);
-    emit(g, "call void @oc_panic(ptr " + strConst(g, "poll of uninitialized or moved Future") + ", i64 " + itoa(site(g, at)) + ")");
+    emit(g, "call void @oc_panic(ptr " + strConst(g, "poll of uninitialized or moved Future") + ", i64 " + site(g, at) + ")");
     term(g, "unreachable");
     label(g, ok);
 }
@@ -2384,23 +2458,25 @@ func genSyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
         }
         // Move-only output: wrap `fv` in a type-erased Future<void> that writes
         // directly into caller-owned `outSlot`, and drive it through `runtime.BlockOn<void>`.
-        emitNullFutureCheck(g, n, fv.r);
+        pfnCheck := tmp(g);
+        emit(g, pfnCheck + " = load ptr, ptr " + fv.r);
+        emitNullFutureCheck(g, n, pfnCheck);
         pSz := g.c.PtrSize();
+        fSz := futureSize(g);
         outSlot := alloca(g, resT);
         zeroInto(g, resT, outSlot);
         outTemp := trackTemp(g, outSlot, resT);
         g.hasFutureDrop = true;
         g.hasFutureMoveOut = true;
-        wrap := tmp(g);
-        emit(g, wrap + " = call ptr @oc_alloc(i64 " + itoa(5 * pSz) + ")");
-        emit(g, "store ptr @oc_future_moveout_poll, ptr " + wrap);
-        emit(g, "store ptr @oc_future_moveout_release, ptr " + gep(g, wrap, pSz));
-        framePtr := gep(g, wrap, 3 * pSz);
-        emit(g, "store ptr " + framePtr + ", ptr " + gep(g, wrap, 2 * pSz));
-        emit(g, "store ptr " + fv.r + ", ptr " + framePtr);
-        emit(g, "store ptr " + outSlot + ", ptr " + gep(g, wrap, 4 * pSz));
-        consume(g, fv);
-        wv := freshV(g, wrap, check.FutureOf(check.TVoid()));
+        framePtr := tmp(g);
+        emitAlloc(g, framePtr, fSz + pSz, futureAlign());
+        store(g, fv.t, framePtr, fv);
+        emit(g, "store ptr " + outSlot + ", ptr " + gep(g, framePtr, fSz));
+        wrapSlot := alloca(g, check.FutureOf(check.TVoid()));
+        emit(g, "store ptr @oc_future_moveout_poll, ptr " + wrapSlot);
+        emit(g, "store ptr @oc_future_moveout_release, ptr " + gep(g, wrapSlot, pSz));
+        emit(g, "store ptr " + framePtr + ", ptr " + gep(g, wrapSlot, 2 * pSz));
+        wv := freshV(g, wrapSlot, check.FutureOf(check.TVoid()));
         targs := []*ast.Type{check.TVoid()};
         ft := check.Subst(blockOn.ty, check.MakeEnv(blockOn.typeParams, targs));
         name := funcRef(g, blockOn, targs);
@@ -2430,7 +2506,7 @@ func genSyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
     }
 
     callee := directAsyncCallee(n);
-    if (!nilS(callee) && (!g.trackTemps || !asyncNeedsRelease(g, getAsyncInfo(g, callee)))) {
+    if (canInlineDirectAsync(g, callee) && (!g.trackTemps || !asyncNeedsRelease(g, getAsyncInfo(g, callee)))) {
         // Direct stack-allocated frame fast path (zero heap allocation when no defer/recover can unwind it).
         childInfo := getAsyncInfo(g, callee);
         frameSlot := allocaBytes(g, childInfo.frameSize, childInfo.frameAlign);
@@ -2482,19 +2558,12 @@ func genSyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
             tp.dead = true;
         }
     } else {
-        // Boxed Future<T> handle (tracked as unwindable temp across the poll loop).
+        // Type-erased Future<T> (tracked as unwindable temp across the poll loop).
         fv := genExpr(g, recv);
-        h := fv.r;
         hSlot := alloca(g, fv.t);
-        emit(g, "store ptr " + h + ", ptr " + hSlot);
-        consume(g, fv);
+        store(g, fv.t, hSlot, fv);
         hTemp := trackTemp(g, hSlot, fv.t);
-        emitNullFutureCheck(g, n, h);
-        pSz := g.c.PtrSize();
-        pfn := tmp(g);
-        emit(g, pfn + " = load ptr, ptr " + h);
-        cf := tmp(g);
-        emit(g, cf + " = load ptr, ptr " + gep(g, h, 2 * pSz));
+        pfn, cf := emitFutureLoadParts(g, n, hSlot);
         loopLbl := newLabel(g, "sync.poll");
         doneLbl := newLabel(g, "sync.done");
         br(g, loopLbl);
@@ -2529,23 +2598,25 @@ func genSyncAwaitFutureV(g *Gen, n *ast.Node, fv V, resT *ast.Type, deferOwned b
             name := funcRef(g, blockOn, targs);
             return emitCall(g, n, name, ft, "null", "", []V{fv}, resT);
         }
-        emitNullFutureCheck(g, n, fv.r);
+        pfnCheck := tmp(g);
+        emit(g, pfnCheck + " = load ptr, ptr " + fv.r);
+        emitNullFutureCheck(g, n, pfnCheck);
         pSz := g.c.PtrSize();
+        fSz := futureSize(g);
         outSlot := deferOutSlot != "" ? deferOutSlot : alloca(g, resT);
         if (deferOutSlot == "") zeroInto(g, resT, outSlot);
         outTemp := deferOutSlot != "" ? 0 : trackTemp(g, outSlot, resT);
         g.hasFutureDrop = true;
         g.hasFutureMoveOut = true;
-        wrap := tmp(g);
-        emit(g, wrap + " = call ptr @oc_alloc(i64 " + itoa(5 * pSz) + ")");
-        emit(g, "store ptr @oc_future_moveout_poll, ptr " + wrap);
-        emit(g, "store ptr @oc_future_moveout_release, ptr " + gep(g, wrap, pSz));
-        framePtr := gep(g, wrap, 3 * pSz);
-        emit(g, "store ptr " + framePtr + ", ptr " + gep(g, wrap, 2 * pSz));
-        emit(g, "store ptr " + fv.r + ", ptr " + framePtr);
-        emit(g, "store ptr " + outSlot + ", ptr " + gep(g, wrap, 4 * pSz));
-        consume(g, fv);
-        wv := freshV(g, wrap, check.FutureOf(check.TVoid()));
+        framePtr := tmp(g);
+        emitAlloc(g, framePtr, fSz + pSz, futureAlign());
+        store(g, fv.t, framePtr, fv);
+        emit(g, "store ptr " + outSlot + ", ptr " + gep(g, framePtr, fSz));
+        wrapSlot := alloca(g, check.FutureOf(check.TVoid()));
+        emit(g, "store ptr @oc_future_moveout_poll, ptr " + wrapSlot);
+        emit(g, "store ptr @oc_future_moveout_release, ptr " + gep(g, wrapSlot, pSz));
+        emit(g, "store ptr " + framePtr + ", ptr " + gep(g, wrapSlot, 2 * pSz));
+        wv := freshV(g, wrapSlot, check.FutureOf(check.TVoid()));
         targs := []*ast.Type{check.TVoid()};
         ft := check.Subst(blockOn.ty, check.MakeEnv(blockOn.typeParams, targs));
         name := funcRef(g, blockOn, targs);
@@ -2577,17 +2648,14 @@ func genSyncAwaitFutureV(g *Gen, n *ast.Node, fv V, resT *ast.Type, deferOwned b
             zeroInto(g, resT, outSlot);
         }
     }
-    h := fv.r;
-    hSlot := alloca(g, fv.t);
-    emit(g, "store ptr " + h + ", ptr " + hSlot);
-    consume(g, fv);
-    hTemp := trackTemp(g, hSlot, fv.t);
-    emitNullFutureCheck(g, n, h);
-    pSz := g.c.PtrSize();
-    pfn := tmp(g);
-    emit(g, pfn + " = load ptr, ptr " + h);
-    cf := tmp(g);
-    emit(g, cf + " = load ptr, ptr " + gep(g, h, 2 * pSz));
+    hSlot := fv.r;
+    hTemp := 0;
+    if (!deferOwned) {
+        hSlot = alloca(g, fv.t);
+        store(g, fv.t, hSlot, fv);
+        hTemp = trackTemp(g, hSlot, fv.t);
+    }
+    pfn, cf := emitFutureLoadParts(g, n, hSlot);
     loopLbl := newLabel(g, "sync.poll");
     doneLbl := newLabel(g, "sync.done");
     br(g, loopLbl);
@@ -2647,26 +2715,22 @@ func genFuturePollFromVals(g *Gen, n *ast.Node, recvV V, cxV V, pollT *ast.Type)
         label(g, doneLbl);
         return freshV(g, p, pollT);
     }
-    h := recvV.r;
-    futT := recvT;
-    for (!nilT(futT) && under(futT).kind == ast.TK.Ptr) {
-        emitNullFutureCheck(g, n, h);
-        nextH := tmp(g);
-        emit(g, nextH + " = load ptr, ptr " + h);
-        h = nextH;
-        futT = sub(g, under(futT).elem);
+    futPtr := recvV.r;
+    if (ptrDepth > 0) {
+        emitNullFutureCheck(g, n, futPtr);
+        for (d := 1; d < ptrDepth; d++) {
+            nxt := tmp(g);
+            emit(g, nxt + " = load ptr, ptr " + futPtr);
+            emitNullFutureCheck(g, n, nxt);
+            futPtr = nxt;
+        }
     }
-    elemT := sub(g, under(futT).elem);
+    elemT := sub(g, under(innerT).elem);
     p := alloca(g, pollT);
     zeroInto(g, pollT, p);
     outPtr := "null";
     if (!isVoidT(elemT)) outPtr = gep(g, p, g.c.EnumPayloadOffset(under(pollT)));
-    emitNullFutureCheck(g, n, h);
-    pSz := g.c.PtrSize();
-    pfn := tmp(g);
-    emit(g, pfn + " = load ptr, ptr " + h);
-    cf := tmp(g);
-    emit(g, cf + " = load ptr, ptr " + gep(g, h, 2 * pSz));
+    pfn, cf := emitFuturePinAndLoadParts(g, n, futPtr);
     rdy := tmp(g);
     emit(g, rdy + " = call i1 " + pfn + "(ptr " + cf + ", ptr " + cxV.r + ", ptr " + outPtr + ")");
     rdyLbl := newLabel(g, "poll.ready");
@@ -2740,28 +2804,29 @@ func genFuturePoll(g *Gen, n *ast.Node, t *ast.Type) V {
         return freshV(g, p, pollT);
     }
 
-    h := "";
+    futPtr := "";
     cxV: V;
-    futT := recvT;
     if (ptrDepth == 0 && isLvalue(g, recv)) {
         lp := captureLPath(g, recv);
         _ = resolveLPath(g, lp);
         cxV = genExpr(g, n.list[0]);
-        h = load(g, recvT, resolveLPath(g, lp)).r;
+        futPtr = resolveLPath(g, lp);
         dropLPath(g, lp);
     } else {
         fv := genFutureBorrow(g, recv);
         cxV = genExpr(g, n.list[0]);
-        h = fv.r;
-        for (!nilT(futT) && under(futT).kind == ast.TK.Ptr) {
-            emitNullFutureCheck(g, n, h);
-            nextH := tmp(g);
-            emit(g, nextH + " = load ptr, ptr " + h);
-            h = nextH;
-            futT = sub(g, under(futT).elem);
+        futPtr = fv.r;
+        if (ptrDepth > 0) {
+            emitNullFutureCheck(g, n, futPtr);
+            for (d := 1; d < ptrDepth; d++) {
+                nxt := tmp(g);
+                emit(g, nxt + " = load ptr, ptr " + futPtr);
+                emitNullFutureCheck(g, n, nxt);
+                futPtr = nxt;
+            }
         }
     }
-    elemT := sub(g, under(futT).elem);
+    elemT := sub(g, under(innerT).elem);
 
     p := alloca(g, pollT);
     zeroInto(g, pollT, p);
@@ -2769,12 +2834,7 @@ func genFuturePoll(g *Gen, n *ast.Node, t *ast.Type) V {
     if (!isVoidT(elemT)) {
         outPtr = gep(g, p, g.c.EnumPayloadOffset(under(pollT)));
     }
-    emitNullFutureCheck(g, n, h);
-    pSz := g.c.PtrSize();
-    pfn := tmp(g);
-    emit(g, pfn + " = load ptr, ptr " + h);
-    cf := tmp(g);
-    emit(g, cf + " = load ptr, ptr " + gep(g, h, 2 * pSz));
+    pfn, cf := emitFuturePinAndLoadParts(g, n, futPtr);
     rdy := tmp(g);
     emit(g, rdy + " = call i1 " + pfn + "(ptr " + cf + ", ptr " + cxV.r + ", ptr " + outPtr + ")");
     rdyLbl := newLabel(g, "poll.ready");
@@ -2800,8 +2860,9 @@ func getFutureAdapter(g *Gen, srcT *ast.Type, destT *ast.Type) *FutureAdapter {
     ad.srcType = st;
     ad.destType = dt;
     idx := len(g.futureAdapterList) + 1;
-    ad.pollName = "@\"future.adapter." + itoa(idx) + ".poll\"";
-    ad.releaseName = "@\"future.adapter." + itoa(idx) + ".release\"";
+    tag := g.pkgMode ? stableHash(key) : itoa(idx);
+    ad.pollName = "@\"future.adapter." + tag + ".poll\"";
+    ad.releaseName = "@\"future.adapter." + tag + ".release\"";
     g.futureAdapters[key] = ad;
     g.futureAdapterList.append(ad);
     return ad;
@@ -2813,19 +2874,26 @@ func boxConcreteFuture(g *Gen, v V, dest *ast.Type) V {
     ad := getFutureAdapter(g, srcT, dt);
     pSz := g.c.PtrSize();
     al := alignOf(g, srcT);
-    if (al < pSz) al = pSz;
+    if (al < 1) al = 1;
     sz := sizeOf(g, srcT);
-    payloadOff := asyncRoundUp(asyncHeaderSize(g), al);
-    totalSize := payloadOff + sz;
-    h := tmp(g);
-    emitAlloc(g, h, totalSize, al);
-    emit(g, "store ptr " + ad.pollName + ", ptr " + h);
-    emit(g, "store ptr " + ad.releaseName + ", ptr " + gep(g, h, pSz));
-    fp := gep(g, h, payloadOff);
-    emit(g, "store ptr " + fp + ", ptr " + gep(g, h, 2 * pSz));
+    slot := alloca(g, dt);
+    emit(g, "store ptr " + ad.pollName + ", ptr " + slot);
+    emit(g, "store ptr " + ad.releaseName + ", ptr " + gep(g, slot, pSz));
+    fp := "";
+    if (futureFitsInline(g, sz, al)) {
+        tag := tmp(g);
+        emit(g, tag + " = call ptr @oc_future_inline_tag()");
+        emit(g, "store ptr " + tag + ", ptr " + gep(g, slot, 2 * pSz));
+        fp = gep(g, slot, futurePayloadOff(g));
+    } else {
+        allocAl := al < pSz ? pSz : al;
+        fp = tmp(g);
+        emitAlloc(g, fp, sz, allocAl);
+        emit(g, "store ptr " + fp + ", ptr " + gep(g, slot, 2 * pSz));
+    }
     cv := copyV(g, v);
     store(g, srcT, fp, cv);
-    return freshV(g, h, dt);
+    return freshV(g, slot, dt);
 }
 
 // ---- 6. Async-safe ForRange ----
@@ -2899,7 +2967,7 @@ func genAsyncRange(g *Gen, n *ast.Node) {
     condBr(g, cmp, body, done);
 
     label(g, body);
-    if (g.usesThreads) emit(g, "call void @ocean_threads_checkpoint()");
+    emitCheckpoint(g);
     pushLoop(g, n, done, post);
     pushScope(g);
     iBody := tmp(g); emit(g, iBody + " = load i64, ptr " + idxSlot);
@@ -2960,19 +3028,29 @@ func emitAsyncHelpers(g *Gen) {
     if (g.hasFutureDrop && !g.futureDropEmitted) {
         g.futureDropEmitted = true;
         pSz := g.c.PtrSize();
+        pInt := pSz == 8 ? "i64" : "i32";
+        pOff := futurePayloadOff(g);
         g.mod.Add("define internal void @oc_future_drop(ptr %slot) {\n");
         g.mod.Add("entry:\n");
-        g.mod.Add("  %h = load ptr, ptr %slot\n");
-        g.mod.Add("  %is_null = icmp eq ptr %h, null\n");
+        g.mod.Add("  %pfn = load ptr, ptr %slot\n");
+        g.mod.Add("  %is_null = icmp eq ptr %pfn, null\n");
         g.mod.Add("  br i1 %is_null, label %done, label %do_drop\n");
         g.mod.Add("do_drop:\n");
         g.mod.Add("  store ptr null, ptr %slot\n");
-        g.mod.Add("  %rel_ptr = getelementptr i8, ptr %h, i64 ").AddInt(pSz).Add("\n");
+        g.mod.Add("  %rel_ptr = getelementptr i8, ptr %slot, i64 ").AddInt(pSz).Add("\n");
         g.mod.Add("  %rel = load ptr, ptr %rel_ptr\n");
-        g.mod.Add("  %frame_ptr = getelementptr i8, ptr %h, i64 ").AddInt(2 * pSz).Add("\n");
-        g.mod.Add("  %frame = load ptr, ptr %frame_ptr\n");
+        g.mod.Add("  %heap_ptr = getelementptr i8, ptr %slot, i64 ").AddInt(2 * pSz).Add("\n");
+        g.mod.Add("  %heap = load ptr, ptr %heap_ptr\n");
+        g.mod.Add("  store ptr null, ptr %heap_ptr\n");
+        g.mod.Add("  %hint = ptrtoint ptr %heap to ").Add(pInt).Add("\n");
+        g.mod.Add("  %bit0 = and ").Add(pInt).Add(" %hint, 1\n");
+        g.mod.Add("  %is_inline = icmp ne ").Add(pInt).Add(" %bit0, 0\n");
+        g.mod.Add("  %inline = getelementptr i8, ptr %slot, i64 ").AddInt(pOff).Add("\n");
+        g.mod.Add("  %frame = select i1 %is_inline, ptr %inline, ptr %heap\n");
         g.mod.Add("  call void %rel(ptr %frame)\n");
-        g.mod.Add("  call void @oc_free(ptr %h)\n");
+        g.mod.Add("  br i1 %is_inline, label %done, label %do_free\n");
+        g.mod.Add("do_free:\n");
+        g.mod.Add("  call void @oc_free(ptr %heap)\n");
         g.mod.Add("  br label %done\n");
         g.mod.Add("done:\n");
         g.mod.Add("  ret void\n");
@@ -2981,14 +3059,21 @@ func emitAsyncHelpers(g *Gen) {
     if (g.hasFutureMoveOut && !g.futureMoveOutEmitted) {
         g.futureMoveOutEmitted = true;
         pSz := g.c.PtrSize();
+        pInt := pSz == 8 ? "i64" : "i32";
+        fSz := futureSize(g);
+        pOff := futurePayloadOff(g);
         g.mod.Add("define internal i1 @oc_future_moveout_poll(ptr %frame, ptr %cx, ptr %ignored) {\n");
         g.mod.Add("entry:\n");
-        g.mod.Add("  %child = load ptr, ptr %frame\n");
-        g.mod.Add("  %out_ptr_addr = getelementptr i8, ptr %frame, i64 ").AddInt(pSz).Add("\n");
+        g.mod.Add("  %out_ptr_addr = getelementptr i8, ptr %frame, i64 ").AddInt(fSz).Add("\n");
         g.mod.Add("  %out_ptr = load ptr, ptr %out_ptr_addr\n");
-        g.mod.Add("  %pfn = load ptr, ptr %child\n");
-        g.mod.Add("  %cf_addr = getelementptr i8, ptr %child, i64 ").AddInt(2 * pSz).Add("\n");
-        g.mod.Add("  %cf = load ptr, ptr %cf_addr\n");
+        g.mod.Add("  %pfn = load ptr, ptr %frame\n");
+        g.mod.Add("  %heap_addr = getelementptr i8, ptr %frame, i64 ").AddInt(2 * pSz).Add("\n");
+        g.mod.Add("  %heap = load ptr, ptr %heap_addr\n");
+        g.mod.Add("  %hint = ptrtoint ptr %heap to ").Add(pInt).Add("\n");
+        g.mod.Add("  %bit0 = and ").Add(pInt).Add(" %hint, 1\n");
+        g.mod.Add("  %is_inline = icmp ne ").Add(pInt).Add(" %bit0, 0\n");
+        g.mod.Add("  %inline = getelementptr i8, ptr %frame, i64 ").AddInt(pOff).Add("\n");
+        g.mod.Add("  %cf = select i1 %is_inline, ptr %inline, ptr %heap\n");
         g.mod.Add("  %rdy = call i1 %pfn(ptr %cf, ptr %cx, ptr %out_ptr)\n");
         g.mod.Add("  ret i1 %rdy\n");
         g.mod.Add("}\n\n");

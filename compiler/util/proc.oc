@@ -1,9 +1,12 @@
 package util;
 
+import "asyncio";
 import "os";
 import "os/signal";
+import "runtime";
 import "strconv";
 import "strings";
+import "sync";
 import "time";
 
 extern void _exit(i32 code);
@@ -141,34 +144,41 @@ func readAll(fd int) string {
     return out -> string;
 }
 
+captureSpawnMu: sync.Mutex;
+
 // RunCapture runs argv capturing stdout and stderr together.
 func RunCapture(argv array<string>) (Status, string) {
     if (Windows()) {
         path, ok := MakeTempFile("ocean-capture-");
         if (!ok) { s: Status; s.Code = 1; s.Failed = true; return s, ""; }
+        captureSpawnMu.Lock();
         fd := OpenTrunc(path);
-        if (fd < 0) { Remove(path); s: Status; s.Code = 1; s.Failed = true; return s, ""; }
+        if (fd < 0) { captureSpawnMu.Unlock(); Remove(path); s: Status; s.Code = 1; s.Failed = true; return s, ""; }
         r := NewRedirect(); r.stdoutFd = fd; r.stderrFd = fd;
-        pid := spawn(argv, &r); Close(fd);
+        pid := spawn(argv, &r);
+        Close(fd);
+        captureSpawnMu.Unlock();
         s: Status;
         if (pid < 0) { s.Code = 1; s.Failed = true; } else s = wait(pid);
         text, _ := ReadFile(path); Remove(path);
         return s, text;
     }
+    captureSpawnMu.Lock();
     fds: buffer<i32, 2>;
-    if (native_pipe((fds)->int) != 0) { s: Status; s.Failed = true; s.Code = 1; return s, ""; }
+    if (native_pipe((fds)->int) != 0) { captureSpawnMu.Unlock(); s: Status; s.Failed = true; s.Code = 1; return s, ""; }
     SetCloexec(fds[0] -> int);
     writer := fds[1] -> int;
     if (writer <= 2) {
         // dup2(fd, fd) would leave close-on-exec set on a redirected stream.
         writer = native_fcntl(writer, MacOS() ? 67 : 1030, 3); // F_DUPFD_CLOEXEC
         CloseFd(fds[1] -> int);
-        if (writer < 0) { CloseFd(fds[0] -> int); s: Status; s.Failed = true; s.Code = 1; return s, ""; }
+        if (writer < 0) { CloseFd(fds[0] -> int); captureSpawnMu.Unlock(); s: Status; s.Failed = true; s.Code = 1; return s, ""; }
     } else SetCloexec(writer);
     r := NewRedirect();
     r.stdoutFd = writer; r.stderrFd = writer;
     pid := spawn(argv, &r);
     CloseFd(writer);
+    captureSpawnMu.Unlock();
     if (pid < 0) { native_close((fds[0])->int); s: Status; s.Failed = true; s.Code = 1; return s, ""; }
     text := readAll(fds[0]);
     native_close((fds[0])->int);
@@ -178,6 +188,101 @@ func RunCapture(argv array<string>) (Status, string) {
 // SpawnWith starts argv with a custom redirect; caller waits with Wait.
 func SpawnWith(argv array<string>, r *Redirect) int { return spawn(argv, r); }
 func Wait(pid int) Status { return wait(pid); }
+
+// DefaultBuildJobs returns the concurrency level for parallel backend compilation.
+func DefaultBuildJobs() int {
+    if (env, ok := Getenv("OCEAN_JOBS"); ok && env != "") {
+        r := strconv.Atoi(env);
+        if (!r.hasError()) { n := r.unwrap(); if (n >= 1) return n > 32 ? 32 : n; }
+    }
+    if (Windows()) {
+        if (env, ok := Getenv("NUMBER_OF_PROCESSORS"); ok && env != "") {
+            r := strconv.Atoi(env);
+            if (!r.hasError()) { n := r.unwrap(); if (n >= 1) return n > 16 ? 16 : n; }
+        }
+        return 8;
+    }
+    if (!MacOS()) {
+        if (text, ok := ReadFile("/proc/cpuinfo"); ok) {
+            cpus := 0;
+            start := 0;
+            for (i := 0; i <= len(text); i++) {
+                if (i < len(text) && text[i] != '\n') continue;
+                line := text[start:i];
+                start = i + 1;
+                if (strings.HasPrefix(line, "processor")) cpus++;
+            }
+            if (cpus >= 1) return cpus > 16 ? 16 : cpus;
+        }
+    }
+    return 8;
+}
+
+struct captureResult {
+    status Status;
+    output string;
+}
+
+struct capturePoolState {
+    next int;
+    results []captureResult;
+}
+
+async func runCaptureWorker(cmds [][]string, st *capturePoolState) int {
+    for (;;) {
+        i := st.next;
+        if (i >= len(cmds)) return 0;
+        st.next = i + 1;
+        cmd := cmds[i];
+        res := asyncio.SpawnBlocking<captureResult>(func() captureResult {
+            status, out := RunCapture(cmd.array());
+            return captureResult{status: status, output: out};
+        }).await();
+        st.results[i] = res;
+    }
+}
+
+async func runCapturePool(cmds [][]string, maxJobs int) []captureResult {
+    n := len(cmds);
+    st := new(capturePoolState);
+    for (i := 0; i < n; i++) {
+        r: captureResult;
+        st.results.append(r);
+    }
+    workers := maxJobs < n ? maxJobs : n;
+    futs := make([]Future<int>);
+    for (w := 0; w < workers; w++) {
+        futs.append(runCaptureWorker(cmds, st));
+    }
+    asyncio.JoinAll<int>(futs).await();
+    out := st.results;
+    free(st);
+    return out;
+}
+
+// RunCaptureParallel runs commands concurrently (up to maxJobs at a time)
+// using async worker coroutines backed by SpawnBlocking, returning each
+// command's exit status and combined stdout/stderr in input order.
+func RunCaptureParallel(cmds [][]string, maxJobs int) ([]Status, []string) {
+    n := len(cmds);
+    statuses := make([]Status);
+    outputs := make([]string);
+    if (n == 0) return statuses, outputs;
+    if (maxJobs <= 1 || n == 1) {
+        for (i := 0; i < n; i++) {
+            st, out := RunCapture(cmds[i].array());
+            statuses.append(st);
+            outputs.append(out);
+        }
+        return statuses, outputs;
+    }
+    results := runtime.BlockOn<[]captureResult>(runCapturePool(cmds, maxJobs));
+    for (i := 0; i < n; i++) {
+        statuses.append(results[i].status);
+        outputs.append(results[i].output);
+    }
+    return statuses, outputs;
+}
 func Pipe() (int, int, bool) {
     fds: buffer<i32, 2>;
     result := Windows() ? WinPipe(fds->int, 65536, 32896) : native_pipe(fds->int);

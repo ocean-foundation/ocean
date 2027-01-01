@@ -3,6 +3,9 @@ package driver;
 import "github.com/ocean-foundation/ocean/compiler/diag";
 import "github.com/ocean-foundation/ocean/compiler/loader";
 import "github.com/ocean-foundation/ocean/compiler/util";
+import "os";
+import "path" as filepath;
+import "strconv";
 import "strings";
 
 func loaderValidModulePath(s string) bool { return loader.ValidModulePath(s); }
@@ -13,6 +16,7 @@ struct BuildOptions {
     emit bool;
     objectOnly bool;
     staticLink bool;
+    release bool;
     hasOutput bool;
     output string;
     target string;
@@ -77,6 +81,7 @@ func packageMain(args []string) int {
             loader.SetRuntimeOverride(rt);
         } else if (a == "--all-targets" && o.check && args[1] == "check") o.allTargets = true;
         else if ((!o.run || o.location == "") && a == "-c") o.objectOnly = true;
+        else if ((!o.run || o.location == "") && a == "--release") o.release = true;
         else if (a == "--emit-llvm") o.emit = true;
         else if (a == "--check") o.check = true;
         else if (a == "--static" || a == "-s") o.staticLink = true;
@@ -88,7 +93,7 @@ func packageMain(args []string) int {
         else { util.Stderr("ocean build accepts one package location\n"); return 1; }
     }
     if ((o.staticLink && (o.check || o.emit || o.objectOnly)) || (o.run && (o.hasOutput || o.emit || o.check || o.objectOnly)) ||
-        (o.check && (o.hasOutput || o.emit || o.objectOnly)) || (o.emit && o.objectOnly) ||
+        (o.check && (o.hasOutput || o.emit || o.objectOnly || o.release)) || (o.emit && o.objectOnly) ||
         (o.header != "" && (o.run || o.check || o.emit)) ||
         (o.allTargets && o.target != "") ||
         (!o.run && argumentStart != len(args))) {
@@ -115,7 +120,80 @@ func buildPackage(o *BuildOptions) int {
     if (o.run && !requireHostTarget("run")) return 1;
     util.SetStaticLink(o.staticLink);
     defer util.SetStaticLink(false);
+    prevRelease := setReleaseBuild(o.release);
+    defer setReleaseBuild(prevRelease);
     diags := newDiags();
+    if (!o.check && !o.emit && o.header == "" && !targetWasm() && !util.BuildTarget().BareMetal()) {
+        target := util.BuildTarget();
+        clang, _ := util.Getenv("OCEAN_CLANG");
+        sysroot, _ := util.Getenv("OCEAN_SYSROOT");
+        canSrcCache := !target.explicit && clang == "" && sysroot == "" && !hasLTOFlag() && !hasNativeCPUFlag() && cacheRoot() != "";
+        if (canSrcCache) {
+            b := loader.NewBuild(diags);
+            lok := b.LoadPackage(o.location);
+            if (b.IsFatal()) return 1;
+            if (!lok || b.Errors() > 0 || b.PackageName() == "") return 1;
+            if (o.staticLink && b.IsLibrary()) { util.Stderr("ocean: --static requires a main package executable\n"); return 1; }
+            if (o.run && b.IsLibrary()) { util.Stderr("ocean run: package " + b.PackageName() + " is not main\n"); return 1; }
+            if (!b.IsLibrary() && len(b.LinkInputs()) == 0 && len(loader.LinkFlags()) == 0) {
+                skey := sourceBuildCacheKey(b, o.staticLink, o.objectOnly);
+                if (o.run) {
+                    dir, dok := util.MakeTempDir(".ocean-run-");
+                    if (dok) {
+                        exe := dir + "/program" + os.ExeSuffix();
+                        if (cacheLookup(skey, exe, 493)) {
+                            argv := make([]string);
+                            argv.append(exe);
+                            argv.append(o.programArgs...);
+                            st := util.RunForeground(argv.array());
+                            util.RemoveAll(dir);
+                            if (st.Signal > 0) util.Stderr("ocean run: program terminated by signal " + strconv.Itoa(st.Signal) + " (" + util.SignalName(st.Signal) + ")\n");
+                            return st.Code;
+                        }
+                        util.RemoveAll(dir);
+                    }
+                } else {
+                    out := o.output;
+                    if (out == "") {
+                        if (b.IsLibrary()) out = b.PackageName() + ".o";
+                        else if (o.objectOnly) { bn := filepath.Base(b.Root().dir); out = (bn == "" ? "main" : bn) + ".o"; }
+                        else { bn := filepath.Base(b.Root().dir); out = (bn == "" ? "main" : bn) + target.ExeSuffix(); }
+                    }
+                    mode := (b.IsLibrary() || o.objectOnly) ? 420 : 493;
+                    if (!overwritesInputBuild(b, out)) {
+                        staged, sok := util.CreateStagingPath(out, mode, (b.IsLibrary() || o.objectOnly) ? "" : target.ExeSuffix());
+                        if (sok) {
+                            if (cacheLookup(skey, staged, mode)) {
+                                if (!util.Rename(staged, out)) { util.Stderr("could not save output: " + util.OutputError(out, true) + "\n"); util.Remove(staged); return 1; }
+                                return 0;
+                            }
+                            util.Remove(staged);
+                        }
+                    }
+                }
+                // Cache miss: finish checking and building, then store output under skey.
+                canSkip := !o.emit && !o.check && !b.IsLibrary() && !o.objectOnly;
+                prog := canSkip ? frontendFromLoadedIncremental(b, diags) : frontendFromLoaded(b, diags);
+                if (!prog.ok) return 1;
+                if (o.run) return emitAndLinkCached(prog, o, skey);
+                rc := emitAndLink(prog, o);
+                if (rc == 0 && len(diags.items) == 0) {
+                    out := o.output;
+                    if (out == "") {
+                        if (b.IsLibrary()) out = b.PackageName() + ".o";
+                        else if (o.objectOnly) { bn := filepath.Base(b.Root().dir); out = (bn == "" ? "main" : bn) + ".o"; }
+                        else { bn := filepath.Base(b.Root().dir); out = (bn == "" ? "main" : bn) + target.ExeSuffix(); }
+                    }
+                    cacheStore(skey, out);
+                }
+                return rc;
+            }
+            canSkip := !o.emit && !o.check && !b.IsLibrary() && !o.objectOnly;
+            prog := canSkip ? frontendFromLoadedIncremental(b, diags) : frontendFromLoaded(b, diags);
+            if (!prog.ok) return 1;
+            return emitAndLink(prog, o);
+        }
+    }
     prog := Frontend(o.location, false, "", diags);
     if (ast_nil(prog)) return 1;
     if (prog.fatal) return 1;

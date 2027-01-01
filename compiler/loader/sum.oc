@@ -94,22 +94,90 @@ func ModuleCachePath(cacheDir string, modPath string, version string) string {
     return cacheDir + "/" + modPath + "@" + strings.ReplaceAll(ver, "/", "%2F");
 }
 
+func snapshotHashKey(hash string) (string, bool) {
+    if (!strings.HasPrefix(hash, "sha256:")) return "", false;
+    hex := hash[7:];
+    if (len(hex) != 64) return "", false;
+    for (i := 0; i < len(hex); i++) {
+        c := hex[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return "", false;
+    }
+    return "sha256-" + hex, true;
+}
+
+// ModuleSnapshotPath returns the immutable content-addressed cache directory
+// for a specific digest of a module version (used for @latest snapshots).
+func ModuleSnapshotPath(cacheDir string, modPath string, version string, hash string) (string, bool) {
+    key, ok := snapshotHashKey(hash);
+    if (!ok) return "", false;
+    return ModuleCachePath(cacheDir, modPath, version) + "@" + key, true;
+}
+
+// parseCachedModuleSpec decodes "<modPath>@<escapedVersion>" or
+// "<modPath>@latest@sha256-<hex>" relative to the module cache root.
+func parseCachedModuleSpec(spec string) (string, string, bool) {
+    at := strings.IndexByte(spec, '@');
+    if (at < 0) return "", "", false;
+    modPath := spec[0:at];
+    rest := spec[at + 1:];
+    extra := strings.IndexByte(rest, '@');
+    if (extra >= 0) {
+        version := strings.ReplaceAll(rest[0:extra], "%2F", "/");
+        if (version != "latest") return "", "", false;
+        snap := rest[extra + 1:];
+        if (!strings.HasPrefix(snap, "sha256-")) return "", "", false;
+        if (_, ok := snapshotHashKey("sha256:" + snap[7:]); !ok) return "", "", false;
+        return modPath, version, true;
+    }
+    return modPath, strings.ReplaceAll(rest, "%2F", "/"), true;
+}
+
+// CachedModulePath returns the cached directory for a module version, resolving
+// @latest to the immutable snapshot recorded in modRoot's ocean.sum when present.
+func CachedModulePath(modRoot string, cacheDir string, modPath string, version string) string {
+    ver := version == "" ? "latest" : version;
+    legacy := ModuleCachePath(cacheDir, modPath, ver);
+    if (ver == "latest" && modRoot != "") {
+        entries, ok := ReadSum(modRoot);
+        if (ok) {
+            expected, found := findSumHash(entries, modPath, ver);
+            if (found) {
+                snap, sok := ModuleSnapshotPath(cacheDir, modPath, ver, expected);
+                if (sok && util.IsDir(snap)) return snap;
+            }
+        }
+    }
+    return legacy;
+}
+
 // VerifyCachedModule ensures a dependency exists in the cache and matches ocean.sum.
 func VerifyCachedModule(modRoot string, modPath string, version string, cacheDir string) (string, string) {
     if (!ValidModulePath(modPath) || (version != "" && (!ValidModulePath(version) || version[0] == '-'))) {
         return "", "invalid module path or version";
     }
     ver := version == "" ? "latest" : version;
-    dest := ModuleCachePath(cacheDir, modPath, ver);
+    legacyDest := ModuleCachePath(cacheDir, modPath, ver);
+    if (modRoot == "") {
+        if (!util.IsDir(legacyDest)) {
+            spec := modPath + (version != "" ? "@" + version : "");
+            return "", "module " + modPath + "@" + ver + " is not in cache; run `ocean fetch " + spec + "`";
+        }
+        return "", "external dependency " + modPath + " requires ocean.mod and ocean.sum";
+    }
+    entries, sumOk := ReadSum(modRoot);
+    expected := "";
+    found := false;
+    if (sumOk) expected, found = findSumHash(entries, modPath, ver);
+    dest := legacyDest;
+    if (ver == "latest" && found) {
+        snap, sok := ModuleSnapshotPath(cacheDir, modPath, ver, expected);
+        if (sok && util.IsDir(snap)) dest = snap;
+    }
     if (!util.IsDir(dest)) {
         spec := modPath + (version != "" ? "@" + version : "");
         return "", "module " + modPath + "@" + ver + " is not in cache; run `ocean fetch " + spec + "`";
     }
-    if (modRoot == "") return "", "external dependency " + modPath + " requires ocean.mod and ocean.sum";
-    entries, sumOk := ReadSum(modRoot);
-    if (!sumOk) return "", "missing ocean.sum entry for " + modPath + "@" + ver + "; run `ocean fetch`";
-    expected, found := findSumHash(entries, modPath, ver);
-    if (!found) return "", "missing ocean.sum entry for " + modPath + "@" + ver + "; run `ocean fetch`";
+    if (!sumOk || !found) return "", "missing ocean.sum entry for " + modPath + "@" + ver + "; run `ocean fetch`";
     actual, hok := util.HashDir(dest);
     if (!hok) return "", "cannot hash cached module: " + modPath;
     if (actual != expected) {
@@ -118,6 +186,28 @@ func VerifyCachedModule(modRoot string, modPath string, version string, cacheDir
     r, rok := util.Realpath(dest);
     if (!rok) return "", "cannot resolve cached module: " + modPath;
     return r, "";
+}
+
+func makeTreeWritable(path string) {
+    if (util.IsSymlink(path)) return;
+    if (!util.IsDir(path)) {
+        util.Chmod(path, 420); // 0644 (clears FILE_ATTRIBUTE_READONLY on Windows)
+        return;
+    }
+    util.Chmod(path, 448); // 0700
+    names, ok := util.ListDir(path);
+    if (!ok) return;
+    for (_, name := range names) {
+        makeTreeWritable(path + "/" + name);
+    }
+}
+
+func removeClonedTree(path string) {
+    if (util.RemoveAll(path)) return;
+    if (util.Exists(path)) {
+        makeTreeWritable(path);
+        util.RemoveAll(path);
+    }
 }
 
 // FetchModule clones a dependency with git hooks disabled, verifies or records its
@@ -133,28 +223,40 @@ func FetchModule(modRoot string, modPath string, version string, replaced bool) 
     base := filepath.Dir(dest);
     if (!util.MkdirAll(base)) return "", "", "cannot create module cache directory: " + base;
 
+    isLatest := ver == "latest";
     stage := "";
     digest := "";
-    if (!util.IsDir(dest)) {
+    if (isLatest || !util.IsDir(dest)) {
         tmp, tok := util.MakeTempDirIn(base, ".fetch-");
         if (!tok) return "", "", "cannot create staging directory in " + base;
         stage = tmp;
-        defer util.RemoveAll(tmp);
+        defer removeClonedTree(tmp);
         util.Stderr("ocean: fetching " + modPath + "@" + ver + "\n");
         prevPrompt, hadPrompt := util.Getenv("GIT_TERMINAL_PROMPT");
         util.Setenv("GIT_TERMINAL_PROMPT", "0");
-        args := []string{"git", "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "clone", "--quiet", "--depth", "1"};
+        args := []string{"git", "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "-c", "advice.detachedHead=false", "clone", "--quiet", "--depth", "1"};
         if (ver != "latest") { args.append("--branch", ver); }
         args.append("--", "https://" + modPath, tmp);
-        st := util.Run(args.array());
+        st, out := util.RunCapture(args.array());
         if (hadPrompt) util.Setenv("GIT_TERMINAL_PROMPT", prevPrompt); else util.Unsetenv("GIT_TERMINAL_PROMPT");
-        if (st.Code != 0 || st.Failed) return "", "", "module download failed for " + modPath + "@" + ver;
+        if (st.Code != 0 || st.Failed) {
+            detail := strings.TrimSpace(out);
+            if (detail != "") return "", "", "module download failed for " + modPath + "@" + ver + ": " + detail;
+            return "", "", "module download failed for " + modPath + "@" + ver;
+        }
         if (!util.IsRegular(tmp + "/ocean.mod") || util.IsSymlink(tmp + "/ocean.mod")) return "", "", "downloaded module has no ocean.mod: " + modPath;
         verr := ValidateModuleManifest(tmp, modPath, replaced);
         if (verr != "") return "", "", verr;
         ok := false;
         digest, ok = util.HashDir(tmp);
         if (!ok) return "", "", "cannot compute checksum for " + modPath;
+        // Store @latest as an immutable content-addressed snapshot so refreshing one
+        // project never breaks other projects or concurrent builds pinned to an older digest.
+        if (isLatest) {
+            snap, sok := ModuleSnapshotPath(cacheDir, modPath, ver, digest);
+            if (!sok) return "", "", "invalid checksum for " + modPath;
+            dest = snap;
+        }
     }
 
     entries := make([]SumEntry);
@@ -166,23 +268,29 @@ func FetchModule(modRoot string, modPath string, version string, replaced bool) 
         entries, read = ReadSum(modRoot);
         if (!read && util.Exists(SumPath(modRoot))) return "", "", "cannot read ocean.sum in " + modRoot;
     }
+    // Always acquire cache lock after manifest lock to maintain a consistent lock order.
+    cacheFd := util.LockFile(dest + ".lock");
+    if (cacheFd < 0) return "", "", "cannot lock module cache for " + modPath;
+    defer util.Close(cacheFd);
+
     expected, pinned := findSumHash(entries, modPath, ver);
     mismatch := "checksum mismatch with ocean.sum for " + modPath + "@" + ver;
     installed := false;
     if (stage != "" && !util.IsDir(dest)) {
-        if (pinned && expected != digest) return "", "", mismatch;
+        if (!isLatest && pinned && expected != digest) return "", "", mismatch;
         installed = util.Rename(stage, dest);
         if (!installed && !util.IsDir(dest)) return "", "", "cannot install downloaded module: " + dest;
     }
     if (!installed) {
         verr := ValidateModuleManifest(dest, modPath, replaced);
         if (verr != "") return "", "", verr;
-        ok := false;
-        digest, ok = util.HashDir(dest);
+        actual, ok := util.HashDir(dest);
         if (!ok) return "", "", "cannot compute checksum for " + modPath;
-        if (pinned && expected != digest) return "", "", mismatch;
+        if (isLatest && actual != digest) return "", "", "checksum mismatch for cached snapshot " + dest;
+        digest = actual;
+        if (!isLatest && pinned && expected != digest) return "", "", mismatch;
     }
-    if (modRoot != "" && !pinned) {
+    if (modRoot != "" && (!pinned || (isLatest && expected != digest))) {
         setSumEntry(&entries, modPath, ver, digest);
         if (!WriteSum(modRoot, entries)) return "", "", "cannot write ocean.sum in " + modRoot;
     }

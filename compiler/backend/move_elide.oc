@@ -1,0 +1,619 @@
+package backend;
+
+import "github.com/ocean-foundation/ocean/compiler/ast";
+import "github.com/ocean-foundation/ocean/compiler/check";
+import "github.com/ocean-foundation/ocean/compiler/scanner";
+
+// ---- Last-Use Move Elision for Owned Locals ----
+//
+// Sound backward liveness analysis per function (sync and async).
+// When an owned non-move-only local `x` is passed by value to a consuming
+// position (call argument, value-receiver method call, return, assignment RHS,
+// composite literal field) and is proven dead on all paths afterward:
+//   - x is not captured by any closure
+//   - x is not address-taken (f.addressed)
+//   - x is not a borrowed sized-buffer parameter
+//   - the function has no defer or goto/label
+//   - x was declared at the same loop depth as the use (not outer to a loop)
+// we record `f.lastUseMoves[identNode -> int] = true` so `genIdent` moves x's
+// bytes into a fresh temporary and zeroes x's slot, eliding both `oc_copy` and
+// the later `destroy_val` at scope exit.
+
+struct moveElideCtx {
+    g *Gen;
+    f *Fn;
+    declLoop map[int]int;
+    hasGoto bool;
+    breakTargets []map[int]bool;
+    contTargets []map[int]bool;
+    fallLive map[int]bool;
+    hasFallLive bool;
+}
+
+func moveElideScanDecls(ctx *moveElideCtx, n *ast.Node, loopDepth int) {
+    if (nilN(n) || n.kind == ast.NK.FuncLit || n.kind == ast.NK.Sizeof) return;
+    switch (n.kind) {
+    case ast.NK.Goto:
+        ctx.hasGoto = true;
+        return;
+    case ast.NK.VarDecl:
+        for (_, id := range n.list) {
+            if (!nilN(id) && !nilS(id.sym)) ctx.declLoop[id.sym.id] = loopDepth;
+        }
+    case ast.NK.For:
+        nextDepth := loopDepth + 1;
+        // C-style `for (init; cond; post) body`: init executes once before the loop,
+        // so variables declared in `n.a` are outer to the loop body.
+        moveElideScanDecls(ctx, n.a, loopDepth);
+        moveElideScanDecls(ctx, n.b, nextDepth);
+        moveElideScanDecls(ctx, n.c, nextDepth);
+        moveElideScanDecls(ctx, n.d, nextDepth);
+        for (_, x := range n.list) moveElideScanDecls(ctx, x, nextDepth);
+        for (_, x := range n.list2) moveElideScanDecls(ctx, x, nextDepth);
+        return;
+    case ast.NK.ForRange:
+        nextDepth := loopDepth + 1;
+        for (_, id := range n.list) {
+            if (!nilN(id) && !nilS(id.sym)) ctx.declLoop[id.sym.id] = nextDepth;
+        }
+        moveElideScanDecls(ctx, n.a, loopDepth);
+        moveElideScanDecls(ctx, n.b, loopDepth);
+        moveElideScanDecls(ctx, n.c, nextDepth);
+        moveElideScanDecls(ctx, n.d, nextDepth);
+        for (_, x := range n.list) moveElideScanDecls(ctx, x, nextDepth);
+        for (_, x := range n.list2) moveElideScanDecls(ctx, x, nextDepth);
+        return;
+    case ast.NK.Try:
+        if (n.ival == 5 && !nilS(n.sym)) ctx.declLoop[n.sym.id] = loopDepth;
+    case ast.NK.TypeSwitch:
+        moveElideScanDecls(ctx, n.a, loopDepth);
+        moveElideScanDecls(ctx, n.b, loopDepth);
+        for (_, cl := range n.list) {
+            if (!nilS(cl.sym)) ctx.declLoop[cl.sym.id] = loopDepth;
+            for (_, x := range cl.list2) moveElideScanDecls(ctx, x, loopDepth);
+        }
+        return;
+    case ast.NK.Match, ast.NK.MatchExpr:
+        moveElideScanDecls(ctx, n.a, loopDepth);
+        for (_, arm := range n.list) {
+            if (!nilN(arm.a) && !nilS(arm.a.sym)) ctx.declLoop[arm.a.sym.id] = loopDepth;
+            for (_, p := range arm.list) {
+                if (!nilN(p) && !nilS(p.sym)) ctx.declLoop[p.sym.id] = loopDepth;
+            }
+            moveElideScanDecls(ctx, arm.b, loopDepth);
+        }
+        return;
+    }
+    moveElideScanDecls(ctx, n.a, loopDepth);
+    moveElideScanDecls(ctx, n.b, loopDepth);
+    moveElideScanDecls(ctx, n.c, loopDepth);
+    moveElideScanDecls(ctx, n.d, loopDepth);
+    for (_, x := range n.list) moveElideScanDecls(ctx, x, loopDepth);
+    for (_, x := range n.list2) moveElideScanDecls(ctx, x, loopDepth);
+}
+
+func moveElideHasFunc1(g *Gen, t *ast.Type, seen *map[string]bool) bool {
+    if (nilT(t)) return false;
+    u := under(sub(g, t));
+    if (nilT(u)) return false;
+    // A bare buffer boxes values of any type, like an interface.
+    if (u.kind == ast.TK.Buffer && nilT(u.elem)) return true;
+    switch (u.kind) {
+    case ast.TK.Func, ast.TK.Interface, ast.TK.Union, ast.TK.Family:
+        return true;
+    case ast.TK.Array, ast.TK.Dyn, ast.TK.Buffer, ast.TK.Map, ast.TK.Struct, ast.TK.Enum, ast.TK.Tuple:
+        key := check.TypeKey(u);
+        if (v, ok := (*seen)[key]; ok && v) return false;
+        (*seen)[key] = true;
+        switch (u.kind) {
+        case ast.TK.Array, ast.TK.Dyn, ast.TK.Buffer:
+            return moveElideHasFunc1(g, u.elem, seen);
+        case ast.TK.Map:
+            return moveElideHasFunc1(g, u.key, seen) || moveElideHasFunc1(g, u.elem, seen);
+        case ast.TK.Struct:
+            for (_, fld := range g.c.FieldsOf(u)) {
+                if (moveElideHasFunc1(g, fld.ty, seen)) return true;
+            }
+        case ast.TK.Enum:
+            for (_, v := range g.c.VariantsOf(u)) {
+                for (_, fld := range g.c.VariantFields(v)) {
+                    if (moveElideHasFunc1(g, fld.ty, seen)) return true;
+                }
+            }
+        case ast.TK.Tuple:
+            for (_, r := range u.results) {
+                if (moveElideHasFunc1(g, r, seen)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+func moveElideHasFunc(g *Gen, t *ast.Type) bool {
+    seen := make(map[string]bool);
+    return moveElideHasFunc1(g, t, &seen);
+}
+
+func moveElideEligible(ctx *moveElideCtx, n *ast.Node, loopDepth int) (int, bool) {
+    if (nilN(n) || n.kind != ast.NK.Ident || n.sem != ast.Sem.LocalVar || nilS(n.sym)) return 0, false;
+    s := n.sym;
+    if (s.captured) return 0, false;
+    if (s.id == ctx.f.nrvoSym) return 0, false;
+    if (nr, ok := ctx.f.namedResults[s.id]; ok && nr) return 0, false;
+    if (addr, ok := ctx.f.addressed[s.id]; ok && addr) return 0, false;
+    t := sub(ctx.g, typeOf(ctx.g, n));
+    if (nilT(t) || !owned(ctx.g, t) || ctx.g.c.IsMoveOnly(t)) return 0, false;
+    // Copying a local closure escapes its environment; never elide its copy.
+    if (moveElideHasFunc(ctx.g, t)) return 0, false;
+    if (s.param && isSizedBuffer(t)) return 0, false;
+    declD, ok := ctx.declLoop[s.id];
+    if (!ok) declD = 0; // function parameter
+    if (declD != loopDepth) return 0, false;
+    return s.id, true;
+}
+
+func copyLiveMap(src *map[int]bool) map[int]bool {
+    out := make(map[int]bool);
+    for (k, v := range *src) {
+        if (v) out[k] = true;
+    }
+    return out;
+}
+
+func unionLiveMap(dst *map[int]bool, src *map[int]bool) {
+    for (k, v := range *src) {
+        if (v) (*dst)[k] = true;
+    }
+}
+
+// markAllReads marks every LocalVar Ident in n as live (used conservatively for loops/conditions).
+func markAllReads(n *ast.Node, live *map[int]bool) {
+    if (nilN(n) || n.kind == ast.NK.Sizeof) return;
+    if (n.kind == ast.NK.Ident && n.sem == ast.Sem.LocalVar && !nilS(n.sym)) {
+        (*live)[n.sym.id] = true;
+        return;
+    }
+    markAllReads(n.a, live);
+    markAllReads(n.b, live);
+    markAllReads(n.c, live);
+    markAllReads(n.d, live);
+    for (_, x := range n.list) markAllReads(x, live);
+    for (_, x := range n.list2) markAllReads(x, live);
+}
+
+func walkConsumingExpr(ctx *moveElideCtx, n *ast.Node, live *map[int]bool, loopDepth int) {
+    if (nilN(n)) return;
+    if (sid, ok := moveElideEligible(ctx, n, loopDepth); ok) {
+        isLive, hasLive := (*live)[sid];
+        if (!hasLive || !isLive) {
+            ctx.f.lastUseMoves[n -> int] = true;
+        }
+        (*live)[sid] = true;
+        return;
+    }
+    walkExprBack(ctx, n, live, loopDepth);
+}
+
+func walkExprBack(ctx *moveElideCtx, n *ast.Node, live *map[int]bool, loopDepth int) {
+    if (nilN(n) || n.kind == ast.NK.Sizeof) return;
+    switch (n.kind) {
+    case ast.NK.FuncLit:
+        markAllReads(n, live);
+        return;
+    case ast.NK.Ident:
+        if (n.sem == ast.Sem.LocalVar && !nilS(n.sym)) {
+            (*live)[n.sym.id] = true;
+        }
+        return;
+    case ast.NK.Call:
+        isConsumingCall := n.sem == ast.Sem.CallFunc || n.sem == ast.Sem.CallMethod ||
+            n.sem == ast.Sem.CallValue || n.sem == ast.Sem.CallIface ||
+            n.sem == ast.Sem.CallParamMethod;
+        // Arguments are evaluated left-to-right, so walk right-to-left.
+        // Keep locals read by earlier arguments/callee live while walking each later argument
+        // so a later pure-looking subexpression (e.g. `[]string{s}[0]`) cannot zero a slot
+        // whose address was already captured by an earlier argument.
+        for (i := len(n.list) - 1; i >= 0; i--) {
+            prior := make(map[int]bool);
+            markAllReads(n.a, &prior);
+            for (j := 0; j < i; j++) markAllReads(n.list[j], &prior);
+            argLive := copyLiveMap(live);
+            unionLiveMap(&argLive, &prior);
+            if (isConsumingCall && !(n.flag && i == len(n.list) - 1)) {
+                walkConsumingExpr(ctx, n.list[i], &argLive, loopDepth);
+            } else {
+                walkExprBack(ctx, n.list[i], &argLive, loopDepth);
+            }
+            markAllReads(n.list[i], live);
+        }
+        // Value-receiver method call (e.g. resp.WithHeader(...)): receiver is a consuming value!
+        if (n.sem == ast.Sem.CallMethod && !nilS(n.sym) && !n.sym.recvPtr && !nilN(n.a) && n.a.kind == ast.NK.Member) {
+            walkConsumingExpr(ctx, n.a.a, live, loopDepth);
+        } else {
+            walkExprBack(ctx, n.a, live, loopDepth);
+        }
+        return;
+    case ast.NK.Composite:
+        // Type expression `n.a` may contain runtime dimensions evaluated after element
+        // initializers (initRuntimeElemsFrom), so mark all reads in `n.a` live first.
+        markAllReads(n.a, live);
+        for (i := len(n.list) - 1; i >= 0; i--) {
+            el := n.list[i];
+            if (!nilN(el)) {
+                if (!nilN(el.b)) {
+                    walkConsumingExpr(ctx, el.b, live, loopDepth);
+                    walkExprBack(ctx, el.a, live, loopDepth);
+                } else {
+                    walkConsumingExpr(ctx, el.a, live, loopDepth);
+                }
+            }
+        }
+        return;
+    case ast.NK.Cast:
+        // Target type `n.b` may contain runtime length expressions evaluated after `n.a`.
+        markAllReads(n.b, live);
+        walkExprBack(ctx, n.a, live, loopDepth);
+        return;
+    case ast.NK.TArray, ast.NK.TBuffer:
+        // Runtime-sized type expressions may evaluate inner dimensions after outer dimensions
+        // or repeat per element; conservatively mark all reads live without eliding inside.
+        markAllReads(n.a, live);
+        markAllReads(n.b, live);
+        return;
+    case ast.NK.Assign:
+        if (n.op == scanner.Kind.Assign) {
+            // Simple assignment `lhs = rhs`: if lhs is a bare local, it is killed before rhs.
+            if (!nilN(n.a) && n.a.kind == ast.NK.Ident && n.a.sem == ast.Sem.LocalVar && !nilS(n.a.sym)) {
+                delete(*live, n.a.sym.id);
+                walkConsumingExpr(ctx, n.b, live, loopDepth);
+            } else {
+                markAllReads(n.a, live);
+                walkConsumingExpr(ctx, n.b, live, loopDepth);
+                walkExprBack(ctx, n.a, live, loopDepth);
+            }
+        } else {
+            markAllReads(n.a, live);
+            walkExprBack(ctx, n.b, live, loopDepth);
+            walkExprBack(ctx, n.a, live, loopDepth);
+        }
+        return;
+    case ast.NK.MultiAssign:
+        // genMultiAssign evaluates all RHS expressions (n.list2) first, then captures LHS targets (n.list).
+        for (_, lhs := range n.list) {
+            if (!nilN(lhs) && lhs.kind == ast.NK.Ident && lhs.sem == ast.Sem.LocalVar && !nilS(lhs.sym)) {
+                delete(*live, lhs.sym.id);
+            }
+        }
+        for (i := len(n.list) - 1; i >= 0; i--) {
+            lhs := n.list[i];
+            if (!nilN(lhs) && !(lhs.kind == ast.NK.Ident && lhs.sem == ast.Sem.LocalVar && !nilS(lhs.sym))) {
+                lhsLive := copyLiveMap(live);
+                for (j := 0; j < i; j++) markAllReads(n.list[j], &lhsLive);
+                walkExprBack(ctx, lhs, &lhsLive, loopDepth);
+                markAllReads(lhs, live);
+            }
+        }
+        for (i := len(n.list2) - 1; i >= 0; i--) {
+            if (len(n.list2) == len(n.list)) {
+                walkConsumingExpr(ctx, n.list2[i], live, loopDepth);
+            } else {
+                walkExprBack(ctx, n.list2[i], live, loopDepth);
+            }
+        }
+        return;
+    case ast.NK.Binary:
+        if (n.op == scanner.Kind.AndAnd || n.op == scanner.Kind.OrOr) {
+            rhsLive := copyLiveMap(live);
+            walkExprBack(ctx, n.b, &rhsLive, loopDepth);
+            unionLiveMap(live, &rhsLive);
+            walkExprBack(ctx, n.a, live, loopDepth);
+            return;
+        }
+        // Keep locals referenced by the left operand live while walking the right operand
+        // so a pure-looking RHS (e.g. `s == []string{s}[0]`) cannot zero a slot held by LHS.
+        aReads := make(map[int]bool);
+        markAllReads(n.a, &aReads);
+        bLive := copyLiveMap(live);
+        unionLiveMap(&bLive, &aReads);
+        walkExprBack(ctx, n.b, &bLive, loopDepth);
+        markAllReads(n.b, live);
+        walkExprBack(ctx, n.a, live, loopDepth);
+        return;
+    case ast.NK.Index, ast.NK.Slice:
+        aReads := make(map[int]bool);
+        markAllReads(n.a, &aReads);
+        if (!nilN(n.c)) {
+            cLive := copyLiveMap(live);
+            unionLiveMap(&cLive, &aReads);
+            markAllReads(n.b, &cLive);
+            walkExprBack(ctx, n.c, &cLive, loopDepth);
+            markAllReads(n.c, live);
+        }
+        if (!nilN(n.b)) {
+            bLive := copyLiveMap(live);
+            unionLiveMap(&bLive, &aReads);
+            walkExprBack(ctx, n.b, &bLive, loopDepth);
+            markAllReads(n.b, live);
+        }
+        walkExprBack(ctx, n.a, live, loopDepth);
+        return;
+    case ast.NK.MatchExpr:
+        outLive := copyLiveMap(live);
+        for (_, arm := range n.list) {
+            armLive := copyLiveMap(live);
+            walkConsumingExpr(ctx, arm.b, &armLive, loopDepth);
+            unionLiveMap(&outLive, &armLive);
+        }
+        *live = outLive;
+        walkExprBack(ctx, n.a, live, loopDepth);
+        return;
+    case ast.NK.Try:
+        if (!nilN(n.b)) {
+            elseLive := copyLiveMap(live);
+            walkStmtBack(ctx, n.b, &elseLive, loopDepth);
+            if (n.ival == 5 && !nilS(n.sym)) delete(elseLive, n.sym.id);
+            unionLiveMap(live, &elseLive);
+        }
+        walkExprBack(ctx, n.a, live, loopDepth);
+        return;
+    case ast.NK.Ternary:
+        liveThen := copyLiveMap(live);
+        liveElse := copyLiveMap(live);
+        walkExprBack(ctx, n.b, &liveThen, loopDepth);
+        walkExprBack(ctx, n.c, &liveElse, loopDepth);
+        *live = liveThen;
+        unionLiveMap(live, &liveElse);
+        walkExprBack(ctx, n.a, live, loopDepth);
+        return;
+    }
+    // Conservative right-to-left walk for all other expressions.
+    for (i := len(n.list2) - 1; i >= 0; i--) walkExprBack(ctx, n.list2[i], live, loopDepth);
+    for (i := len(n.list) - 1; i >= 0; i--) walkExprBack(ctx, n.list[i], live, loopDepth);
+    walkExprBack(ctx, n.d, live, loopDepth);
+    walkExprBack(ctx, n.c, live, loopDepth);
+    walkExprBack(ctx, n.b, live, loopDepth);
+    walkExprBack(ctx, n.a, live, loopDepth);
+}
+
+func walkStmtBack(ctx *moveElideCtx, n *ast.Node, live *map[int]bool, loopDepth int) {
+    if (nilN(n)) return;
+    switch (n.kind) {
+    case ast.NK.Block:
+        for (i := len(n.list) - 1; i >= 0; i--) {
+            walkStmtBack(ctx, n.list[i], live, loopDepth);
+        }
+    case ast.NK.Return:
+        // After a return, no local is live!
+        retLive := make(map[int]bool);
+        for (i := len(n.list) - 1; i >= 0; i--) {
+            walkConsumingExpr(ctx, n.list[i], &retLive, loopDepth);
+        }
+        *live = retLive;
+    case ast.NK.VarDecl:
+        // Kill declared locals before their initializer expressions.
+        for (_, id := range n.list) {
+            if (!nilN(id) && !nilS(id.sym)) delete(*live, id.sym.id);
+        }
+        // Mark reads in declared type expression (e.g. runtime-sized `a, b: [len(s)]int`,
+        // which genVarDecl may evaluate once per declared variable).
+        if (!nilN(n.a)) markAllReads(n.a, live);
+        for (i := len(n.list2) - 1; i >= 0; i--) {
+            walkConsumingExpr(ctx, n.list2[i], live, loopDepth);
+        }
+    case ast.NK.Assign:
+        walkExprBack(ctx, n, live, loopDepth);
+    case ast.NK.ExprStmt:
+        walkExprBack(ctx, n.a, live, loopDepth);
+    case ast.NK.If:
+        // Ocean AST: n.a = init (or if-match decl when n.flag3), n.b = cond, n.c = then, n.d = else.
+        liveThen := copyLiveMap(live);
+        liveElse := copyLiveMap(live);
+        walkStmtBack(ctx, n.c, &liveThen, loopDepth);
+        walkStmtBack(ctx, n.d, &liveElse, loopDepth);
+        *live = liveThen;
+        unionLiveMap(live, &liveElse);
+        walkExprBack(ctx, n.b, live, loopDepth);
+        if (!nilN(n.a)) {
+            if (n.flag3) markAllReads(n.a, live);
+            else walkStmtBack(ctx, n.a, live, loopDepth);
+        }
+    case ast.NK.For, ast.NK.ForRange:
+        // Inside the loop body, variables declared inside the loop are fresh each
+        // iteration and dead at the end of the iteration, while outer variables
+        // stay live across iterations.
+        bodyLive := make(map[int]bool);
+        outerReads := make(map[int]bool);
+        markAllReads(n, &outerReads);
+        for (k, v := range outerReads) {
+            if (!v) continue;
+            dd, ok := ctx.declLoop[k];
+            if (!ok || dd <= loopDepth) bodyLive[k] = true;
+        }
+        for (k, v := range *live) {
+            if (!v) continue;
+            dd, ok := ctx.declLoop[k];
+            if (!ok || dd <= loopDepth) bodyLive[k] = true;
+        }
+        ctx.breakTargets.append(copyLiveMap(live));
+        ctx.contTargets.append(copyLiveMap(&bodyLive));
+        walkStmtBack(ctx, n.d, &bodyLive, loopDepth + 1);
+        ctx.breakTargets.pop();
+        ctx.contTargets.pop();
+        // Any variable read anywhere in the loop is live before the loop.
+        markAllReads(n, live);
+    case ast.NK.Switch, ast.NK.TypeSwitch:
+        // Ocean AST: n.a = init, n.b = tag expression, n.list = clauses.
+        // Pass 1: walk clause bodies in reverse order so `fallthrough` sees the next clause's entry live set.
+        bodyLives := make([]map[int]bool);
+        for (i := 0; i < len(n.list); i++) bodyLives.append(make(map[int]bool));
+        defaultIdx := -1;
+        prevFall := ctx.fallLive;
+        prevHasFall := ctx.hasFallLive;
+        ctx.breakTargets.append(copyLiveMap(live));
+        nextFall := make(map[int]bool);
+        hasNextFall := false;
+        for (ci := len(n.list) - 1; ci >= 0; ci--) {
+            cl := n.list[ci];
+            if (cl.flag) defaultIdx = ci;
+            ctx.fallLive = nextFall;
+            ctx.hasFallLive = (n.kind == ast.NK.Switch) && hasNextFall;
+            clLive := copyLiveMap(live);
+            for (i := len(cl.list2) - 1; i >= 0; i--) {
+                walkStmtBack(ctx, cl.list2[i], &clLive, loopDepth);
+            }
+            bodyLives[ci] = clLive;
+            nextFall = copyLiveMap(&clLive);
+            hasNextFall = true;
+        }
+        ctx.breakTargets.pop();
+        ctx.fallLive = prevFall;
+        ctx.hasFallLive = prevHasFall;
+        // Pass 2: for Switch, case expressions are evaluated sequentially top-to-bottom before
+        // dispatching to matching clause body or default (which may appear anywhere in n.list).
+        if (n.kind == ast.NK.Switch) {
+            testLive := defaultIdx >= 0 ? copyLiveMap(&bodyLives[defaultIdx]) : copyLiveMap(live);
+            for (ci := len(n.list) - 1; ci >= 0; ci--) {
+                cl := n.list[ci];
+                if (cl.flag) continue;
+                for (i := len(cl.list) - 1; i >= 0; i--) {
+                    unionLiveMap(&testLive, &bodyLives[ci]);
+                    walkExprBack(ctx, cl.list[i], &testLive, loopDepth);
+                }
+            }
+            *live = testLive;
+        } else {
+            outLive := defaultIdx >= 0 ? make(map[int]bool) : copyLiveMap(live);
+            for (ci := 0; ci < len(n.list); ci++) {
+                unionLiveMap(&outLive, &bodyLives[ci]);
+            }
+            *live = outLive;
+        }
+        if (!nilN(n.b)) walkExprBack(ctx, n.b, live, loopDepth);
+        if (!nilN(n.a)) walkStmtBack(ctx, n.a, live, loopDepth);
+    case ast.NK.Match:
+        if (!n.flag2) ctx.breakTargets.append(copyLiveMap(live));
+        outLive := copyLiveMap(live);
+        for (_, arm := range n.list) {
+            armLive := copyLiveMap(live);
+            walkStmtBack(ctx, arm.b, &armLive, loopDepth);
+            unionLiveMap(&outLive, &armLive);
+        }
+        if (!n.flag2) ctx.breakTargets.pop();
+        *live = outLive;
+        walkExprBack(ctx, n.a, live, loopDepth);
+    case ast.NK.Break:
+        if (n.name != "") {
+            bLive := make(map[int]bool);
+            for (i := 0; i < len(ctx.breakTargets); i++) {
+                unionLiveMap(&bLive, &ctx.breakTargets[i]);
+            }
+            *live = bLive;
+        } else if (len(ctx.breakTargets) > 0) {
+            *live = copyLiveMap(&ctx.breakTargets[len(ctx.breakTargets) - 1]);
+        }
+    case ast.NK.Continue:
+        if (n.name != "") {
+            cLive := make(map[int]bool);
+            for (i := 0; i < len(ctx.contTargets); i++) {
+                unionLiveMap(&cLive, &ctx.contTargets[i]);
+            }
+            *live = cLive;
+        } else if (len(ctx.contTargets) > 0) {
+            *live = copyLiveMap(&ctx.contTargets[len(ctx.contTargets) - 1]);
+        }
+    case ast.NK.Fallthrough:
+        if (ctx.hasFallLive) {
+            *live = copyLiveMap(&ctx.fallLive);
+        }
+    default:
+        markAllReads(n, live);
+    }
+}
+
+struct nrvoScan {
+    candId int;
+    candSym *ast.Symbol;
+    ok bool;
+    count int;
+    declCount map[int]int;
+    declDepth map[int]int;
+}
+
+func scanNRVO(sc *nrvoScan, n *ast.Node, depth int) {
+    if (nilN(n) || !sc.ok || n.kind == ast.NK.FuncLit || n.kind == ast.NK.Sizeof) return;
+    switch (n.kind) {
+    case ast.NK.VarDecl:
+        for (_, id := range n.list) {
+            if (!nilN(id) && !nilS(id.sym)) {
+                prev, _ := sc.declCount[id.sym.id];
+                sc.declCount[id.sym.id] = prev + 1;
+                sc.declDepth[id.sym.id] = depth;
+            }
+        }
+    case ast.NK.Return:
+        if (len(n.list) != 1 || n.flag2 || nilN(n.list[0]) ||
+            n.list[0].kind != ast.NK.Ident || n.list[0].sem != ast.Sem.LocalVar || nilS(n.list[0].sym)) {
+            sc.ok = false;
+            return;
+        }
+        s := n.list[0].sym;
+        if (sc.count == 0) {
+            sc.candId = s.id;
+            sc.candSym = s;
+        } else if (sc.candId != s.id) {
+            sc.ok = false;
+            return;
+        }
+        sc.count++;
+        return;
+    case ast.NK.For, ast.NK.ForRange:
+        next := depth + 1;
+        scanNRVO(sc, n.a, next);
+        scanNRVO(sc, n.b, next);
+        scanNRVO(sc, n.c, next);
+        scanNRVO(sc, n.d, next);
+        for (_, x := range n.list) scanNRVO(sc, x, next);
+        for (_, x := range n.list2) scanNRVO(sc, x, next);
+        return;
+    }
+    scanNRVO(sc, n.a, depth);
+    scanNRVO(sc, n.b, depth);
+    scanNRVO(sc, n.c, depth);
+    scanNRVO(sc, n.d, depth);
+    for (_, x := range n.list) scanNRVO(sc, x, depth);
+    for (_, x := range n.list2) scanNRVO(sc, x, depth);
+}
+
+// findNRVOCandidate returns the symbol ID of a local variable that can be
+// allocated directly in f.resultSlots[0] (C++-style NRVO), or 0 if none.
+func findNRVOCandidate(g *Gen, f *Fn, body *ast.Node, hasNamedResult bool) int {
+    if (nilN(body) || !nilA(f.asyncInfo) || f.hasDefer || f.hasGoto || hasNamedResult) return 0;
+    if (len(f.resultTypes) != 1 || len(f.resultSlots) != 1 || !isAgg(f.resultTypes[0])) return 0;
+    rt := f.resultTypes[0];
+    if (moveElideHasFunc(g, rt)) return 0;
+    sc: nrvoScan;
+    sc.ok = true;
+    sc.declCount = make(map[int]int);
+    sc.declDepth = make(map[int]int);
+    scanNRVO(&sc, body, 0);
+    if (!sc.ok || sc.count == 0 || nilS(sc.candSym)) return 0;
+    s := sc.candSym;
+    if (s.param || s.captured) return 0;
+    dc, okDC := sc.declCount[s.id];
+    dd, okDD := sc.declDepth[s.id];
+    if (!okDC || dc != 1 || !okDD || dd != 0) return 0;
+    if (!check.Identical(sub(g, s.ty), rt)) return 0;
+    return s.id;
+}
+
+func markLastUseMoves(g *Gen, f *Fn, body *ast.Node) {
+    if (nilN(body) || f.hasDefer) return;
+    ctx: moveElideCtx;
+    ctx.g = g;
+    ctx.f = f;
+    ctx.declLoop = make(map[int]int);
+    moveElideScanDecls(&ctx, body, 0);
+    if (ctx.hasGoto) return;
+    live := make(map[int]bool);
+    walkStmtBack(&ctx, body, &live, 0);
+}
