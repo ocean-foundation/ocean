@@ -96,6 +96,8 @@ func moveElideHasFunc1(g *Gen, t *ast.Type, seen *map[string]bool) bool {
     if (nilT(t)) return false;
     u := under(sub(g, t));
     if (nilT(u)) return false;
+    // A bare buffer boxes values of any type, like an interface.
+    if (u.kind == ast.TK.Buffer && nilT(u.elem)) return true;
     switch (u.kind) {
     case ast.TK.Func, ast.TK.Interface, ast.TK.Union, ast.TK.Family:
         return true;
@@ -208,12 +210,21 @@ func walkExprBack(ctx *moveElideCtx, n *ast.Node, live *map[int]bool, loopDepth 
             n.sem == ast.Sem.CallValue || n.sem == ast.Sem.CallIface ||
             n.sem == ast.Sem.CallParamMethod;
         // Arguments are evaluated left-to-right, so walk right-to-left.
+        // Keep locals read by earlier arguments/callee live while walking each later argument
+        // so a later pure-looking subexpression (e.g. `[]string{s}[0]`) cannot zero a slot
+        // whose address was already captured by an earlier argument.
         for (i := len(n.list) - 1; i >= 0; i--) {
+            prior := make(map[int]bool);
+            markAllReads(n.a, &prior);
+            for (j := 0; j < i; j++) markAllReads(n.list[j], &prior);
+            argLive := copyLiveMap(live);
+            unionLiveMap(&argLive, &prior);
             if (isConsumingCall && !(n.flag && i == len(n.list) - 1)) {
-                walkConsumingExpr(ctx, n.list[i], live, loopDepth);
+                walkConsumingExpr(ctx, n.list[i], &argLive, loopDepth);
             } else {
-                walkExprBack(ctx, n.list[i], live, loopDepth);
+                walkExprBack(ctx, n.list[i], &argLive, loopDepth);
             }
+            markAllReads(n.list[i], live);
         }
         // Value-receiver method call (e.g. resp.WithHeader(...)): receiver is a consuming value!
         if (n.sem == ast.Sem.CallMethod && !nilS(n.sym) && !n.sym.recvPtr && !nilN(n.a) && n.a.kind == ast.NK.Member) {
@@ -282,7 +293,32 @@ func walkExprBack(ctx *moveElideCtx, n *ast.Node, live *map[int]bool, loopDepth 
             walkExprBack(ctx, n.a, live, loopDepth);
             return;
         }
-        walkExprBack(ctx, n.b, live, loopDepth);
+        // Keep locals referenced by the left operand live while walking the right operand
+        // so a pure-looking RHS (e.g. `s == []string{s}[0]`) cannot zero a slot held by LHS.
+        aReads := make(map[int]bool);
+        markAllReads(n.a, &aReads);
+        bLive := copyLiveMap(live);
+        unionLiveMap(&bLive, &aReads);
+        walkExprBack(ctx, n.b, &bLive, loopDepth);
+        markAllReads(n.b, live);
+        walkExprBack(ctx, n.a, live, loopDepth);
+        return;
+    case ast.NK.Index, ast.NK.Slice:
+        aReads := make(map[int]bool);
+        markAllReads(n.a, &aReads);
+        if (!nilN(n.c)) {
+            cLive := copyLiveMap(live);
+            unionLiveMap(&cLive, &aReads);
+            markAllReads(n.b, &cLive);
+            walkExprBack(ctx, n.c, &cLive, loopDepth);
+            markAllReads(n.c, live);
+        }
+        if (!nilN(n.b)) {
+            bLive := copyLiveMap(live);
+            unionLiveMap(&bLive, &aReads);
+            walkExprBack(ctx, n.b, &bLive, loopDepth);
+            markAllReads(n.b, live);
+        }
         walkExprBack(ctx, n.a, live, loopDepth);
         return;
     case ast.NK.MatchExpr:
