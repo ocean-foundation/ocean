@@ -240,6 +240,67 @@ func computePkgCodegenKey(p *Program, pkg *ast.Package, abiHashes *map[int]strin
     return h.SumHex();
 }
 
+func incrementalPkgCacheEnabled() bool {
+    target := util.BuildTarget();
+    if (target.Wasm() || target.BareMetal() || target.explicit || hasLTOFlag() || hasNativeCPUFlag()) return false;
+    clang, _ := util.Getenv("OCEAN_CLANG");
+    sysroot, _ := util.Getenv("OCEAN_SYSROOT");
+    return clang == "" && sysroot == "" && cacheRoot() != "";
+}
+
+func pkgHasGenerics(pkg *ast.Package) bool {
+    for (_, s := range pkg.syms) {
+        if (len(s.typeParams) > 0) return true;
+        if (s.kind == ast.SK.Struct || s.kind == ast.SK.Enum || s.kind == ast.SK.TypeDef) {
+            for (_, m := range s.methodList) {
+                if (len(m.typeParams) > 0 || len(m.recvParams) > 0) return true;
+            }
+        }
+    }
+    return false;
+}
+
+func collectPkgRuntimeDepsWalk(pkg *ast.Package, out *map[int]bool) {
+    k := pkg -> int;
+    if (seen, ok := (*out)[k]; ok && seen) return;
+    (*out)[k] = true;
+    for (_, dep := range pkg.imports) collectPkgRuntimeDepsWalk(dep, out);
+}
+
+func collectPkgRuntimeDeps(p *Program) map[int]bool {
+    out := make(map[int]bool);
+    for (_, pkg := range p.order) {
+        if (pkg.isRuntime) collectPkgRuntimeDepsWalk(pkg, &out);
+    }
+    return out;
+}
+
+func pkgBodyCheckCached(pkey string) bool {
+    root := cacheRoot();
+    if (root == "" || pkey == "") return false;
+    if (!util.Exists(root + "/" + pkey + ".chk")) return false;
+    mt, mok := cacheReadText(pkey + ".meta");
+    if (!mok) return false;
+    meta, dok := decodePkgMeta(mt);
+    if (!dok || meta.hasHooks) return false;
+    for (si := 0; si < meta.shards; si++) {
+        if (_, ok := cachePath(pkey + "." + strconv.Itoa(si) + ".o"); !ok) return false;
+    }
+    return true;
+}
+
+func computeAllPkgKeys(p *Program) []string {
+    abiHashes := make(map[int]string);
+    pkgKeys := make([]string);
+    for (_, pkg := range p.order) {
+        abiHashes[pkg -> int] = computePkgABIHash(p, pkg, &abiHashes);
+    }
+    for (_, pkg := range p.order) {
+        pkgKeys.append(computePkgCodegenKey(p, pkg, &abiHashes));
+    }
+    return pkgKeys;
+}
+
 // tryCompileIncrementalExecutable compiles a native executable using per-package
 // LLVM emission and object caching so unchanged packages skip both codegen and clang.
 // Returns (handled, ok): when handled is false, the caller should fall back to the
@@ -267,13 +328,9 @@ func tryCompileIncrementalExecutable(p *Program, output string, staticLink bool)
     opts.usesThreads = p.checker.UsesThreads();
     opts.wasm = false;
 
-    abiHashes := make(map[int]string);
-    pkgKeys := make([]string);
-    for (_, pkg := range p.order) {
-        abiHashes[pkg -> int] = computePkgABIHash(p, pkg, &abiHashes);
-    }
-    for (_, pkg := range p.order) {
-        pkgKeys.append(computePkgCodegenKey(p, pkg, &abiHashes));
+    pkgKeys := p.pkgKeys;
+    if (len(pkgKeys) != len(p.order)) {
+        pkgKeys = computeAllPkgKeys(p);
     }
 
     objs := make([]string);
@@ -296,17 +353,18 @@ func tryCompileIncrementalExecutable(p *Program, output string, staticLink bool)
                 if (meta, dok := decodePkgMeta(mt); dok) {
                     if (meta.hasHooks) {
                         util.RemoveAll(dir);
+                        p.checker.CheckSkippedBodies(p.skippedBodies);
                         return false, false;
                     }
                     allFound := true;
                     pkgObjs := make([]string);
                     for (si := 0; si < meta.shards; si++) {
-                        o := dir + "/p" + strconv.Itoa(pi) + "_" + strconv.Itoa(si) + ".o";
-                        if (!cacheLookup(pkey + "." + strconv.Itoa(si) + ".o", o, 420)) {
+                        cp, ok := cachePath(pkey + "." + strconv.Itoa(si) + ".o");
+                        if (!ok) {
                             allFound = false;
                             break;
                         }
-                        pkgObjs.append(o);
+                        pkgObjs.append(cp);
                     }
                     if (allFound) {
                         objs.append(pkgObjs...);
@@ -325,6 +383,7 @@ func tryCompileIncrementalExecutable(p *Program, output string, staticLink bool)
         if (!res.Ok) { util.RemoveAll(dir); return true, false; }
         if (res.HasWholeProgramHooks) {
             util.RemoveAll(dir);
+            p.checker.CheckSkippedBodies(p.skippedBodies);
             return false, false;
         }
         hasF128 := strings.Contains(res.IR, "fp128");
@@ -368,10 +427,15 @@ func tryCompileIncrementalExecutable(p *Program, output string, staticLink bool)
     // Program entry glue module (@main, @oc_init_globals, @oc_type_string, etc.).
     entryOut := backend.GenerateEntry(p.checker, p.order, p.build.Root(), opts);
     if (!entryOut.Ok) { util.RemoveAll(dir); return true, false; }
-    entryObj := dir + "/entry.o";
-    objs.append(entryObj);
     entryKey := useCache ? shardObjCacheKeyPtr(&entryOut.IR) : "";
-    if (!useCache || !cacheLookup(entryKey, entryObj, 420)) {
+    entryPath := "";
+    entryCached := false;
+    if (useCache) { entryPath, entryCached = cachePath(entryKey); }
+    if (entryCached) {
+        objs.append(entryPath);
+    } else {
+        entryObj := dir + "/entry.o";
+        objs.append(entryObj);
         entryLL := dir + "/entry.ll";
         if (!util.WriteFile(entryLL, entryOut.IR)) { util.Stderr("ocean: could not create IR file\n"); util.RemoveAll(dir); return true, false; }
         cargs := clangArgs(baseFlags);
@@ -386,15 +450,18 @@ func tryCompileIncrementalExecutable(p *Program, output string, staticLink bool)
     rts, rok := runtimeSources(p, dir);
     if (!rok) { util.RemoveAll(dir); return true, false; }
     for (i, f := range rts) {
-        o := dir + "/rt" + strconv.Itoa(i) + ".o";
-        objs.append(o);
         rkey := "";
         if (useCache) {
             if (src, rok2 := util.ReadFile(f); rok2) {
                 rkey = runtimeObjCacheKey(util.Base(f), src);
-                if (cacheLookup(rkey, o, 420)) continue;
+                if (cp, ok := cachePath(rkey); ok) {
+                    objs.append(cp);
+                    continue;
+                }
             }
         }
+        o := dir + "/rt" + strconv.Itoa(i) + ".o";
+        objs.append(o);
         cargs := clangArgs(baseFlags);
         cargs.append(extraFlags...);
         if (strings.HasSuffix(f, ".ll") || strings.HasSuffix(f, ".bc")) cargs.append("-x", "ir"); else cargs.append("-x", "c");
