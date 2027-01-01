@@ -202,12 +202,27 @@ func tryParseBufferedMessage(s *Server) (*J, bool, bool) {
     return root, true, false;
 }
 
-// drainAvailable reads currently ready bytes from stdin and parses only complete
-// frames into s.pending without blocking on fragmented trailing frames.
-func drainAvailable(s *Server) (bool, bool) {
-    for (stdinReady(s, 0)) {
-        if (!fill(s)) break;
+func hasQueuedRequestId(s *Server, rawId string) bool {
+    for (_, m := range s.pending) {
+        mid := m.Get("id");
+        if (!nilJ(mid) && mid.raw == rawId) return true;
     }
+    return false;
+}
+
+func hasInvalidatingPending(s *Server) bool {
+    for (_, m := range s.pending) {
+        meth := m.Get("method").Str();
+        if (meth == "textDocument/didOpen" || meth == "textDocument/didChange" ||
+            meth == "textDocument/didSave" || meth == "textDocument/didClose" ||
+            meth == "shutdown" || meth == "exit") return true;
+    }
+    return false;
+}
+
+// drainBuffered parses all currently complete frames from s.inbuf into s.pending
+// without reading more bytes from stdin.
+func drainBuffered(s *Server, activeId string) (bool, bool) {
     for (;;) {
         msg, consumed, isErr := tryParseBufferedMessage(s);
         if (isErr) return false, true;
@@ -215,12 +230,23 @@ func drainAvailable(s *Server) (bool, bool) {
         if (nilJ(msg)) continue;
         if (msg.Get("method").Str() == "$/cancelRequest") {
             cid := msg.Get("params").Get("id");
-            if (!nilJ(cid) && cid.raw != "") s.cancelled[cid.raw] = true;
+            if (!nilJ(cid) && cid.raw != "" && (cid.raw == activeId || hasQueuedRequestId(s, cid.raw))) {
+                s.cancelled[cid.raw] = true;
+            }
             continue;
         }
         s.pending.append(msg);
     }
     return false, false;
+}
+
+// drainAvailable reads currently ready bytes from stdin and parses only complete
+// frames into s.pending without blocking on fragmented trailing frames.
+func drainAvailable(s *Server, activeId string) (bool, bool) {
+    for (stdinReady(s, 0)) {
+        if (!fill(s)) break;
+    }
+    return drainBuffered(s, activeId);
 }
 
 // hasQueuedEditFor reports whether s.pending already contains a newer edit
@@ -239,7 +265,11 @@ func hasQueuedEditFor(s *Server, uri string) bool {
 func Main() int {
     s := new(Server);
     for (;;) {
-        if (len(s.pending) == 0 && s.dirty && !hasBufferedInput(s)) {
+        if (len(s.pending) == 0) {
+            _, bErr := drainBuffered(s, "");
+            if (bErr) return 1;
+        }
+        if (len(s.pending) == 0 && s.dirty) {
             waitMs := 0;
             if (!s.immediateRefresh) {
                 elapsed := (util.MonoSeconds() - s.lastEdit) * 1000.0;
@@ -250,13 +280,18 @@ func Main() int {
                 s.dirty = false;
                 s.immediateRefresh = false;
                 if (!publishAll(s)) {
-                    // Cancelled because new input arrived on stdin while analyzing.
+                    // Cancelled because an edit or lifecycle message arrived on stdin while analyzing.
                     s.dirty = true;
                     s.immediateRefresh = false;
                     s.lastEdit = util.MonoSeconds();
                 }
                 continue;
             }
+            if (!fill(s)) {
+                if (s.dirty && !s.shutdown) { s.dirty = false; publishAllMode(s, false); }
+                return s.shutdown ? 0 : 1;
+            }
+            continue;
         }
         root := zero(*J);
         if (len(s.pending) > 0) {
@@ -278,7 +313,7 @@ func Main() int {
         if (!root.Get("method").IsStr()) { if (!nilJ(id)) replyError(id, -32600, "Invalid request"); continue; }
         if (method == "$/cancelRequest") {
             cid := params.Get("id");
-            if (!nilJ(cid) && cid.raw != "") s.cancelled[cid.raw] = true;
+            if (!nilJ(cid) && cid.raw != "" && hasQueuedRequestId(s, cid.raw)) s.cancelled[cid.raw] = true;
             continue;
         }
         if (method == "exit") return s.shutdown ? 0 : 1;
@@ -301,7 +336,7 @@ func Main() int {
             method == "textDocument/typeDefinition" || method == "textDocument/references" || method == "textDocument/rename" ||
             method == "textDocument/prepareRename" || method == "textDocument/completion") {
             if (!nilJ(id)) {
-                _, drainErr := drainAvailable(s);
+                _, drainErr := drainAvailable(s, id.raw);
                 if (drainErr) return 1;
                 if (c, ok := s.cancelled[id.raw]; ok && c) {
                     delete(s.cancelled, id.raw);
@@ -629,12 +664,19 @@ func isolatedCancelable(s *Server, d *Document, method string, params *J) (strin
     if (pid < 0) { util.CloseFd(r); return fallback(method), false, false; }
     outBuf: util.Buf;
     for (;;) {
-        rev := util.Poll([]int{r, 0}, []int{1, 1}, 50);
-        if (!s.eof && len(rev) >= 2 && (rev[1] & 1) != 0) {
-            util.Kill(pid, 9);
-            util.CloseFd(r);
-            util.Wait(pid);
-            return "", false, true;
+        fds := s.eof ? []int{r} : []int{r, 0};
+        evs := s.eof ? []int{1} : []int{1, 1};
+        rev := util.Poll(fds, evs, 50);
+        if (!s.eof && len(rev) >= 2 && (rev[1] & (1 | 8 | 16)) != 0) {
+            if (fill(s)) {
+                _, drainErr := drainBuffered(s, "");
+                if (drainErr || hasInvalidatingPending(s)) {
+                    util.Kill(pid, 9);
+                    util.CloseFd(r);
+                    util.Wait(pid);
+                    return "", false, true;
+                }
+            }
         }
         if (len(rev) >= 1 && (rev[0] & (1 | 8 | 16)) != 0) {
             chunk := util.ReadFd(r, 65536);
