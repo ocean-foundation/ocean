@@ -1734,12 +1734,18 @@ void oc_free_ptr(void *p, const OcType *pointee) {
     oc_free(p);
 }
 
-#if defined(__wasm__) || defined(__OCEAN_VEXV5__) || UINTPTR_MAX == 0xffffffffu
+#if defined(__wasm__) || defined(__OCEAN_VEXV5__)
 static uintptr_t oc_fut_seq = 0;
 void *oc_future_inline_tag(void) {
     oc_fut_seq += 2u;
     if (!oc_fut_seq) oc_fut_seq = 2u;
     return (void *)(oc_fut_seq | (uintptr_t)1);
+}
+#elif UINTPTR_MAX == 0xffffffffu
+static _Atomic(uintptr_t) oc_fut_seq = 0;
+void *oc_future_inline_tag(void) {
+    uintptr_t v = atomic_fetch_add_explicit(&oc_fut_seq, 2u, memory_order_relaxed) + 2u;
+    return (void *)(v | (uintptr_t)1);
 }
 #else
 static _Atomic(uint64_t) oc_fut_tid_gen = 0;
