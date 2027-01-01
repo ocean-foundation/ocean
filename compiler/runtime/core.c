@@ -81,8 +81,6 @@ typedef struct OcLocal { void *slot; const struct OcType *t; } OcLocal;
 typedef struct OcFrame { struct OcFrame *prev; const char *name; int64_t site; OcDefer *defers; void *jb; const OcLocal *locals; int64_t in_defer; OcDefer *active_defers; } OcFrame;
 typedef struct OcBufNode { struct OcBufNode *next; void *blk; const OcType *elem; } OcBufNode;
 
-extern const OcSite oc_sites[];
-extern const int64_t oc_nsites;
 #ifdef __OCEAN_VEXV5__
 struct OcEnvCopy;
 struct OcPanic;
@@ -148,7 +146,7 @@ __thread OcFrame *oc_top;
 __thread int64_t oc_in_defer;
 #endif
 
-#define FORWARD_BIT ((int64_t)1 << 40)
+#define FORWARD_BIT ((int64_t)1)
 
 static void oc_trace(const char *header, size_t length, int64_t site, OcFrame *from, int64_t traceSite);
 static void panic_value(OcStr msg, int64_t site);
@@ -589,8 +587,8 @@ static void die(void);
 static void putn(int64_t v) { char b[32]; snprintf(b, sizeof b, "%lld", (long long)v); put(b); }
 static const OcSite *site_of(int64_t id) {
     id &= ~FORWARD_BIT;
-    if (id <= 0 || id >= oc_nsites) return NULL;
-    return &oc_sites[id];
+    if (id == 0) return NULL;
+    return (const OcSite *)(uintptr_t)id;
 }
 static void put_site(int64_t id) {
     const OcSite *s = site_of(id);
