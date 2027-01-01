@@ -43,8 +43,8 @@ make runtime      # regenerates compiler/runtime/source.oc after editing compile
 
 Override the bootstrap compiler or version with `make OCEAN=/path/to/ocean VERSION=1.2.3`
 (default: `VERSION=dev`). `ocean -v` and `ocean --version` print the ASCII art logo,
-version, full Git commit hash, commit date, UTC build date, and copyright year from
-the commit date; `ocean logo` prints only the logo. Metadata is injected via
+version, full Git commit hash, commit date, and UTC build date;
+`ocean logo` prints only the logo. Metadata is injected via
 `-ldflags "-X importpath.name=value"` (supported by `ocean build` and `ocean run` to
 set package-level `string` variables). `-ldflags "-lname -Ldir"` links C
 libraries for one build (`ocean build -ldflags "-lraylib -L/opt/raylib/lib"`).
@@ -89,7 +89,7 @@ fresh tag/date metadata, and the Ocean installer is rebuilt and verified.
 Tagged compiler releases build all seven native targets: Linux x86_64,
 AArch64, and RISC-V64; macOS x86_64 and AArch64; Windows x86_64 and AArch64.
 Release builds pass the literal tag and commit/date metadata through Make.
-Metadata can also be supplied as `COMMIT`, `COMMIT_DATE`, `COMMIT_YEAR`, and
+Metadata can also be supplied as `COMMIT`, `COMMIT_DATE`, and
 `BUILD_DATE` Make variables.
 Compiler and installer tar assets use `<name>_<version>_<arch>-<os>.tar`;
 Windows additionally gets zip assets. Archives contain one executable only.
