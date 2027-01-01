@@ -1,7 +1,9 @@
 package util;
 
+import "asyncio";
 import "os";
 import "os/signal";
+import "runtime";
 import "strconv";
 import "strings";
 import "time";
@@ -208,8 +210,51 @@ func DefaultBuildJobs() int {
     return 8;
 }
 
-// RunCaptureParallel runs commands concurrently (up to maxJobs at a time),
-// returning each command's exit status and combined stdout/stderr in order.
+struct captureResult {
+    status Status;
+    output string;
+}
+
+struct capturePoolState {
+    next int;
+    results []captureResult;
+}
+
+async func runCaptureWorker(cmds [][]string, st *capturePoolState) int {
+    for (;;) {
+        i := st.next;
+        if (i >= len(cmds)) return 0;
+        st.next = i + 1;
+        cmd := cmds[i];
+        res := asyncio.SpawnBlocking<captureResult>(func() captureResult {
+            status, out := RunCapture(cmd.array());
+            return captureResult{status: status, output: out};
+        }).await();
+        st.results[i] = res;
+    }
+}
+
+async func runCapturePool(cmds [][]string, maxJobs int) []captureResult {
+    n := len(cmds);
+    st := new(capturePoolState);
+    for (i := 0; i < n; i++) {
+        r: captureResult;
+        st.results.append(r);
+    }
+    workers := maxJobs < n ? maxJobs : n;
+    futs := make([]Future<int>);
+    for (w := 0; w < workers; w++) {
+        futs.append(runCaptureWorker(cmds, st));
+    }
+    asyncio.JoinAll<int>(futs).await();
+    out := st.results;
+    free(st);
+    return out;
+}
+
+// RunCaptureParallel runs commands concurrently (up to maxJobs at a time)
+// using async worker coroutines backed by SpawnBlocking, returning each
+// command's exit status and combined stdout/stderr in input order.
 func RunCaptureParallel(cmds [][]string, maxJobs int) ([]Status, []string) {
     n := len(cmds);
     statuses := make([]Status);
@@ -223,67 +268,11 @@ func RunCaptureParallel(cmds [][]string, maxJobs int) ([]Status, []string) {
         }
         return statuses, outputs;
     }
-    dir, ok := MakeTempDir("ocean-par-");
-    if (!ok) {
-        for (i := 0; i < n; i++) {
-            st, out := RunCapture(cmds[i].array());
-            statuses.append(st);
-            outputs.append(out);
-        }
-        return statuses, outputs;
-    }
-    pids := make([]int);
-    outPaths := make([]string);
+    results := runtime.BlockOn<[]captureResult>(runCapturePool(cmds, maxJobs));
     for (i := 0; i < n; i++) {
-        s: Status;
-        statuses.append(s);
-        outputs.append("");
-        pids.append(-1);
-        outPaths.append(dir + "/job" + strconv.Itoa(i) + ".out");
+        statuses.append(results[i].status);
+        outputs.append(results[i].output);
     }
-    inFlight := make([]int);
-    for (i := 0; i < n; i++) {
-        for (len(inFlight) >= maxJobs) {
-            reaped := false;
-            for (k := 0; k < len(inFlight); k++) {
-                idx := inFlight[k];
-                done, st := WaitNoHang(pids[idx]);
-                if (done) {
-                    statuses[idx] = st;
-                    inFlight.remove(k);
-                    reaped = true;
-                    break;
-                }
-            }
-            if (!reaped) time.Sleep(2000000);
-        }
-        fd := OpenTrunc(outPaths[i]);
-        if (fd < 0) {
-            statuses[i].Code = 1;
-            statuses[i].Failed = true;
-            continue;
-        }
-        r := NewRedirect();
-        r.stdoutFd = fd;
-        r.stderrFd = fd;
-        pid := spawn(cmds[i].array(), &r);
-        Close(fd);
-        if (pid < 0) {
-            statuses[i].Code = 1;
-            statuses[i].Failed = true;
-            continue;
-        }
-        pids[i] = pid;
-        inFlight.append(i);
-    }
-    for (_, idx := range inFlight) {
-        statuses[idx] = wait(pids[idx]);
-    }
-    for (i := 0; i < n; i++) {
-        text, _ := ReadFile(outPaths[i]);
-        outputs[i] = text;
-    }
-    RemoveAll(dir);
     return statuses, outputs;
 }
 func Pipe() (int, int, bool) {

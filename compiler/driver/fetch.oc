@@ -1,9 +1,11 @@
 package driver;
 
+import "asyncio";
 import "github.com/ocean-foundation/ocean/compiler/ast";
 import "github.com/ocean-foundation/ocean/compiler/loader";
 import "github.com/ocean-foundation/ocean/compiler/util";
 import "path" as filepath;
+import "runtime";
 import "sort";
 import "strings";
 
@@ -65,6 +67,63 @@ func fetchMain(args []string) int {
     return 0;
 }
 
+struct fetchJob {
+    name string;
+    target string;
+    version string;
+    replaced bool;
+    localReplace bool;
+    localPath string;
+}
+
+struct fetchOutcome {
+    path string;
+    errMsg string;
+}
+
+struct fetchPoolState {
+    next int;
+    outcomes []fetchOutcome;
+}
+
+async func fetchWorker(rootDir string, jobs []fetchJob, st *fetchPoolState) int {
+    for (;;) {
+        i := st.next;
+        if (i >= len(jobs)) return 0;
+        st.next = i + 1;
+        job := jobs[i];
+        if (job.localReplace) {
+            resolved, ok := util.Realpath(job.localPath);
+            if (!ok) st.outcomes[i] = fetchOutcome{errMsg: "cannot resolve local replacement: " + job.target};
+            else st.outcomes[i] = fetchOutcome{path: resolved};
+            continue;
+        }
+        res := asyncio.SpawnBlocking<fetchOutcome>(func() fetchOutcome {
+            cached, _, errMsg := loader.FetchModule(rootDir, job.target, job.version, job.replaced);
+            return fetchOutcome{path: cached, errMsg: errMsg};
+        }).await();
+        st.outcomes[i] = res;
+    }
+}
+
+async func fetchBatchAsync(rootDir string, jobs []fetchJob, maxJobs int) []fetchOutcome {
+    n := len(jobs);
+    st := new(fetchPoolState);
+    for (i := 0; i < n; i++) {
+        o: fetchOutcome;
+        st.outcomes.append(o);
+    }
+    workers := maxJobs < n ? maxJobs : n;
+    futs := make([]Future<int>);
+    for (w := 0; w < workers; w++) {
+        futs.append(fetchWorker(rootDir, jobs, st));
+    }
+    asyncio.JoinAll<int>(futs).await();
+    out := st.outcomes;
+    free(st);
+    return out;
+}
+
 // Walk module manifests without writing into the dependency cache. Only the root
 // module's replace directives apply transitively; ocean.sum pins remote bytes.
 func fetchDependencies(b *loader.Build, rootMod *ast.Module, first *ast.Module) bool {
@@ -84,14 +143,54 @@ func fetchDependencies(b *loader.Build, rootMod *ast.Module, first *ast.Module) 
             names.append(name);
         }
         sort.Strings(&names);
-        for (_, name := range names) {
-            version, _ := mod.requires[name];
-            dependency, errMsg := fetchRequirement(b, rootMod, name, version);
+        if (len(names) == 0) continue;
+        if (len(names) == 1) {
+            version, _ := mod.requires[names[0]];
+            dependency, errMsg := fetchRequirement(b, rootMod, names[0], version);
             if (errMsg != "") {
-                util.Stderr("ocean fetch: " + mod.path + " requires " + name + ": " + errMsg + "\n");
+                util.Stderr("ocean fetch: " + mod.path + " requires " + names[0] + ": " + errMsg + "\n");
                 return false;
             }
             pending.append(dependency);
+            continue;
+        }
+        jobs := make([]fetchJob);
+        for (_, name := range names) {
+            version, _ := mod.requires[name];
+            rep, replaced := rootMod.replaces[name];
+            localReplace := replaced && loader.IsLocalReplace(rep);
+            job := fetchJob{name: name, target: name, version: version, replaced: replaced, localReplace: localReplace};
+            if (localReplace) {
+                job.target = rep;
+                job.localPath = loader.ResolveLocalReplace(rootMod.root, rep);
+            } else if (replaced) {
+                job.target = rep;
+                job.version, _ = rootMod.replaceVersions[name];
+            }
+            jobs.append(job);
+        }
+        outcomes := runtime.BlockOn<[]fetchOutcome>(fetchBatchAsync(rootMod.root, jobs, 4));
+        for (j, job := range jobs) {
+            out := outcomes[j];
+            if (out.errMsg != "") {
+                util.Stderr("ocean fetch: " + mod.path + " requires " + job.name + ": " + out.errMsg + "\n");
+                return false;
+            }
+            errors := b.Errors();
+            dep := b.FindModule(out.path);
+            if (loader.NilModule(dep) || dep.root != out.path) {
+                util.Stderr("ocean fetch: " + mod.path + " requires " + job.name + ": module root must contain ocean.mod: " + out.path + "\n");
+                return false;
+            }
+            if (b.Errors() > errors) {
+                util.Stderr("ocean fetch: " + mod.path + " requires " + job.name + ": invalid ocean.mod: " + out.path + "\n");
+                return false;
+            }
+            if (!job.replaced && dep.path != job.target) {
+                util.Stderr("ocean fetch: " + mod.path + " requires " + job.name + ": module declares " + dep.path + ", expected " + job.target + "\n");
+                return false;
+            }
+            pending.append(dep);
         }
     }
     return true;
