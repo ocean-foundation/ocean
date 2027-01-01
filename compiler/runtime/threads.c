@@ -228,6 +228,12 @@ _Noreturn void ocean_threads_exit(void) {
 }
 #if defined(_WIN32)
 static DWORD WINAPI start(void *argument) {
+#if defined(__x86_64__) || defined(__i386__)
+    unsigned short cw;
+    __asm__ __volatile__("fnstcw %0" : "=m"(cw));
+    cw = (unsigned short)(cw | 0x0300u);
+    __asm__ __volatile__("fldcw %0" : : "m"(cw));
+#endif
 #else
 static void *start(void *argument) {
 #endif

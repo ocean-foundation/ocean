@@ -3433,10 +3433,19 @@ static void oc_pass_args(int argc, char **argv) {
     oc_set_args(stream, argc);
     free(stream);
 }
+static void oc_init_fpu(void) {
+#if defined(_WIN32) && (defined(__x86_64__) || defined(__i386__))
+    unsigned short cw;
+    __asm__ __volatile__("fnstcw %0" : "=m"(cw));
+    cw = (unsigned short)(cw | 0x0300u);
+    __asm__ __volatile__("fldcw %0" : : "m"(cw));
+#endif
+}
 #ifndef OC_LIBRARY
 extern int64_t oc_user_main(void);
 int oc_argc; char **oc_argv;
 int oc_start(void) {
+    oc_init_fpu();
     int argc = oc_argc; char **argv = oc_argv;
     if (!argv || argc <= 0) { static char *none[] = {"", NULL}; argv = none; argc = 1; }
     oc_pass_args(argc, argv);
@@ -3565,6 +3574,7 @@ static void oc_lib_ensure_args(void (*init)(void), int argc, char **argv) {
 }
 
 void oc_lib_ensure(void (*init)(void)) {
+    oc_init_fpu();
     oc_lib_ensure_args(init, 0, NULL);
 }
 
