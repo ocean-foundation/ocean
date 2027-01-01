@@ -19,8 +19,6 @@ struct Server {
     immediateRefresh bool;
     lastEdit float;
     generation int;
-    respCacheGen int;
-    respCache map[string]string;
     pending []*J;
     cancelled map[string]bool;
     harnessDir string;
@@ -163,12 +161,57 @@ func readNextMessage(s *Server) (*J, bool, bool) {
     return root, false, false;
 }
 
-// drainAvailable reads all currently buffered/ready messages from stdin into
-// s.pending and records any $/cancelRequest IDs immediately.
+// tryParseBufferedMessage parses one complete JSON-RPC frame already present in
+// s.inbuf[s.inpos:] without blocking on stdin. Returns (msg, consumed, err).
+// If only a partial frame is buffered, returns (nil, false, false) leaving s.inpos unchanged.
+func tryParseBufferedMessage(s *Server) (*J, bool, bool) {
+    p := s.inpos;
+    n := len(s.inbuf);
+    if (p >= n) return zero(*J), false, false;
+    length := -1;
+    headers := 0;
+    for (;;) {
+        maxEnd := p + 8192;
+        if (maxEnd > n) maxEnd = n;
+        nl := -1;
+        for (i := p; i < maxEnd; i++) {
+            if (s.inbuf[i] == '\n') { nl = i; break; }
+        }
+        if (nl < 0) {
+            if (n - p >= 8192) return zero(*J), false, true;
+            return zero(*J), false, false;
+        }
+        line := s.inbuf[p:nl + 1];
+        p = nl + 1;
+        if (line == "\r\n" || line == "\n") break;
+        headers++;
+        if (headers > 64) return zero(*J), false, true;
+        if (strings.HasPrefix(lower(line), "content-length:")) {
+            parsed := strconv.Atoi(strings.TrimSpace(line[15:]));
+            v := parsed.unwrapOrZero();
+            if (parsed.hasError() || length >= 0 || v <= 0 || v > 33554432) return zero(*J), false, true;
+            length = v;
+        }
+    }
+    if (length < 0) return zero(*J), false, true;
+    if (n - p < length) return zero(*J), false, false;
+    body := s.inbuf[p:p + length];
+    s.inpos = p + length;
+    root, pok := Parse(body);
+    if (!pok || root.kind != 'o') { replyError(zero(*J), -32700, "Parse error"); return zero(*J), true, false; }
+    return root, true, false;
+}
+
+// drainAvailable reads currently ready bytes from stdin and parses only complete
+// frames into s.pending without blocking on fragmented trailing frames.
 func drainAvailable(s *Server) (bool, bool) {
-    for (hasBufferedInput(s) || stdinReady(s, 0)) {
-        msg, isEof, isErr := readNextMessage(s);
-        if (isEof || isErr) return isEof, isErr;
+    for (stdinReady(s, 0)) {
+        if (!fill(s)) break;
+    }
+    for (;;) {
+        msg, consumed, isErr := tryParseBufferedMessage(s);
+        if (isErr) return false, true;
+        if (!consumed) break;
         if (nilJ(msg)) continue;
         if (msg.Get("method").Str() == "$/cancelRequest") {
             cid := msg.Get("params").Get("id");
@@ -315,8 +358,6 @@ func Main() int {
             }
             if (refresh) {
                 s.generation++;
-                s.respCache = make(map[string]string);
-                s.respCacheGen = s.generation;
                 s.dirty = true;
                 if (immediate) s.immediateRefresh = true;
                 s.lastEdit = util.MonoSeconds();
@@ -347,13 +388,20 @@ func publish(s *Server, d *Document) {
     send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":" + Quote(d.uri) + ",\"version\":" + strconv.Itoa(d.version) + ",\"diagnostics\":[" + items + "]}}");
 }
 
-func publishBatchJSON(raw string) {
+func publishEmptyForDir(s *Server, dir string) {
+    for (_, d := range s.docs) {
+        if (filepath.Dir(d.path) == dir) publishEmpty(d);
+    }
+}
+
+func publishBatchJSON(raw string) bool {
     arr, ok := Parse(raw);
-    if (!ok || arr.kind != 'a') return;
+    if (!ok || arr.kind != 'a') return false;
     for (_, item := range arr.items) {
         if (item.kind != 'o') continue;
         send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":" + item.raw + "}");
     }
+    return true;
 }
 
 // publishAll analyzes each unique open package directory once on the main thread
@@ -374,12 +422,14 @@ func publishAllMode(s *Server, cancelable bool) bool {
         reps.append(d);
     }
     for (_, rep := range reps) {
+        dir := filepath.Dir(rep.path);
         if (cancelable) {
-            out, cancelled := isolatedCancelable(s, rep, "diagnostics-batch", zero(*J));
+            out, ok, cancelled := isolatedCancelable(s, rep, "diagnostics-batch", zero(*J));
             if (cancelled) return false;
-            publishBatchJSON(out);
+            if (!ok || !publishBatchJSON(out)) publishEmptyForDir(s, dir);
         } else {
-            publishBatchJSON(isolated(s, rep, "diagnostics-batch", zero(*J)));
+            out, ok := isolatedChecked(s, rep, "diagnostics-batch", zero(*J));
+            if (!ok || !publishBatchJSON(out)) publishEmptyForDir(s, dir);
         }
     }
     return true;
@@ -398,22 +448,7 @@ func semanticRequest(s *Server, id *J, method string, params *J) {
         if (strings.HasPrefix(out, "!")) replyError(id, -32602, out[1:]); else reply(id, out);
         return;
     }
-    cacheKey := "";
-    if (!nilJ(params) && params.raw != "") {
-        cacheKey = method + "|" + uri + "|" + params.raw;
-        if (s.respCacheGen == s.generation) {
-            if (cached, ok := s.respCache[cacheKey]; ok) {
-                if (strings.HasPrefix(cached, "!")) replyError(id, -32602, cached[1:]);
-                else reply(id, cached);
-                return;
-            }
-        }
-    }
     out := isolated(s, s.docs[i], method, params);
-    if (cacheKey != "" && s.respCacheGen == s.generation) {
-        if (len(s.respCache) > 256) s.respCache = make(map[string]string);
-        s.respCache[cacheKey] = out;
-    }
     if (strings.HasPrefix(out, "!")) replyError(id, -32602, out[1:]);
     else reply(id, out);
 }
@@ -502,20 +537,25 @@ func WorkerMain() int {
 }
 
 func isolatedWorkerWith(argv array<string>, timeoutSec float, s *Server, d *Document, method string, params *J) string {
-    if (len(argv) == 0 || argv[0] == "") return answer(s, d, method, params);
+    out, _ := isolatedWorkerWithChecked(argv, timeoutSec, s, d, method, params);
+    return out;
+}
+
+func isolatedWorkerWithChecked(argv array<string>, timeoutSec float, s *Server, d *Document, method string, params *J) (string, bool) {
+    if (len(argv) == 0 || argv[0] == "") return answer(s, d, method, params), true;
     deadline := util.MonoSeconds() + timeoutSec;
     // A worker that never reads stdin cannot block the server on a pipe write.
     dir, made := util.MakeTempDir("ocean-lsp-worker-");
-    if (!made) return fallback(method);
+    if (!made) return fallback(method), false;
     defer util.RemoveAll(dir);
     request := dir + "/request";
-    if (!util.WriteFileMode(request, encodeWorkerRequest(s, d, method, params), 384)) return fallback(method);
+    if (!util.WriteFileMode(request, encodeWorkerRequest(s, d, method, params), 384)) return fallback(method), false;
     inR := util.OpenRead(request);
-    if (inR < 0) return fallback(method);
+    if (inR < 0) return fallback(method), false;
     outR, outW, ok := util.Pipe();
     if (!ok) {
         util.CloseFd(inR);
-        return fallback(method);
+        return fallback(method), false;
     }
     util.SetCloexec(outR);
     maps := []int{inR, 0, outW, 1};
@@ -524,7 +564,7 @@ func isolatedWorkerWith(argv array<string>, timeoutSec float, s *Server, d *Docu
     util.CloseFd(outW);
     if (pid < 0) {
         util.CloseFd(outR);
-        return fallback(method);
+        return fallback(method), false;
     }
     outBuf: util.Buf;
     for (;;) {
@@ -533,7 +573,7 @@ func isolatedWorkerWith(argv array<string>, timeoutSec float, s *Server, d *Docu
             util.KillGroup(pid, 9);
             util.CloseFd(outR);
             util.Wait(pid);
-            return fallback(method);
+            return fallback(method), false;
         }
         waitMs := (rem * 1000.0) -> int;
         if (waitMs > 100) waitMs = 100;
@@ -549,14 +589,14 @@ func isolatedWorkerWith(argv array<string>, timeoutSec float, s *Server, d *Docu
     for (util.MonoSeconds() < deadline) {
         done, st := util.WaitNoHang(pid);
         if (done) {
-            if (st.Failed || st.Signal != 0 || st.Code != 0) return fallback(method);
-            return outBuf.String();
+            if (st.Failed || st.Signal != 0 || st.Code != 0) return fallback(method), false;
+            return outBuf.String(), true;
         }
         util.Poll(make([]int), make([]int), 10);
     }
     util.KillGroup(pid, 9);
     util.Wait(pid);
-    return fallback(method);
+    return fallback(method), false;
 }
 
 func isolatedWorker(s *Server, d *Document, method string, params *J) string {
@@ -567,10 +607,14 @@ func isolatedWorker(s *Server, d *Document, method string, params *J) string {
 
 // isolatedCancelable runs an analysis in a child process and cancels it
 // immediately if new LSP input arrives on stdin (fd 0) before it completes.
-func isolatedCancelable(s *Server, d *Document, method string, params *J) (string, bool) {
-    if (util.Windows()) return isolatedWorker(s, d, method, params), false;
+// Returns (output, ok, cancelled).
+func isolatedCancelable(s *Server, d *Document, method string, params *J) (string, bool, bool) {
+    if (util.Windows()) {
+        out, ok := isolatedWorkerChecked(s, d, method, params);
+        return out, ok, false;
+    }
     r, w, ok := util.Pipe();
-    if (!ok) return answer(s, d, method, params), false;
+    if (!ok) return answer(s, d, method, params), true, false;
     hdir, hok := util.MakeTempDir(".ocean-lsp-harness-");
     if (hok) defer util.RemoveAll(hdir);
     pid := util.Fork();
@@ -582,7 +626,7 @@ func isolatedCancelable(s *Server, d *Document, method string, params *J) (strin
         util.ExitNow(0);
     }
     util.CloseFd(w);
-    if (pid < 0) { util.CloseFd(r); return fallback(method), false; }
+    if (pid < 0) { util.CloseFd(r); return fallback(method), false, false; }
     outBuf: util.Buf;
     for (;;) {
         rev := util.Poll([]int{r, 0}, []int{1, 1}, 50);
@@ -590,7 +634,7 @@ func isolatedCancelable(s *Server, d *Document, method string, params *J) (strin
             util.Kill(pid, 9);
             util.CloseFd(r);
             util.Wait(pid);
-            return "", true;
+            return "", false, true;
         }
         if (len(rev) >= 1 && (rev[0] & (1 | 8 | 16)) != 0) {
             chunk := util.ReadFd(r, 65536);
@@ -600,16 +644,20 @@ func isolatedCancelable(s *Server, d *Document, method string, params *J) (strin
     }
     util.CloseFd(r);
     st := util.Wait(pid);
-    if (st.Signal != 0 || st.Code != 0) return fallback(method), false;
-    return outBuf.String(), false;
+    if (st.Signal != 0 || st.Code != 0) return fallback(method), false, false;
+    return outBuf.String(), true, false;
 }
 
-// isolated runs an analysis in a child process so failures and memory growth
-// never affect the server. The child writes its JSON answer to a pipe.
-func isolated(s *Server, d *Document, method string, params *J) string {
-    if (util.Windows()) return isolatedWorker(s, d, method, params);
+func isolatedWorkerChecked(s *Server, d *Document, method string, params *J) (string, bool) {
+    exe := util.Executable();
+    if (exe == "") return answer(s, d, method, params), true;
+    return isolatedWorkerWithChecked([]string{exe, "check", "--lsp-worker"}.array(), workerTimeoutSeconds, s, d, method, params);
+}
+
+func isolatedChecked(s *Server, d *Document, method string, params *J) (string, bool) {
+    if (util.Windows()) return isolatedWorkerChecked(s, d, method, params);
     r, w, ok := util.Pipe();
-    if (!ok) return answer(s, d, method, params);
+    if (!ok) return answer(s, d, method, params), true;
     pid := util.Fork();
     if (pid == 0) {
         util.CloseFd(r);
@@ -618,11 +666,18 @@ func isolated(s *Server, d *Document, method string, params *J) string {
         util.ExitNow(0);
     }
     util.CloseFd(w);
-    if (pid < 0) { util.CloseFd(r); return fallback(method); }
+    if (pid < 0) { util.CloseFd(r); return fallback(method), false; }
     out := util.ReadAllFd(r);
     util.CloseFd(r);
     st := util.Wait(pid);
-    if (st.Signal != 0 || st.Code != 0) return fallback(method);
+    if (st.Signal != 0 || st.Code != 0) return fallback(method), false;
+    return out, true;
+}
+
+// isolated runs an analysis in a child process so failures and memory growth
+// never affect the server. The child writes its JSON answer to a pipe.
+func isolated(s *Server, d *Document, method string, params *J) string {
+    out, _ := isolatedChecked(s, d, method, params);
     return out;
 }
 
