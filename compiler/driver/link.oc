@@ -377,12 +377,22 @@ func clangRun(p *Program, args []string) bool {
 }
 
 // compileProgram produces an executable or relocatable object at output.
-// With a build cache the compiled program object is cached (independent of
-// static linking) and the final link always runs.
+// Large native executables are split into parallel LLVM IR shards and compiled
+// concurrently; smaller programs and libraries use the single-module cache path.
 func compileProgram(p *Program, ir string, output string, staticLink bool, objectOnly bool) bool {
     target := util.BuildTarget();
     clang, _ := util.Getenv("OCEAN_CLANG");
     sysroot, _ := util.Getenv("OCEAN_SYSROOT");
+    useCache := !target.explicit && clang == "" && sysroot == "" && !hasLTOFlag() && !hasNativeCPUFlag() && cacheRoot() != "";
+    if (!p.isLibrary && !objectOnly && !target.Wasm() && !target.BareMetal() && !hasLTOFlag()) {
+        jobs := util.DefaultBuildJobs();
+        if (jobs > 1) {
+            shards := backend.SplitModuleIR(ir, jobs, target.system == "windows");
+            if (len(shards) > 1) {
+                return compileShardedExecutable(p, shards, output, staticLink, target, jobs, useCache);
+            }
+        }
+    }
     if (target.explicit || clang != "" || sysroot != "" || hasLTOFlag() || hasNativeCPUFlag()) return compileUncached(p, ir, output, staticLink, objectOnly);
     root := cacheRoot();
     if (p.isLibrary || objectOnly) {
@@ -440,6 +450,84 @@ func compileProgram(p *Program, ir string, output string, staticLink bool, objec
     staged, sok := util.CreateStagingPath(output, 493, target.ExeSuffix());
     if (!sok) { util.Stderr("could not create output: " + util.OutputError(output, false) + "\n"); util.RemoveAll(dir); return false; }
     args := clangArgs([]string{obj, "-o", staged});
+    args.append(customClangFlags...);
+    if (!appendLinkFlags(p, dir, &args, staticLink)) { util.RemoveAll(dir); util.Remove(staged); return false; }
+    ok2 := clangRun(p, args);
+    util.RemoveAll(dir);
+    if (!ok2) { util.Remove(staged); return false; }
+    if (!util.Rename(staged, output)) { util.Stderr("could not save output: " + util.OutputError(output, true) + "\n"); util.Remove(staged); return false; }
+    return true;
+}
+
+func compileShardedExecutable(p *Program, shards []string, output string, staticLink bool, target util.Target, jobs int, useCache bool) bool {
+    dir, ok := util.MakeTempDir("ocean-build-");
+    if (!ok) { util.Stderr("ocean: cannot create temporary directory\n"); return false; }
+    rts, rok := runtimeSources(p, dir);
+    if (!rok) { util.RemoveAll(dir); return false; }
+    opt := optLevel();
+    baseFlags := opt == "-O0" ? []string{opt, "-w", "-Wno-override-module", "-c"} : []string{opt, "-funroll-loops", "-fvectorize", "-fslp-vectorize", "-w", "-Wno-override-module", "-c"};
+    extraFlags := nonLTOClangFlags();
+
+    objs := make([]string);
+    cmds := make([][]string);
+    cmdObjs := make([]string);
+    cmdKeys := make([]string);
+
+    for (i, shard := range shards) {
+        o := dir + "/shard" + strconv.Itoa(i) + ".o";
+        objs.append(o);
+        skey := "";
+        if (useCache) {
+            skey = shardObjCacheKey(shard);
+            if (cacheLookup(skey, o, 420)) continue;
+        }
+        ll := dir + "/shard" + strconv.Itoa(i) + ".ll";
+        if (!util.WriteFile(ll, shard)) { util.Stderr("ocean: could not create IR file\n"); util.RemoveAll(dir); return false; }
+        cargs := clangArgs(baseFlags);
+        cargs.append(extraFlags...);
+        cargs.append("-x", "ir", ll, "-o", o);
+        cmds.append(cargs);
+        cmdObjs.append(o);
+        cmdKeys.append(skey);
+    }
+
+    for (i, f := range rts) {
+        o := dir + "/rt" + strconv.Itoa(i) + ".o";
+        objs.append(o);
+        rkey := "";
+        if (useCache) {
+            if (src, rok2 := util.ReadFile(f); rok2) {
+                rkey = runtimeObjCacheKey(filepath.Base(f), src);
+                if (cacheLookup(rkey, o, 420)) continue;
+            }
+        }
+        cargs := clangArgs(baseFlags);
+        cargs.append(extraFlags...);
+        if (strings.HasSuffix(f, ".ll") || strings.HasSuffix(f, ".bc")) cargs.append("-x", "ir"); else cargs.append("-x", "c");
+        cargs.append(f, "-o", o);
+        if (strings.HasSuffix(f, "/ocean_ffi.c")) cargs.append(ffiCompileFlags(target)...);
+        cmds.append(cargs);
+        cmdObjs.append(o);
+        cmdKeys.append(rkey);
+    }
+
+    if (len(cmds) > 0) {
+        statuses, outputs := util.RunCaptureParallel(cmds, jobs);
+        for (i, st := range statuses) {
+            if (st.Failed || st.Code != 0) {
+                if (outputs[i] != "") util.Stderr(outputs[i]);
+                util.Stderr("backend error: " + cmds[i][0] + " failed for " + target.system + "/" + target.arch + "\n");
+                util.RemoveAll(dir);
+                return false;
+            }
+            if (useCache && cmdKeys[i] != "") cacheStore(cmdKeys[i], cmdObjs[i]);
+        }
+    }
+
+    staged, sok := util.CreateStagingPath(output, 493, target.ExeSuffix());
+    if (!sok) { util.Stderr("could not create output: " + util.OutputError(output, false) + "\n"); util.RemoveAll(dir); return false; }
+    args := clangArgs(objs);
+    args.append("-o", staged);
     args.append(customClangFlags...);
     if (!appendLinkFlags(p, dir, &args, staticLink)) { util.RemoveAll(dir); util.Remove(staged); return false; }
     ok2 := clangRun(p, args);

@@ -178,6 +178,114 @@ func RunCapture(argv array<string>) (Status, string) {
 // SpawnWith starts argv with a custom redirect; caller waits with Wait.
 func SpawnWith(argv array<string>, r *Redirect) int { return spawn(argv, r); }
 func Wait(pid int) Status { return wait(pid); }
+
+// DefaultBuildJobs returns the concurrency level for parallel backend compilation.
+func DefaultBuildJobs() int {
+    if (env, ok := Getenv("OCEAN_JOBS"); ok && env != "") {
+        r := strconv.Atoi(env);
+        if (!r.hasError()) { n := r.unwrap(); if (n >= 1) return n > 32 ? 32 : n; }
+    }
+    if (Windows()) {
+        if (env, ok := Getenv("NUMBER_OF_PROCESSORS"); ok && env != "") {
+            r := strconv.Atoi(env);
+            if (!r.hasError()) { n := r.unwrap(); if (n >= 1) return n > 16 ? 16 : n; }
+        }
+        return 8;
+    }
+    if (!MacOS()) {
+        if (text, ok := ReadFile("/proc/cpuinfo"); ok) {
+            cpus := 0;
+            start := 0;
+            for (i := 0; i <= len(text); i++) {
+                if (i < len(text) && text[i] != '\n') continue;
+                line := text[start:i];
+                start = i + 1;
+                if (strings.HasPrefix(line, "processor")) cpus++;
+            }
+            if (cpus >= 1) return cpus > 16 ? 16 : cpus;
+        }
+    }
+    return 8;
+}
+
+// RunCaptureParallel runs commands concurrently (up to maxJobs at a time),
+// returning each command's exit status and combined stdout/stderr in order.
+func RunCaptureParallel(cmds [][]string, maxJobs int) ([]Status, []string) {
+    n := len(cmds);
+    statuses := make([]Status);
+    outputs := make([]string);
+    if (n == 0) return statuses, outputs;
+    if (maxJobs <= 1 || n == 1) {
+        for (i := 0; i < n; i++) {
+            st, out := RunCapture(cmds[i].array());
+            statuses.append(st);
+            outputs.append(out);
+        }
+        return statuses, outputs;
+    }
+    dir, ok := MakeTempDir("ocean-par-");
+    if (!ok) {
+        for (i := 0; i < n; i++) {
+            st, out := RunCapture(cmds[i].array());
+            statuses.append(st);
+            outputs.append(out);
+        }
+        return statuses, outputs;
+    }
+    pids := make([]int);
+    outPaths := make([]string);
+    for (i := 0; i < n; i++) {
+        s: Status;
+        statuses.append(s);
+        outputs.append("");
+        pids.append(-1);
+        outPaths.append(dir + "/job" + strconv.Itoa(i) + ".out");
+    }
+    inFlight := make([]int);
+    for (i := 0; i < n; i++) {
+        for (len(inFlight) >= maxJobs) {
+            reaped := false;
+            for (k := 0; k < len(inFlight); k++) {
+                idx := inFlight[k];
+                done, st := WaitNoHang(pids[idx]);
+                if (done) {
+                    statuses[idx] = st;
+                    inFlight.remove(k);
+                    reaped = true;
+                    break;
+                }
+            }
+            if (!reaped) time.Sleep(2000000);
+        }
+        fd := OpenTrunc(outPaths[i]);
+        if (fd < 0) {
+            statuses[i].Code = 1;
+            statuses[i].Failed = true;
+            continue;
+        }
+        r := NewRedirect();
+        r.stdoutFd = fd;
+        r.stderrFd = fd;
+        pid := spawn(cmds[i].array(), &r);
+        Close(fd);
+        if (pid < 0) {
+            statuses[i].Code = 1;
+            statuses[i].Failed = true;
+            continue;
+        }
+        pids[i] = pid;
+        inFlight.append(i);
+    }
+    for (_, idx := range inFlight) {
+        statuses[idx] = wait(pids[idx]);
+    }
+    for (i := 0; i < n; i++) {
+        text, _ := ReadFile(outPaths[i]);
+        outputs[i] = text;
+    }
+    RemoveAll(dir);
+    return statuses, outputs;
+}
 func Pipe() (int, int, bool) {
     fds: buffer<i32, 2>;
     result := Windows() ? WinPipe(fds->int, 65536, 32896) : native_pipe(fds->int);
