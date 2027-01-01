@@ -1920,12 +1920,38 @@ void oc_arr_insert_from(OcArr **slot, int64_t index, const void *src, int64_t co
     int64_t es = elem->size;
     size_t bytes = checked_mul(checked_i64_size(count), checked_i64_size(es));
     if (bytes && !src) __builtin_trap();
-    /* the source may alias the destination array: snapshot it first */
-    char *copy = bytes ? oc_alloc_size(bytes) : NULL;
-    if (bytes) memcpy(copy, src, bytes);
-    char *dst = oc_arr_insert_aligned(slot, index, count, es, elem->align, site);
-    if (bytes) memcpy(dst, copy, bytes);
-    oc_free(copy);
+    OcArr *a = *slot;
+    int aliases = 0;
+    if (bytes && a && a->data) {
+        int64_t span_elems = a->cap >= 0 ? a->cap : a->len;
+        size_t span_bytes = checked_mul(checked_i64_size(span_elems), checked_i64_size(es));
+        uintptr_t s0 = (uintptr_t)src;
+        uintptr_t s1 = s0 + bytes;
+        uintptr_t d0 = (uintptr_t)a->data;
+        uintptr_t d1 = d0 + span_bytes;
+        aliases = (s0 < d1 && s1 > d0);
+    }
+    if (aliases) {
+        /* the source aliases the destination array: snapshot it first */
+        char *copy = oc_alloc_size(bytes);
+        memcpy(copy, src, bytes);
+        char *dst = oc_arr_insert_aligned(slot, index, count, es, elem->align, site);
+        memcpy(dst, copy, bytes);
+        oc_free(copy);
+        if (owned(elem)) for (int64_t i = 0; i < count; i++) oc_copy(dst + i * es, dst + i * es, elem);
+        return;
+    }
+    char *dst;
+    if (index == len && !owned(elem)) {
+        int64_t total = checked_i64_add(len, count);
+        reserve_aligned_mode(slot, total, es, elem->align, 0);
+        a = *slot;
+        a->len = total;
+        dst = a->data + checked_i64_mul(index, es);
+    } else {
+        dst = oc_arr_insert_aligned(slot, index, count, es, elem->align, site);
+    }
+    if (bytes) memcpy(dst, src, bytes);
     if (owned(elem)) for (int64_t i = 0; i < count; i++) oc_copy(dst + i * es, dst + i * es, elem);
 }
 __attribute__((always_inline)) void *oc_arr_push_aligned(OcArr **slot, int64_t es, int64_t align) {
