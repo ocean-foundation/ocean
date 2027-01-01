@@ -157,9 +157,11 @@ static void table_insert(Thread *t) {
 }
 static void cleanup_sync(void);
 static void shutdown_threads(void);
+static void init_sync_stripes(void);
 static void initialize(void) {
     lock_init(&registry);
     cond_init(&changed);
+    init_sync_stripes();
     self = &main_thread;
     // atexit runs in reverse order: join workers before closure/global cleanup.
     ocean_runtime_closure_init();
@@ -195,8 +197,8 @@ static int cancelled(void) {
     return self && !returning && atomic_load_explicit(&self->cancelled, memory_order_acquire) && ocean_runtime_can_cancel();
 }
 void ocean_threads_checkpoint(void) {
-    ensure();
-    if (cancelled()) ocean_runtime_thread_return();
+    if (__builtin_expect(!self, 0)) ensure();
+    if (__builtin_expect(cancelled(), 0)) ocean_runtime_thread_return();
 }
 void ocean_threads_begin_return(void) { ensure(); returning = 1; }
 static void complete(Thread *t) {
@@ -398,13 +400,24 @@ static void shutdown_threads(void) {
 #define SYNC_CLOSED UINTPTR_MAX
 typedef struct Sync Sync;
 static Sync *sync_head;
+typedef struct {
+    Lock mu;
+    char pad[64];
+} SyncStripe;
+static SyncStripe sync_stripes[64];
+static void init_sync_stripes(void) {
+    for (int i = 0; i < 64; i++) lock_init(&sync_stripes[i].mu);
+}
+static Lock *sync_stripe_lock(void *slot) {
+    return &sync_stripes[((uintptr_t)slot >> 4) & 63u].mu;
+}
 struct Sync {
     Sync *prev, *next;
     Lock gate;
     Cond changed;
     _Atomic size_t refs;
     _Atomic int closed;
-    int locked;
+    _Atomic int state; // 0 = unlocked, 1 = locked (no waiters), 2 = locked (waiters)
     int64_t count, waiters;
 };
 static void free_sync(Sync *s) {
@@ -434,40 +447,49 @@ static void sync_close_object(Sync *s) {
     unlock(&s->gate);
     sync_release(s);
 }
+static Sync *sync_alloc_locked(void *slot, int initial_state, int extra_ref) {
+    Sync *s = calloc(1, sizeof(*s));
+    if (!s) abort();
+    lock_init(&s->gate);
+    cond_init(&s->changed);
+    atomic_init(&s->refs, (size_t)(1 + extra_ref));
+    atomic_init(&s->closed, 0);
+    atomic_init(&s->state, initial_state);
+    _Atomic(uintptr_t) *location = slot;
+    atomic_store_explicit(location, (uintptr_t)s, memory_order_release);
+    lock(&registry);
+    s->next = sync_head;
+    if (sync_head) sync_head->prev = s;
+    sync_head = s;
+    unlock(&registry);
+    return s;
+}
 static Sync *synchronizer(void *slot) {
     if (!slot) return NULL;
     _Atomic(uintptr_t) *location = slot;
-    lock(&registry);
-    uintptr_t present = atomic_load_explicit(location, memory_order_relaxed);
+    Lock *sl = sync_stripe_lock(slot);
+    lock(sl);
+    uintptr_t present = atomic_load_explicit(location, memory_order_acquire);
     if (present == SYNC_CLOSED) {
-        unlock(&registry);
+        unlock(sl);
         return NULL;
     }
     Sync *s;
     if (!present) {
-        s = calloc(1, sizeof(*s));
-        if (!s) abort();
-        lock_init(&s->gate);
-        cond_init(&s->changed);
-        atomic_init(&s->refs, (size_t)2);
-        atomic_init(&s->closed, 0);
-        s->next = sync_head;
-        if (sync_head) sync_head->prev = s;
-        sync_head = s;
-        atomic_store_explicit(location, (uintptr_t)s, memory_order_release);
+        s = sync_alloc_locked(slot, 0, 1);
     } else {
         s = (Sync *)present;
         if (sync_is_closed(s)) {
-            unlock(&registry);
+            unlock(sl);
             return NULL;
         }
         sync_acquire(s);
     }
-    unlock(&registry);
+    unlock(sl);
     return s;
 }
 static Sync *sync_enter(void *slot) {
-    ensure();
+    if (__builtin_expect(!self, 0)) ensure();
     Sync *s = synchronizer(slot);
     if (!s) oc_panic_sync_closed();
     lock(&s->gate);
@@ -482,50 +504,145 @@ static void destroy_sync_slot(void *slot) {
     if (!slot) return;
     ensure();
     _Atomic(uintptr_t) *location = slot;
-    lock(&registry);
+    Lock *sl = sync_stripe_lock(slot);
+    lock(sl);
     uintptr_t present = atomic_exchange_explicit(location, SYNC_CLOSED, memory_order_acq_rel);
     if (!present || present == SYNC_CLOSED) {
-        unlock(&registry);
+        unlock(sl);
         if (present == SYNC_CLOSED) oc_panic_sync_closed();
         return;
     }
     Sync *s = (Sync *)present;
+    lock(&registry);
     if (s->prev) s->prev->next = s->next;
     else sync_head = s->next;
     if (s->next) s->next->prev = s->prev;
     s->prev = NULL;
     s->next = NULL;
     unlock(&registry);
+    unlock(sl);
     sync_close_object(s);
 }
 void ocean_threads_mutex_lock(void *slot) {
-    Sync *s = sync_enter(slot);
-    while (s->locked && !sync_is_closed(s)) {
+    if (!slot) oc_panic_sync_closed();
+    if (__builtin_expect(!self, 0)) ensure();
+    if (__builtin_expect(cancelled(), 0)) ocean_runtime_thread_return();
+    _Atomic(uintptr_t) *location = slot;
+    Lock *sl = sync_stripe_lock(slot);
+    lock(sl);
+    uintptr_t present = atomic_load_explicit(location, memory_order_acquire);
+    if (present == SYNC_CLOSED) {
+        unlock(sl);
+        oc_panic_sync_closed();
+    }
+    if (!present) {
+        (void)sync_alloc_locked(slot, 1, 0);
+        unlock(sl);
+        return;
+    }
+    Sync *s = (Sync *)present;
+    if (sync_is_closed(s)) {
+        unlock(sl);
+        oc_panic_sync_closed();
+    }
+    int expected = 0;
+    if (__builtin_expect(atomic_compare_exchange_strong_explicit(
+            &s->state, &expected, 1, memory_order_acquire, memory_order_relaxed), 1)) {
+        unlock(sl);
+        return;
+    }
+    sync_acquire(s);
+    unlock(sl);
+    lock(&s->gate);
+    for (;;) {
+        if (sync_is_closed(s)) { unlock(&s->gate); sync_release(s); oc_panic_sync_closed(); }
         if (cancelled()) { unlock(&s->gate); sync_release(s); ocean_runtime_thread_return(); }
+        int cur = atomic_load_explicit(&s->state, memory_order_acquire);
+        if (cur == 0) {
+            int want = (s->waiters > 0) ? 2 : 1;
+            if (atomic_compare_exchange_strong_explicit(&s->state, &cur, want,
+                    memory_order_acquire, memory_order_relaxed)) {
+                unlock(&s->gate);
+                sync_release(s);
+                return;
+            }
+            continue;
+        }
+        if (cur == 1) {
+            if (!atomic_compare_exchange_strong_explicit(&s->state, &cur, 2,
+                    memory_order_acq_rel, memory_order_relaxed)) {
+                continue;
+            }
+        }
         s->waiters++;
         cond_wait(&s->changed, &s->gate);
         s->waiters--;
     }
-    if (sync_is_closed(s)) { unlock(&s->gate); sync_release(s); oc_panic_sync_closed(); }
-    // Cancel before taking ownership, so an unregistered defer cannot strand it.
-    if (cancelled()) { unlock(&s->gate); sync_release(s); ocean_runtime_thread_return(); }
-    s->locked = 1;
-    unlock(&s->gate);
-    sync_release(s);
 }
 int32_t ocean_threads_mutex_try_lock(void *slot) {
-    Sync *s = sync_enter(slot);
-    int result = !s->locked;
-    if (result) s->locked = 1;
-    unlock(&s->gate);
-    sync_release(s);
+    if (!slot) oc_panic_sync_closed();
+    if (__builtin_expect(!self, 0)) ensure();
+    _Atomic(uintptr_t) *location = slot;
+    Lock *sl = sync_stripe_lock(slot);
+    lock(sl);
+    uintptr_t present = atomic_load_explicit(location, memory_order_acquire);
+    if (present == SYNC_CLOSED) {
+        unlock(sl);
+        oc_panic_sync_closed();
+    }
+    if (!present) {
+        (void)sync_alloc_locked(slot, 1, 0);
+        unlock(sl);
+        return 1;
+    }
+    Sync *s = (Sync *)present;
+    if (sync_is_closed(s)) {
+        unlock(sl);
+        oc_panic_sync_closed();
+    }
+    int expected = 0;
+    int result = atomic_compare_exchange_strong_explicit(
+        &s->state, &expected, 1, memory_order_acquire, memory_order_relaxed);
+    unlock(sl);
     return result;
 }
 int32_t ocean_threads_mutex_unlock(void *slot) {
-    Sync *s = sync_enter(slot);
-    if (!s->locked) { unlock(&s->gate); sync_release(s); return -1; }
-    s->locked = 0;
-    broadcast(&s->changed);
+    if (!slot) oc_panic_sync_closed();
+    if (__builtin_expect(!self, 0)) ensure();
+    _Atomic(uintptr_t) *location = slot;
+    Lock *sl = sync_stripe_lock(slot);
+    lock(sl);
+    uintptr_t present = atomic_load_explicit(location, memory_order_acquire);
+    if (present == SYNC_CLOSED) {
+        unlock(sl);
+        oc_panic_sync_closed();
+    }
+    if (!present) {
+        unlock(sl);
+        return -1;
+    }
+    Sync *s = (Sync *)present;
+    if (sync_is_closed(s)) {
+        unlock(sl);
+        oc_panic_sync_closed();
+    }
+    int expected = 1;
+    if (__builtin_expect(atomic_compare_exchange_strong_explicit(
+            &s->state, &expected, 0, memory_order_release, memory_order_relaxed), 1)) {
+        unlock(sl);
+        return 0;
+    }
+    if (expected == 0) {
+        unlock(sl);
+        return -1;
+    }
+    sync_acquire(s);
+    unlock(sl);
+    lock(&s->gate);
+    if (sync_is_closed(s)) { unlock(&s->gate); sync_release(s); oc_panic_sync_closed(); }
+    int prev = atomic_exchange_explicit(&s->state, 0, memory_order_release);
+    if (prev == 0) { unlock(&s->gate); sync_release(s); return -1; }
+    if (s->waiters > 0) broadcast(&s->changed);
     unlock(&s->gate);
     sync_release(s);
     return 0;
@@ -538,7 +655,7 @@ int32_t ocean_threads_group_add(void *slot, int64_t delta) {
     if (delta > INT64_MAX - s->count) { unlock(&s->gate); sync_release(s); return -2; }
     if (delta > 0 && s->count == 0 && s->waiters) { unlock(&s->gate); sync_release(s); return -3; }
     s->count += delta;
-    if (!s->count) broadcast(&s->changed);
+    if (!s->count && s->waiters > 0) broadcast(&s->changed);
     unlock(&s->gate);
     sync_release(s);
     return 0;

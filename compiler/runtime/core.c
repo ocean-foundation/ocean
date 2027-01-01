@@ -501,7 +501,8 @@ static int64_t alen(const OcArr *a) { return a ? a->len : 0; }
  * Store pointers in a full word so wasm32 uses the same metadata offset. */
 #define STR_LONG (UINT64_C(1) << 63)
 #define STR_OWNED (UINT64_C(1) << 62)
-#define STR_MAX (STR_OWNED - 1)
+#define STR_STATIC (UINT64_C(1) << 61)
+#define STR_MAX (STR_STATIC - 1)
 _Static_assert(sizeof(OcStr) == 16, "string layout");
 
 __attribute__((always_inline)) int64_t oc_str_len(const OcStr *s) {
@@ -535,8 +536,8 @@ static OcStr oc_str_c(const char *p) {
     oc_str_bytes(&s, p, p ? strlen(p) : 0);
     return s;
 }
-static OcStr str_copy(const OcStr *s) {
-    if (!(s->meta & STR_LONG)) return *s;
+static inline OcStr str_copy(const OcStr *s) {
+    if (!(s->meta & STR_LONG) || (s->meta & STR_STATIC)) return *s;
     OcStr copy;
     oc_str_bytes(&copy, oc_str_cdata(s), oc_str_len(s));
     return copy;
@@ -746,10 +747,34 @@ void oc_copy(void *dst, const void *src, const OcType *t) {
     case K_STRUCT:
         for (int64_t i = 0; i < t->nfields; i++) {
             const OcField *f = &t->fields[i];
-            if (!f->bits && owned(f->type)) {
-                OcAligned al; char *q = aligned_in(&al, (char *)dst + f->offset, f->type);
-                oc_copy(q, q, f->type);
-                aligned_out(&al, (char *)dst + f->offset, f->type, 1);
+            if (f->bits || !owned(f->type)) continue;
+            const OcType *ft = f->type;
+            char *fp = (char *)dst + f->offset;
+            if (__builtin_expect(!below_align(fp, ft), 1)) {
+                if (ft->kind == K_STRING) {
+                    OcStr *sp = (OcStr *)fp;
+                    if ((sp->meta & STR_LONG) && !(sp->meta & STR_STATIC)) *sp = str_copy(sp);
+                } else if (ft->kind == K_DYN) {
+                    OcArr *a = *(OcArr **)fp;
+                    if (a) *(OcArr **)fp = oc_arr_copy(a, ft->elem);
+                } else if (ft->kind == K_MAP) {
+                    OcMap *m = *(OcMap **)fp;
+                    if (m) *(OcMap **)fp = oc_map_copy(m);
+                } else if (ft->kind == K_FUNC) {
+                    void **pair = (void **)fp;
+                    if (pair[1]) pair[1] = oc_env_snapshot(pair[1]);
+                } else if (ft->kind == K_IFACE) {
+                    OcAny *x = (OcAny *)fp;
+                    if (x->t) oc_copy(fp, fp, ft);
+                } else if (ft->kind == K_FUTURE) {
+                    /* move-only: shallow bytes already copied */
+                } else {
+                    oc_copy(fp, fp, ft);
+                }
+            } else {
+                OcAligned al; char *q = aligned_in(&al, fp, ft);
+                oc_copy(q, q, ft);
+                aligned_out(&al, fp, ft, 1);
             }
         }
         break;
@@ -759,8 +784,30 @@ void oc_copy(void *dst, const void *src, const OcType *t) {
         const OcVariant *v = &t->variants[tag];
         for (int64_t i = 0; i < v->nfields; i++) {
             const OcField *f = &v->fields[i];
-            char *p = (char *)dst + t->payloadOffset + f->offset;
-            if (owned(f->type)) { OcAligned al; char *q = aligned_in(&al, p, f->type); oc_copy(q, q, f->type); aligned_out(&al, p, f->type, 1); }
+            if (!owned(f->type)) continue;
+            const OcType *ft = f->type;
+            char *fp = (char *)dst + t->payloadOffset + f->offset;
+            if (__builtin_expect(!below_align(fp, ft), 1)) {
+                if (ft->kind == K_STRING) {
+                    OcStr *sp = (OcStr *)fp;
+                    if ((sp->meta & STR_LONG) && !(sp->meta & STR_STATIC)) *sp = str_copy(sp);
+                } else if (ft->kind == K_DYN) {
+                    OcArr *a = *(OcArr **)fp;
+                    if (a) *(OcArr **)fp = oc_arr_copy(a, ft->elem);
+                } else if (ft->kind == K_MAP) {
+                    OcMap *m = *(OcMap **)fp;
+                    if (m) *(OcMap **)fp = oc_map_copy(m);
+                } else if (ft->kind == K_FUNC) {
+                    void **pair = (void **)fp;
+                    if (pair[1]) pair[1] = oc_env_snapshot(pair[1]);
+                } else {
+                    oc_copy(fp, fp, ft);
+                }
+            } else {
+                OcAligned al; char *q = aligned_in(&al, fp, ft);
+                oc_copy(q, q, ft);
+                aligned_out(&al, fp, ft, 1);
+            }
         }
         break;
     }
@@ -1348,7 +1395,8 @@ uint64_t oc_hash(const void *p, const OcType *t) {
         for (int64_t i = 0; i < a->len; i++) h = mix(h * 31 + oc_hash(a->data + i * t->elem->size, t->elem));
         return h;
     }
-    case K_PTR: case K_FUTURE: return mix(load_u(p, t->size));
+    case K_PTR: return mix(load_u(p, t->size));
+    case K_FUTURE: { void *const *x = (void *const *)p; return mix((uint64_t)(uintptr_t)x[2]); }
     case K_FUNC: { void *const *pair = p; uint64_t k[2] = { (uint64_t)(uintptr_t)pair[0], oc_env_id(pair[1]) }; return hash_bytes(k, sizeof k); }
     case K_ARRAY: {
         if (t->bits < 0) { p = *(void *const *)p; if (!p) return 11; }
@@ -1424,7 +1472,12 @@ int64_t oc_equal(const void *a, const void *b, const OcType *t) {
         return oc_load_float(t, a) == oc_load_float(t, b);
     case K_BOOL: return (*(const unsigned char *)a & 1) == (*(const unsigned char *)b & 1);
     case K_STRING: return oc_str_eq(a, b);
-    case K_PTR: case K_FUTURE: return load_u(a, t->size) == load_u(b, t->size);
+    case K_PTR: return load_u(a, t->size) == load_u(b, t->size);
+    case K_FUTURE: {
+        void *const *xa = (void *const *)a, *const *xb = (void *const *)b;
+        if (!xa[0] && !xb[0]) return 1;
+        return xa[0] == xb[0] && xa[2] == xb[2];
+    }
     case K_FUNC: { void *const *x = a, *const *y = b; return x[0] == y[0] && oc_env_id(x[1]) == oc_env_id(y[1]); }
     case K_DYN: {
         const OcArr *x = *(OcArr *const *)a, *y = *(OcArr *const *)b;
@@ -1571,9 +1624,34 @@ static void destroy_val(void *slot, const OcType *t, int skip_future) {
         for (int64_t i = 0; i < t->nfields; i++) {
             const OcField *f = &t->fields[i];
             if (f->bits || !owned(f->type)) continue;
-            OcAligned al; char *q = aligned_in(&al, (char *)slot + f->offset, f->type);
-            destroy_val(q, f->type, skip_future);
-            aligned_out(&al, (char *)slot + f->offset, f->type, 1);
+            const OcType *ft = f->type;
+            char *fp = (char *)slot + f->offset;
+            if (__builtin_expect(!below_align(fp, ft), 1)) {
+                if (ft->kind == K_STRING) {
+                    OcStr *sp = (OcStr *)fp;
+                    if ((sp->meta & (STR_LONG | STR_OWNED)) == (STR_LONG | STR_OWNED))
+                        oc_free((void *)(uintptr_t)sp->addr);
+                } else if (ft->kind == K_DYN) {
+                    OcArr *a = *(OcArr **)fp;
+                    if (a) arr_free_mode(&a, ft->elem, skip_future);
+                } else if (ft->kind == K_MAP) {
+                    if (*(void **)fp) destroy_val(fp, ft, skip_future);
+                } else if (ft->kind == K_FUNC) {
+                    void *env = ((void **)fp)[1];
+                    if (env) oc_env_release(env);
+                } else if (ft->kind == K_IFACE) {
+                    OcAny *x = (OcAny *)fp;
+                    if (x->t) destroy_boxed_mode(x->t, x->data, skip_future);
+                } else if (ft->kind == K_FUTURE) {
+                    if (!skip_future && *(void **)fp) destroy_val(fp, ft, 0);
+                } else {
+                    destroy_val(fp, ft, skip_future);
+                }
+            } else {
+                OcAligned al; char *q = aligned_in(&al, fp, ft);
+                destroy_val(q, ft, skip_future);
+                aligned_out(&al, fp, ft, 1);
+            }
         }
         break;
     case K_ENUM: {
@@ -1581,11 +1659,32 @@ static void destroy_val(void *slot, const OcType *t, int skip_future) {
         if (tag < 0 || tag >= t->nvariants) break;
         const OcVariant *v = &t->variants[tag];
         for (int64_t i = 0; i < v->nfields; i++) {
-            if (!owned(v->fields[i].type)) continue;
+            const OcType *ft = v->fields[i].type;
+            if (!owned(ft)) continue;
             char *fp = (char *)slot + t->payloadOffset + v->fields[i].offset;
-            OcAligned al; char *q = aligned_in(&al, fp, v->fields[i].type);
-            destroy_val(q, v->fields[i].type, skip_future);
-            aligned_out(&al, fp, v->fields[i].type, 1);
+            if (__builtin_expect(!below_align(fp, ft), 1)) {
+                if (ft->kind == K_STRING) {
+                    OcStr *sp = (OcStr *)fp;
+                    if ((sp->meta & (STR_LONG | STR_OWNED)) == (STR_LONG | STR_OWNED))
+                        oc_free((void *)(uintptr_t)sp->addr);
+                } else if (ft->kind == K_DYN) {
+                    OcArr *a = *(OcArr **)fp;
+                    if (a) arr_free_mode(&a, ft->elem, skip_future);
+                } else if (ft->kind == K_MAP) {
+                    if (*(void **)fp) destroy_val(fp, ft, skip_future);
+                } else if (ft->kind == K_FUNC) {
+                    void *env = ((void **)fp)[1];
+                    if (env) oc_env_release(env);
+                } else if (ft->kind == K_FUTURE) {
+                    if (!skip_future && *(void **)fp) destroy_val(fp, ft, 0);
+                } else {
+                    destroy_val(fp, ft, skip_future);
+                }
+            } else {
+                OcAligned al; char *q = aligned_in(&al, fp, ft);
+                destroy_val(q, ft, skip_future);
+                aligned_out(&al, fp, ft, 1);
+            }
         }
         break;
     }
@@ -1597,9 +1696,19 @@ static void destroy_val(void *slot, const OcType *t, int skip_future) {
     case K_FUNC: oc_env_release(((void **)slot)[1]); break;
     case K_FUTURE: {
         if (!skip_future) {
-            typedef struct { uint8_t (*poll)(void *, void *, void *); void (*release)(void *); void *frame; } OcFuture;
-            OcFuture *f = *(OcFuture **)slot;
-            if (f) { *(OcFuture **)slot = NULL; f->release(f->frame); oc_free(f); }
+            void **hdr = (void **)slot;
+            void *pfn = hdr[0];
+            if (pfn) {
+                void (*rel)(void *) = (void (*)(void *))hdr[1];
+                uintptr_t hval = (uintptr_t)hdr[2];
+                hdr[0] = NULL;
+                hdr[2] = NULL;
+                size_t poff = (sizeof(void *) * 3u + 7u) & ~(size_t)7u;
+                int is_inline = (hval & (uintptr_t)1) != 0;
+                void *cf = is_inline ? (void *)((char *)slot + poff) : (void *)hval;
+                if (rel) rel(cf);
+                if (!is_inline && hval) oc_free((void *)hval);
+            }
         }
         break;
     }
@@ -1622,6 +1731,34 @@ void oc_free_ptr(void *p, const OcType *pointee) {
     if (pointee) oc_destroy(p, pointee);
     oc_free(p);
 }
+
+#if defined(__wasm__)
+static uintptr_t oc_fut_seq = 0;
+void *oc_future_inline_tag(void) {
+    oc_fut_seq += 2u;
+    if (!oc_fut_seq) oc_fut_seq = 2u;
+    return (void *)(oc_fut_seq | (uintptr_t)1);
+}
+#elif UINTPTR_MAX == 0xffffffffu
+static _Atomic(uintptr_t) oc_fut_seq = 0;
+void *oc_future_inline_tag(void) {
+    uintptr_t v = atomic_fetch_add_explicit(&oc_fut_seq, 2u, memory_order_relaxed) + 2u;
+    return (void *)(v | (uintptr_t)1);
+}
+#else
+static _Atomic(uint64_t) oc_fut_batch = 0;
+static __thread uint64_t oc_fut_cur = 0;
+static __thread uint64_t oc_fut_end = 0;
+void *oc_future_inline_tag(void) {
+    if (__builtin_expect(oc_fut_cur >= oc_fut_end, 0)) {
+        uint64_t base = atomic_fetch_add_explicit(&oc_fut_batch, (uint64_t)1 << 20, memory_order_relaxed);
+        oc_fut_cur = base;
+        oc_fut_end = base + ((uint64_t)1 << 20);
+    }
+    uint64_t seq = oc_fut_cur++;
+    return (void *)(uintptr_t)((seq << 1) | (uint64_t)1);
+}
+#endif
 void oc_buf_push(void **head, void *blk, const OcType *elem) {
     if (!head || !blk) return;
     OcBufNode *n = xmalloc(sizeof(OcBufNode));
