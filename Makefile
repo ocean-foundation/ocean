@@ -82,6 +82,6 @@ release:
 		os=$${t#*-}; \
 		ext=$$( [ "$$os" = "windows" ] && echo .exe || true ); \
 		out="build/release/ocean-$(VERSION)-$$os-$$arch$$ext"; \
-		OCOS=$$os OCARCH=$$arch "$(OUT)" build $(RELEASE_FLAGS) -ldflags "$(LDFLAGS)" -o "$$out" .; \
+		OCOS=$$os OCARCH=$$arch "$(OUT)" build --release $(RELEASE_FLAGS) -ldflags "$(LDFLAGS)" -o "$$out" .; \
 		echo "built $$out"; \
 	done
