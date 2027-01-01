@@ -123,6 +123,7 @@ static size_t nbuckets;
 static size_t nthreads;
 static int64_t next_id = 1;
 static int shutting_down;
+_Atomic int32_t ocean_threads_cancel_pending = 0;
 static _Thread_local Thread *self;
 static _Thread_local int returning;
 
@@ -202,7 +203,12 @@ void ocean_threads_checkpoint(void) {
 void ocean_threads_begin_return(void) { ensure(); returning = 1; }
 static void complete(Thread *t) {
     lock(&registry);
-    t->done = 1;
+    if (!t->done) {
+        t->done = 1;
+        if (atomic_load_explicit(&t->cancelled, memory_order_relaxed)) {
+            atomic_fetch_sub_explicit(&ocean_threads_cancel_pending, 1, memory_order_release);
+        }
+    }
     t->yielded = 0;
     broadcast(&changed);
     unlock(&registry);
@@ -222,6 +228,12 @@ _Noreturn void ocean_threads_exit(void) {
 }
 #if defined(_WIN32)
 static DWORD WINAPI start(void *argument) {
+#if defined(__x86_64__) || defined(__i386__)
+    unsigned short cw;
+    __asm__ __volatile__("fnstcw %0" : "=m"(cw));
+    cw = (unsigned short)(cw | 0x0300u);
+    __asm__ __volatile__("fldcw %0" : : "m"(cw));
+#endif
 #else
 static void *start(void *argument) {
 #endif
@@ -334,7 +346,9 @@ int32_t ocean_threads_kill(int64_t id) {
     ensure(); lock(&registry);
     Thread *t = find(id);
     if (!t) { unlock(&registry); return -1; }
-    if (!t->done) atomic_store_explicit(&t->cancelled, 1, memory_order_release);
+    if (!t->done && !atomic_exchange_explicit(&t->cancelled, 1, memory_order_acq_rel)) {
+        atomic_fetch_add_explicit(&ocean_threads_cancel_pending, 1, memory_order_release);
+    }
     broadcast(&changed);
     unlock(&registry);
     ocean_threads_checkpoint(); return 0;

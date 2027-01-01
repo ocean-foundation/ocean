@@ -1,5 +1,6 @@
 package driver;
 
+import "github.com/ocean-foundation/ocean/compiler/loader";
 import "github.com/ocean-foundation/ocean/compiler/runtime";
 import "github.com/ocean-foundation/ocean/compiler/util";
 import "os";
@@ -20,17 +21,39 @@ func cacheRoot() string {
 }
 
 func hashField(h *util.Sha256, label string, val string) {
+    hashFieldPtr(h, label, &val);
+}
+
+func hashFieldPtr(h *util.Sha256, label string, val *string) {
     h.WriteString(label);
     h.WriteString(":");
-    h.WriteString(strconv.Itoa(len(val)));
+    h.WriteString(strconv.Itoa(len(*val)));
     h.WriteString(":");
-    h.WriteString(val);
+    h.WriteStringPtr(val);
     h.WriteString("\n");
 }
 
 cachedClangExe := "";
 cachedClangVersion := "";
 clangVersionChecked := false;
+cachedCompilerHash := "";
+compilerHashChecked := false;
+
+// compilerBinaryHash returns a cached 256-bit SHA-256 fingerprint of the
+// running compiler executable so uncommitted local compiler changes always
+// invalidate source and per-package build caches.
+func compilerBinaryHash() string {
+    if (compilerHashChecked) return cachedCompilerHash;
+    compilerHashChecked = true;
+    exe := util.Executable();
+    if (exe == "") return "";
+    data, ok := util.ReadFile(exe);
+    if (!ok) return "";
+    h := util.NewSha256();
+    h.WriteStringPtr(&data);
+    cachedCompilerHash = h.SumHex();
+    return cachedCompilerHash;
+}
 
 func clangExe() string {
     clang, _ := util.Getenv("OCEAN_CLANG");
@@ -96,19 +119,74 @@ func cacheKey(p *Program, ir string, staticLink bool, objectOnly bool) string {
     return h.SumHex();
 }
 
+func sourceBuildCacheKey(b *loader.Build, staticLink bool, objectOnly bool) string {
+    h := util.NewSha256();
+    hashField(&h, "kind", "src-build-v1");
+    hashField(&h, "mode", b.IsLibrary() ? "lib" : (objectOnly ? "obj" : "exe"));
+    hashField(&h, "static", staticLink ? "1" : "0");
+    hashField(&h, "ldflags", loader.LinkerFlagsKey());
+    hashField(&h, "rtOverride", loader.RuntimeOverride());
+    _, noFree := util.Getenv("OCEAN_NO_FREE");
+    hashField(&h, "noFree", noFree ? "1" : "0");
+    hashField(&h, "opt", optLevel());
+    hashField(&h, "clangFlagsCount", strconv.Itoa(len(customClangFlags)));
+    for (_, flag := range customClangFlags) hashField(&h, "clangFlag", flag);
+    hashField(&h, "ver", Version());
+    hashField(&h, "commit", Commit());
+    hashField(&h, "binHash", compilerBinaryHash());
+    hashField(&h, "os", os.OS());
+    hashField(&h, "arch", os.Arch());
+    target := util.BuildTarget();
+    cross, _ := util.Getenv("OCEAN_CROSS_TARGET");
+    clangEnv, _ := util.Getenv("OCEAN_CLANG");
+    sysrootEnv, _ := util.Getenv("OCEAN_SYSROOT");
+    pkgConfigPath, _ := util.Getenv("PKG_CONFIG_PATH");
+    pkgConfigLibdir, _ := util.Getenv("PKG_CONFIG_LIBDIR");
+    hashField(&h, "targetOS", target.system);
+    hashField(&h, "targetArch", target.arch);
+    hashField(&h, "targetTriple", target.Triple());
+    hashField(&h, "targetExplicit", target.explicit ? "1" : "0");
+    hashField(&h, "cross", cross);
+    hashField(&h, "clangEnv", clangEnv);
+    hashField(&h, "sysroot", sysrootEnv);
+    hashField(&h, "pkgConfigPath", pkgConfigPath);
+    hashField(&h, "pkgConfigLibdir", pkgConfigLibdir);
+    ffiFlags := ffiCompileFlags(target);
+    hashField(&h, "ffiFlagsCount", strconv.Itoa(len(ffiFlags)));
+    for (_, flag := range ffiFlags) hashField(&h, "ffiFlag", flag);
+    hashField(&h, "clang", clangVersion());
+    hashField(&h, "core", runtime.Core());
+    hashField(&h, "threads", runtime.Threads());
+    hashField(&h, "ffi", runtime.Ffi());
+    hashField(&h, "process", runtime.Process());
+    for (_, pkg := range b.Order()) {
+        hashField(&h, "pkg", pkg.path + "|" + pkg.name + "|" + (pkg.std ? "1" : "0") + "|" + (pkg.isRuntime ? "1" : "0"));
+        for (_, src := range pkg.files) {
+            hashField(&h, "file", src.abs);
+            hashField(&h, "rel", src.path);
+            hashFieldPtr(&h, "src", &src.text);
+        }
+    }
+    return h.SumHex() + ".bin";
+}
+
 func runtimeObjCacheKey(name string, src string) string {
-    return runtimeArtifactCacheKey("rt-obj-v2", ".o", name, src, customClangFlags);
+    return runtimeArtifactCacheKeyPtr("rt-obj-v2", ".o", name, &src, customClangFlags);
+}
+
+func shardObjCacheKeyPtr(shardIR *string) string {
+    return runtimeArtifactCacheKeyPtr("shard-obj-v1", ".o", "shard.ll", shardIR, nonLTOClangFlags());
 }
 
 func runtimeBitcodeCacheKey(name string, src string) string {
-    return runtimeArtifactCacheKey("rt-bc", ".bc", name, src, nonLTOClangFlags());
+    return runtimeArtifactCacheKeyPtr("rt-bc", ".bc", name, &src, nonLTOClangFlags());
 }
 
-func runtimeArtifactCacheKey(kind string, ext string, name string, src string, flags []string) string {
+func runtimeArtifactCacheKeyPtr(kind string, ext string, name string, src *string, flags []string) string {
     h := util.NewSha256();
     hashField(&h, "kind", kind);
     hashField(&h, "name", name);
-    hashField(&h, "src", src);
+    hashFieldPtr(&h, "src", src);
     hashField(&h, "opt", optLevel());
     hashField(&h, "clangFlagsCount", strconv.Itoa(len(flags)));
     for (_, flag := range flags) hashField(&h, "clangFlag", flag);
@@ -134,6 +212,14 @@ func runtimeArtifactCacheKey(kind string, ext string, name string, src string, f
     }
     hashField(&h, "clang", clangVersion());
     return h.SumHex() + ext;
+}
+
+func cachePath(key string) (string, bool) {
+    root := cacheRoot();
+    if (root == "" || len(key) < 2) return "", false;
+    entry := root + "/" + key[0:2] + "/" + key;
+    if (!util.IsRegular(entry)) return "", false;
+    return entry, true;
 }
 
 func cacheLookup(key string, output string, mode int) bool {

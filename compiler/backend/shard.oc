@@ -1,0 +1,449 @@
+package backend;
+
+import "github.com/ocean-foundation/ocean/compiler/util";
+import "strconv";
+import "strings";
+
+func shardMinBytes() int {
+    if (env, ok := util.Getenv("OCEAN_SHARD_MIN_BYTES"); ok && env != "") {
+        r := strconv.Atoi(env);
+        if (!r.hasError() && r.unwrap() > 0) return r.unwrap();
+    }
+    return 1500000;
+}
+
+// SplitModuleIR partitions a monolithic LLVM IR module into up to numShards
+// independent modules so Clang can optimize and lower them in parallel.
+// Small programs are returned as a single unsplit module.
+func SplitModuleIR(ir *string, numShards int, windows bool) []string {
+    if (numShards <= 1) return []string{*ir};
+    vis := windows ? "dso_local " : "hidden ";
+
+    header := util.NewBuf();
+    globals := util.NewBuf();
+    meta := util.NewBuf();
+    headerSyms := make(map[string]bool);
+    globalSyms := make(map[string]bool);
+    funcNames := make([]string);
+    funcDecls := make([]string);
+    funcBodies := make([]string);
+    funcDeclMap := make(map[string]string);
+
+    pos := 0;
+    n := len(*ir);
+    for (pos < n) {
+        nl := pos;
+        for (nl < n && (*ir)[nl] != '\n') nl++;
+        line := (*ir)[pos:nl];
+        nextPos := nl < n ? nl + 1 : n;
+
+        if (strings.HasPrefix(line, "define ")) {
+            // Scan until the matching closing "}" of this function definition,
+            // tracking brace depth outside quoted strings so both single-line
+            // and multi-line definitions terminate accurately.
+            fstart := pos;
+            fend := nextPos;
+            depth := braceDelta(ir, pos, nl);
+            if (depth > 0) {
+                p := nextPos;
+                for (p < n) {
+                    pnl := p;
+                    for (pnl < n && (*ir)[pnl] != '\n') pnl++;
+                    pnext := pnl < n ? pnl + 1 : n;
+                    fend = pnext;
+                    depth += braceDelta(ir, p, pnl);
+                    if (depth <= 0) break;
+                    p = pnext;
+                }
+            }
+            fname := extractDefineSym(line);
+            fdecl := defineToDeclare(line);
+            // Promote internal linkage to weak_odr hidden/dso_local so cross-shard calls link
+            // and shared helpers/closures/defer thunks from generic instantiations deduplicate cleanly.
+            body := (*ir)[fstart:fend];
+            if (strings.HasPrefix(line, "define internal ")) {
+                body = "define weak_odr " + vis + body[len("define internal "):];
+            }
+            if (fname != "") {
+                funcNames.append(fname);
+                funcDecls.append(fdecl);
+                funcBodies.append(body);
+                funcDeclMap[fname] = fdecl;
+            } else {
+                // Fallback: keep malformed/unnamed define in shard 0 via globals buffer.
+                globals.Add(body).Add("\n");
+            }
+            pos = fend;
+            continue;
+        }
+
+        if (strings.HasPrefix(line, "!")) {
+            meta.Add(line).Add("\n");
+            pos = nextPos;
+            continue;
+        }
+
+        if (strings.HasPrefix(line, "declare ")) {
+            if (sym := extractDefineSym(line); sym != "") headerSyms[sym] = true;
+            header.Add(line).Add("\n");
+            pos = nextPos;
+            continue;
+        }
+
+        if (strings.HasPrefix(line, "@")) {
+            sym := extractGlobalSym(line);
+            if (isExternalGlobalLine(line)) {
+                if (sym != "") headerSyms[sym] = true;
+                header.Add(line).Add("\n");
+            } else {
+                if (sym != "") globalSyms[sym] = true;
+                globals.Add(promoteGlobalVisibility(line, vis)).Add("\n");
+            }
+            pos = nextPos;
+            continue;
+        }
+
+        if (strings.HasPrefix(line, "$")) {
+            // Rebuilt per shard by addWindowsComdats.
+            pos = nextPos;
+            continue;
+        }
+
+        // Comments, target triple/datalayout, type definitions, blank lines.
+        if (line != "") header.Add(line).Add("\n");
+        pos = nextPos;
+    }
+
+    nfuncs := len(funcBodies);
+    if (nfuncs < 16) return []string{*ir};
+
+    // Module 0 hosts only global definitions/constants/sites so edits to globals
+    // do not invalidate package modules.
+    // Remaining modules are grouped by owning Ocean package (extracted from each
+    // function's stable package prefix), so editing one package leaves every
+    // other package's module byte-for-byte identical for incremental .o caching.
+    // Very large packages are automatically sub-sharded by function name hash so
+    // even a single huge package compiles in parallel across CPU cores.
+    pkgGroups := make(map[string]*PkgBucket);
+    pkgOrder := make([]string);
+    for (i := 0; i < nfuncs; i++) {
+        tag := funcPkgTag(funcNames[i]);
+        b, ok := pkgGroups[tag];
+        if (!ok) {
+            b = new(PkgBucket);
+            pkgGroups[tag] = b;
+            pkgOrder.append(tag);
+        }
+        b.idxs.append(i);
+        b.bytes += len(funcBodies[i]);
+    }
+    sortStrings(&pkgOrder);
+
+    minBytes := shardMinBytes();
+    maxPerPkg := len(pkgOrder) <= 4 ? numShards : (numShards > 8 ? 8 : numShards);
+    shardFuncs := make([][]int);
+    shardFuncs.append(make([]int)); // module 0: globals only
+    for (_, tag := range pkgOrder) {
+        b := pkgGroups[tag];
+        subCount := 1;
+        if (maxPerPkg > 1 && len(b.idxs) >= 64 && b.bytes >= minBytes) {
+            subCount = b.bytes / minBytes + 1;
+            if (subCount < 2) subCount = 2;
+            if (subCount > maxPerPkg) subCount = maxPerPkg;
+        }
+        if (subCount == 1) {
+            sortShardFuncs(&b.idxs, &funcNames);
+            shardFuncs.append(b.idxs);
+        } else {
+            subs := make([][]int);
+            for (k := 0; k < subCount; k++) subs.append(make([]int));
+            for (_, fi := range b.idxs) {
+                sb := (shardNameHash(funcNames[fi]) % (subCount -> uint)) -> int;
+                subs[sb].append(fi);
+            }
+            for (k := 0; k < subCount; k++) {
+                if (len(subs[k]) == 0) continue;
+                sortShardFuncs(&subs[k], &funcNames);
+                shardFuncs.append(subs[k]);
+            }
+        }
+    }
+    totalShards := len(shardFuncs);
+
+    headerStr := header.String();
+    globalsStr := globals.String();
+    metaStr := meta.String();
+
+    out := make([]string);
+    for (s := 0; s < totalShards; s++) {
+        if (s > 0 && len(shardFuncs[s]) == 0) continue;
+        localFuncs := make(map[string]bool);
+        for (_, fi := range shardFuncs[s]) localFuncs[funcNames[fi]] = true;
+
+        refs := make(map[string]bool);
+        refOrder := make([]string);
+        if (s == 0) collectAtRefs(&globalsStr, &refs, &refOrder);
+        for (_, fi := range shardFuncs[s]) collectAtRefs(&funcBodies[fi], &refs, &refOrder);
+
+        mod := util.NewBuf();
+        mod.Add(headerStr);
+        for (_, sym := range refOrder) {
+            if (_, isHdr := headerSyms[sym]; isHdr) continue;
+            if (s > 0) {
+                if (_, isGlob := globalSyms[sym]; isGlob) {
+                    mod.Add(sym).Add(" = external global i8\n");
+                    continue;
+                }
+            }
+            if (_, isLocal := localFuncs[sym]; isLocal) continue;
+            if (decl, isFn := funcDeclMap[sym]; isFn) {
+                mod.Add(decl).Add("\n");
+            }
+        }
+        if (s == 0) mod.Add(globalsStr);
+        for (_, fi := range shardFuncs[s]) {
+            mod.Add(funcBodies[fi]).Add("\n");
+        }
+        mod.Add(metaStr);
+        shardStr := mod.String();
+        if (windows) shardStr = addWindowsComdats(&shardStr);
+        out.append(shardStr);
+    }
+    return out;
+}
+
+// addWindowsComdats attaches explicit COFF `comdat any` groups to every weak_odr
+// function and global in ir so MinGW/lld-link deduplicates them cleanly across .o files.
+func addWindowsComdats(ir *string) string {
+    out := util.NewBuf();
+    seen := make(map[string]bool);
+    pos := 0;
+    n := len(*ir);
+    for (pos < n) {
+        nl := pos;
+        for (nl < n && (*ir)[nl] != '\n') nl++;
+        line := (*ir)[pos:nl];
+        nextPos := nl < n ? nl + 1 : n;
+        if (strings.HasPrefix(line, "define weak_odr ")) {
+            sym := extractDefineSym(line);
+            if (len(sym) > 1 && sym[0] == '@') {
+                cname := "$" + sym[1:];
+                if (has, ok := seen[cname]; !ok || !has) {
+                    seen[cname] = true;
+                    out.Add(cname).Add(" = comdat any\n");
+                }
+                if (!strings.Contains(line, " comdat {") && strings.HasSuffix(line, " {")) {
+                    out.Add(line[:len(line) - 2]).Add(" comdat {\n");
+                    pos = nextPos;
+                    continue;
+                }
+            }
+        } else if (strings.HasPrefix(line, "@")) {
+            sym := extractGlobalSym(line);
+            if (len(sym) > 1 && sym[0] == '@' && strings.HasPrefix(line[len(sym):], " = weak_odr ")) {
+                cname := "$" + sym[1:];
+                if (has, ok := seen[cname]; !ok || !has) {
+                    seen[cname] = true;
+                    out.Add(cname).Add(" = comdat any\n");
+                }
+                if (!strings.HasSuffix(line, ", comdat")) {
+                    out.Add(line).Add(", comdat\n");
+                    pos = nextPos;
+                    continue;
+                }
+            }
+        }
+        out.Add(line);
+        if (nl < n) out.Add("\n");
+        pos = nextPos;
+    }
+    return out.String();
+}
+
+struct PkgBucket { idxs []int; bytes int; }
+
+func funcPkgTag(fname string) string {
+    idx := strings.Index(fname, "__pkg_");
+    if (idx >= 0 && idx + 18 <= len(fname)) return fname[idx + 6:idx + 18];
+    if (strings.Contains(fname, "__builtin_")) return "__builtin";
+    return "__support";
+}
+
+func sortStrings(xs *[]string) {
+    n := len(*xs);
+    for (i := 1; i < n; i++) {
+        v := (*xs)[i];
+        j := i - 1;
+        for (j >= 0 && (*xs)[j] > v) {
+            (*xs)[j + 1] = (*xs)[j];
+            j--;
+        }
+        (*xs)[j + 1] = v;
+    }
+}
+
+func shardNameHash(s string) uint {
+    h: uint = 14695981039346656037;
+    for (i := 0; i < len(s); i++) {
+        h = (h ^ (((s[i] -> int) & 255) -> uint)) * 1099511628211;
+    }
+    return h ^ (h >> 33);
+}
+
+func sortShardFuncs(idxs *[]int, names *[]string) {
+    n := len(*idxs);
+    for (i := 1; i < n; i++) {
+        v := (*idxs)[i];
+        key := (*names)[v];
+        j := i - 1;
+        for (j >= 0 && (*names)[(*idxs)[j]] > key) {
+            (*idxs)[j + 1] = (*idxs)[j];
+            j--;
+        }
+        (*idxs)[j + 1] = v;
+    }
+}
+
+func isExternalGlobalLine(line string) bool {
+    eq := strings.IndexByte(line, '=');
+    if (eq < 0) return false;
+    rest := strings.TrimSpace(line[eq + 1:]);
+    return strings.HasPrefix(rest, "external ");
+}
+
+func promoteGlobalVisibility(line string, vis string) string {
+    eq := strings.IndexByte(line, '=');
+    if (eq < 0) return line;
+    prefix := line[:eq + 1];
+    rest := line[eq + 1:];
+    if (strings.HasPrefix(rest, " internal ")) return prefix + " " + vis + rest[len(" internal "):];
+    if (strings.HasPrefix(rest, " private ")) return prefix + " weak_odr " + vis + rest[len(" private "):];
+    return line;
+}
+
+func extractGlobalSym(line string) string {
+    if (len(line) < 2 || line[0] != '@') return "";
+    if (line[1] == '"') {
+        for (i := 2; i < len(line); i++) {
+            if (line[i] == '"') return line[:i + 1];
+        }
+        return "";
+    }
+    end := 1;
+    for (end < len(line) && isLLVMSymChar(line[end])) end++;
+    return end > 1 ? line[:end] : "";
+}
+
+func extractDefineSym(line string) string {
+    i := 0;
+    n := len(line);
+    for (i < n) {
+        c := line[i];
+        if (c == '"') {
+            i++;
+            for (i < n && line[i] != '"') i++;
+            i++;
+            continue;
+        }
+        if (c == '@') {
+            if (i + 1 < n && line[i + 1] == '"') {
+                j := i + 2;
+                for (j < n && line[j] != '"') j++;
+                if (j < n) return line[i:j + 1];
+                return "";
+            }
+            j := i + 1;
+            for (j < n && isLLVMSymChar(line[j])) j++;
+            if (j > i + 1) return line[i:j];
+            return "";
+        }
+        i++;
+    }
+    return "";
+}
+
+func defineToDeclare(line string) string {
+    rest := line;
+    if (strings.HasPrefix(rest, "define ")) rest = rest[len("define "):];
+    // Strip linkage/visibility keywords that are invalid on declare.
+    for (;;) {
+        if (strings.HasPrefix(rest, "internal ")) { rest = rest[len("internal "):]; continue; }
+        if (strings.HasPrefix(rest, "private ")) { rest = rest[len("private "):]; continue; }
+        if (strings.HasPrefix(rest, "linkonce_odr ")) { rest = rest[len("linkonce_odr "):]; continue; }
+        if (strings.HasPrefix(rest, "weak_odr ")) { rest = rest[len("weak_odr "):]; continue; }
+        if (strings.HasPrefix(rest, "hidden ")) { rest = rest[len("hidden "):]; continue; }
+        if (strings.HasPrefix(rest, "dso_local ")) { rest = rest[len("dso_local "):]; continue; }
+        break;
+    }
+    // Keep up through the matching ')' of the parameter list (skipping any quotes).
+    depth := 0;
+    end := len(rest);
+    for (i := 0; i < len(rest); i++) {
+        c := rest[i];
+        if (c == '"') {
+            i++;
+            for (i < len(rest) && rest[i] != '"') i++;
+            continue;
+        }
+        if (c == '(') depth++;
+        else if (c == ')') {
+            depth--;
+            if (depth == 0) { end = i + 1; break; }
+        }
+    }
+    return "declare " + rest[:end];
+}
+
+func isLLVMSymChar(c i8) bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+        c == '_' || c == '.' || c == '$' || c == '-';
+}
+
+func braceDelta(s *string, from int, to int) int {
+    d := 0;
+    inQ := false;
+    for (i := from; i < to; i++) {
+        c := (*s)[i];
+        if (c == '"') { inQ = !inQ; continue; }
+        if (inQ) continue;
+        if (c == '{') d++;
+        else if (c == '}') d--;
+    }
+    return d;
+}
+
+func collectAtRefs(tp *string, seen *map[string]bool, order *[]string) {
+    i := 0;
+    n := len(*tp);
+    for (i < n) {
+        c := (*tp)[i];
+        if (c == '"') {
+            i++;
+            for (i < n && (*tp)[i] != '"') i++;
+            i++;
+            continue;
+        }
+        if (c == '@') {
+            sym := "";
+            if (i + 1 < n && (*tp)[i + 1] == '"') {
+                j := i + 2;
+                for (j < n && (*tp)[j] != '"') j++;
+                if (j < n) { sym = (*tp)[i:j + 1]; i = j + 1; }
+                else { i = n; }
+            } else {
+                j := i + 1;
+                for (j < n && isLLVMSymChar((*tp)[j])) j++;
+                if (j > i + 1) sym = (*tp)[i:j];
+                i = j;
+            }
+            if (sym != "") {
+                if (_, ok := (*seen)[sym]; !ok) {
+                    (*seen)[sym] = true;
+                    (*order).append(sym);
+                }
+            }
+            continue;
+        }
+        i++;
+    }
+}

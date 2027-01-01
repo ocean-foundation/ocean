@@ -78,11 +78,58 @@ func mangle(s string) string {
 func argsKey(args []*ast.Type) string {
     if (len(args) == 0) return "";
     s := "<";
-    for (i, a := range args) { if (i > 0) s += ","; s += check.TypeKey(a); }
+    for (i, a := range args) { if (i > 0) s += ","; s += stableDescKey(a); }
     return s + ">";
 }
 
 func enqueue(g *Gen, inst *Inst) { g.queue.append(inst); }
+
+func funcDeclareLine(g *Gen, inst *Inst) string {
+    savedEnv := g.env;
+    g.env = inst.env;
+    s := inst.sym;
+    ft := s.ty;
+    b: util.Buf;
+    if (inst.cabi) {
+        csig := cSigOf(g, ft);
+        b.Add("declare ").Add(cRetText(csig)).Add(" ").Add(inst.name).Add("(").Add(cDefineParams(csig)).Add(")");
+        g.env = savedEnv;
+        return b.String();
+    }
+    if (s.isAsync) {
+        b.Add("declare void ").Add(inst.name).Add("(ptr, ptr");
+        if (!nilS(s.owner)) {
+            rt := inst.recvType;
+            if (s.recvPtr) rt = check.PtrTo(rt);
+            b.Add(", ").Add(paramLL(g, rt));
+        }
+        for (_, p := range ft.params) {
+            pt := sub(g, p);
+            if (isVoidT(pt)) continue;
+            b.Add(", ").Add(paramLL(g, pt));
+        }
+        b.Add(")");
+        g.env = savedEnv;
+        return b.String();
+    }
+    resultTypes := make([]*ast.Type);
+    for (_, r := range ft.results) resultTypes.append(sub(g, r));
+    b.Add("declare ").Add(retLL(g, resultTypes)).Add(" ").Add(inst.name).Add("(ptr");
+    if (resultAgg(g, resultTypes)) b.Add(", ptr");
+    if (!nilS(s.owner)) {
+        rt := inst.recvType;
+        if (s.recvPtr) rt = check.PtrTo(rt);
+        b.Add(", ").Add(paramLL(g, rt));
+    }
+    for (_, p := range ft.params) {
+        pt := sub(g, p);
+        if (isVoidT(pt)) continue;
+        b.Add(", ").Add(paramLL(g, pt));
+    }
+    b.Add(")");
+    g.env = savedEnv;
+    return b.String();
+}
 
 // funcRef returns the LLVM name of a function instance, scheduling it.
 func funcRef(g *Gen, s *ast.Symbol, targs []*ast.Type) string {
@@ -94,12 +141,16 @@ func funcRef(g *Gen, s *ast.Symbol, targs []*ast.Type) string {
     inst = new(Inst);
     inst.sym = s; inst.node = s.node;
     inst.env = check.MakeEnv(s.typeParams, args);
-    // ocean-c's naming: ocean.__pkg<N>_<name>
-    unique := s.name == "init" || s.name == "_" ? "." + itoa(s.id) : "";
+    // stable package-scoped naming (independent of DFS load order and global symbol IDs)
+    unique := s.name == "init" || s.name == "_" ? "." + symLocHash(s) : "";
     inst.name = "@\"" + mangle("ocean." + pkgPrefix(s.pkg) + s.name + unique + argsKey(args)) + "\"";
     // an extern func is defined under its exact C / @symbol name with the C convention
     if (s.cexport) { inst.name = cSymRef(g, s); inst.cabi = true; }
     g.funcs[key] = inst;
+    if (g.pkgMode && len(s.typeParams) == 0 && !nilPkgB(s.pkg) && s.pkg.id >= 0 && (nilPkgB(g.onlyPkg) || s.pkg != g.onlyPkg)) {
+        declare(g, inst.name, funcDeclareLine(g, inst));
+        return inst.name;
+    }
     enqueue(g, inst);
     return inst.name;
 }
@@ -107,7 +158,14 @@ func nilPkgB(p *ast.Package) bool { return (p -> int) == 0; }
 func pkgPrefix(p *ast.Package) string {
     if (nilPkgB(p)) return "";
     if (p.id < 0) return "__builtin_";
+    if (p.path != "") return "__pkg_" + stableHash(p.path)[0:12] + "_";
     return "__pkg" + itoa(p.id) + "_";
+}
+func symLocHash(s *ast.Symbol) string {
+    if (!nilS(s) && !nilN(s.node) && (s.node.src -> int) != 0) {
+        return stableHash(s.node.src.path + ":" + itoa(s.node.line) + ":" + itoa(s.node.col))[0:12];
+    }
+    return itoa(s.id);
 }
 
 // methodRef instantiates method m for a concrete receiver type and method type arguments.
@@ -116,7 +174,7 @@ func methodRef(g *Gen, m *ast.Symbol, recv *ast.Type, targs []*ast.Type) string 
     if (base.kind == ast.TK.Ptr) base = base.elem;
     margs := make([]*ast.Type);
     for (_, a := range targs) margs.append(sub(g, a));
-    key := "M" + itoa(m.id) + "|" + check.TypeKey(base) + argsKey(margs);
+    key := "M" + itoa(m.id) + "|" + stableDescKey(base) + argsKey(margs);
     inst, ok := g.funcs[key];
     if (ok) return inst.name;
     inst = new(Inst);
@@ -124,21 +182,27 @@ func methodRef(g *Gen, m *ast.Symbol, recv *ast.Type, targs []*ast.Type) string 
     env := check.MakeEnv(m.recvParams, base.args);
     inst.env = env.Extend(m.typeParams, margs);
     owner := m.owner.name;
-    inst.name = "@\"" + mangle("ocean.method." + pkgPrefix(m.pkg) + owner + "." + m.name + "." + itoa(m.id) + argsKey(base.args) + argsKey(margs)) + "\"";
+    disamb := m.owner.local ? "." + symLocHash(m) : "";
+    inst.name = "@\"" + mangle("ocean.method." + pkgPrefix(m.pkg) + owner + "." + m.name + disamb + argsKey(base.args) + argsKey(margs)) + "\"";
     g.funcs[key] = inst;
+    if (g.pkgMode && len(m.typeParams) == 0 && len(m.recvParams) == 0 && !nilPkgB(m.pkg) && m.pkg.id >= 0 && (nilPkgB(g.onlyPkg) || m.pkg != g.onlyPkg)) {
+        declare(g, inst.name, funcDeclareLine(g, inst));
+        return inst.name;
+    }
     enqueue(g, inst);
     return inst.name;
 }
 
 // thunkFor produces the interface-dispatch adapter for a boxed receiver.
 func thunkFor(g *Gen, m *ast.Symbol, base *ast.Type, ptrBox bool) string {
-    key := "T" + itoa(m.id) + "|" + check.TypeKey(base) + (ptrBox ? "*" : "");
+    key := "T" + itoa(m.id) + "|" + stableDescKey(base) + (ptrBox ? "*" : "");
     inst, ok := g.funcs[key];
     if (ok) return inst.name;
     inst = new(Inst);
     inst.sym = m; inst.node = m.node; inst.kind = 2; inst.thunkPtr = ptrBox; inst.recvType = base;
     inst.env = check.MakeEnv(m.recvParams, base.args);
-    inst.name = "@\"" + mangle("thunk." + m.owner.name + "." + m.name + "." + itoa(m.id) + check.TypeKey(base) + (ptrBox ? "*" : "")) + "\"";
+    disamb := m.owner.local ? "." + symLocHash(m) : "";
+    inst.name = "@\"" + mangle("thunk." + pkgPrefix(m.pkg) + m.owner.name + "." + m.name + disamb + stableDescKey(base) + (ptrBox ? "*" : "")) + "\"";
     g.funcs[key] = inst;
     enqueue(g, inst);
     return inst.name;
@@ -146,14 +210,15 @@ func thunkFor(g *Gen, m *ast.Symbol, base *ast.Type, ptrBox bool) string {
 
 // genericThunkFor adapts a boxed receiver to an instantiation of a generic method.
 func genericThunkFor(g *Gen, m *ast.Symbol, base *ast.Type, ptrBox bool, targs []*ast.Type) string {
-    key := "TG" + itoa(m.id) + "|" + check.TypeKey(base) + (ptrBox ? "*" : "") + argsKey(targs);
+    key := "TG" + itoa(m.id) + "|" + stableDescKey(base) + (ptrBox ? "*" : "") + argsKey(targs);
     inst, ok := g.funcs[key];
     if (ok) return inst.name;
     inst = new(Inst);
     inst.sym = m; inst.node = m.node; inst.kind = 2; inst.thunkPtr = ptrBox; inst.recvType = base; inst.targs = targs;
     env := check.MakeEnv(m.recvParams, base.args);
     inst.env = env.Extend(m.typeParams, targs);
-    inst.name = "@\"" + mangle("thunk." + m.owner.name + "." + m.name + "." + itoa(m.id) + check.TypeKey(base) + (ptrBox ? "*" : "") + argsKey(targs)) + "\"";
+    disamb := m.owner.local ? "." + symLocHash(m) : "";
+    inst.name = "@\"" + mangle("thunk." + pkgPrefix(m.pkg) + m.owner.name + "." + m.name + disamb + stableDescKey(base) + (ptrBox ? "*" : "") + argsKey(targs)) + "\"";
     g.funcs[key] = inst;
     enqueue(g, inst);
     return inst.name;
@@ -164,10 +229,9 @@ func literalRef(g *Gen, n *ast.Node) string {
     key := "L" + itoa(n.off) + "@" + n.src.path + "|" + envKey(g.env);
     inst, ok := g.funcs[key];
     if (ok) return inst.name;
-    g.nlit++;
     inst = new(Inst);
     inst.node = n; inst.kind = 1; inst.env = g.env;
-    inst.name = "@\"lit." + itoa(g.nlit) + "\"";
+    inst.name = "@\"" + uniqueStableSym(g, "lit.", key) + "\"";
     g.funcs[key] = inst;
     enqueue(g, inst);
     return inst.name;
@@ -175,7 +239,7 @@ func literalRef(g *Gen, n *ast.Node) string {
 
 func envKey(e *check.Env) string {
     s := "";
-    for (i, a := range e.Args()) s += itoa(e.Params()[i].id) + "=" + check.TypeKey(a) + ";";
+    for (i, a := range e.Args()) s += itoa(e.Params()[i].id) + "=" + stableDescKey(a) + ";";
     return s;
 }
 
@@ -215,11 +279,11 @@ func frameOff(g *Gen, field string) int {
     return 0;
 }
 
-func emitLazyFramePush(g *Gen, siteId int) {
+func emitLazyFramePush(g *Gen, siteExpr string) {
     name := g.fn.lazyFrameName;
     if (name == "") return;
     if (g.fn.lazyFrameSlot == "") g.fn.lazyFrameSlot = allocaBytes(g, frameOff(g, "size"), 8);
-    emit(g, "call void @oc_lazy_frame_push(ptr " + g.fn.lazyFrameSlot + ", ptr " + cstr(g, name) + ", i64 " + itoa(siteId) + ")");
+    emit(g, "call void @oc_lazy_frame_push(ptr " + g.fn.lazyFrameSlot + ", ptr " + cstr(g, name) + ", i64 " + siteExpr + ")");
 }
 
 func useVexTLS() bool { return util.BuildTarget().system == "vexv5"; }
@@ -672,6 +736,34 @@ func nodeCanLazyFrame(g *Gen, n *ast.Node, inReturn bool) bool {
     return true;
 }
 
+func nodeHasCall(n *ast.Node) bool {
+    if (nilN(n)) return false;
+    if (n.kind == ast.NK.Call || n.kind == ast.NK.Defer) return true;
+    if (nodeHasCall(n.a) || nodeHasCall(n.b) || nodeHasCall(n.c) || nodeHasCall(n.d)) return true;
+    for (_, x := range n.list) { if (nodeHasCall(x)) return true; }
+    for (_, x := range n.list2) { if (nodeHasCall(x)) return true; }
+    return false;
+}
+
+func emitCheckpoint(g *Gen) {
+    if (!g.usesThreads) return;
+    if (g.wasm || util.BuildTarget().BareMetal()) {
+        emit(g, "call void @ocean_threads_checkpoint()");
+        return;
+    }
+    v := tmp(g);
+    c := tmp(g);
+    slow := newLabel(g, "chk");
+    cont := newLabel(g, "chkd");
+    emit(g, v + " = load atomic i32, ptr @ocean_threads_cancel_pending monotonic, align 4");
+    emit(g, c + " = icmp ne i32 " + v + ", 0");
+    condBr(g, c, slow, cont);
+    label(g, slow);
+    emit(g, "call void @ocean_threads_checkpoint()");
+    br(g, cont);
+    label(g, cont);
+}
+
 func countStmts(n *ast.Node) int {
     if (nilN(n)) return 0;
     c := 1;
@@ -771,14 +863,14 @@ func emitInst(g *Gen, inst *Inst) {
         hdr.Add(")");
     }
     inMode := !nilS(inst.sym) ? inst.sym.inlineMode : "";
-    leafNoFrame := !f.hasDefer && !hasAsm(body) && !g.usesThreads && !inst.cabi && inst.kind == 0 && !nodeMayPanicOrCall(g, body);
+    leafNoFrame := !f.hasDefer && !hasAsm(body) && !inst.cabi && inst.kind == 0 && !nodeMayPanicOrCall(g, body);
     if (leafNoFrame) {
         if (!nilT(recvT) && owned(g, recvT)) leafNoFrame = false;
         for (_, p := range ft.params) if (owned(g, sub(g, p))) leafNoFrame = false;
         for (_, rt := range resultTypes) if (owned(g, rt)) leafNoFrame = false;
     }
     lazyFrame := false;
-    if (!leafNoFrame && !f.hasDefer && !hasAsm(body) && !g.usesThreads && !inst.cabi && inst.kind == 0) {
+    if (!leafNoFrame && !f.hasDefer && !hasAsm(body) && !inst.cabi && inst.kind == 0) {
         lazyFrame = nodeCanLazyFrame(g, body, false);
         if (lazyFrame) {
             if (!nilT(recvT) && owned(g, recvT)) lazyFrame = false;
@@ -855,7 +947,7 @@ func emitInst(g *Gen, inst *Inst) {
         if (g.trackTemps && owned(g, rt) && under(rt).kind != ast.TK.Func) registerUnwindSlotRaw(g, slot, rt);
         f.resultSlots.append(slot);
     }
-    if (g.usesThreads) emit(g, "call void @ocean_threads_checkpoint()");
+    if (g.usesThreads && !leafNoFrame && nodeHasCall(body)) emitCheckpoint(g);
     f.nrvoSym = findNRVOCandidate(g, f, body, hasNamedResult);
     markLastUseMoves(g, f, body);
     f.exit = "exit";
@@ -909,6 +1001,14 @@ func emitLocalTable(g *Gen) {
 }
 
 func (inst *Inst) sym_linkage(g *Gen) string {
+    if (g.pkgMode) {
+        if (inst.kind == 1) return "internal ";
+        if (!nilS(inst.sym) && inst.sym.cexport) return "";
+        if (inst.kind == 2 || (!nilS(inst.sym) && (len(inst.sym.typeParams) > 0 || len(inst.sym.recvParams) > 0 || (!nilPkgB(inst.sym.pkg) && inst.sym.pkg.id < 0)))) {
+            return "weak_odr " + g.pkgVis;
+        }
+        return g.pkgVis;
+    }
     if (g.library && inst.kind == 0 && !nilS(inst.sym) && inst.sym.exported && len(inst.sym.typeParams) == 0) return "";
     return "internal ";
 }
@@ -1040,7 +1140,7 @@ func emitThunk(g *Gen, inst *Inst) {
     f.cur = "entry";
     hdr: util.Buf;
     sret := resultAgg(g, resultTypes);
-    hdr.Add("define internal ").Add(retLL(g, resultTypes)).Add(" ").Add(inst.name).Add("(ptr %env");
+    hdr.Add(g.pkgMode ? "define weak_odr " + g.pkgVis : "define internal ").Add(retLL(g, resultTypes)).Add(" ").Add(inst.name).Add("(ptr %env");
     if (sret) hdr.Add(", ptr %sret");
     hdr.Add(", ptr %data");
     args := "ptr null";

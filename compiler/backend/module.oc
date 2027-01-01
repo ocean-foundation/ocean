@@ -120,7 +120,8 @@ func runtimeDecls() string {
 }
 
 func threadDecls() string {
-    return "declare void @ocean_threads_checkpoint()\n" +
+    return "@ocean_threads_cancel_pending = external global i32\n" +
+        "declare void @ocean_threads_checkpoint()\n" +
         "declare i64 @ocean_threads_spawn(ptr, ptr)\n" +
         "declare void @ocean_runtime_thread_return()\n";
 }
@@ -128,11 +129,61 @@ func threadDecls() string {
 func globalDef(g *Gen, s *ast.Symbol) {
     t := sub(g, s.ty);
     name := globalRef(g, s);
+    link := g.pkgMode ? g.pkgVis : "internal ";
     if (isAgg(t)) {
-        g.globals.Add(name).Add(" = internal global [").AddInt(sizeOf(g, t)).Add(" x i8] zeroinitializer, align ").AddInt(alignOf(g, t)).Add("\n");
+        g.globals.Add(name).Add(" = ").Add(link).Add("global [").AddInt(sizeOf(g, t)).Add(" x i8] zeroinitializer, align ").AddInt(alignOf(g, t)).Add("\n");
     } else {
-        g.globals.Add(name).Add(" = internal global ").Add(ll(t)).Add(" ").Add(zeroLit(t)).Add(", align ").AddInt(slotAlign(g, t)).Add("\n");
+        g.globals.Add(name).Add(" = ").Add(link).Add("global ").Add(ll(t)).Add(" ").Add(zeroLit(t)).Add(", align ").AddInt(slotAlign(g, t)).Add("\n");
     }
+}
+
+func pkgZeroFnName(p *ast.Package) string { return "@\"oc.pzero." + pkgPrefix(p) + "\""; }
+func pkgInitFnName(p *ast.Package) string { return "@\"oc.pinit." + pkgPrefix(p) + "\""; }
+
+func emitPkgInitFns(g *Gen, p *ast.Package) {
+    // Pass 1: zero-initialize globals of p that need runtime initialization.
+    zname := pkgZeroFnName(p);
+    zinst := new(Inst); zinst.kind = 3; zinst.env = g.env;
+    zf := newFn(g, zinst, zname);
+    zf.cur = "entry";
+    g.fn = zf;
+    g.curPkg = p;
+    prologue(g, "<globals>");
+    for (_, s := range p.syms) {
+        if (s.kind != ast.SK.Var) continue;
+        t := sub(g, s.ty);
+        if (needsInit(g, t)) zeroInto(g, t, globalRef(g, s));
+    }
+    zprev := tmp(g);
+    emit(g, zprev + " = load ptr, ptr " + zf.frame);
+    emit(g, "store ptr " + zprev + ", ptr " + ocTopPtr(g));
+    term(g, "ret void");
+    emitLocalTable(g);
+    g.mod.Add("define ").Add(g.pkgVis).Add("void ").Add(zname).Add("() {\nentry:\n").AddBuf(zf.allocas).AddBuf(zf.body).Add("}\n\n");
+
+    // Pass 2: run top-level VarDecl initializers of p in source order.
+    iname := pkgInitFnName(p);
+    iinst := new(Inst); iinst.kind = 3; iinst.env = g.env;
+    ifn := newFn(g, iinst, iname);
+    ifn.cur = "entry";
+    g.fn = ifn;
+    g.curPkg = p;
+    prologue(g, "<globals>");
+    for (_, src := range p.files) {
+        if (nilN(src.file)) continue;
+        for (_, d := range src.file.list) {
+            if (d.kind != ast.NK.VarDecl) continue;
+            mark := len(g.fn.temps);
+            genGlobalInit(g, d);
+            dropTemps(g, mark, true);
+        }
+    }
+    iprev := tmp(g);
+    emit(g, iprev + " = load ptr, ptr " + ifn.frame);
+    emit(g, "store ptr " + iprev + ", ptr " + ocTopPtr(g));
+    term(g, "ret void");
+    emitLocalTable(g);
+    g.mod.Add("define ").Add(g.pkgVis).Add("void ").Add(iname).Add("() {\nentry:\n").AddBuf(ifn.allocas).AddBuf(ifn.body).Add("}\n\n");
 }
 
 // initFunction initializes globals: all to zero first, then initializers in order.
@@ -246,7 +297,140 @@ func drain(g *Gen) {
 }
 
 struct Options { library bool; usesThreads bool; wasm bool; }
-struct Output { IR string; Ok bool; UsesFFI bool; UsesCurl bool; UsesOpenSSL bool; }
+struct Output { IR string; Ok bool; UsesFFI bool; UsesCurl bool; UsesOpenSSL bool; HasWholeProgramHooks bool; }
+
+func assembleModule(g *Gen) Output {
+    out := util.NewBuf();
+    out.Add("; Ocean program module\n");
+    triple := util.BuildTarget().Triple();
+    if (!g.wasm && triple != "") out.Add("target triple = \"").Add(triple).Add("\"\n");
+    if (g.wasm) {
+        out.Add("target datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\"\n");
+        out.Add("target triple = \"wasm32-unknown-unknown\"\n");
+    }
+    decls := runtimeDecls();
+    // WebAssembly (without the threads proposal) and bare-metal targets have no ELF thread-local storage.
+    // On vexv5, per-task runtime state is fetched through the weak oc_thread_state() hook instead of globals.
+    if (useVexTLS()) {
+        decls = strings.ReplaceAll(decls, "@oc_top = external thread_local global ptr\n@oc_in_defer = external thread_local global i64\n", "declare ptr @oc_thread_state()\ndeclare void @oc_vex_enter(ptr)\ndeclare void @oc_vex_leave(ptr)\n");
+    } else if (g.wasm || util.BuildTarget().BareMetal()) {
+        decls = strings.ReplaceAll(decls, "external thread_local global", "external global");
+    }
+    out.Add(decls);
+    if (g.usesThreads) out.Add(threadDecls());
+    for (_, name := range g.declOrder) out.Add(g.decls[name]).Add("\n");
+    out.Add("%oc.site = type {ptr, i64, i64, i64, ptr}\n");
+    out.AddBuf(g.globals);
+    out.AddBuf(g.mod);
+    out.Add("\n!0 = !{!\"Simple C/C++ TBAA\"}\n");
+    out.Add("!1 = !{!\"omnipotent char\", !0, i64 0}\n");
+    out.Add("!2 = !{!\"any pointer\", !1, i64 0}\n");
+    out.Add("!3 = !{!\"oc-elem\", !1, i64 0}\n");
+    out.Add("!4 = !{!2, !2, i64 0}\n");
+    out.Add("!5 = !{!3, !3, i64 0}\n");
+    out.Add("!6 = distinct !{!6, !7}\n");
+    out.Add("!7 = !{!\"llvm.loop.unroll.full\"}\n");
+    out.Add("!8 = distinct !{!8, !9}\n");
+    out.Add("!9 = !{!\"llvm.loop.unroll.disable\"}\n");
+    out.Add("!10 = distinct !{!10, !\"oc.loop.idx\"}\n");
+    out.Add("!11 = distinct !{!11, !10, !\"outer\"}\n");
+    out.Add("!12 = distinct !{!12, !10, !\"inner\"}\n");
+    out.Add("!13 = !{!11}\n");
+    out.Add("!14 = !{!12}\n");
+    res: Output;
+    irStr := out.String();
+    if (g.pkgMode && util.BuildTarget().system == "windows") irStr = addWindowsComdats(&irStr);
+    res.IR = irStr;
+    res.Ok = g.errors == 0;
+    res.UsesFFI = g.usesFFI;
+    res.UsesCurl = g.usesCurl;
+    res.UsesOpenSSL = g.usesOpenSSL;
+    res.HasWholeProgramHooks = len(g.matchers) > 0 || len(g.blockUnboxers) > 0 || len(g.genericCalls) > 0 ||
+        (g.pkgMode && !nilPkgB(g.onlyPkg) && (g.usesFFI || g.usesCurl || g.usesOpenSSL));
+    return res;
+}
+
+// GeneratePackage emits a self-contained LLVM module for a single package.
+// Cross-package non-generic calls and globals are declared externally; generics,
+// thunks, and type descriptors are emitted with linkonce_odr linkage.
+func GeneratePackage(c *check.Checker, pkg *ast.Package, opts Options) Output {
+    g := NewGen(c);
+    g.library = opts.library;
+    g.usesThreads = opts.usesThreads;
+    g.wasm = opts.wasm;
+    g.pkgMode = true;
+    g.onlyPkg = pkg;
+    g.pkgVis = util.BuildTarget().system == "windows" ? "dso_local " : "hidden ";
+    g.curPkg = pkg;
+    for (_, s := range pkg.syms) {
+        if (s.kind == ast.SK.Var) globalDef(g, s);
+        if (s.kind == ast.SK.Func && s.cexport && len(s.typeParams) == 0) {
+            g.cexports[check.CSymbolKey(s)] = true;
+            cSymRef(g, s);
+        }
+    }
+    emitPkgInitFns(g, pkg);
+    for (_, s := range pkg.syms) {
+        if (s.kind == ast.SK.Func && len(s.typeParams) == 0 && s.name != "_" && !nilN(s.node) && !nilN(s.node.b)) {
+            funcRef(g, s, make([]*ast.Type));
+        }
+        if (s.kind == ast.SK.Struct || s.kind == ast.SK.Enum || s.kind == ast.SK.TypeDef) {
+            for (_, m := range s.methodList) {
+                if (len(m.typeParams) == 0 && len(m.recvParams) == 0 && len(s.typeParams) == 0 && !nilN(m.node) && !nilN(m.node.b)) {
+                    methodRef(g, m, s.self, make([]*ast.Type));
+                }
+            }
+        }
+    }
+    drain(g);
+    for (g.futureAdapterEmitted < len(g.futureAdapterList) || (g.hasFutureDrop && !g.futureDropEmitted) || (g.hasFutureMoveOut && !g.futureMoveOutEmitted)) {
+        emitAsyncHelpers(g);
+        drain(g);
+    }
+    return assembleModule(g);
+}
+
+// GenerateEntry emits the small program entry glue module (@main, @oc_user_main,
+// @oc_set_args, @oc_init_globals, @oc_type_string, and single-thread stubs).
+func GenerateEntry(c *check.Checker, packages []*ast.Package, root *ast.Package, opts Options) Output {
+    g := NewGen(c);
+    g.library = opts.library;
+    g.usesThreads = opts.usesThreads;
+    g.wasm = opts.wasm;
+    g.pkgMode = true;
+    g.pkgVis = util.BuildTarget().system == "windows" ? "dso_local " : "hidden ";
+    desc(g, check.TString());
+    setArgsWrapper(g, c.OsSetArgs());
+    m := root.scope.LookupLocal("main");
+    if (!nilS(m) && m.kind == ast.SK.Func) mainWrapper(g, m);
+    if (g.wasm || util.BuildTarget().BareMetal()) g.mod.Add("declare i32 @oc_start()\ndefine i32 @main() {\nentry:\n  %r = call i32 @oc_start()\n  ret i32 %r\n}\n\n");
+    else g.mod.Add("@oc_argc = external global i32\n@oc_argv = external global ptr\ndeclare i32 @oc_start()\ndefine i32 @main(i32 %argc, ptr %argv) {\nentry:\n  store i32 %argc, ptr @oc_argc\n  store ptr %argv, ptr @oc_argv\n  %r = call i32 @oc_start()\n  ret i32 %r\n}\n\n");
+    if (!g.usesThreads) {
+        declare(g, "@\"exit\"", "declare void @\"exit\"(i32)");
+        g.mod.Add("define void @ocean_threads_panic_exit(i32 %code) { ret void }\n");
+        g.mod.Add("define void @ocean_threads_begin_return() { ret void }\n");
+        g.mod.Add("define void @ocean_threads_exit() noreturn {\nentry:\n  call void @\"exit\"(i32 0)\n  unreachable\n}\n");
+    }
+    // @oc_init_globals calls each package's zero pass, then each package's init pass.
+    ib: util.Buf;
+    ib.Add("define void @oc_init_globals() {\nentry:\n");
+    for (_, p := range packages) {
+        zn := pkgZeroFnName(p);
+        declare(g, zn, "declare void " + zn + "()");
+        ib.Add("  call void ").Add(zn).Add("()\n");
+    }
+    for (_, p := range packages) {
+        in := pkgInitFnName(p);
+        declare(g, in, "declare void " + in + "()");
+        ib.Add("  call void ").Add(in).Add("()\n");
+    }
+    ib.Add("  ret void\n}\n\n");
+    g.mod.AddBuf(&ib);
+    g.globals.Add("@oc_generic_method_count = constant i64 0\n");
+    g.globals.Add("@oc_generic_methods = constant [0 x {ptr, ptr, ptr}] zeroinitializer\n");
+    drain(g);
+    return assembleModule(g);
+}
 
 // Generate produces a complete LLVM module for the checked program.
 func Generate(c *check.Checker, packages []*ast.Package, root *ast.Package, opts Options) (string, bool) {
@@ -293,7 +477,7 @@ func GenerateOutput(c *check.Checker, packages []*ast.Package, root *ast.Package
         declare(g, "@\"exit\"", "declare void @\"exit\"(i32)");
         g.mod.Add("define void @ocean_threads_panic_exit(i32 %code) { ret void }\n");
         g.mod.Add("define void @ocean_threads_begin_return() { ret void }\n");
-        g.mod.Add("define void @ocean_threads_exit() noreturn { call void @\"exit\"(i32 0)\n unreachable }\n");
+        g.mod.Add("define void @ocean_threads_exit() noreturn {\nentry:\n  call void @\"exit\"(i32 0)\n  unreachable\n}\n");
     }
     externFuncs(g, packages);
     initFunction(g, packages);
@@ -312,52 +496,7 @@ func GenerateOutput(c *check.Checker, packages []*ast.Package, root *ast.Package
         emitAsyncHelpers(g);
         drain(g);
     }
-    out := util.NewBuf();
-    out.Add("; Ocean program module\n");
-    triple := util.BuildTarget().Triple();
-    if (!g.wasm && triple != "") out.Add("target triple = \"").Add(triple).Add("\"\n");
-    if (g.wasm) {
-        out.Add("target datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\"\n");
-        out.Add("target triple = \"wasm32-unknown-unknown\"\n");
-    }
-    decls := runtimeDecls();
-    // WebAssembly (without the threads proposal) and bare-metal targets have no ELF thread-local storage.
-    // On vexv5, per-task runtime state is fetched through the weak oc_thread_state() hook instead of globals.
-    if (useVexTLS()) {
-        decls = strings.ReplaceAll(decls, "@oc_top = external thread_local global ptr\n@oc_in_defer = external thread_local global i64\n", "declare ptr @oc_thread_state()\ndeclare void @oc_vex_enter(ptr)\ndeclare void @oc_vex_leave(ptr)\n");
-    } else if (g.wasm || util.BuildTarget().BareMetal()) {
-        decls = strings.ReplaceAll(decls, "external thread_local global", "external global");
-    }
-    out.Add(decls);
-    if (g.usesThreads) out.Add(threadDecls());
-    for (_, name := range g.declOrder) out.Add(g.decls[name]).Add("\n");
-    out.Add("%oc.site = type {ptr, i64, i64, i64, ptr}\n");
-    out.Add("@oc_sites = constant [").AddInt(g.nsites).Add(" x %oc.site] [%oc.site zeroinitializer").AddBuf(g.sites).Add("]\n");
-    out.Add("@oc_nsites = constant i64 ").AddInt(g.nsites).Add("\n");
-    out.AddBuf(g.globals);
-    out.AddBuf(g.mod);
-    out.Add("\n!0 = !{!\"Simple C/C++ TBAA\"}\n");
-    out.Add("!1 = !{!\"omnipotent char\", !0, i64 0}\n");
-    out.Add("!2 = !{!\"any pointer\", !1, i64 0}\n");
-    out.Add("!3 = !{!\"oc-elem\", !1, i64 0}\n");
-    out.Add("!4 = !{!2, !2, i64 0}\n");
-    out.Add("!5 = !{!3, !3, i64 0}\n");
-    out.Add("!6 = distinct !{!6, !7}\n");
-    out.Add("!7 = !{!\"llvm.loop.unroll.full\"}\n");
-    out.Add("!8 = distinct !{!8, !9}\n");
-    out.Add("!9 = !{!\"llvm.loop.unroll.disable\"}\n");
-    out.Add("!10 = distinct !{!10, !\"oc.loop.idx\"}\n");
-    out.Add("!11 = distinct !{!11, !10, !\"outer\"}\n");
-    out.Add("!12 = distinct !{!12, !10, !\"inner\"}\n");
-    out.Add("!13 = !{!11}\n");
-    out.Add("!14 = !{!12}\n");
-    res: Output;
-    res.IR = out.String();
-    res.Ok = g.errors == 0;
-    res.UsesFFI = g.usesFFI;
-    res.UsesCurl = g.usesCurl;
-    res.UsesOpenSSL = g.usesOpenSSL;
-    return res;
+    return assembleModule(g);
 }
 
 // externFuncs schedules every extern func, which is defined under its exact
