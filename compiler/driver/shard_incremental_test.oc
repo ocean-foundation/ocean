@@ -1,0 +1,101 @@
+package driver;
+
+import "github.com/ocean-foundation/ocean/compiler/util";
+import "os";
+import "strconv";
+import "testing";
+
+// buildShardedFixture generates a multi-function program large enough to trigger
+// parallel sharded LLVM IR compilation across shards, then builds and runs it
+// against the given cache directory.
+func runShardedFixture(t *testing.T, dir string, cacheDir string, helperSig string, helperBody string, structDef string, callExpr string, extraStr string) string {
+    b: util.Buf;
+    b.Add("package main;\nimport \"io\";\n");
+    b.Add(structDef).Add("\n");
+    b.Add("func helper(").Add(helperSig).Add(") int { ").Add(helperBody).Add(" }\n");
+    // Emit 80 small functions spread across shards that call helper and use Rec.
+    for (i := 0; i < 80; i++) {
+        si := strconv.Itoa(i);
+        b.Add("func f").Add(si).Add("(r Rec) int { return ").Add(callExpr).Add(" + r.a + r.b + ").Add(si).Add("; }\n");
+    }
+    b.Add("func main() {\n");
+    b.Add("    r := Rec{a: 10, b: 20};\n");
+    b.Add("    sum := 0;\n");
+    for (i := 0; i < 80; i++) {
+        b.Add("    sum += f").Add(strconv.Itoa(i)).Add("(r);\n");
+    }
+    b.Add("    io.Println(\"").Add(extraStr).Add("\", sum);\n");
+    b.Add("}\n");
+
+    if (!util.WriteFile(dir + "/main.oc", b.String())) {
+        t.Error("could not write fixture main.oc");
+        return "";
+    }
+    exe := dir + "/app" + os.ExeSuffix();
+    prevCache, hadCache := util.Getenv("OCEAN_BUILD_CACHE");
+    prevJobs, hadJobs := util.Getenv("OCEAN_JOBS");
+    util.Setenv("OCEAN_BUILD_CACHE", cacheDir);
+    util.Setenv("OCEAN_JOBS", "4");
+    defer func() {
+        if (hadCache) util.Setenv("OCEAN_BUILD_CACHE", prevCache); else util.Unsetenv("OCEAN_BUILD_CACHE");
+        if (hadJobs) util.Setenv("OCEAN_JOBS", prevJobs); else util.Unsetenv("OCEAN_JOBS");
+    }();
+
+    rc := Main([]string{"ocean", "build", "-o", exe, dir}.array());
+    if (rc != 0) {
+        t.Error("sharded build failed");
+        return "";
+    }
+    st, out := util.RunCapture([]string{exe}.array());
+    if (st.Failed || st.Code != 0) {
+        t.Error("sharded executable failed: ", out);
+        return "";
+    }
+    return out;
+}
+
+@test
+func TestShardedIncrementalInvalidation(t *testing.T) {
+    dir, ok := util.MakeTempDir("ocean-shard-inc-");
+    if (!ok) { t.Error("temp dir failed"); return; }
+    defer util.RemoveAll(dir);
+    cacheDir, cok := util.MakeTempDir("ocean-shard-cache-");
+    if (!cok) { t.Error("cache temp dir failed"); return; }
+    defer util.RemoveAll(cacheDir);
+
+    if (!util.WriteFile(dir + "/ocean.mod", "module example.com/shardinc\n\nocean 0.1\n")) {
+        t.Error("could not write ocean.mod");
+        return;
+    }
+
+    // 1. Initial cold build (populates per-shard cache).
+    out1 := runShardedFixture(t, dir, cacheDir,
+        "x int", "return x * 2;",
+        "struct Rec { a int; b int; }",
+        "helper(1)", "v1:");
+    // Each f_i returns 2 + 10 + 20 + i = 32 + i; sum_{i=0..79} (32 + i) = 80*32 + 3160 = 5720
+    if (out1 != "v1:5720\n") t.Error("initial sharded build mismatch: ", out1);
+
+    // 2. Signature change on helper (1 arg -> 2 args) across all caller shards.
+    out2 := runShardedFixture(t, dir, cacheDir,
+        "x int, y int", "return x * 2 + y;",
+        "struct Rec { a int; b int; }",
+        "helper(1, 3)", "v2:");
+    // Each f_i returns 5 + 10 + 20 + i = 35 + i; sum = 5720 + 80*3 = 5960
+    if (out2 != "v2:5960\n") t.Error("signature change incremental rebuild mismatch: ", out2);
+
+    // 3. Struct layout change (reorder + insert field shifting offsets of a and b).
+    out3 := runShardedFixture(t, dir, cacheDir,
+        "x int, y int", "return x * 2 + y;",
+        "struct Rec { pad i64; b int; mid i64; a int; }",
+        "helper(1, 3)", "v3:");
+    if (out3 != "v3:5960\n") t.Error("struct layout change incremental rebuild mismatch: ", out3);
+
+    // 4. Body-only edit on helper + new string literal.
+    out4 := runShardedFixture(t, dir, cacheDir,
+        "x int, y int", "return x * 10 + y;",
+        "struct Rec { pad i64; b int; mid i64; a int; }",
+        "helper(1, 3)", "v4-extra-string-literal:");
+    // Each f_i returns 13 + 10 + 20 + i = 43 + i; sum = 5960 + 80*8 = 6600
+    if (out4 != "v4-extra-string-literal:6600\n") t.Error("body edit incremental rebuild mismatch: ", out4);
+}
