@@ -1,7 +1,16 @@
 package backend;
 
 import "github.com/ocean-foundation/ocean/compiler/util";
+import "strconv";
 import "strings";
+
+func shardMinBytes() int {
+    if (env, ok := util.Getenv("OCEAN_SHARD_MIN_BYTES"); ok && env != "") {
+        r := strconv.Atoi(env);
+        if (!r.hasError() && r.unwrap() > 0) return r.unwrap();
+    }
+    return 1500000;
+}
 
 // SplitModuleIR partitions a monolithic LLVM IR module into up to numShards
 // independent modules so Clang can optimize and lower them in parallel.
@@ -94,6 +103,12 @@ func SplitModuleIR(ir *string, numShards int, windows bool) []string {
             continue;
         }
 
+        if (strings.HasPrefix(line, "$")) {
+            // Rebuilt per shard by addWindowsComdats.
+            pos = nextPos;
+            continue;
+        }
+
         // Comments, target triple/datalayout, type definitions, blank lines.
         if (line != "") header.Add(line).Add("\n");
         pos = nextPos;
@@ -124,14 +139,15 @@ func SplitModuleIR(ir *string, numShards int, windows bool) []string {
     }
     sortStrings(&pkgOrder);
 
+    minBytes := shardMinBytes();
     maxPerPkg := len(pkgOrder) <= 4 ? numShards : (numShards > 8 ? 8 : numShards);
     shardFuncs := make([][]int);
     shardFuncs.append(make([]int)); // module 0: globals only
     for (_, tag := range pkgOrder) {
         b := pkgGroups[tag];
         subCount := 1;
-        if (maxPerPkg > 1 && len(b.idxs) >= 64 && b.bytes >= 1500000) {
-            subCount = b.bytes / 1500000 + 1;
+        if (maxPerPkg > 1 && len(b.idxs) >= 64 && b.bytes >= minBytes) {
+            subCount = b.bytes / minBytes + 1;
             if (subCount < 2) subCount = 2;
             if (subCount > maxPerPkg) subCount = maxPerPkg;
         }
@@ -189,9 +205,61 @@ func SplitModuleIR(ir *string, numShards int, windows bool) []string {
             mod.Add(funcBodies[fi]).Add("\n");
         }
         mod.Add(metaStr);
-        out.append(mod.String());
+        shardStr := mod.String();
+        if (windows) shardStr = addWindowsComdats(&shardStr);
+        out.append(shardStr);
     }
     return out;
+}
+
+// addWindowsComdats attaches explicit COFF `comdat any` groups to every weak_odr
+// function and global in ir so MinGW/lld-link deduplicates them cleanly across .o files.
+func addWindowsComdats(ir *string) string {
+    out := util.NewBuf();
+    seen := make(map[string]bool);
+    pos := 0;
+    n := len(*ir);
+    for (pos < n) {
+        nl := pos;
+        for (nl < n && (*ir)[nl] != '\n') nl++;
+        line := (*ir)[pos:nl];
+        nextPos := nl < n ? nl + 1 : n;
+        if (strings.HasPrefix(line, "define weak_odr ")) {
+            sym := extractDefineSym(line);
+            if (len(sym) > 1 && sym[0] == '@') {
+                cname := "$" + sym[1:];
+                if (has, ok := seen[cname]; !ok || !has) {
+                    seen[cname] = true;
+                    out.Add(cname).Add(" = comdat any\n");
+                }
+                if (!strings.Contains(line, " comdat {")) {
+                    if (bi := strings.Index(line, " {"); bi >= 0) {
+                        out.Add(line[:bi]).Add(" comdat").Add(line[bi:]).Add("\n");
+                        pos = nextPos;
+                        continue;
+                    }
+                }
+            }
+        } else if (strings.HasPrefix(line, "@") && strings.Contains(line, " = weak_odr ")) {
+            sym := extractGlobalSym(line);
+            if (len(sym) > 1 && sym[0] == '@') {
+                cname := "$" + sym[1:];
+                if (has, ok := seen[cname]; !ok || !has) {
+                    seen[cname] = true;
+                    out.Add(cname).Add(" = comdat any\n");
+                }
+                if (!strings.HasSuffix(line, ", comdat")) {
+                    out.Add(line).Add(", comdat\n");
+                    pos = nextPos;
+                    continue;
+                }
+            }
+        }
+        out.Add(line);
+        if (nl < n) out.Add("\n");
+        pos = nextPos;
+    }
+    return out.String();
 }
 
 struct PkgBucket { idxs []int; bytes int; }
