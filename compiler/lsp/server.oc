@@ -1,10 +1,7 @@
 package lsp;
 
-import "asyncio";
-import "github.com/ocean-foundation/ocean/compiler/ast";
 import "github.com/ocean-foundation/ocean/compiler/util";
 import "path" as filepath;
-import "runtime";
 import "strconv";
 import "strings";
 import "unicode";
@@ -22,9 +19,8 @@ struct Server {
     immediateRefresh bool;
     lastEdit float;
     generation int;
-    cachedGen int;
-    cachedDir string;
-    cachedAnalysis *Analysis;
+    respCacheGen int;
+    respCache map[string]string;
     pending []*J;
     cancelled map[string]bool;
 }
@@ -310,8 +306,8 @@ func Main() int {
             }
             if (refresh) {
                 s.generation++;
-                s.cachedAnalysis = zero(*Analysis);
-                s.cachedDir = "";
+                s.respCache = make(map[string]string);
+                s.respCacheGen = s.generation;
                 s.dirty = true;
                 if (immediate) s.immediateRefresh = true;
                 s.lastEdit = util.MonoSeconds();
@@ -342,11 +338,6 @@ func publish(s *Server, d *Document) {
     send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":" + Quote(d.uri) + ",\"version\":" + strconv.Itoa(d.version) + ",\"diagnostics\":[" + items + "]}}");
 }
 
-struct pkgDiagResult {
-    out string;
-    cancelled bool;
-}
-
 func publishBatchJSON(raw string) {
     arr, ok := Parse(raw);
     if (!ok || arr.kind != 'a') return;
@@ -356,21 +347,9 @@ func publishBatchJSON(raw string) {
     }
 }
 
-async func runPkgDiagBatch(s *Server, reps []*Document) []pkgDiagResult {
-    futs := make([]Future<pkgDiagResult>);
-    for (_, rep := range reps) {
-        doc := rep;
-        futs.append(asyncio.SpawnBlocking<pkgDiagResult>(func() pkgDiagResult {
-            out, cancelled := isolatedCancelable(s, doc, "diagnostics-batch", zero(*J));
-            return pkgDiagResult{out: out, cancelled: cancelled};
-        }));
-    }
-    return asyncio.JoinAll<pkgDiagResult>(futs).await();
-}
-
-// publishAll analyzes each unique open package directory once (in parallel when
-// multiple packages are open) and publishes diagnostics for all open documents
-// in each package. Returns false if cancelled by new stdin input mid-analysis.
+// publishAll analyzes each unique open package directory once on the main thread
+// (cancelling immediately if new stdin input arrives) and publishes diagnostics
+// for all open documents in each package.
 func publishAll(s *Server) bool {
     if (len(s.docs) == 0) return true;
     seen := make(map[string]bool);
@@ -381,59 +360,43 @@ func publishAll(s *Server) bool {
         seen[dir] = true;
         reps.append(d);
     }
-    if (len(reps) == 1) {
-        out, cancelled := isolatedCancelable(s, reps[0], "diagnostics-batch", zero(*J));
+    for (_, rep := range reps) {
+        out, cancelled := isolatedCancelable(s, rep, "diagnostics-batch", zero(*J));
         if (cancelled) return false;
         publishBatchJSON(out);
-        return true;
-    }
-    results := runtime.BlockOn<[]pkgDiagResult>(runPkgDiagBatch(s, reps));
-    for (_, r := range results) {
-        if (r.cancelled) return false;
-    }
-    for (_, r := range results) {
-        publishBatchJSON(r.out);
     }
     return true;
-}
-
-func cachedAnalyzeFor(s *Server, d *Document) *Analysis {
-    dir := filepath.Dir(d.path);
-    if (!nilA(s.cachedAnalysis) && s.cachedGen == s.generation && s.cachedDir == dir) {
-        a := s.cachedAnalysis;
-        a.doc = d;
-        a.src = zero(*ast.Source);
-        if (!nilC(a.checker) && (a.build -> int) != 0) {
-            for (_, p := range a.build.Order()) {
-                for (_, src := range p.files) { if (src.abs == d.path) a.src = src; }
-            }
-        }
-        return a;
-    }
-    a := analyze(s, d);
-    s.cachedGen = s.generation;
-    s.cachedDir = dir;
-    s.cachedAnalysis = a;
-    return a;
 }
 
 func semanticRequest(s *Server, id *J, method string, params *J) {
     uri := params.Get("textDocument").Get("uri").Str();
     i := findDoc(s, uri);
-    d := zero(*Document);
     if (i < 0) {
         // Unopened files are read from disk.
         path := uriPath(uri);
         text, ok := util.ReadFile(path);
         if (path == "" || !ok) { reply(id, method == "textDocument/completion" ? "{\"isIncomplete\":false,\"items\":[]}" : "null"); return; }
-        d = new(Document); d.uri = uri; d.path = path; d.text = text;
+        d := new(Document); d.uri = uri; d.path = path; d.text = text;
         out := isolated(s, d, method, params);
         if (strings.HasPrefix(out, "!")) replyError(id, -32602, out[1:]); else reply(id, out);
         return;
     }
-    d = s.docs[i];
-    a := cachedAnalyzeFor(s, d);
-    out := answerWithAnalysis(a, method, params);
+    cacheKey := "";
+    if (!nilJ(params) && params.raw != "") {
+        cacheKey = method + "|" + uri + "|" + params.raw;
+        if (s.respCacheGen == s.generation) {
+            if (cached, ok := s.respCache[cacheKey]; ok) {
+                if (strings.HasPrefix(cached, "!")) replyError(id, -32602, cached[1:]);
+                else reply(id, cached);
+                return;
+            }
+        }
+    }
+    out := isolated(s, s.docs[i], method, params);
+    if (cacheKey != "" && s.respCacheGen == s.generation) {
+        if (len(s.respCache) > 256) s.respCache = make(map[string]string);
+        s.respCache[cacheKey] = out;
+    }
     if (strings.HasPrefix(out, "!")) replyError(id, -32602, out[1:]);
     else reply(id, out);
 }
