@@ -73,7 +73,7 @@ func moveElideScanDecls(ctx *moveElideCtx, n *ast.Node, loopDepth int) {
             for (_, x := range cl.list2) moveElideScanDecls(ctx, x, loopDepth);
         }
         return;
-    case ast.NK.Match:
+    case ast.NK.Match, ast.NK.MatchExpr:
         moveElideScanDecls(ctx, n.a, loopDepth);
         for (_, arm := range n.list) {
             if (!nilN(arm.a) && !nilS(arm.a.sym)) ctx.declLoop[arm.a.sym.id] = loopDepth;
@@ -241,13 +241,57 @@ func walkExprBack(ctx *moveElideCtx, n *ast.Node, live *map[int]bool, loopDepth 
                 delete(*live, n.a.sym.id);
                 walkConsumingExpr(ctx, n.b, live, loopDepth);
             } else {
+                markAllReads(n.a, live);
                 walkConsumingExpr(ctx, n.b, live, loopDepth);
                 walkExprBack(ctx, n.a, live, loopDepth);
             }
         } else {
+            markAllReads(n.a, live);
             walkExprBack(ctx, n.b, live, loopDepth);
             walkExprBack(ctx, n.a, live, loopDepth);
         }
+        return;
+    case ast.NK.MultiAssign:
+        // genMultiAssign evaluates all RHS expressions (n.list2) first, then captures LHS targets (n.list).
+        for (_, lhs := range n.list) {
+            if (!nilN(lhs) && lhs.kind == ast.NK.Ident && lhs.sem == ast.Sem.LocalVar && !nilS(lhs.sym)) {
+                delete(*live, lhs.sym.id);
+            }
+        }
+        for (i := len(n.list) - 1; i >= 0; i--) {
+            lhs := n.list[i];
+            if (!nilN(lhs) && !(lhs.kind == ast.NK.Ident && lhs.sem == ast.Sem.LocalVar && !nilS(lhs.sym))) {
+                walkExprBack(ctx, lhs, live, loopDepth);
+            }
+        }
+        for (i := len(n.list2) - 1; i >= 0; i--) {
+            if (len(n.list2) == len(n.list)) {
+                walkConsumingExpr(ctx, n.list2[i], live, loopDepth);
+            } else {
+                walkExprBack(ctx, n.list2[i], live, loopDepth);
+            }
+        }
+        return;
+    case ast.NK.Binary:
+        if (n.op == scanner.Kind.AndAnd || n.op == scanner.Kind.OrOr) {
+            rhsLive := copyLiveMap(live);
+            walkExprBack(ctx, n.b, &rhsLive, loopDepth);
+            unionLiveMap(live, &rhsLive);
+            walkExprBack(ctx, n.a, live, loopDepth);
+            return;
+        }
+        walkExprBack(ctx, n.b, live, loopDepth);
+        walkExprBack(ctx, n.a, live, loopDepth);
+        return;
+    case ast.NK.MatchExpr:
+        outLive := copyLiveMap(live);
+        for (_, arm := range n.list) {
+            armLive := copyLiveMap(live);
+            walkConsumingExpr(ctx, arm.b, &armLive, loopDepth);
+            unionLiveMap(&outLive, &armLive);
+        }
+        *live = outLive;
+        walkExprBack(ctx, n.a, live, loopDepth);
         return;
     case ast.NK.Try:
         if (!nilN(n.b)) {
@@ -342,8 +386,10 @@ func walkStmtBack(ctx *moveElideCtx, n *ast.Node, live *map[int]bool, loopDepth 
         markAllReads(n, live);
     case ast.NK.Switch, ast.NK.TypeSwitch:
         // Ocean AST: n.a = init, n.b = tag expression, n.list = clauses.
-        // Walk clauses in reverse order so `fallthrough` sees the next clause's entry live set.
-        outLive := copyLiveMap(live);
+        // Pass 1: walk clause bodies in reverse order so `fallthrough` sees the next clause's entry live set.
+        bodyLives := make([]map[int]bool);
+        for (i := 0; i < len(n.list); i++) bodyLives.append(make(map[int]bool));
+        defaultIdx := -1;
         prevFall := ctx.fallLive;
         prevHasFall := ctx.hasFallLive;
         ctx.breakTargets.append(copyLiveMap(live));
@@ -351,23 +397,40 @@ func walkStmtBack(ctx *moveElideCtx, n *ast.Node, live *map[int]bool, loopDepth 
         hasNextFall := false;
         for (ci := len(n.list) - 1; ci >= 0; ci--) {
             cl := n.list[ci];
+            if (cl.flag) defaultIdx = ci;
             ctx.fallLive = nextFall;
             ctx.hasFallLive = (n.kind == ast.NK.Switch) && hasNextFall;
             clLive := copyLiveMap(live);
             for (i := len(cl.list2) - 1; i >= 0; i--) {
                 walkStmtBack(ctx, cl.list2[i], &clLive, loopDepth);
             }
+            bodyLives[ci] = clLive;
             nextFall = copyLiveMap(&clLive);
             hasNextFall = true;
-            for (i := len(cl.list) - 1; i >= 0; i--) {
-                walkExprBack(ctx, cl.list[i], &clLive, loopDepth);
-            }
-            unionLiveMap(&outLive, &clLive);
         }
         ctx.breakTargets.pop();
         ctx.fallLive = prevFall;
         ctx.hasFallLive = prevHasFall;
-        *live = outLive;
+        // Pass 2: for Switch, case expressions are evaluated sequentially top-to-bottom before
+        // dispatching to matching clause body or default (which may appear anywhere in n.list).
+        if (n.kind == ast.NK.Switch) {
+            testLive := defaultIdx >= 0 ? copyLiveMap(&bodyLives[defaultIdx]) : copyLiveMap(live);
+            for (ci := len(n.list) - 1; ci >= 0; ci--) {
+                cl := n.list[ci];
+                if (cl.flag) continue;
+                for (i := len(cl.list) - 1; i >= 0; i--) {
+                    unionLiveMap(&testLive, &bodyLives[ci]);
+                    walkExprBack(ctx, cl.list[i], &testLive, loopDepth);
+                }
+            }
+            *live = testLive;
+        } else {
+            outLive := defaultIdx >= 0 ? make(map[int]bool) : copyLiveMap(live);
+            for (ci := 0; ci < len(n.list); ci++) {
+                unionLiveMap(&outLive, &bodyLives[ci]);
+            }
+            *live = outLive;
+        }
         if (!nilN(n.b)) walkExprBack(ctx, n.b, live, loopDepth);
         if (!nilN(n.a)) walkStmtBack(ctx, n.a, live, loopDepth);
     case ast.NK.Match:
