@@ -150,8 +150,10 @@ func appendWatchedFile(buf *util.Buf, tag string, path string, seen *map[string]
     st := info.unwrap();
     if (!st.IsRegular()) return false;
     if (!statIsFresh(st.ModTime, buildStart, now)) return false;
-    if ((tag == "I" || tag == "C" || tag == "X") && util.IsSymlink(path)) {
-        if (!appendWatchedRealpath(buf, path, "", seenLinks)) return false;
+    if (tag == "I" || tag == "C" || tag == "X") {
+        if (phys, pok := util.PhysicalPath(path); pok && (util.IsSymlink(path) || phys != util.Clean(util.NormalizePath(path)))) {
+            if (!appendWatchedRealpath(buf, path, phys, seenLinks)) return false;
+        }
     }
     buf.Add(tag).Add(" ").Add(strconv.Itoa(st.ModTime)).Add(" ").Add(strconv.Itoa(st.Size)).Add(" ").Add(path).Add("\n");
     return true;
@@ -189,6 +191,63 @@ func appendAncestorModAbsences(buf *util.Buf, startDir string, stopDir string, s
     return true;
 }
 
+func watchPkgConfigLibffi(buf *util.Buf, seenFiles *map[string]bool, seenLinks *map[string]bool, seenAbsent *map[string]bool, buildStart int, now int) bool {
+    sep := util.Windows() ? ";" : ":";
+    pcBin := findExeOnPath("pkg-config");
+    if (pcBin == "") {
+        pathEnv, ok := util.Getenv("PATH");
+        if (!ok || pathEnv == "") return true;
+        for (_, dir := range strings.Split(pathEnv, sep)) {
+            if (dir == "") dir = ".";
+            if (!appendAbsentFile(buf, util.JoinPath(dir, "pkg-config"), seenAbsent)) return false;
+            if (util.Windows()) {
+                if (!appendAbsentFile(buf, util.JoinPath(dir, "pkg-config.exe"), seenAbsent)) return false;
+            }
+        }
+        return true;
+    }
+    if (!appendWatchedFile(buf, "X", pcBin, seenFiles, seenLinks, buildStart, now)) return false;
+
+    searchDirs := make([]string);
+    if (pcp, hasPcp := util.Getenv("PKG_CONFIG_PATH"); hasPcp && pcp != "") {
+        for (_, d := range strings.Split(pcp, sep)) {
+            if (d != "") searchDirs.append(d);
+        }
+    }
+    if (pcl, hasPcl := util.Getenv("PKG_CONFIG_LIBDIR"); hasPcl) {
+        for (_, d := range strings.Split(pcl, sep)) {
+            if (d != "") searchDirs.append(d);
+        }
+    } else {
+        pst, pout := util.RunCapture([]string{pcBin, "--variable=pc_path", "pkg-config"}.array());
+        if (pst.Failed || pst.Code != 0) return false;
+        for (_, d := range strings.Split(strings.TrimSpace(pout), sep)) {
+            if (d != "") searchDirs.append(d);
+        }
+    }
+
+    st, out := util.RunCapture([]string{pcBin, "--variable=pcfiledir", "libffi"}.array());
+    if (!st.Failed && st.Code == 0) {
+        pcDir := strings.TrimSpace(out);
+        if (pcDir == "") return false;
+        pcFile := util.JoinPath(pcDir, "libffi.pc");
+        if (!util.IsRegular(pcFile)) return false;
+        if (!appendWatchedFile(buf, "X", pcFile, seenFiles, seenLinks, buildStart, now)) return false;
+        for (_, d := range searchDirs) {
+            cand := util.JoinPath(d, "libffi.pc");
+            if (sameFile(cand, pcFile)) break;
+            if (!appendAbsentFile(buf, cand, seenAbsent)) return false;
+        }
+        return true;
+    }
+
+    for (_, d := range searchDirs) {
+        cand := util.JoinPath(d, "libffi.pc");
+        if (!appendAbsentFile(buf, cand, seenAbsent)) return false;
+    }
+    return true;
+}
+
 func storeSourceStatManifest(mkey string, b *loader.Build, skey string, buildStart int) {
     root := cacheRoot();
     if (root == "" || mkey == "" || len(mkey) < 2 || skey == "") return;
@@ -219,43 +278,31 @@ func storeSourceStatManifest(mkey string, b *loader.Build, skey string, buildSta
 
     // On macOS, /usr/bin/clang is an xcrun shim whose mtime does not change on
     // xcode-select switches or Xcode updates; also watch the resolved compiler
-    // binary and /var/db/xcode_select_link.
+    // binary, /var/db/xcode_select_link, and /Applications/Xcode.app when absent.
     if (util.MacOS()) {
-        if (st, out := util.RunCapture([]string{"xcrun", "--find", "clang"}.array()); !st.Failed && st.Code == 0) {
-            realClang := strings.TrimSpace(out);
-            if (realClang != "" && realClang != clangPath) {
-                if (!appendWatchedFile(&buf, "X", realClang, &seenFiles, &seenLinks, buildStart, now)) return;
-            }
+        st, out := util.RunCapture([]string{"xcrun", "--find", "clang"}.array());
+        if (st.Failed || st.Code != 0) return;
+        realClang := strings.TrimSpace(out);
+        if (realClang == "") return;
+        if (realClang != clangPath) {
+            if (!appendWatchedFile(&buf, "X", realClang, &seenFiles, &seenLinks, buildStart, now)) return;
         }
         xcodeLink := "/var/db/xcode_select_link";
         if (util.Exists(xcodeLink)) {
             if (!appendWatchedRealpath(&buf, xcodeLink, "", &seenLinks)) return;
         } else {
             if (!appendAbsentFile(&buf, xcodeLink, &seenAbsent)) return;
+            xcodeApp := "/Applications/Xcode.app";
+            if (!util.Exists(xcodeApp)) {
+                if (!appendAbsentFile(&buf, xcodeApp, &seenAbsent)) return;
+            }
         }
     }
 
-    // Watch libffi.pc (or its search paths if absent) so edits to libffi pkg-config
-    // metadata invalidate the stat manifest without spawning pkg-config on lookup.
-    if (findExeOnPath("pkg-config") != "") {
-        st, out := util.RunCapture([]string{"pkg-config", "--variable=pcfiledir", "libffi"}.array());
-        pcDir := (!st.Failed && st.Code == 0) ? strings.TrimSpace(out) : "";
-        if (pcDir != "") {
-            pcFile := util.JoinPath(pcDir, "libffi.pc");
-            if (util.IsRegular(pcFile)) {
-                if (!appendWatchedFile(&buf, "X", pcFile, &seenFiles, &seenLinks, buildStart, now)) return;
-            }
-        } else if (pst, pout := util.RunCapture([]string{"pkg-config", "--variable=pc_path", "pkg-config"}.array()); !pst.Failed && pst.Code == 0) {
-            sep := util.Windows() ? ";" : ":";
-            for (_, d := range strings.Split(strings.TrimSpace(pout), sep)) {
-                if (d == "") continue;
-                cand := util.JoinPath(d, "libffi.pc");
-                if (!util.Exists(cand)) {
-                    if (!appendAbsentFile(&buf, cand, &seenAbsent)) return;
-                }
-            }
-        }
-    }
+    // Watch libffi.pc (and higher-precedence/absent search paths) so edits or
+    // shadowing libffi pkg-config metadata invalidate the stat manifest without
+    // spawning pkg-config on lookup.
+    if (!watchPkgConfigLibffi(&buf, &seenFiles, &seenLinks, &seenAbsent, buildStart, now)) return;
 
     // If OCEAN_SRC is unset and <exe>/../src was absent (falling back to the
     // installed stdlib), watch <exe>/../src so creating it invalidates the cache.
@@ -346,10 +393,12 @@ func storeSourceStatManifest(mkey string, b *loader.Build, skey string, buildSta
             if (pinfo.hasError() || !pinfo.unwrap().IsRegular()) return;
             pst := pinfo.unwrap();
             if (pst.ModTime != rec.mtime || pst.Size != rec.size) return;
-            nowSymlink := util.IsSymlink(p);
-            if (nowSymlink != rec.isSymlink) return;
-            if (nowSymlink) {
-                if (rec.physical == "" || !appendWatchedRealpath(&buf, p, rec.physical, &seenLinks)) return;
+            phys, pok := util.PhysicalPath(p);
+            if (!pok || rec.physical == "" || phys != rec.physical) return;
+            nowAlias := util.IsSymlink(p) || phys != util.Clean(util.NormalizePath(p));
+            if (nowAlias != rec.isSymlink) return;
+            if (nowAlias) {
+                if (!appendWatchedRealpath(&buf, p, rec.physical, &seenLinks)) return;
             }
             if (!appendWatchedFile(&buf, "I", p, &seenFiles, &seenLinks, buildStart, now)) return;
             ocCount++;
