@@ -104,7 +104,7 @@ func sourceStatManifestKey(rootDir string, staticLink bool, objectOnly bool) str
     developerDir, _ := util.Getenv("DEVELOPER_DIR");
     sdkRoot, _ := util.Getenv("SDKROOT");
     pkgConfigPath, _ := util.Getenv("PKG_CONFIG_PATH");
-    pkgConfigLibdir, _ := util.Getenv("PKG_CONFIG_LIBDIR");
+    pkgConfigLibdir, hasPkgConfigLibdir := util.Getenv("PKG_CONFIG_LIBDIR");
     pkgConfigSysroot, _ := util.Getenv("PKG_CONFIG_SYSROOT_DIR");
     hashField(&h, "targetOS", target.system);
     hashField(&h, "targetArch", target.arch);
@@ -123,6 +123,7 @@ func sourceStatManifestKey(rootDir string, staticLink bool, objectOnly bool) str
     hashField(&h, "developerDir", developerDir);
     hashField(&h, "sdkRoot", sdkRoot);
     hashField(&h, "pkgConfigPath", pkgConfigPath);
+    hashField(&h, "hasPkgConfigLibdir", hasPkgConfigLibdir ? "1" : "0");
     hashField(&h, "pkgConfigLibdir", pkgConfigLibdir);
     hashField(&h, "pkgConfigSysroot", pkgConfigSysroot);
     return h.SumHex() + ".stat";
@@ -151,7 +152,9 @@ func appendWatchedFile(buf *util.Buf, tag string, path string, seen *map[string]
     if (!st.IsRegular()) return false;
     if (!statIsFresh(st.ModTime, buildStart, now)) return false;
     if (tag == "I" || tag == "C" || tag == "X") {
-        if (phys, pok := util.PhysicalPath(path); pok && (util.IsSymlink(path) || phys != util.Clean(util.NormalizePath(path)))) {
+        phys, pok := util.PhysicalPath(path);
+        if (!pok) return false;
+        if (util.IsSymlink(path) || phys != util.Clean(util.NormalizePath(path))) {
             if (!appendWatchedRealpath(buf, path, phys, seenLinks)) return false;
         }
     }
@@ -191,7 +194,7 @@ func appendAncestorModAbsences(buf *util.Buf, startDir string, stopDir string, s
     return true;
 }
 
-func watchPkgConfigLibffi(buf *util.Buf, seenFiles *map[string]bool, seenLinks *map[string]bool, seenAbsent *map[string]bool, buildStart int, now int) bool {
+func watchPkgConfigDeps(buf *util.Buf, seenFiles *map[string]bool, seenLinks *map[string]bool, seenAbsent *map[string]bool, buildStart int, now int) bool {
     sep := util.Windows() ? ";" : ":";
     pcBin := findExeOnPath("pkg-config");
     if (pcBin == "") {
@@ -205,6 +208,19 @@ func watchPkgConfigLibffi(buf *util.Buf, seenFiles *map[string]bool, seenLinks *
             }
         }
         return true;
+    }
+    if (pathEnv, ok := util.Getenv("PATH"); ok && pathEnv != "") {
+        for (_, dir := range strings.Split(pathEnv, sep)) {
+            if (dir == "") dir = ".";
+            cand := util.JoinPath(dir, "pkg-config");
+            if (sameFile(cand, pcBin)) break;
+            if (!appendAbsentFile(buf, cand, seenAbsent)) return false;
+            if (util.Windows()) {
+                candExe := cand + ".exe";
+                if (sameFile(candExe, pcBin)) break;
+                if (!appendAbsentFile(buf, candExe, seenAbsent)) return false;
+            }
+        }
     }
     if (!appendWatchedFile(buf, "X", pcBin, seenFiles, seenLinks, buildStart, now)) return false;
 
@@ -226,24 +242,26 @@ func watchPkgConfigLibffi(buf *util.Buf, seenFiles *map[string]bool, seenLinks *
         }
     }
 
-    st, out := util.RunCapture([]string{pcBin, "--variable=pcfiledir", "libffi"}.array());
-    if (!st.Failed && st.Code == 0) {
-        pcDir := strings.TrimSpace(out);
-        if (pcDir == "") return false;
-        pcFile := util.JoinPath(pcDir, "libffi.pc");
-        if (!util.IsRegular(pcFile)) return false;
-        if (!appendWatchedFile(buf, "X", pcFile, seenFiles, seenLinks, buildStart, now)) return false;
+    for (_, pkg := range []string{"libffi", "libcurl", "openssl"}) {
+        pcName := pkg + ".pc";
+        st, out := util.RunCapture([]string{pcBin, "--variable=pcfiledir", pkg}.array());
+        if (!st.Failed && st.Code == 0) {
+            pcDir := strings.TrimSpace(out);
+            if (pcDir == "") return false;
+            pcFile := util.JoinPath(pcDir, pcName);
+            if (!util.IsRegular(pcFile)) return false;
+            if (!appendWatchedFile(buf, "X", pcFile, seenFiles, seenLinks, buildStart, now)) return false;
+            for (_, d := range searchDirs) {
+                cand := util.JoinPath(d, pcName);
+                if (sameFile(cand, pcFile)) break;
+                if (!appendAbsentFile(buf, cand, seenAbsent)) return false;
+            }
+            continue;
+        }
         for (_, d := range searchDirs) {
-            cand := util.JoinPath(d, "libffi.pc");
-            if (sameFile(cand, pcFile)) break;
+            cand := util.JoinPath(d, pcName);
             if (!appendAbsentFile(buf, cand, seenAbsent)) return false;
         }
-        return true;
-    }
-
-    for (_, d := range searchDirs) {
-        cand := util.JoinPath(d, "libffi.pc");
-        if (!appendAbsentFile(buf, cand, seenAbsent)) return false;
     }
     return true;
 }
@@ -299,10 +317,10 @@ func storeSourceStatManifest(mkey string, b *loader.Build, skey string, buildSta
         }
     }
 
-    // Watch libffi.pc (and higher-precedence/absent search paths) so edits or
-    // shadowing libffi pkg-config metadata invalidate the stat manifest without
-    // spawning pkg-config on lookup.
-    if (!watchPkgConfigLibffi(&buf, &seenFiles, &seenLinks, &seenAbsent, buildStart, now)) return;
+    // Watch libffi/libcurl/openssl .pc files (and higher-precedence/absent search
+    // paths) so edits or shadowing pkg-config metadata invalidate the stat manifest
+    // without spawning pkg-config on lookup.
+    if (!watchPkgConfigDeps(&buf, &seenFiles, &seenLinks, &seenAbsent, buildStart, now)) return;
 
     // If OCEAN_SRC is unset and <exe>/../src was absent (falling back to the
     // installed stdlib), watch <exe>/../src so creating it invalidates the cache.
