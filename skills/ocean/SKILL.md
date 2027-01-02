@@ -2223,7 +2223,7 @@ OpenSSL 3.0+ directly at link time via `pkg-config --static --libs openssl`.
   (`Follow`/`NoFollow`), `MaxRedirects` (default 10), `CheckRedirect`, `Jar`
   (`CookieJar` / `NewCookieJar()`), and `ProxyURL` (ambient env proxies are
   disabled unless set). Bodies are owned strings; non-2xx statuses are normal
-  responses. `Header` (`Set`/`Add`/`Get`/`Lookup`/`Values`/`Del`) is
+  responses. `Header` (`Set`/`Add`/`Get`/`Lookup`/`Values`/`Keys`/`Del`) is
   case-insensitive.
 - **Request/Response & helpers:** `Request` has `Method`, `URL`, `Header`,
   `Body`, `Cancel`, `Deadline`, `ResponseLimit`, `Proto`, `Host`, `RemoteAddr`,
@@ -2232,11 +2232,22 @@ OpenSSL 3.0+ directly at link time via `pkg-config --static --libs openssl`.
   `BasicAuth`. `Response` has `Status`, `StatusCode`, `Header`, `Trailer`,
   `Body`, `TLS`, `Cookies()`, `Cookie(name)`, plus chainable builders (`NewResponse`,
   `Ok`, `Text`, `Html`, `Json`, `Bytes`, `StaticBytes`, `Status`, `NoContent`, `RedirectResponse`,
-  `ErrorResponse`, `NotFoundResponse`, `StreamResponse`, `SSEResponse`,
-  `WithStatus`, `WithHeader`, `AddHeader`, `WithCookie`, `WithBody`, `WithStream`).
+  `ErrorResponse`, `NotFoundResponse`, `StreamResponse`, `SSEResponse`, `UpgradeResponse`,
+  `WithStatus`, `WithHeader`, `AddHeader`, `WithCookie`, `WithBody`, `WithStream`, `WithUpgrade`).
+  `StatusUpgradeRequired` (426) is also exported.
   URL/encoding/cookie helpers: `PercentEncode`/`PercentDecode`, `QueryParse`/`QueryEncode`,
   `Base64Encode`/`Base64Decode`, `Cookie`, `SameSite`, `ParseSetCookie`,
   `ParseCookies`, `SetCookie`, `CookieJar`/`MemoryCookieJar`.
+- **Upgraded connections & standalone TLS:** `UpgradeResponse(onUpgrade)` and
+  `res.WithUpgrade(onUpgrade)` hijack an HTTP/1.1 connection with `101 Switching Protocols`
+  and invoke `onUpgrade(*UpgradedConn) Future<void>`. `UpgradedConn` provides async
+  `Read`, `ReadWithTimeout`, `Write`, `WriteWithTimeout`, `WriteString`, `Close`,
+  `Shutdown`, `Free`, `RemoteAddr`, `TLS`, and `RawTcpStream` (for plain-TCP fast paths).
+  `TLSClientHandshake(stream, serverName, cfg, alpn, timeoutNs)` and
+  `TLSServerHandshake(stream, cfg, alpn, timeoutNs)` perform standalone async TLS 1.2/1.3
+  handshakes with ALPN negotiation on any `net.TcpStream` and return `*UpgradedConn`.
+  `net.Listen` and `net.Dial` support IPv4, IPv6 literals (including `%zone` selectors),
+  and asynchronous DNS resolution (`getaddrinfo` via `asyncio.SpawnBlocking`).
 - **Cancellation:** `Cancellation` zero value works (`Cancel()`, `Canceled()`,
   permanent/idempotent, distinct from `threads.Kill`). Attach via
   `NewRequestWithCancel`, `request.WithCancel`, or `Request.Cancel`; keep native
@@ -2284,6 +2295,57 @@ For Wasm, `@target(wasm)` excludes native libcurl/OpenSSL/sync imports. Supply
 without one, requests return `"http: WebAssembly requires a host-supplied RoundTripper"`.
 The Wasm host must supply Ocean's runtime plus `env.ocean_time_monotonic_ns() -> i64`
 and `env.ocean_time_now_ns() -> i64` (Unix nanoseconds as JS BigInt).
+
+### net/ws
+
+Coroutine-native async WebSocket client and server (`net/ws`) implementing RFC 6455
+core framing, RFC 7692 `permessage-deflate` compression (pure-Ocean RFC 1951 deflate/inflate),
+and RFC 8441 HTTP/2 Extended CONNECT WebSockets over `ws://`, `wss://`, h2c, and TLS ALPN `"h2"`.
+
+- **Messages & `Conn`:** Tagged `enum Message { Text(string), Binary([]i8), Ping([]i8), Pong([]i8), Close(int, string) }`.
+  `*ws.Conn` provides async `ReadMessage() Future<Result<Message>>`, `WriteMessage(Message)`,
+  `WriteText(string)`, `WriteBinary([]i8)`, `Ping([]i8)`, `Pong([]i8)`, `Close(code, reason)`,
+  plus `CloseNow()`, `Free()`, `IsClosed()`, `Subprotocol()`, `RemoteAddr()`, `TLS()`, and
+  `CompressionEnabled()`. Writes are serialized internally; Ping frames are auto-answered with
+  Pong unless `DisableAutoPong` is set. Always call `Close(...)` and `Free()` on owned connections
+  returned by `Dial`/`DialWith`/`Accept` (connections borrowed by `Upgrade`/`AcceptHTTP2` callbacks
+  are closed and freed automatically when the callback returns).
+- **Server (`Upgrade`, `Accept`, HTTP/2):** `ws.Upgrade(req, opts, onConn)` validates an HTTP/1.1
+  upgrade request and returns an `http.Response` (101 Switching Protocols on success, or 4xx on
+  failure) that integrates directly with `http.Router` and `http.Server`. By default, `Upgrade`
+  enforces same-origin checks when `Origin` is present (absent `Origin` is allowed for non-browser
+  clients); customize via `UpgradeOptions.AllowedOrigins` (supporting `"*"`) or `CheckOrigin`.
+  `ws.Accept(stream, opts)` upgrades a raw `net.TcpStream`. For RFC 8441 HTTP/2 WebSockets, use
+  `ws.AcceptHTTP2`, `ws.AcceptHTTP2TLS`, `ws.ListenAndServeHTTP2`, or `ws.ListenAndServeHTTP2TLS`.
+- **Client (`Dial`, `DialWith`):** `ws.Dial(url)` connects with defaults (`ws://` or `wss://`);
+  `ws.DialWith(url, DialOptions)` configures `Header`, `Subprotocols`, `TLSConfig`,
+  `HandshakeTimeout`, `MaxMessageBytes`, `MaxFrameBytes`, `EnableCompression`, context-takeover /
+  window-bits options, `DisableAutoPong`, and `HTTP2: true` (RFC 8441). Returns `Result<DialResult>`
+  with `{Conn *Conn, Response http.Response}`.
+- **WebAssembly:** `@target(wasm)` compiles cleanly and returns
+  `"ws: WebAssembly requires a host-supplied WebSocket runtime"` from runtime entry points.
+
+```ocean
+import "net/http";
+import "net/ws";
+
+async func echoWS(c *ws.Conn) {
+    for (;;) {
+        r := c.ReadMessage().await();
+        if (r.hasError()) break;
+        match (r.unwrap()) {
+            ws.Message.Text(s) => { _ = c.WriteText(s).await(); }
+            ws.Message.Binary(b) => { _ = c.WriteBinary(b).await(); }
+            ws.Message.Close(_, _) => { break; }
+            _ => {}
+        }
+    }
+}
+
+async func wsHandler(req *http.Request) http.Response {
+    return ws.Upgrade(req, ws.UpgradeOptions{EnableCompression: true}, echoWS);
+}
+```
 
 ### os/exec and os/pty
 
@@ -2356,7 +2418,7 @@ stdout := server.StdoutPipe().unwrap();
 proc := server.Start().unwrap();
 ```
 
-Run `ocean test encoding/json net/http os/exec os/pty io` or `ocean test ./...` from the
+Run `ocean test encoding/json net/http net/ws os/exec os/pty io` or `ocean test ./...` from the
 standard-library root. HTTP integration tests need local loopback socket access;
 no external network is used. Process tests use local Unix tools.
 
