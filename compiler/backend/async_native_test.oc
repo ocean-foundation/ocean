@@ -2654,3 +2654,281 @@ async func asyncBudgetLoop(n int, limit int) int {
     syncSum := asyncBudgetLoop(10, 3).await();
     if (syncSum != 10) t.Error("expected sync await sum 10, got ", syncSum);
 }
+
+// ---- Async frame elision (methods, generics, union slots) & Future/closure devirtualization ----
+
+struct ElideNetConn {
+    prefix string;
+    reads int;
+    failAt int;
+}
+
+async func elideNetReadChunkAsync(n *ElideNetConn, tag string) string {
+    n.reads++;
+    v := AsyncTestYieldInt{yields: 1, val: n.reads}.await();
+    if (n.failAt > 0 && v == n.failAt) {
+        panic "elide net read boom";
+    }
+    return n.prefix + ":" + tag;
+}
+
+func (n *ElideNetConn) readChunk(tag string) Future<string> {
+    return elideNetReadChunkAsync(n, tag);
+}
+
+struct ElideHttpConn {
+    net *ElideNetConn;
+}
+
+async func elideHttpReadFrameAsync(h *ElideHttpConn, a string, b string) string {
+    p1 := h.net.readChunk(a).await();
+    p2 := h.net.readChunk(b).await();
+    return p1 + "|" + p2;
+}
+
+func (h *ElideHttpConn) readFrame(a string, b string) Future<string> {
+    return elideHttpReadFrameAsync(h, a, b);
+}
+
+struct ElideWsConn {
+    http *ElideHttpConn;
+}
+
+async func elideWsReadMessageAsync(w *ElideWsConn, a string, b string) string {
+    return "[" + w.http.readFrame(a, b).await() + "]";
+}
+
+func (w *ElideWsConn) readMessage(a string, b string) Future<string> {
+    return elideWsReadMessageAsync(w, a, b);
+}
+
+struct ElideGenLeaf<T> {
+    yields int;
+    val T;
+}
+
+func (l *ElideGenLeaf<T>) poll(cx *Context) Poll<T> {
+    if (l.yields > 0) {
+        l.yields--;
+        cx.Waker().wake();
+        return Poll<T>.pending;
+    }
+    return Poll<T>.ready(l.val);
+}
+
+func elideGenericWrap<T>(v T) Future<T> {
+    return ElideGenLeaf<T>{yields: 1, val: v};
+}
+
+interface ElideChunkReader {
+    func readChunk(tag string) Future<string>;
+}
+
+func elideReadParam<R ElideChunkReader>(r R, tag string) Future<string> {
+    return r.readChunk(tag);
+}
+
+async func elideRecSum(step int, n int) int {
+    if (n <= 0) return 0;
+    v := AsyncTestYieldInt{yields: 1, val: step}.await();
+    return v + elideRecSum(step, n - 1).await();
+}
+
+struct ElideOwnedLeaf {
+    yields int;
+    label string;
+}
+
+func (l *ElideOwnedLeaf) poll(cx *Context) Poll<string> {
+    if (l.yields > 0) {
+        l.yields--;
+        cx.Waker().wake();
+        return Poll<string>.pending;
+    }
+    return Poll<string>.ready(l.label);
+}
+
+func elideBoxedLeaf(s string) Future<string> {
+    f: Future<string> = ElideOwnedLeaf{yields: 1, label: s};
+    return f;
+}
+
+async func elideMixedUnionSlots(n *ElideNetConn) string {
+    // Alternates embedded async func (kind 0), owned concrete leaf (kind 1),
+    // forwarding method Future<string> (kind 2 devirt), boxed leaf (kind 2),
+    // and another embedded async func (kind 0) in the same shared union await slot.
+    a := elideNetReadChunkAsync(n, "m1").await();
+    b := ElideOwnedLeaf{yields: 1, label: "leaf-" + a}.await();
+    c := n.readChunk("m2").await();
+    d := elideBoxedLeaf("box-" + b + "+" + c).await();
+    e := elideGenericWrap<string>(d).await();
+    return e;
+}
+
+@test func TestAsyncMethodGenericAndUnionElision(t *testing.T) {
+    net := ElideNetConn{prefix: "net", reads: 0, failAt: 0};
+    http := ElideHttpConn{net: &net};
+    ws := ElideWsConn{http: &http};
+
+    msg := ws.readMessage("hdr", "body").await();
+    if (msg != "[net:hdr|net:body]") t.Error("unexpected ws chain msg: ", msg);
+    if (net.reads != 2) t.Error("expected 2 net reads, got ", net.reads);
+
+    // Generic async func and param-method forwarding Future<string> call.
+    g1 := elideGenericWrap<string>("hello").await();
+    if (g1 != "hello") t.Error("unexpected elideGenericWrap result: ", g1);
+    pr := elideReadParam<*ElideNetConn>(&net, "pm").await();
+    if (pr != "net:pm") t.Error("unexpected elideReadParam result: ", pr);
+
+    // Recursive async func (spilled via Future<T> with devirtualized poll).
+    if (elideRecSum(3, 4).await() != 12) t.Error("unexpected elideRecSum result");
+
+    // Mixed union await slots (kind 0 -> kind 1 -> kind 2 -> kind 0) with owned strings.
+    mix := elideMixedUnionSlots(&net).await();
+    if (mix != "box-leaf-net:m1+net:m2") t.Error("unexpected mixed union result: ", mix);
+}
+
+@test func TestAsyncEmbeddedMethodCancellationAndPanicRecovery(t *testing.T) {
+    // 1. Drop a nested embedded async method chain mid-flight (cancellation).
+    net := ElideNetConn{prefix: "cancel", reads: 0, failAt: 0};
+    http := ElideHttpConn{net: &net};
+    ws := ElideWsConn{http: &http};
+    cx := zero(Context);
+    {
+        f := ws.readMessage("a", "b");
+        p1 := f.poll(&cx);
+        if (!p1.isPending()) t.Error("expected pending on first poll of ws chain");
+        // f is dropped here while suspended inside NetConn.readChunk -> HttpConn.readFrame -> WsConn.readMessage
+    }
+    if (net.reads != 1) t.Error("expected 1 read before cancellation, got ", net.reads);
+
+    // 2. Panic inside deeply embedded async method, recovered by caller, then dropped cleanly.
+    net2 := ElideNetConn{prefix: "boom", reads: 0, failAt: 2};
+    http2 := ElideHttpConn{net: &net2};
+    ws2 := ElideWsConn{http: &http2};
+    panicked := false;
+    func() {
+        defer func() {
+            if (recover() != null) panicked = true;
+        }();
+        _ = ws2.readMessage("ok", "fail").await();
+    }();
+    if (!panicked) t.Error("expected panic from embedded net2.readChunk");
+    if (net2.reads != 2) t.Error("expected 2 reads before panic, got ", net2.reads);
+
+    // 3. Re-polling a completed devirtualized local Future<T> still panics at runtime.
+    repollPanicked := false;
+    func() {
+        defer func() {
+            if (recover() != null) repollPanicked = true;
+        }();
+        f1 := ws.readMessage("x", "y");
+        for (i := 0; i < 10; i++) {
+            if (f1.poll(&cx).isReady()) break;
+        }
+        _ = f1.poll(&cx);
+    }();
+    if (!repollPanicked) t.Error("expected panic when re-polling completed devirtualized Future<T>");
+}
+
+func elideAddHelper(x int) int { return x + 7; }
+
+@test func TestClosureAndFutureDevirtSemantics(t *testing.T) {
+    // Immediate non-capturing closure
+    r1 := (func(a int) int { return a * 4; })(5);
+    if (r1 != 20) t.Error("immediate non-capturing closure failed: ", r1);
+
+    // Immediate capturing closure mutating local
+    acc := 10;
+    r2 := (func(d int) int { acc += d; return acc; })(6);
+    if (r2 != 16 || acc != 16) t.Error("immediate capturing closure failed: ", r2, " ", acc);
+
+    // Local non-capturing closures still preserve distinct identity (§6.13)
+    c1 := func(x int) int { return x + 1; };
+    c2 := func(x int) int { return x + 1; };
+    if (c1 == c2) t.Error("distinct non-capturing closures must not compare equal");
+    if (c1(9) != 10 || c2(9) != 10) t.Error("local non-capturing closure call failed");
+
+    // Local capturing closure & transitive alias
+    base := 100;
+    inc := func(d int) int { base += d; return base; };
+    incAlias := inc;
+    if (inc(5) != 105 || incAlias(7) != 112 || base != 112) {
+        t.Error("local capturing closure or alias failed: ", base);
+    }
+
+    // Local function value
+    fv := elideAddHelper;
+    if (fv(3) != 10) t.Error("local func value devirt failed");
+
+    // Reassigned (dynamic) closure
+    dyn := func(x int) int { return x + 1; };
+    if (dyn(4) != 5) t.Error("dynamic closure before reassign failed");
+    dyn = elideAddHelper;
+    if (dyn(4) != 11) t.Error("dynamic closure after reassign failed");
+
+    // Devirtualized local Future<T> (both async func and boxed concrete leaf)
+    cx := zero(Context);
+    fl: Future<string> = ElideOwnedLeaf{yields: 1, label: "devirt-leaf"};
+    if (!fl.poll(&cx).isPending()) t.Error("expected pending on first leaf poll");
+    gotLeaf := "";
+    match (fl.poll(&cx)) {
+        Poll<string>.ready(s) => { gotLeaf = s; }
+        Poll<string>.pending => { t.Error("expected ready on second leaf poll"); }
+    }
+    if (gotLeaf != "devirt-leaf") t.Error("unexpected devirt leaf result: ", gotLeaf);
+
+    // Regression: single-return Future factory containing `try ... else { return ...; }`
+    // must NOT devirtualize to the try-expression's Leaf adapter when the else branch runs.
+    vNone := elideChooseTryFuture(Optional<ElideOwnedLeaf>.none).await();
+    if (vNone != "try-else-other") t.Error("expected try-else-other, got ", vNone);
+    vSome := elideChooseTryFuture(Optional<ElideOwnedLeaf>.value(ElideOwnedLeaf{yields: 1, label: "try-some"})).await();
+    if (vSome != "try-some") t.Error("expected try-some, got ", vSome);
+
+    // Regression: concrete future factory whose return expression converts implicitly (`null` -> `ElideAnyLeaf`)
+    // must box using the declared concrete return type `ElideAnyLeaf`, not `Null`.
+    fa: Future<int> = makeElideAnyLeaf();
+    gotAny := 0;
+    match (fa.poll(&cx)) {
+        Poll<int>.ready(n) => { gotAny = n; }
+        Poll<int>.pending => { t.Error("expected ready from ElideAnyLeaf"); }
+    }
+    if (gotAny != 7) t.Error("expected 7 from ElideAnyLeaf, got ", gotAny);
+
+    // Regression: single-return Future factory with named result + bare `try` early return
+    // must NOT devirtualize to the outer call's poll function when `try` exits early.
+    tNone := elideNamedTryFuture(Optional<int>.none).await();
+    if (tNone != 99) t.Error("expected 99 from bare-try early return, got ", tNone);
+    tSome := elideNamedTryFuture(Optional<int>.value(42)).await();
+    if (tSome != 42) t.Error("expected 42 from bare-try value path, got ", tSome);
+}
+
+async func elideTryFirstAsync(x int) int {
+    return AsyncTestYieldInt{yields: 1, val: x}.await();
+}
+
+async func elideTrySecondAsync() int {
+    return AsyncTestYieldInt{yields: 1, val: 99}.await();
+}
+
+func elideNamedTryFuture(o Optional<int>) (f Future<int>) {
+    return elideTryFirstAsync((f = elideTrySecondAsync(), try o));
+}
+
+async func elideTryOtherAsync(s string) string {
+    _ = AsyncTestYieldInt{yields: 1, val: 1}.await();
+    return s;
+}
+
+func elideChooseTryFuture(o Optional<ElideOwnedLeaf>) Future<string> {
+    return match (o) {
+        Optional<ElideOwnedLeaf>.value(v) => v,
+        Optional<ElideOwnedLeaf>.none => elideTryOtherAsync("try-else-other"),
+    };
+}
+
+type ElideAnyLeaf any;
+func (l *ElideAnyLeaf) poll(cx *Context) Poll<int> {
+    return Poll<int>.ready(7);
+}
+func makeElideAnyLeaf() ElideAnyLeaf { return null; }

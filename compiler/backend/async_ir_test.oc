@@ -119,4 +119,198 @@ func extractFnIR(ir string, needle string) string {
     if (parentPoll == "" || !strings.Contains(parentPoll, "largeFut\"(ptr ") || strings.Contains(parentPoll, "largeFut.init\"(")) {
         t.Error("parentLargeChild should spill >1024B child via type-erased Future slot:\n", parentPoll);
     }
+    if (!strings.Contains(parentPoll, "call i1 @\"ocean.__pkg")) {
+        t.Error("parentLargeChild should still devirtualize poll call to largeFut.poll:\n", parentPoll);
+    }
+}
+
+@test func testAsyncUnionAwaitSlotsIR(t *testing.T) {
+    // 6 sequential awaits of a ~32B child would exceed the 104B SBO limit if laid out
+    // sequentially (~192B+), forcing @oc_alloc. Sharing one union slot keeps the parent
+    // frame <= 104B so it stays inline SBO with zero heap allocation.
+    src :=
+        "package lib;\n" +
+        "struct Leaf { done bool; v int; }\n" +
+        "func (l *Leaf) poll(cx *Context) Poll<int> {\n" +
+        "    if (!l.done) { l.done = true; return Poll<int>.pending; }\n" +
+        "    return Poll<int>.ready(l.v);\n" +
+        "}\n" +
+        "async func step(x int) int {\n" +
+        "    return Leaf{v: x}.await() + 1;\n" +
+        "}\n" +
+        "async func sixSteps(x int) int {\n" +
+        "    a := step(x).await();\n" +
+        "    a = step(a).await();\n" +
+        "    a = step(a).await();\n" +
+        "    a = step(a).await();\n" +
+        "    a = step(a).await();\n" +
+        "    a = step(a).await();\n" +
+        "    return a;\n" +
+        "}\n" +
+        "func runSix(x int) int {\n" +
+        "    return sixSteps(x).await();\n" +
+        "}\n";
+
+    x64 := targetIR(t, "linux", "x86_64", src);
+    sixBody := extractFnIR(x64, "sixSteps\"(ptr %env, ptr %sret");
+    if (sixBody == "" || !strings.Contains(sixBody, "@oc_future_inline_tag()") || strings.Contains(sixBody, "@oc_alloc(")) {
+        t.Error("sixSteps should fit in inline SBO via union await slot sharing without @oc_alloc:\n", sixBody);
+    }
+
+    // Also verify aarch64 and wasm32-js lower cleanly.
+    _ = targetIR(t, "linux", "aarch64", src);
+    _ = targetIR(t, "js", "wasm", src);
+}
+
+@test func testAsyncMethodAndGenericElisionIR(t *testing.T) {
+    src :=
+        "package lib;\n" +
+        "struct Leaf { done bool; v int; }\n" +
+        "func (l *Leaf) poll(cx *Context) Poll<int> {\n" +
+        "    if (!l.done) { l.done = true; return Poll<int>.pending; }\n" +
+        "    return Poll<int>.ready(l.v);\n" +
+        "}\n" +
+        "struct NetConn { base int; }\n" +
+        "func (n *NetConn) readChunk(k int) Future<int> {\n" +
+        "    return Leaf{v: n.base + k};\n" +
+        "}\n" +
+        "struct HttpConn { net *NetConn; }\n" +
+        "async func httpReadFrameAsync(h *HttpConn, k int) int {\n" +
+        "    a := h.net.readChunk(k).await();\n" +
+        "    b := h.net.readChunk(k + 1).await();\n" +
+        "    return a + b;\n" +
+        "}\n" +
+        "func (h *HttpConn) readFrame(k int) Future<int> {\n" +
+        "    return httpReadFrameAsync(h, k);\n" +
+        "}\n" +
+        "struct WsConn { http *HttpConn; }\n" +
+        "async func wsReadMsgAsync(w *WsConn, k int) int {\n" +
+        "    return w.http.readFrame(k).await() + 10;\n" +
+        "}\n" +
+        "struct GenLeaf<T> { done bool; v T; }\n" +
+        "func (l *GenLeaf<T>) poll(cx *Context) Poll<T> {\n" +
+        "    if (!l.done) { l.done = true; return Poll<T>.pending; }\n" +
+        "    return Poll<T>.ready(l.v);\n" +
+        "}\n" +
+        "func wrapGen<T>(v T) Future<T> {\n" +
+        "    return GenLeaf<T>{v: v};\n" +
+        "}\n" +
+        "async func recSum(n int) int {\n" +
+        "    if (n <= 0) return 0;\n" +
+        "    return 1 + recSum(n - 1).await();\n" +
+        "}\n" +
+        "async func caller(w *WsConn) int {\n" +
+        "    x := wsReadMsgAsync(w, 1).await();\n" +
+        "    y := wrapGen<int>(x).await();\n" +
+        "    r := recSum(2).await();\n" +
+        "    return y + r;\n" +
+        "}\n" +
+        "func runChain() int {\n" +
+        "    n := NetConn{base: 5};\n" +
+        "    h := HttpConn{net: &n};\n" +
+        "    w := WsConn{http: &h};\n" +
+        "    return caller(&w).await();\n" +
+        "}\n";
+
+    x64 := targetIR(t, "linux", "x86_64", src);
+
+    // wsReadMsgAsync awaits w.http.readFrame(k) (single-return forwarding method -> httpReadFrameAsync):
+    // must devirtualize poll directly to httpReadFrameAsync.poll (no indirect call i1 %).
+    wsPoll := extractFnIR(x64, "wsReadMsgAsync.poll\"(ptr %frame");
+    if (wsPoll == "" || !strings.Contains(wsPoll, "httpReadFrameAsync.poll\"(") || strings.Contains(wsPoll, "call i1 %")) {
+        t.Error("wsReadMsgAsync should devirtualize w.http.readFrame().await() to httpReadFrameAsync.poll:\n", wsPoll);
+    }
+
+    // httpReadFrameAsync awaits h.net.readChunk(k) (single-return leaf-boxing method -> Leaf):
+    // must devirtualize poll directly to future.adapter.*.poll (no indirect call i1 %).
+    httpPoll := extractFnIR(x64, "httpReadFrameAsync.poll\"(ptr %frame");
+    if (httpPoll == "" || !strings.Contains(httpPoll, "future.adapter.") || strings.Contains(httpPoll, "call i1 %")) {
+        t.Error("httpReadFrameAsync should devirtualize h.net.readChunk().await() to leaf adapter poll:\n", httpPoll);
+    }
+
+    // caller directly awaits wsReadMsgAsync (embedded via .init + .poll), generic wrapGen<int> (devirt),
+    // and recursive recSum (spilled + devirt): ZERO indirect poll calls!
+    callerPoll := extractFnIR(x64, "caller.poll\"(ptr %frame");
+    if (callerPoll == "" || !strings.Contains(callerPoll, "wsReadMsgAsync.init\"(") || !strings.Contains(callerPoll, "wsReadMsgAsync.poll\"(") || strings.Contains(callerPoll, "call i1 %")) {
+        t.Error("caller should embed wsReadMsgAsync and devirtualize wrapGen<int> & recSum without indirect polls:\n", callerPoll);
+    }
+
+    // recSum spills recursive self-call via Future<T> while devirtualizing poll to recSum.poll.
+    recPoll := extractFnIR(x64, "recSum.poll\"(ptr %frame");
+    if (recPoll == "" || strings.Contains(recPoll, "recSum.init\"(") || !strings.Contains(recPoll, "recSum.poll\"(") || strings.Contains(recPoll, "call i1 %")) {
+        t.Error("recSum should spill recursive call via Future<T> while devirtualizing poll:\n", recPoll);
+    }
+
+    // Verify Wasm32 IR generation succeeds cleanly.
+    wm := targetIR(t, "js", "wasm", src);
+    if (!strings.Contains(wm, "wsReadMsgAsync.poll\"(ptr %frame")) {
+        t.Error("wasm-js missing wsReadMsgAsync.poll");
+    }
+}
+
+@test func testFutureAndClosureDevirtIR(t *testing.T) {
+    src :=
+        "package lib;\n" +
+        "struct Leaf { done bool; v int; }\n" +
+        "func (l *Leaf) poll(cx *Context) Poll<int> {\n" +
+        "    if (!l.done) { l.done = true; return Poll<int>.pending; }\n" +
+        "    return Poll<int>.ready(l.v);\n" +
+        "}\n" +
+        "async func smallA(x int) int { return Leaf{v: x}.await() + 1; }\n" +
+        "async func smallB(x int) int { return Leaf{v: x}.await() + 2; }\n" +
+        "func addTen(x int) int { return x + 10; }\n" +
+        "func pollStaticFuture(x int) int {\n" +
+        "    f := smallA(x);\n" +
+        "    cx: Context;\n" +
+        "    p := f.poll(&cx);\n" +
+        "    return p.isReady() ? 1 : 0;\n" +
+        "}\n" +
+        "func pollDynamicFuture(cond bool, x int) int {\n" +
+        "    f := smallA(x);\n" +
+        "    if (cond) f = smallB(x);\n" +
+        "    cx: Context;\n" +
+        "    p := f.poll(&cx);\n" +
+        "    return p.isReady() ? 1 : 0;\n" +
+        "}\n" +
+        "func callImmediateNoCap(x int) int {\n" +
+        "    return (func(a int) int { return a * 3; })(x);\n" +
+        "}\n" +
+        "func callLocalClosures(x int) int {\n" +
+        "    k := 5;\n" +
+        "    f1 := func(a int) int { return a + k; };\n" +
+        "    f2 := addTen;\n" +
+        "    return f1(x) + f2(x);\n" +
+        "}\n" +
+        "func callDynamicClosure(cond bool, x int) int {\n" +
+        "    fn := func(a int) int { return a + 1; };\n" +
+        "    if (cond) fn = addTen;\n" +
+        "    return fn(x);\n" +
+        "}\n";
+
+    x64 := targetIR(t, "linux", "x86_64", src);
+
+    statFut := extractFnIR(x64, "pollStaticFuture\"(ptr %env");
+    if (statFut == "" || !strings.Contains(statFut, "smallA.poll\"(") || strings.Contains(statFut, "call i1 %")) {
+        t.Error("pollStaticFuture should devirtualize f.poll(&cx) to direct call:\n", statFut);
+    }
+
+    dynFut := extractFnIR(x64, "pollDynamicFuture\"(ptr %env");
+    if (dynFut == "" || !strings.Contains(dynFut, "call i1 %")) {
+        t.Error("pollDynamicFuture must keep indirect poll dispatch for reassigned Future:\n", dynFut);
+    }
+
+    immNoCap := extractFnIR(x64, "callImmediateNoCap\"(ptr %env");
+    if (immNoCap == "" || strings.Contains(immNoCap, "@oc_env_new") || strings.Contains(immNoCap, "@oc_uninit_func") || !strings.Contains(immNoCap, "call i64 @\"lit.")) {
+        t.Error("callImmediateNoCap should elide @oc_env_new and null check and emit direct call:\n", immNoCap);
+    }
+
+    locClos := extractFnIR(x64, "callLocalClosures\"(ptr %env");
+    if (locClos == "" || strings.Contains(locClos, "@oc_uninit_func") || !strings.Contains(locClos, "call i64 @\"lit.") || !strings.Contains(locClos, "addTen\"(ptr null")) {
+        t.Error("callLocalClosures should devirtualize local closure and func-value calls:\n", locClos);
+    }
+
+    dynClos := extractFnIR(x64, "callDynamicClosure\"(ptr %env");
+    if (dynClos == "" || !strings.Contains(dynClos, "call i64 %")) {
+        t.Error("callDynamicClosure must keep indirect call for reassigned closure:\n", dynClos);
+    }
 }
