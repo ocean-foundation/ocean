@@ -1,0 +1,211 @@
+package driver;
+
+import "github.com/ocean-foundation/ocean/compiler/util";
+import "os";
+import "testing";
+import "time";
+
+func waitStatTick(path string) {
+    info := os.Stat(path);
+    coarse := util.Windows() || (!info.hasError() && info.unwrap().ModTime % 1000000000 == 0);
+    time.Sleep(coarse ? 2100000000 : 30000000);
+}
+
+@test
+func TestStatSourceCacheHitAndInvalidation(t *testing.T) {
+    clangOverride, _ := util.Getenv("OCEAN_CLANG");
+    sysrootOverride, _ := util.Getenv("OCEAN_SYSROOT");
+    if (clangOverride != "" || sysrootOverride != "") return;
+
+    dir, ok := util.MakeTempDir("ocean-stat-cache-");
+    if (!ok) { t.Error("temp dir failed"); return; }
+    defer util.RemoveAll(dir);
+    cacheDir, cok := util.MakeTempDir("ocean-stat-cache-store-");
+    if (!cok) { t.Error("cache temp dir failed"); return; }
+    defer util.RemoveAll(cacheDir);
+
+    if (!util.WriteFile(dir + "/ocean.mod", "module example.com/statcache\n\nocean 0.1\n")) {
+        t.Error("write ocean.mod failed");
+        return;
+    }
+    outFile := dir + "/out.txt";
+    mainSrc := func(tag string) string {
+        return "package main;\nimport \"os\";\nfunc main() { _ = os.WriteFile(\"" + outFile + "\", \"" + tag + "\"); }\n";
+    };
+    if (!util.WriteFile(dir + "/main.oc", mainSrc("v1"))) {
+        t.Error("write main.oc failed");
+        return;
+    }
+    waitStatTick(dir + "/main.oc");
+
+    prevCache, hadCache := util.Getenv("OCEAN_BUILD_CACHE");
+    util.Setenv("OCEAN_BUILD_CACHE", cacheDir);
+    defer func() {
+        if (hadCache) util.Setenv("OCEAN_BUILD_CACHE", prevCache); else util.Unsetenv("OCEAN_BUILD_CACHE");
+    }();
+
+    exe := dir + "/app" + os.ExeSuffix();
+
+    // 1. Cold build: stat manifest misses, builds binary, stores manifest.
+    hits0 := statCacheHits;
+    if (Main([]string{"ocean", "build", "-o", exe, dir}.array()) != 0) {
+        t.Error("cold build failed");
+        return;
+    }
+    if (statCacheHits != hits0) {
+        t.Error("expected stat cache miss on cold build");
+        return;
+    }
+    if (st, _ := util.RunCapture([]string{exe}.array()); st.Failed || st.Code != 0) {
+        t.Error("cold executable failed");
+        return;
+    }
+    if (got, rok := util.ReadFile(outFile); !rok || got != "v1") {
+        t.Error("cold output mismatch: ", got);
+        return;
+    }
+
+    // 2. Warm rebuild with no changes: must hit stat manifest fast path.
+    hits1 := statCacheHits;
+    if (Main([]string{"ocean", "build", "-o", exe, dir}.array()) != 0) {
+        t.Error("warm rebuild failed");
+        return;
+    }
+    if (statCacheHits != hits1 + 1) {
+        t.Error("expected stat cache hit on warm rebuild with no changes");
+        return;
+    }
+    if (st, _ := util.RunCapture([]string{exe}.array()); st.Failed || st.Code != 0) {
+        t.Error("warm executable failed");
+        return;
+    }
+    if (got, rok := util.ReadFile(outFile); !rok || got != "v1") {
+        t.Error("warm output mismatch: ", got);
+        return;
+    }
+
+    // 3. Same-size source edit ("v1" -> "v2"): must invalidate stat manifest.
+    waitStatTick(dir + "/main.oc");
+    if (!util.WriteFile(dir + "/main.oc", mainSrc("v2"))) {
+        t.Error("rewrite main.oc failed");
+        return;
+    }
+    waitStatTick(dir + "/main.oc");
+    hits2 := statCacheHits;
+    if (Main([]string{"ocean", "build", "-o", exe, dir}.array()) != 0) {
+        t.Error("edited rebuild failed");
+        return;
+    }
+    if (statCacheHits != hits2) {
+        t.Error("expected stat cache miss after editing main.oc");
+        return;
+    }
+    if (st, _ := util.RunCapture([]string{exe}.array()); st.Failed || st.Code != 0) {
+        t.Error("edited executable failed");
+        return;
+    }
+    if (got, rok := util.ReadFile(outFile); !rok || got != "v2") {
+        t.Error("edited output mismatch: ", got);
+        return;
+    }
+
+    // 4. Warm rebuild after edit: hits stat manifest again.
+    hits3 := statCacheHits;
+    if (Main([]string{"ocean", "build", "-o", exe, dir}.array()) != 0) {
+        t.Error("second warm rebuild failed");
+        return;
+    }
+    if (statCacheHits != hits3 + 1) {
+        t.Error("expected stat cache hit after rebuild");
+        return;
+    }
+
+    // 4b. Rewriting main.oc with identical content (mtime changes, content unchanged):
+    // must miss stat cache, fall through to content cache hit without recompiling,
+    // and refresh the stat manifest so the next rebuild hits stat cache again.
+    waitStatTick(dir + "/main.oc");
+    if (!util.WriteFile(dir + "/main.oc", mainSrc("v2"))) {
+        t.Error("touch-rewrite main.oc failed");
+        return;
+    }
+    waitStatTick(dir + "/main.oc");
+    statBeforeTouch := statCacheHits;
+    contentBeforeTouch := sourceContentCacheHits;
+    if (Main([]string{"ocean", "build", "-o", exe, dir}.array()) != 0) {
+        t.Error("rebuild after unchanged rewrite failed");
+        return;
+    }
+    if (statCacheHits != statBeforeTouch) {
+        t.Error("expected stat cache miss after mtime change");
+        return;
+    }
+    if (sourceContentCacheHits != contentBeforeTouch + 1) {
+        t.Error("expected content cache hit when content is unchanged after mtime change");
+        return;
+    }
+    statAfterTouch := statCacheHits;
+    if (Main([]string{"ocean", "build", "-o", exe, dir}.array()) != 0) {
+        t.Error("warm rebuild after refreshed manifest failed");
+        return;
+    }
+    if (statCacheHits != statAfterTouch + 1) {
+        t.Error("expected stat cache hit after manifest refresh");
+        return;
+    }
+
+    // 5. Adding a new .oc file to the package directory must invalidate stat manifest.
+    waitStatTick(dir + "/main.oc");
+    if (!util.WriteFile(dir + "/extra.oc", "package main;\nimport \"os\";\nfunc init() { _ = os.WriteFile(\"" + outFile + "\", \"extra\"); }\n")) {
+        t.Error("write extra.oc failed");
+        return;
+    }
+    waitStatTick(dir + "/extra.oc");
+    hits4 := statCacheHits;
+    if (Main([]string{"ocean", "build", "-o", exe, dir}.array()) != 0) {
+        t.Error("rebuild after adding extra.oc failed");
+        return;
+    }
+    if (statCacheHits != hits4) {
+        t.Error("expected stat cache miss after adding extra.oc");
+        return;
+    }
+
+    // 6. Removing extra.oc must invalidate stat manifest.
+    waitStatTick(dir + "/main.oc");
+    if (!util.Remove(dir + "/extra.oc")) {
+        t.Error("remove extra.oc failed");
+        return;
+    }
+    waitStatTick(dir + "/main.oc");
+    hits5 := statCacheHits;
+    if (Main([]string{"ocean", "build", "-o", exe, dir}.array()) != 0) {
+        t.Error("rebuild after removing extra.oc failed");
+        return;
+    }
+    if (statCacheHits != hits5) {
+        t.Error("expected stat cache miss after removing extra.oc");
+        return;
+    }
+
+    // 7. Output targeting an input file must still be rejected even with warm manifest.
+    if (Main([]string{"ocean", "build", "-o", dir + "/main.oc", dir}.array()) == 0) {
+        t.Error("expected build overwriting main.oc to fail");
+        return;
+    }
+
+    // 8. ocean build -c warm-cache hit.
+    obj := dir + "/app.o";
+    if (Main([]string{"ocean", "build", "-c", "-o", obj, dir}.array()) != 0) {
+        t.Error("cold -c build failed");
+        return;
+    }
+    hitsObj := statCacheHits;
+    if (Main([]string{"ocean", "build", "-c", "-o", obj, dir}.array()) != 0) {
+        t.Error("warm -c build failed");
+        return;
+    }
+    if (statCacheHits != hitsObj + 1) {
+        t.Error("expected stat cache hit on warm -c rebuild");
+        return;
+    }
+}
