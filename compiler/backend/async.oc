@@ -24,6 +24,9 @@ struct AsyncAwait {
     call *ast.Node;
     kind int; // 0 = embedded async child, 1 = embedded leaf future, 2 = boxed Future<T>
     calleeSym *ast.Symbol;
+    calleeInst *Inst;
+    calleeBase *ast.Type;
+    devirtPoll string;
     leafType *ast.Type;
     resType *ast.Type;
     slotOff int;
@@ -1527,20 +1530,172 @@ func hoistAsyncStmt(g *Gen, info *AsyncInfo, s *ast.Node) *ast.Node {
 
 // ---- 2. Cycle Detection, Await Numbering & Frame Layout ----
 
-func canInlineDirectAsync(g *Gen, s *ast.Symbol) bool {
-    if (nilS(s)) return false;
-    if (g.pkgMode && len(s.typeParams) == 0 && !nilPkgB(s.pkg) && s.pkg.id >= 0 && (nilPkgB(g.onlyPkg) || s.pkg != g.onlyPkg)) return false;
+func canInlineDirectAsyncInst(g *Gen, inst *Inst) bool {
+    if ((inst -> int) == 0 || nilS(inst.sym) || !inst.sym.isAsync) return false;
+    s := inst.sym;
+    if (g.pkgMode && len(s.typeParams) == 0 && len(s.recvParams) == 0 && !nilPkgB(s.pkg) && s.pkg.id >= 0 && (nilPkgB(g.onlyPkg) || s.pkg != g.onlyPkg)) return false;
     return true;
 }
 
-func directAsyncCallee(n *ast.Node) *ast.Symbol {
+func asyncPollSymForInst(g *Gen, inst *Inst) string {
+    pollName := "@\"" + stripQuotes(inst.name) + ".poll\"";
+    if (!canInlineDirectAsyncInst(g, inst)) {
+        declare(g, pollName, "declare i1 " + pollName + "(ptr, ptr, ptr)");
+    }
+    return pollName;
+}
+
+// directAsyncCallTarget resolves a call node (`foo(x)`, `foo<T>(x)`, `obj.bar(x)`,
+// or a monomorphized param-method call) to its concrete async Inst when statically known.
+func directAsyncCallTarget(g *Gen, call *ast.Node) (*Inst, *ast.Symbol, *ast.Type, bool) {
+    if (nilN(call) || call.kind != ast.NK.Call) return zero(*Inst), zero(*ast.Symbol), zero(*ast.Type), false;
+    switch (call.sem) {
+    case ast.Sem.CallFunc:
+        if (!nilS(call.sym) && call.sym.isAsync) {
+            inst := funcInst(g, call.sym, call.targs);
+            return inst, call.sym, zero(*ast.Type), true;
+        }
+    case ast.Sem.CallMethod:
+        if (!nilS(call.sym) && call.sym.isAsync && !nilN(call.a)) {
+            mem := memberOf(call);
+            if (!nilN(mem) && !nilN(mem.a)) {
+                m := call.sym;
+                base := typeOf(g, mem.a);
+                seen := make(map[int]bool);
+                for (isRecvPtrTo(base, m)) {
+                    k := base -> int;
+                    if (_, dup := seen[k]; dup) break;
+                    seen[k] = true;
+                    base = under(base).elem;
+                }
+                inst := methodInst(g, m, base, call.targs);
+                return inst, m, base, true;
+            }
+        }
+    case ast.Sem.CallParamMethod:
+        if (!nilN(call.a)) {
+            mem := memberOf(call);
+            if (!nilN(mem) && !nilN(mem.a)) {
+                rt := typeOf(g, mem.a);
+                mr, base, isIface := resolveParamMethod(g, rt, mem.text);
+                if (!isIface && mr.ok && !nilS(mr.sym) && mr.sym.isAsync) {
+                    inst := methodInst(g, mr.sym, base, call.targs);
+                    return inst, mr.sym, base, true;
+                }
+            }
+        }
+    }
+    return zero(*Inst), zero(*ast.Symbol), zero(*ast.Type), false;
+}
+
+func directAsyncTarget(g *Gen, n *ast.Node) (*Inst, *ast.Symbol, *ast.Type, bool) {
+    if (nilN(n) || n.kind != ast.NK.Call || n.sem != ast.Sem.CallAwait) return zero(*Inst), zero(*ast.Symbol), zero(*ast.Type), false;
+    if (nilN(n.a) || n.a.kind != ast.NK.Member || nilN(n.a.a)) return zero(*Inst), zero(*ast.Symbol), zero(*ast.Type), false;
+    return directAsyncCallTarget(g, n.a.a);
+}
+
+func directAsyncCalleeSym(n *ast.Node) *ast.Symbol {
     if (nilN(n) || n.kind != ast.NK.Call || n.sem != ast.Sem.CallAwait) return zero(*ast.Symbol);
     if (nilN(n.a) || n.a.kind != ast.NK.Member || nilN(n.a.a)) return zero(*ast.Symbol);
     recv := n.a.a;
-    if (recv.kind == ast.NK.Call && recv.sem == ast.Sem.CallFunc && !nilS(recv.sym) && recv.sym.isAsync && len(recv.targs) == 0 && len(recv.sym.typeParams) == 0 && nilS(recv.sym.owner)) {
+    if (recv.kind == ast.NK.Call && (recv.sem == ast.Sem.CallFunc || recv.sem == ast.Sem.CallMethod) && !nilS(recv.sym) && recv.sym.isAsync) {
         return recv.sym;
     }
     return zero(*ast.Symbol);
+}
+
+// singleReturnFuturePollSym inspects a non-async function/method returning Future<T>
+// whose body is a single `return <expr>;` (the standard Ocean idiom for async-style
+// methods such as `TcpStream.Read` -> `readFuture{...}` or `BodyWriter.WriteBytes` ->
+// `bodyWriterWriteBytesAsync(...)`) and returns the statically known poll symbol.
+func singleReturnFuturePollSym(g *Gen, call *ast.Node, destFuture *ast.Type) string {
+    if (nilN(call) || call.kind != ast.NK.Call || nilT(destFuture) || under(destFuture).kind != ast.TK.Future) return "";
+    fnSym := zero(*ast.Symbol);
+    recvBase := zero(*ast.Type);
+    switch (call.sem) {
+    case ast.Sem.CallFunc:
+        fnSym = call.sym;
+    case ast.Sem.CallMethod:
+        if (!nilS(call.sym) && !nilN(call.a)) {
+            mem := memberOf(call);
+            if (!nilN(mem) && !nilN(mem.a)) {
+                fnSym = call.sym;
+                recvBase = typeOf(g, mem.a);
+                seen := make(map[int]bool);
+                for (isRecvPtrTo(recvBase, fnSym)) {
+                    k := recvBase -> int;
+                    if (_, dup := seen[k]; dup) break;
+                    seen[k] = true;
+                    recvBase = under(recvBase).elem;
+                }
+            }
+        }
+    case ast.Sem.CallParamMethod:
+        if (!nilN(call.a)) {
+            mem := memberOf(call);
+            if (!nilN(mem) && !nilN(mem.a)) {
+                rt := typeOf(g, mem.a);
+                mr, base, isIface := resolveParamMethod(g, rt, mem.text);
+                if (!isIface && mr.ok && !nilS(mr.sym)) {
+                    fnSym = mr.sym;
+                    recvBase = base;
+                }
+            }
+        }
+    default:
+        return "";
+    }
+    if (nilS(fnSym) || fnSym.isAsync || nilN(fnSym.node) || nilN(fnSym.node.b)) return "";
+    // Only inspect bodies guaranteed to be typechecked in this module.
+    if (g.pkgMode && len(fnSym.typeParams) == 0 && len(fnSym.recvParams) == 0 && !nilPkgB(fnSym.pkg) && fnSym.pkg.id >= 0 && (nilPkgB(g.onlyPkg) || fnSym.pkg != g.onlyPkg)) {
+        return "";
+    }
+    body := fnSym.node.b;
+    if (body.kind != ast.NK.Block || len(body.list) != 1 || hasDefer(body)) return "";
+    st := body.list[0];
+    if (nilN(st) || st.kind != ast.NK.Return || len(st.list) != 1 || nilN(st.list[0])) return "";
+    retExpr := st.list[0];
+
+    savedEnv := g.env;
+    if (len(fnSym.recvParams) > 0 || len(fnSym.typeParams) > 0) {
+        rargs := !nilT(recvBase) ? recvBase.args : make([]*ast.Type);
+        targs := make([]*ast.Type);
+        for (_, a := range call.targs) targs.append(sub(g, a));
+        g.env = check.MakeEnv(fnSym.recvParams, rargs).Extend(fnSym.typeParams, targs);
+    }
+    pollSym := "";
+    if (inst, _, _, ok := directAsyncCallTarget(g, retExpr); ok) {
+        pollSym = asyncPollSymForInst(g, inst);
+    } else if (!nilT(retExpr.ty)) {
+        rt := sub(g, retExpr.ty);
+        if (!nilT(rt) && under(rt).kind != ast.TK.Future && !isVoidT(rt)) {
+            ad := getFutureAdapter(g, rt, destFuture);
+            pollSym = ad.pollName;
+        }
+    }
+    g.env = savedEnv;
+    return pollSym;
+}
+
+// knownFuturePollSym returns the static poll function symbol for a Future<T>
+// initializer expression when its concrete future type is statically known.
+func knownFuturePollSym(g *Gen, init *ast.Node, dest *ast.Type) string {
+    if (nilN(init) || nilT(dest) || under(dest).kind != ast.TK.Future) return "";
+    if (inst, _, _, ok := directAsyncCallTarget(g, init); ok) {
+        return asyncPollSymForInst(g, inst);
+    }
+    if (init.kind == ast.NK.Call) {
+        if (sp := singleReturnFuturePollSym(g, init, dest); sp != "") return sp;
+    }
+    if (init.kind == ast.NK.Ident && init.sem == ast.Sem.LocalVar && !nilS(init.sym)) {
+        if (kp, ok := g.fn.knownFutures[init.sym.id]; ok) return kp;
+    }
+    initT := sub(g, typeOf(g, init));
+    if (!nilT(initT) && under(initT).kind != ast.TK.Future && !isVoidT(initT)) {
+        ad := getFutureAdapter(g, initT, dest);
+        return ad.pollName;
+    }
+    return "";
 }
 
 func asyncReachesWalk(cur *ast.Symbol, target *ast.Symbol, visited *map[int]bool) bool {
@@ -1561,8 +1716,14 @@ func asyncNodeReaches(n *ast.Node, target *ast.Symbol, visited *map[int]bool) bo
         }
         return false;
     }
-    if (callee := directAsyncCallee(n); !nilS(callee)) {
+    if (callee := directAsyncCalleeSym(n); !nilS(callee)) {
         if (asyncReachesWalk(callee, target, visited)) return true;
+    } else if (n.kind == ast.NK.Call && n.sem == ast.Sem.CallAwait && !nilN(n.a) && n.a.kind == ast.NK.Member && !nilN(n.a.a)) {
+        recv := n.a.a;
+        if (recv.kind == ast.NK.Call && recv.sem == ast.Sem.CallParamMethod && !nilN(recv.a) && !nilS(target.owner)) {
+            mem := memberOf(recv);
+            if (!nilN(mem) && mem.text == target.name) return true;
+        }
     }
     if (asyncNodeReaches(n.a, target, visited) || asyncNodeReaches(n.b, target, visited) ||
         asyncNodeReaches(n.c, target, visited) || asyncNodeReaches(n.d, target, visited)) return true;
@@ -1684,27 +1845,43 @@ func collectAsyncNode(g *Gen, info *AsyncInfo, n *ast.Node) {
             aw.resumeLbl = "async.resume." + itoa(aw.id);
             recv := (!nilN(n.a) && n.a.kind == ast.NK.Member) ? n.a.a : zero(*ast.Node);
             recvT := !nilN(recv) ? sub(g, typeOf(g, recv)) : check.FutureOf(aw.resType);
-            callee := directAsyncCallee(n);
-            if (canInlineDirectAsync(g, callee)) {
-                vis: map[int]bool;
-                if (callee.id == info.sym.id || asyncReachesWalk(callee, info.sym, &vis)) {
-                    // Recursive edge: spill via Future<T> to keep frame sizes finite.
-                    aw.kind = 2;
-                    aw.slotSize = futureSize(g);
-                    aw.slotAlign = futureAlign();
-                } else {
-                    childInfo := getAsyncInfo(g, callee);
-                    if (childInfo.frameSize > asyncMaxInlineChildSize) {
-                        // Large child coroutine: spill via Future<T> (heap-backed if > SBO).
+            childInst, callee, calleeBase, isDirect := directAsyncTarget(g, n);
+            if (isDirect) {
+                if (canInlineDirectAsyncInst(g, childInst)) {
+                    vis: map[int]bool;
+                    _, isActive := g.activeAsync[childInst.name];
+                    if (isActive || callee.id == info.sym.id || asyncReachesWalk(callee, info.sym, &vis)) {
+                        // Recursive edge: spill via Future<T> to keep frame sizes finite,
+                        // while still devirtualizing the poll target directly.
                         aw.kind = 2;
+                        aw.devirtPoll = asyncPollSymForInst(g, childInst);
                         aw.slotSize = futureSize(g);
                         aw.slotAlign = futureAlign();
                     } else {
-                        aw.kind = 0;
-                        aw.calleeSym = callee;
-                        aw.slotSize = childInfo.frameSize;
-                        aw.slotAlign = childInfo.frameAlign;
+                        childInfo := getAsyncInfoForInst(g, childInst);
+                        if (childInfo.frameSize > asyncMaxInlineChildSize) {
+                            // Large child coroutine: spill via Future<T> (heap-backed if > SBO),
+                            // while still devirtualizing the poll target directly.
+                            aw.kind = 2;
+                            aw.devirtPoll = childInfo.pollName;
+                            aw.slotSize = futureSize(g);
+                            aw.slotAlign = futureAlign();
+                        } else {
+                            aw.kind = 0;
+                            aw.calleeSym = callee;
+                            aw.calleeInst = childInst;
+                            aw.calleeBase = calleeBase;
+                            aw.slotSize = childInfo.frameSize;
+                            aw.slotAlign = childInfo.frameAlign;
+                        }
                     }
+                } else {
+                    // Cross-package non-generic async call in pkgMode: keep Future<T> slot
+                    // so package ABI stays decoupled, but devirtualize the poll call directly.
+                    aw.kind = 2;
+                    aw.devirtPoll = asyncPollSymForInst(g, childInst);
+                    aw.slotSize = futureSize(g);
+                    aw.slotAlign = futureAlign();
                 }
             } else if (!nilT(recvT) && under(recvT).kind != ast.TK.Future) {
                 // Concrete user-implemented leaf future: embed inline!
@@ -1715,13 +1892,13 @@ func collectAsyncNode(g *Gen, info *AsyncInfo, n *ast.Node) {
             } else {
                 // Type-erased Future<T> (inline SBO or heap-spilled).
                 aw.kind = 2;
+                if (!nilN(recv) && recv.kind == ast.NK.Call) {
+                    aw.devirtPoll = singleReturnFuturePollSym(g, recv, recvT);
+                }
                 aw.slotSize = futureSize(g);
                 aw.slotAlign = futureAlign();
             }
             if (aw.slotAlign < 1) aw.slotAlign = 1;
-            aw.slotOff = asyncRoundUp(info.frameSize, aw.slotAlign);
-            info.frameSize = aw.slotOff + aw.slotSize;
-            if (aw.slotAlign > info.frameAlign) info.frameAlign = aw.slotAlign;
             info.awaits.append(aw);
             info.awaitByNode[n -> int] = aw;
         }
@@ -1831,7 +2008,25 @@ func getAsyncInfoForInst(g *Gen, inst *Inst) *AsyncInfo {
         info.body = remapAsyncRefs(info.body, &info.remapped, &info.cloned);
         if (len(info.remapped) == prevRemap) break;
     }
+    g.activeAsync[key] = true;
     collectAsyncNode(g, info, info.body);
+    delete(g.activeAsync, key);
+    // At most one `.await()` is active at any suspension point, so all child
+    // await slots share a single union region sized to max(slotSize).
+    if (len(info.awaits) > 0) {
+        maxSz := 0;
+        maxAl := 1;
+        for (_, aw := range info.awaits) {
+            if (aw.slotSize > maxSz) maxSz = aw.slotSize;
+            if (aw.slotAlign > maxAl) maxAl = aw.slotAlign;
+        }
+        unionOff := asyncRoundUp(info.frameSize, maxAl);
+        info.frameSize = unionOff + maxSz;
+        if (maxAl > info.frameAlign) info.frameAlign = maxAl;
+        for (_, aw := range info.awaits) {
+            aw.slotOff = unionOff;
+        }
+    }
     if (bsl, hasB := info.slotByKey["async.buflist"]; hasB) {
         bsl.isBufList = true;
         md := maxAsyncScopeDepth(info.body, 0) + 2;
@@ -1892,7 +2087,7 @@ func emitAsyncInit(g *Gen, info *AsyncInfo) {
         if (isVoidT(pt)) continue;
         hdr.Add(", ").Add(paramLL(g, pt)).Add(" %p").AddInt(i);
     }
-    hdr.Add(") {\n");
+    hdr.Add(") inlinehint {\n");
     memset0(g, "%frame", info.frameSize);
     emit(g, "store i32 0, ptr %frame");
     if (!nilS(info.namedRetSym) && !isVoidT(info.resType) && needsInit(g, info.resType)) {
@@ -1959,8 +2154,14 @@ func emitAsyncPoll(g *Gen, info *AsyncInfo) {
     info.outPtr = "%out";
     info.slotPtrs = make(map[int]string);
 
+    link := g.pkgMode ? info.inst.sym_linkage(g) : "internal ";
+    inMode := !nilS(info.sym) ? info.sym.inlineMode : "";
+    inAttr := "";
+    if (inMode == "never") inAttr = " noinline";
+    else if (inMode == "always") inAttr = " alwaysinline";
+    else if (link == "internal " && countStmts(info.body) <= 40) inAttr = " inlinehint";
     hdr: util.Buf;
-    hdr.Add("define internal i1 ").Add(info.pollName).Add("(ptr %frame, ptr %cx, ptr %out) {\n");
+    hdr.Add("define ").Add(link).Add("i1 ").Add(info.pollName).Add("(ptr %frame, ptr %cx, ptr %out)").Add(inAttr).Add(" {\n");
 
     // Push OcFrame scoped strictly to this poll invocation (safe across worker thread migration).
     prologue(g, frameName(info.inst));
@@ -1973,9 +2174,11 @@ func emitAsyncPoll(g *Gen, info *AsyncInfo) {
         if (sl.symId != 0) f.locals[sl.symId] = p;
     }
     for (_, aw := range info.awaits) {
-        p := tmp(g);
-        f.allocas.Add("  ").Add(p).Add(" = getelementptr inbounds i8, ptr %frame, i64 ").AddInt(aw.slotOff).Add("\n");
-        info.slotPtrs[aw.slotOff] = p;
+        if (_, has := info.slotPtrs[aw.slotOff]; !has) {
+            p := tmp(g);
+            f.allocas.Add("  ").Add(p).Add(" = getelementptr inbounds i8, ptr %frame, i64 ").AddInt(aw.slotOff).Add("\n");
+            info.slotPtrs[aw.slotOff] = p;
+        }
     }
 
     // Set up return slot for `genReturn`.
@@ -2071,8 +2274,9 @@ func emitAsyncRelease(g *Gen, info *AsyncInfo) {
     f := newFn(g, info.inst, info.releaseName);
     f.cur = "entry";
     g.fn = f;
+    link := g.pkgMode ? info.inst.sym_linkage(g) : "internal ";
     hdr: util.Buf;
-    hdr.Add("define internal void ").Add(info.releaseName).Add("(ptr %frame) {\n");
+    hdr.Add("define ").Add(link).Add("void ").Add(info.releaseName).Add("(ptr %frame)").Add(link == "internal " ? " inlinehint" : "").Add(" {\n");
     stVal := tmp(g);
     emit(g, stVal + " = load i32, ptr %frame");
     done := tmp(g);
@@ -2093,7 +2297,7 @@ func emitAsyncRelease(g *Gen, info *AsyncInfo) {
             label(g, "rel.child." + itoa(aw.id));
             cslot := gep(g, "%frame", aw.slotOff);
             if (aw.kind == 0) {
-                childInfo := getAsyncInfo(g, aw.calleeSym);
+                childInfo := getAsyncInfoForInst(g, aw.calleeInst);
                 emit(g, "call void " + childInfo.releaseName + "(ptr " + cslot + ")");
             } else if (aw.kind == 1) {
                 if (owned(g, aw.leafType)) emitDrop(g, cslot, aw.leafType);
@@ -2143,7 +2347,7 @@ func emitAsyncEntry(g *Gen, inst *Inst, info *AsyncInfo) {
         if (isVoidT(pt)) continue;
         hdr.Add(", ").Add(paramLL(g, pt)).Add(" %p").AddInt(i);
     }
-    hdr.Add(") {\n");
+    hdr.Add(") inlinehint {\n");
     pSz := g.c.PtrSize();
     emit(g, "store ptr " + info.pollName + ", ptr %sret");
     emit(g, "store ptr " + info.releaseName + ", ptr " + gep(g, "%sret", pSz));
@@ -2237,23 +2441,53 @@ func emitFutureDrop(g *Gen, slot string) {
     emit(g, "call void @oc_future_drop(ptr " + slot + ")");
 }
 
-// genAsyncAwait emits state-machine suspension/resumption for `.await()` inside an async func.
-func genAsyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
-    info := g.fn.asyncInfo;
-    aw, ok := info.awaitByNode[n -> int];
-    if (!ok) {
-        fail(g, n, "internal error: missing await state for .await()");
-        return isVoidT(t) ? mkV("", check.TVoid()) : zeroV(g, t);
-    }
-    cslot := info.slotPtrs[aw.slotOff];
-    recv := n.a.a;
-
-    // 1. Initialize child slot before suspending.
-    if (aw.kind == 0) {
-        // Direct embedded async child call (zero heap allocation).
-        childInfo := getAsyncInfo(g, aw.calleeSym);
-        args := argValues(g, recv, aw.calleeSym.ty);
-        callArgs := "ptr " + cslot;
+func emitDirectAsyncInitCall(g *Gen, recv *ast.Node, childInfo *AsyncInfo, calleeSym *ast.Symbol, calleeBase *ast.Type, frameSlot string) {
+    ft := calleeSym.ty;
+    if (!nilS(calleeSym.owner)) {
+        env := check.MakeEnv(calleeSym.recvParams, calleeBase.args).Extend(calleeSym.typeParams, recv.targs);
+        ft = check.Subst(ft, env);
+        mem := memberOf(recv);
+        rt := typeOf(g, mem.a);
+        callArgs := "ptr " + frameSlot;
+        lp := zero(*LPath);
+        recvV: V;
+        if (calleeSym.recvPtr && !isRecvPtrTo(rt, calleeSym)) {
+            lp = captureLPath(g, mem.a);
+            _ = resolveLPath(g, lp);
+            args := argValues(g, recv, ft);
+            recvPtr := resolveLPath(g, lp);
+            recvV = mkV(recvPtr, check.PtrTo(rt));
+            callArgs += ", ptr " + recvV.r;
+            for (i, a := range args) {
+                pt := childInfo.paramTypes[i];
+                if (isVoidT(pt)) continue;
+                if (oceanPassLL(g, pt) != "") {
+                    v := tmp(g);
+                    emit(g, v + " = load " + oceanPassLL(g, pt) + ", ptr " + a.r + lowAlign(g, a.r));
+                    callArgs += ", " + oceanPassLL(g, pt) + " " + v;
+                } else if (isAgg(pt)) {
+                    callArgs += ", ptr " + a.r;
+                } else {
+                    callArgs += ", " + ll(pt) + " " + a.r;
+                }
+                if (!isSizedBuffer(pt)) consume(g, a);
+            }
+            emit(g, "call void " + childInfo.initName + "(" + callArgs + ")");
+            dropLPath(g, lp);
+            return;
+        }
+        recvV = receiverArg(g, mem.a, calleeSym);
+        args := argValues(g, recv, ft);
+        if (oceanPassLL(g, childInfo.recvType) != "") {
+            v := tmp(g);
+            emit(g, v + " = load " + oceanPassLL(g, childInfo.recvType) + ", ptr " + recvV.r + lowAlign(g, recvV.r));
+            callArgs += ", " + oceanPassLL(g, childInfo.recvType) + " " + v;
+        } else if (isAgg(childInfo.recvType)) {
+            callArgs += ", ptr " + recvV.r;
+        } else {
+            callArgs += ", " + ll(childInfo.recvType) + " " + recvV.r;
+        }
+        if (!calleeSym.recvPtr) consume(g, recvV);
         for (i, a := range args) {
             pt := childInfo.paramTypes[i];
             if (isVoidT(pt)) continue;
@@ -2269,10 +2503,50 @@ func genAsyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
             if (!isSizedBuffer(pt)) consume(g, a);
         }
         emit(g, "call void " + childInfo.initName + "(" + callArgs + ")");
+        return;
+    }
+    if (len(recv.targs) > 0) ft = check.Subst(ft, check.MakeEnv(calleeSym.typeParams, recv.targs));
+    args := argValues(g, recv, ft);
+    callArgs := "ptr " + frameSlot;
+    for (i, a := range args) {
+        pt := childInfo.paramTypes[i];
+        if (isVoidT(pt)) continue;
+        if (oceanPassLL(g, pt) != "") {
+            v := tmp(g);
+            emit(g, v + " = load " + oceanPassLL(g, pt) + ", ptr " + a.r + lowAlign(g, a.r));
+            callArgs += ", " + oceanPassLL(g, pt) + " " + v;
+        } else if (isAgg(pt)) {
+            callArgs += ", ptr " + a.r;
+        } else {
+            callArgs += ", " + ll(pt) + " " + a.r;
+        }
+        if (!isSizedBuffer(pt)) consume(g, a);
+    }
+    emit(g, "call void " + childInfo.initName + "(" + callArgs + ")");
+}
+
+// genAsyncAwait emits state-machine suspension/resumption for `.await()` inside an async func.
+func genAsyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
+    info := g.fn.asyncInfo;
+    aw, ok := info.awaitByNode[n -> int];
+    if (!ok) {
+        fail(g, n, "internal error: missing await state for .await()");
+        return isVoidT(t) ? mkV("", check.TVoid()) : zeroV(g, t);
+    }
+    cslot := info.slotPtrs[aw.slotOff];
+    recv := n.a.a;
+
+    // 1. Initialize child slot before suspending.
+    if (aw.kind == 0) {
+        // Direct embedded async child call (zero heap allocation).
+        childInfo := getAsyncInfoForInst(g, aw.calleeInst);
+        emitDirectAsyncInitCall(g, recv, childInfo, aw.calleeSym, aw.calleeBase, cslot);
     } else if (aw.kind == 1) {
         // Concrete leaf future embedded inline in parent frame.
+        // Use copyV + store (never storeReplace) because cslot is shared across awaits.
         lv := genAs(g, recv, aw.leafType);
-        storeReplace(g, aw.leafType, cslot, lv);
+        if (!lv.fresh) lv = copyV(g, lv);
+        store(g, aw.leafType, cslot, lv);
     } else {
         // Type-erased Future<T> (inline SBO or heap-spilled).
         fv := genExpr(g, recv);
@@ -2298,7 +2572,7 @@ func genAsyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
     readyLbl := newLabel(g, "async.ready");
 
     if (aw.kind == 0) {
-        childInfo := getAsyncInfo(g, aw.calleeSym);
+        childInfo := getAsyncInfoForInst(g, aw.calleeInst);
         rdy := tmp(g);
         emit(g, rdy + " = call i1 " + childInfo.pollName + "(ptr " + cslot + ", ptr " + info.cxPtr + ", ptr " + outSlot + ")");
         condBr(g, rdy, readyLbl, pendLbl);
@@ -2307,8 +2581,13 @@ func genAsyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
         condBr(g, rdy, readyLbl, pendLbl);
     } else {
         pfn, cf := emitFutureLoadParts(g, n, cslot);
+        pollTarget := aw.devirtPoll;
+        if (pollTarget == "" && recv.kind == ast.NK.Ident && recv.sem == ast.Sem.LocalVar && !nilS(recv.sym)) {
+            if (kp, hasK := g.fn.knownFutures[recv.sym.id]; hasK) pollTarget = kp;
+        }
+        if (pollTarget == "") pollTarget = pfn;
         rdy := tmp(g);
-        emit(g, rdy + " = call i1 " + pfn + "(ptr " + cf + ", ptr " + info.cxPtr + ", ptr " + outSlot + ")");
+        emit(g, rdy + " = call i1 " + pollTarget + "(ptr " + cf + ", ptr " + info.cxPtr + ", ptr " + outSlot + ")");
         freeLbl := newLabel(g, "async.free");
         condBr(g, rdy, freeLbl, pendLbl);
         label(g, freeLbl);
@@ -2505,28 +2784,12 @@ func genSyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
         zeroInto(g, resT, outSlot);
     }
 
-    callee := directAsyncCallee(n);
-    if (canInlineDirectAsync(g, callee) && (!g.trackTemps || !asyncNeedsRelease(g, getAsyncInfo(g, callee)))) {
+    childInst, callee, calleeBase, isDirect := directAsyncTarget(g, n);
+    if (isDirect && canInlineDirectAsyncInst(g, childInst) && (!g.trackTemps || !asyncNeedsRelease(g, getAsyncInfoForInst(g, childInst)))) {
         // Direct stack-allocated frame fast path (zero heap allocation when no defer/recover can unwind it).
-        childInfo := getAsyncInfo(g, callee);
+        childInfo := getAsyncInfoForInst(g, childInst);
         frameSlot := allocaBytes(g, childInfo.frameSize, childInfo.frameAlign);
-        args := argValues(g, recv, callee.ty);
-        callArgs := "ptr " + frameSlot;
-        for (i, a := range args) {
-            pt := childInfo.paramTypes[i];
-            if (isVoidT(pt)) continue;
-            if (oceanPassLL(g, pt) != "") {
-                v := tmp(g);
-                emit(g, v + " = load " + oceanPassLL(g, pt) + ", ptr " + a.r + lowAlign(g, a.r));
-                callArgs += ", " + oceanPassLL(g, pt) + " " + v;
-            } else if (isAgg(pt)) {
-                callArgs += ", ptr " + a.r;
-            } else {
-                callArgs += ", " + ll(pt) + " " + a.r;
-            }
-            if (!isSizedBuffer(pt)) consume(g, a);
-        }
-        emit(g, "call void " + childInfo.initName + "(" + callArgs + ")");
+        emitDirectAsyncInitCall(g, recv, childInfo, callee, calleeBase, frameSlot);
         loopLbl := newLabel(g, "sync.poll");
         doneLbl := newLabel(g, "sync.done");
         br(g, loopLbl);
@@ -2559,18 +2822,27 @@ func genSyncAwait(g *Gen, n *ast.Node, t *ast.Type) V {
         }
     } else {
         // Type-erased Future<T> (tracked as unwindable temp across the poll loop).
+        pollTarget := "";
+        if (isDirect) {
+            pollTarget = asyncPollSymForInst(g, childInst);
+        } else if (!nilN(recv) && recv.kind == ast.NK.Call) {
+            pollTarget = singleReturnFuturePollSym(g, recv, recvT);
+        } else if (recv.kind == ast.NK.Ident && recv.sem == ast.Sem.LocalVar && !nilS(recv.sym)) {
+            if (kp, hasK := g.fn.knownFutures[recv.sym.id]; hasK) pollTarget = kp;
+        }
         fv := genExpr(g, recv);
         hSlot := alloca(g, fv.t);
         store(g, fv.t, hSlot, fv);
         hTemp := trackTemp(g, hSlot, fv.t);
         pfn, cf := emitFutureLoadParts(g, n, hSlot);
+        if (pollTarget == "") pollTarget = pfn;
         loopLbl := newLabel(g, "sync.poll");
         doneLbl := newLabel(g, "sync.done");
         br(g, loopLbl);
         label(g, loopLbl);
         zeroInto(g, cxT, cxSlot);
         rdy := tmp(g);
-        emit(g, rdy + " = call i1 " + pfn + "(ptr " + cf + ", ptr " + cxSlot + ", ptr " + outSlot + ")");
+        emit(g, rdy + " = call i1 " + pollTarget + "(ptr " + cf + ", ptr " + cxSlot + ", ptr " + outSlot + ")");
         condBr(g, rdy, doneLbl, loopLbl);
         label(g, doneLbl);
         emitFutureDrop(g, hSlot);
@@ -2835,8 +3107,12 @@ func genFuturePoll(g *Gen, n *ast.Node, t *ast.Type) V {
         outPtr = gep(g, p, g.c.EnumPayloadOffset(under(pollT)));
     }
     pfn, cf := emitFuturePinAndLoadParts(g, n, futPtr);
+    pollTarget := pfn;
+    if (ptrDepth == 0 && recv.kind == ast.NK.Ident && recv.sem == ast.Sem.LocalVar && !nilS(recv.sym)) {
+        if (kp, hasK := g.fn.knownFutures[recv.sym.id]; hasK) pollTarget = kp;
+    }
     rdy := tmp(g);
-    emit(g, rdy + " = call i1 " + pfn + "(ptr " + cf + ", ptr " + cxV.r + ", ptr " + outPtr + ")");
+    emit(g, rdy + " = call i1 " + pollTarget + "(ptr " + cf + ", ptr " + cxV.r + ", ptr " + outPtr + ")");
     rdyLbl := newLabel(g, "poll.ready");
     doneLbl := newLabel(g, "poll.done");
     condBr(g, rdy, rdyLbl, doneLbl);
@@ -3096,7 +3372,7 @@ func emitFutureAdapter(g *Gen, ad *FutureAdapter) {
     f.cur = "entry";
     g.fn = f;
     hdr: util.Buf;
-    hdr.Add("define internal i1 ").Add(ad.pollName).Add("(ptr %val, ptr %cx, ptr %out) {\n");
+    hdr.Add("define internal i1 ").Add(ad.pollName).Add("(ptr %val, ptr %cx, ptr %out) inlinehint {\n");
     rdy := emitPollConcreteLeaf(g, ad.srcType, resT, "%val", "%cx", "%out");
     term(g, "ret i1 " + rdy);
     g.mod.AddBuf(&hdr);
@@ -3107,7 +3383,7 @@ func emitFutureAdapter(g *Gen, ad *FutureAdapter) {
     fr.cur = "entry";
     g.fn = fr;
     rhdr: util.Buf;
-    rhdr.Add("define internal void ").Add(ad.releaseName).Add("(ptr %val) {\n");
+    rhdr.Add("define internal void ").Add(ad.releaseName).Add("(ptr %val) inlinehint {\n");
     if (owned(g, ad.srcType)) emitDrop(g, "%val", ad.srcType);
     term(g, "ret void");
     g.mod.AddBuf(&rhdr);
