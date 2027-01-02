@@ -150,7 +150,7 @@ func appendWatchedFile(buf *util.Buf, tag string, path string, seen *map[string]
     st := info.unwrap();
     if (!st.IsRegular()) return false;
     if (!statIsFresh(st.ModTime, buildStart, now)) return false;
-    if (tag == "I" && util.IsSymlink(path)) {
+    if ((tag == "I" || tag == "C" || tag == "X") && util.IsSymlink(path)) {
         if (!appendWatchedRealpath(buf, path, "", seenLinks)) return false;
     }
     buf.Add(tag).Add(" ").Add(strconv.Itoa(st.ModTime)).Add(" ").Add(strconv.Itoa(st.Size)).Add(" ").Add(path).Add("\n");
@@ -216,6 +216,46 @@ func storeSourceStatManifest(mkey string, b *loader.Build, skey string, buildSta
     if (!appendWatchedFile(&buf, "X", exe, &seenFiles, &seenLinks, buildStart, now)) return;
     clangPath := findExeOnPath(clangExe());
     if (clangPath == "" || !appendWatchedFile(&buf, "C", clangPath, &seenFiles, &seenLinks, buildStart, now)) return;
+
+    // On macOS, /usr/bin/clang is an xcrun shim whose mtime does not change on
+    // xcode-select switches or Xcode updates; also watch the resolved compiler
+    // binary and /var/db/xcode_select_link.
+    if (util.MacOS()) {
+        if (st, out := util.RunCapture([]string{"xcrun", "--find", "clang"}.array()); !st.Failed && st.Code == 0) {
+            realClang := strings.TrimSpace(out);
+            if (realClang != "" && realClang != clangPath) {
+                if (!appendWatchedFile(&buf, "X", realClang, &seenFiles, &seenLinks, buildStart, now)) return;
+            }
+        }
+        xcodeLink := "/var/db/xcode_select_link";
+        if (util.Exists(xcodeLink)) {
+            if (!appendWatchedRealpath(&buf, xcodeLink, "", &seenLinks)) return;
+        } else {
+            if (!appendAbsentFile(&buf, xcodeLink, &seenAbsent)) return;
+        }
+    }
+
+    // Watch libffi.pc (or its search paths if absent) so edits to libffi pkg-config
+    // metadata invalidate the stat manifest without spawning pkg-config on lookup.
+    if (findExeOnPath("pkg-config") != "") {
+        st, out := util.RunCapture([]string{"pkg-config", "--variable=pcfiledir", "libffi"}.array());
+        pcDir := (!st.Failed && st.Code == 0) ? strings.TrimSpace(out) : "";
+        if (pcDir != "") {
+            pcFile := util.JoinPath(pcDir, "libffi.pc");
+            if (util.IsRegular(pcFile)) {
+                if (!appendWatchedFile(&buf, "X", pcFile, &seenFiles, &seenLinks, buildStart, now)) return;
+            }
+        } else if (pst, pout := util.RunCapture([]string{"pkg-config", "--variable=pc_path", "pkg-config"}.array()); !pst.Failed && pst.Code == 0) {
+            sep := util.Windows() ? ";" : ":";
+            for (_, d := range strings.Split(strings.TrimSpace(pout), sep)) {
+                if (d == "") continue;
+                cand := util.JoinPath(d, "libffi.pc");
+                if (!util.Exists(cand)) {
+                    if (!appendAbsentFile(&buf, cand, &seenAbsent)) return;
+                }
+            }
+        }
+    }
 
     // If OCEAN_SRC is unset and <exe>/../src was absent (falling back to the
     // installed stdlib), watch <exe>/../src so creating it invalidates the cache.
@@ -297,8 +337,20 @@ func storeSourceStatManifest(mkey string, b *loader.Build, skey string, buildSta
                 if (util.IsSymlink(p)) return;
                 continue;
             }
-            // Reject any .oc file that was not present during LoadPackage (e.g. moved in mid-build).
-            if (wasScanned, wok := scannedFiles[p]; !wok || !wasScanned) return;
+            // Verify the source file's mtime, size, and symlink target still match
+            // what LoadPackage actually read (guards mid-build symlink retargeting
+            // or file replacement).
+            rec, wok := scannedFiles[p];
+            if (!wok) return;
+            pinfo := os.Stat(p);
+            if (pinfo.hasError() || !pinfo.unwrap().IsRegular()) return;
+            pst := pinfo.unwrap();
+            if (pst.ModTime != rec.mtime || pst.Size != rec.size) return;
+            nowSymlink := util.IsSymlink(p);
+            if (nowSymlink != rec.isSymlink) return;
+            if (nowSymlink) {
+                if (rec.physical == "" || !appendWatchedRealpath(&buf, p, rec.physical, &seenLinks)) return;
+            }
             if (!appendWatchedFile(&buf, "I", p, &seenFiles, &seenLinks, buildStart, now)) return;
             ocCount++;
             totalWatchedOc++;
