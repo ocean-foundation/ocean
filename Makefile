@@ -12,7 +12,7 @@ LOGO := build/embed-logo$(EXE)
 PKG := github.com/ocean-foundation/ocean/compiler/driver
 COMMIT ?= $(shell git rev-parse HEAD 2>/dev/null || echo unknown)
 COMMIT_DATE ?= $(shell git log -1 --format=%cs 2>/dev/null || echo unknown)
-BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+BUILD_DATE ?= $(shell date -u +%Y-%m-%d)
 LDFLAGS := -X $(PKG).version=$(VERSION) -X $(PKG).commit=$(COMMIT) \
 	-X $(PKG).commitDate=$(COMMIT_DATE) \
 	-X $(PKG).buildDate=$(BUILD_DATE) -X $(PKG).bundleVersion=$(BUNDLE_VERSION)
