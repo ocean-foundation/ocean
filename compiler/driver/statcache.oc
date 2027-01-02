@@ -1,0 +1,345 @@
+package driver;
+
+import "github.com/ocean-foundation/ocean/compiler/loader";
+import "github.com/ocean-foundation/ocean/compiler/util";
+import "os";
+import "path" as filepath;
+import "strconv";
+import "strings";
+import "time";
+
+// Stat-based source manifest cache: allows warm-cache rebuilds with unchanged
+// inputs to skip reading, scanning, and parsing source files by validating
+// os.Stat() modification times and sizes against a recorded manifest.
+
+statCacheHits := 0;
+statCacheMisses := 0;
+sourceContentCacheHits := 0;
+
+struct statFileEntry {
+    path string;
+    mtime int;
+    size int;
+    isInput bool;
+}
+
+struct statDirEntry {
+    dir string;
+    mtime int;
+    ocCount int;
+}
+
+struct statManifest {
+    skey string;
+    rootDir string;
+    files []statFileEntry;
+    absent []string;
+    dirs []statDirEntry;
+}
+
+func resolveLocationDir(location string) (string, bool) {
+    path, ok := util.Realpath(location);
+    if (!ok) return "", false;
+    if (!util.IsDir(path)) {
+        if (!strings.HasSuffix(path, ".oc")) return "", false;
+        path = filepath.Dir(path);
+    }
+    return path, true;
+}
+
+func findExeOnPath(name string) string {
+    if (name == "") return "";
+    if (util.IsAbs(name) || strings.IndexByte(name, '/') >= 0 || strings.IndexByte(name, '\\') >= 0) {
+        return util.IsExecutable(name) ? name : "";
+    }
+    pathEnv, ok := util.Getenv("PATH");
+    if (!ok || pathEnv == "") return "";
+    sep := util.Windows() ? ";" : ":";
+    for (_, dir := range strings.Split(pathEnv, sep)) {
+        if (dir == "") dir = ".";
+        cand := util.JoinPath(dir, name);
+        if (util.IsExecutable(cand)) return cand;
+        if (util.Windows() && !strings.HasSuffix(cand, ".exe")) {
+            if (util.IsExecutable(cand + ".exe")) return cand + ".exe";
+        }
+    }
+    return "";
+}
+
+func sourceStatManifestKey(rootDir string, staticLink bool, objectOnly bool) string {
+    h := util.NewSha256();
+    hashField(&h, "kind", "src-stat-v1");
+    hashField(&h, "rootDir", rootDir);
+    hashField(&h, "cwd", util.Getcwd());
+    hashField(&h, "mode", objectOnly ? "obj" : "exe");
+    hashField(&h, "static", staticLink ? "1" : "0");
+    hashField(&h, "ldflags", loader.LinkerFlagsKey());
+    hashField(&h, "rtOverride", loader.RuntimeOverride());
+    _, noFree := util.Getenv("OCEAN_NO_FREE");
+    hashField(&h, "noFree", noFree ? "1" : "0");
+    hashField(&h, "opt", optLevel());
+    hashField(&h, "clangFlagsCount", strconv.Itoa(len(customClangFlags)));
+    for (_, flag := range customClangFlags) hashField(&h, "clangFlag", flag);
+    hashField(&h, "ver", Version());
+    hashField(&h, "commit", Commit());
+    hashField(&h, "exe", util.Executable());
+    hashField(&h, "os", os.OS());
+    hashField(&h, "arch", os.Arch());
+    target := util.BuildTarget();
+    oceanSrc, _ := util.Getenv("OCEAN_SRC");
+    modCache, _ := util.Getenv("OCEAN_MOD_CACHE");
+    homeEnv, _ := util.Getenv("HOME");
+    pathEnv, _ := util.Getenv("PATH");
+    cross, _ := util.Getenv("OCEAN_CROSS_TARGET");
+    clangEnv, _ := util.Getenv("OCEAN_CLANG");
+    sysrootEnv, _ := util.Getenv("OCEAN_SYSROOT");
+    pkgConfigPath, _ := util.Getenv("PKG_CONFIG_PATH");
+    pkgConfigLibdir, _ := util.Getenv("PKG_CONFIG_LIBDIR");
+    hashField(&h, "targetOS", target.system);
+    hashField(&h, "targetArch", target.arch);
+    hashField(&h, "targetTriple", target.Triple());
+    hashField(&h, "targetExplicit", target.explicit ? "1" : "0");
+    hashField(&h, "oceanSrc", oceanSrc);
+    hashField(&h, "modCache", modCache);
+    hashField(&h, "home", homeEnv);
+    hashField(&h, "path", pathEnv);
+    hashField(&h, "cross", cross);
+    hashField(&h, "clangEnv", clangEnv);
+    hashField(&h, "sysroot", sysrootEnv);
+    hashField(&h, "pkgConfigPath", pkgConfigPath);
+    hashField(&h, "pkgConfigLibdir", pkgConfigLibdir);
+    return h.SumHex() + ".stat";
+}
+
+func safeManifestPath(path string) bool {
+    return path != "" && strings.IndexByte(path, '\n') < 0 && strings.IndexByte(path, '\r') < 0;
+}
+
+// statIsFresh reports whether a file's mtime is safely older than both
+// buildStart and now so a same-tick write cannot escape mtime detection.
+func statIsFresh(mtime int, buildStart int, now int) bool {
+    if (mtime <= 0) return false;
+    if (mtime > buildStart || mtime > now) return false;
+    margin := (mtime % 1000000000 == 0) ? 2000000000 : 20000000;
+    return (now - mtime) >= margin;
+}
+
+func appendWatchedFile(buf *util.Buf, tag string, path string, seen *map[string]bool, buildStart int, now int) bool {
+    if (!safeManifestPath(path)) return false;
+    if (had, ok := (*seen)[path]; ok && had) return true;
+    (*seen)[path] = true;
+    info := os.Stat(path);
+    if (info.hasError()) return false;
+    st := info.unwrap();
+    if (!st.IsRegular()) return false;
+    if (!statIsFresh(st.ModTime, buildStart, now)) return false;
+    buf.Add(tag).Add(" ").Add(strconv.Itoa(st.ModTime)).Add(" ").Add(strconv.Itoa(st.Size)).Add(" ").Add(path).Add("\n");
+    return true;
+}
+
+func appendAbsentFile(buf *util.Buf, path string, seen *map[string]bool) bool {
+    if (!safeManifestPath(path)) return false;
+    if (had, ok := (*seen)[path]; ok && had) return true;
+    (*seen)[path] = true;
+    if (util.Exists(path)) return false;
+    buf.Add("A ").Add(path).Add("\n");
+    return true;
+}
+
+func storeSourceStatManifest(mkey string, b *loader.Build, skey string, buildStart int) {
+    root := cacheRoot();
+    if (root == "" || mkey == "" || len(mkey) < 2 || skey == "") return;
+    if (b.IsLibrary() || len(b.LinkInputs()) > 0 || len(loader.LinkFlags()) > 0) return;
+    rootDir := b.Root().dir;
+    if (!safeManifestPath(rootDir) || !safeManifestPath(skey)) return;
+
+    now := time.Now();
+    buf: util.Buf;
+    buf.Add("v1\n");
+    buf.Add("S ").Add(skey).Add("\n");
+    buf.Add("R ").Add(rootDir).Add("\n");
+
+    seenFiles := make(map[string]bool);
+    seenAbsent := make(map[string]bool);
+    seenMods := make(map[string]bool);
+    seenDirs := make(map[string]bool);
+
+    // Watch compiler executable and clang binary so binary rebuilds or
+    // toolchain upgrades invalidate the stat manifest.
+    exe := util.Executable();
+    if (!appendWatchedFile(&buf, "X", exe, &seenFiles, buildStart, now)) return;
+    clangPath := findExeOnPath(clangExe());
+    if (clangPath == "" || !appendWatchedFile(&buf, "X", clangPath, &seenFiles, buildStart, now)) return;
+
+    // Watch ancestor directories between rootDir and rootMod.root (or filesystem
+    // root) for newly created ocean.mod files.
+    stopDir := "";
+    if (!loader.NilModule(b.RootModule())) stopDir = b.RootModule().root;
+    cur := rootDir;
+    for (cur != "" && cur != stopDir) {
+        modPath := util.JoinPath(cur, "ocean.mod");
+        if (!appendAbsentFile(&buf, modPath, &seenAbsent)) return;
+        parent := util.Dir(cur);
+        if (parent == cur) break;
+        cur = parent;
+    }
+
+    // Watch ocean.mod and ocean.sum for the root module and every loaded module.
+    if (!loader.NilModule(b.RootModule())) {
+        mr := b.RootModule().root;
+        seenMods[mr] = true;
+        if (!appendWatchedFile(&buf, "I", util.JoinPath(mr, "ocean.mod"), &seenFiles, buildStart, now)) return;
+        sum := loader.SumPath(mr);
+        if (util.Exists(sum)) {
+            if (!appendWatchedFile(&buf, "I", sum, &seenFiles, buildStart, now)) return;
+        } else {
+            if (!appendAbsentFile(&buf, sum, &seenAbsent)) return;
+        }
+    }
+
+    for (_, pkg := range b.Order()) {
+        if (!loader.NilModule(pkg.module)) {
+            mr := pkg.module.root;
+            if (had, ok := seenMods[mr]; !ok || !had) {
+                seenMods[mr] = true;
+                if (!appendWatchedFile(&buf, "I", util.JoinPath(mr, "ocean.mod"), &seenFiles, buildStart, now)) return;
+                sum := loader.SumPath(mr);
+                if (util.Exists(sum)) {
+                    if (!appendWatchedFile(&buf, "I", sum, &seenFiles, buildStart, now)) return;
+                } else {
+                    if (!appendAbsentFile(&buf, sum, &seenAbsent)) return;
+                }
+            }
+        }
+        dir := pkg.dir;
+        if (!safeManifestPath(dir)) return;
+        if (had, ok := seenDirs[dir]; ok && had) continue;
+        seenDirs[dir] = true;
+
+        dinfo := os.Stat(dir);
+        if (dinfo.hasError() || !dinfo.unwrap().IsDir()) return;
+        entries, lok := util.ListDir(dir);
+        if (!lok) return;
+        ocCount := 0;
+        for (_, e := range entries) {
+            if (len(e) < 4 || !strings.HasSuffix(e, ".oc") || loader.IsTestFile(e)) continue;
+            p := util.JoinPath(dir, e);
+            if (!util.IsRegular(p)) continue;
+            if (!appendWatchedFile(&buf, "I", p, &seenFiles, buildStart, now)) return;
+            ocCount++;
+        }
+        buf.Add("D ").Add(strconv.Itoa(dinfo.unwrap().ModTime)).Add(" ").Add(strconv.Itoa(ocCount)).Add(" ").Add(dir).Add("\n");
+    }
+
+    dir := root + "/" + mkey[0:2];
+    if (!util.MkdirAll(dir)) return;
+    util.WriteFileAtomic(dir + "/" + mkey, buf.String(), 420);
+}
+
+func parseThreePartLine(rest string) (int, int, string, bool) {
+    sp1 := strings.IndexByte(rest, ' ');
+    if (sp1 <= 0) return 0, 0, "", false;
+    after1 := rest[sp1 + 1:];
+    sp2 := strings.IndexByte(after1, ' ');
+    if (sp2 <= 0) return 0, 0, "", false;
+    r1 := strconv.Atoi(rest[0:sp1]);
+    r2 := strconv.Atoi(after1[0:sp2]);
+    if (r1.hasError() || r2.hasError()) return 0, 0, "", false;
+    path := after1[sp2 + 1:];
+    if (path == "") return 0, 0, "", false;
+    return r1.unwrap(), r2.unwrap(), path, true;
+}
+
+func decodeSourceStatManifest(text string) (statManifest, bool) {
+    m: statManifest;
+    lines := strings.Split(text, "\n");
+    if (len(lines) < 4 || lines[0] != "v1") return m, false;
+    for (i := 1; i < len(lines); i++) {
+        line := lines[i];
+        if (line == "") continue;
+        if (len(line) < 3 || line[1] != ' ') return m, false;
+        tag := line[0];
+        rest := line[2:];
+        if (tag == 'S') {
+            m.skey = rest;
+        } else if (tag == 'R') {
+            m.rootDir = rest;
+        } else if (tag == 'X' || tag == 'I') {
+            mtime, size, path, ok := parseThreePartLine(rest);
+            if (!ok) return m, false;
+            m.files.append(statFileEntry{path: path, mtime: mtime, size: size, isInput: tag == 'I'});
+        } else if (tag == 'A') {
+            m.absent.append(rest);
+        } else if (tag == 'D') {
+            mtime, ocCount, dir, ok := parseThreePartLine(rest);
+            if (!ok) return m, false;
+            m.dirs.append(statDirEntry{dir: dir, mtime: mtime, ocCount: ocCount});
+        } else {
+            return m, false;
+        }
+    }
+    if (m.skey == "" || m.rootDir == "" || len(m.files) == 0 || len(m.dirs) == 0) return m, false;
+    return m, true;
+}
+
+func lookupSourceStatManifest(mkey string) (statManifest, bool) {
+    empty: statManifest;
+    root := cacheRoot();
+    if (root == "" || len(mkey) < 2) { statCacheMisses++; return empty, false; }
+    entry := root + "/" + mkey[0:2] + "/" + mkey;
+    text, rok := util.ReadFile(entry);
+    if (!rok) { statCacheMisses++; return empty, false; }
+    m, dok := decodeSourceStatManifest(text);
+    if (!dok) { statCacheMisses++; return empty, false; }
+
+    // Verify all watched files (compiler, clang, ocean.mod, ocean.sum, .oc sources)
+    // still have identical mtime and size via os.Stat().
+    inputSet := make(map[string]bool);
+    for (_, f := range m.files) {
+        info := os.Stat(f.path);
+        if (info.hasError()) { statCacheMisses++; return empty, false; }
+        st := info.unwrap();
+        if (!st.IsRegular() || st.ModTime != f.mtime || st.Size != f.size) {
+            statCacheMisses++;
+            return empty, false;
+        }
+        if (f.isInput) inputSet[f.path] = true;
+    }
+
+    // Verify absent files (ocean.sum, closer ocean.mod) still do not exist.
+    for (_, ap := range m.absent) {
+        if (util.Exists(ap)) { statCacheMisses++; return empty, false; }
+    }
+
+    // Verify package directories still exist and have no added/removed .oc files.
+    // Fast path: if a directory's mtime is unchanged, skip ListDir.
+    for (_, d := range m.dirs) {
+        info := os.Stat(d.dir);
+        if (info.hasError() || !info.unwrap().IsDir()) { statCacheMisses++; return empty, false; }
+        if (info.unwrap().ModTime == d.mtime) continue;
+        entries, lok := util.ListDir(d.dir);
+        if (!lok) { statCacheMisses++; return empty, false; }
+        ocCount := 0;
+        for (_, e := range entries) {
+            if (len(e) < 4 || !strings.HasSuffix(e, ".oc") || loader.IsTestFile(e)) continue;
+            p := util.JoinPath(d.dir, e);
+            if (!util.IsRegular(p)) continue;
+            if (had, ok := inputSet[p]; !ok || !had) { statCacheMisses++; return empty, false; }
+            ocCount++;
+        }
+        if (ocCount != d.ocCount) { statCacheMisses++; return empty, false; }
+    }
+
+    // Verify the cached binary artifact itself still exists before committing to the hit.
+    if (_, cok := cachePath(m.skey); !cok) { statCacheMisses++; return empty, false; }
+
+    statCacheHits++;
+    return m, true;
+}
+
+func statManifestOverwritesInput(m *statManifest, out string) bool {
+    for (_, f := range m.files) {
+        if (f.isInput && sameFile(out, f.path)) return true;
+    }
+    return false;
+}
